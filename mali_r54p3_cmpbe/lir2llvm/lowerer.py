@@ -41,6 +41,7 @@ class Lir2LlvmLowerer:
         self.next_reg = 1
         self.val_map: dict[int, str] = {}
         self.const_int_map: dict[int, int] = {}
+        self._p11_sym_indices: dict[int, int] = {}
         self.global_id_lane0: Optional[str] = None
         self.decls: dict[str, str] = {}
         self.sinp_next = 2
@@ -85,8 +86,11 @@ class Lir2LlvmLowerer:
                 self.const_int_map[uid] = v
             return v
         if n.op == "SYMBOL" and n.ty == "p11.ptr32":
-            self.const_int_map[uid] = 0
-            return 0
+            if uid not in self._p11_sym_indices:
+                self._p11_sym_indices[uid] = len(self._p11_sym_indices)
+            idx_val = self._p11_sym_indices[uid]
+            self.const_int_map[uid] = idx_val
+            return idx_val
         if n.op == "BITCAST" and len(n.args) == 1:
             return self._eval_const_i32(n.args[0])
         if n.op == "IMUL" and len(n.args) == 2:
@@ -396,12 +400,20 @@ class Lir2LlvmLowerer:
                     r = self._alloc()
                     self.val_map[n.uid] = r
                     lines.append(f"  {r} = getelementptr i8, i8 addrspace(1)* {self._get_val(n.args[0])}, i64 {self._get_val(n.args[1])}")
-                elif op in ("IADD", "ISUB", "op_15", "IMUL", "AND", "OR", "op_127", "XOR", "SHL"):
+                elif op in ("IADD", "ISUB", "op_15", "IMUL", "AND", "OR", "op_127", "XOR", "op_128", "SHL", "op_164", "op_150"):
                     llvm_op = {"IADD": "add", "ISUB": "sub", "op_15": "sub", "IMUL": "mul",
-                               "AND": "and", "OR": "or", "op_127": "or", "XOR": "xor", "SHL": "shl"}[op]
+                               "AND": "and", "OR": "or", "op_127": "or", "XOR": "xor", "op_128": "xor",
+                               "SHL": "shl", "op_164": "lshr", "op_150": "ashr"}[op]
                     r = self._alloc()
                     self.val_map[n.uid] = r
                     lines.append(f"  {r} = {llvm_op} {lty} {self._get_val(n.args[0])}, {self._get_val(n.args[1])}")
+                elif op in ("op_47", "op_48", "op_49", "op_38", "op_39"):
+                    cast_op = {"op_47": "sext", "op_48": "sitofp", "op_49": "uitofp", "op_38": "fptosi", "op_39": "fptoui"}[op]
+                    src_i = self.nmap.get(n.args[0])
+                    sty = lir_ty_to_llvm(src_i[1].ty) if src_i else "i32"
+                    r = self._alloc()
+                    self.val_map[n.uid] = r
+                    lines.append(f"  {r} = {cast_op} {sty} {self._get_val(n.args[0])} to {lty}")
                 elif op == "op_126":  # NOT -> xor -1
                     r = self._alloc()
                     self.val_map[n.uid] = r
@@ -578,6 +590,7 @@ def normalize_llvm_body(ir_text: str) -> list[str]:
         if not s:
             continue
         s = re.sub(r",\s*!alias\.scope\s+!\d+,\s*!noalias\s+!\d+", "", s)
+        s = re.sub(r",\s*!invariant\.load\s+!\d+", "", s)
         s = re.sub(r"^(\d+):\s+; preds =", r"\1: ; preds =", s)
         out.append(s)
     return out

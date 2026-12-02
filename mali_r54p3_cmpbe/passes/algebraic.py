@@ -159,7 +159,12 @@ def p_simplify_nodes(mod: LIRModule, cfg: CompilerConfig) -> bool:
                         nmap = fn.node_map()
                 elif n.op == "EXTRACT_0" and len(n.args) == 1:
                     si = nmap.get(n.args[0])
-                    if si and si[1].op == "EXTRACT_0" and len(si[1].args) == 1:
+                    if si and si[1].ty == n.ty and not n.ty.startswith("v"):
+                        fn.replace_all_uses(n.uid, si[1].uid)
+                        fn.remove_node(n.uid)
+                        changed = True
+                        nmap = fn.node_map()
+                    elif si and si[1].op == "EXTRACT_0" and len(si[1].args) == 1:
                         inner = si[1]
                         n.args = [inner.args[0]]
                         if fn.use_counts().get(inner.uid, 0) == 0:

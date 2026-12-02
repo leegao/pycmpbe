@@ -237,6 +237,110 @@ def p_mem2reg(mod: LIRModule, cfg: CompilerConfig) -> bool:
                 fn.remove_node(st_node.uid)
                 fn.remove_node(slot_uid)
                 changed = True
+            elif len(stores) >= 2:
+                # Full Cytron et al. multi-store SSA promotion (iterated dominance frontiers + dom-tree renaming)
+                entry = fn.entry_block()
+                if entry is not None:
+                    pm = fn.preds_map()
+                    dom = fn.compute_dominators()
+                    # Immediate dominators & dominator tree children
+                    idom: dict[int, int] = {}
+                    dom_children: dict[int, list[int]] = {b.bb_id: [] for b in fn.blocks}
+                    for b in fn.blocks:
+                        bid = b.bb_id
+                        if bid == entry.bb_id:
+                            continue
+                        strict = dom.get(bid, set()) - {bid}
+                        if not strict:
+                            continue
+                        # idom is the unique strict dominator dominated by all other strict dominators
+                        cand = next((d for d in strict if strict.issubset(dom.get(d, set()) | {d}) and all(d in dom.get(o, set()) for o in strict if o != d)), None)
+                        if cand is None:
+                            cand = max(strict, key=lambda d: len(dom.get(d, set())))
+                        idom[bid] = cand
+                        dom_children.setdefault(cand, []).append(bid)
+
+                    # Dominance frontiers DF[b]
+                    df: dict[int, set[int]] = {b.bb_id: set() for b in fn.blocks}
+                    for b in fn.blocks:
+                        preds = pm.get(b.bb_id, [])
+                        if len(preds) >= 2:
+                            for p in preds:
+                                runner = p
+                                while runner is not None and runner != idom.get(b.bb_id):
+                                    df[runner].add(b.bb_id)
+                                    runner = idom.get(runner)
+
+                    # Iterated dominance frontier worklist for PHI placement
+                    slot_ty = stores[0][1].ty
+                    def_blocks = {sb.bb_id for sb, _ in stores}
+                    phi_blocks: set[int] = set()
+                    worklist = list(def_blocks)
+                    while worklist:
+                        curr = worklist.pop()
+                        for y in df.get(curr, set()):
+                            if y not in phi_blocks:
+                                phi_blocks.add(y)
+                                if y not in def_blocks:
+                                    worklist.append(y)
+
+                    phi_by_bb: dict[int, LIRNode] = {}
+                    for pbid in sorted(phi_blocks):
+                        pbb = fn.block_by_id(pbid)
+                        if pbb is None:
+                            continue
+                        npreds = len(pm.get(pbid, []))
+                        phi = LIRNode(uid=fn.alloc_uid(), op="PHI", ty=slot_ty, args=[-1] * npreds)
+                        pbb.nodes.insert(0, phi)
+                        phi_by_bb[pbid] = phi
+
+                    undef_uid: Optional[int] = None
+                    def get_undef() -> int:
+                        nonlocal undef_uid
+                        if undef_uid is None:
+                            un = LIRNode(uid=fn.alloc_uid(), op="UNDEF", ty=slot_ty)
+                            entry.nodes.append(un)
+                            undef_uid = un.uid
+                        return undef_uid
+
+                    store_uids = {sn.uid for _, sn in stores}
+                    load_uids = {ln.uid for _, ln in loads}
+                    val_stack: list[int] = []
+
+                    def rename_bb(bid: int) -> None:
+                        bb = fn.block_by_id(bid)
+                        if bb is None:
+                            return
+                        pushed = 0
+                        if bid in phi_by_bb:
+                            val_stack.append(phi_by_bb[bid].uid)
+                            pushed += 1
+                        for n in list(bb.nodes):
+                            if n.uid in load_uids:
+                                cur_v = val_stack[-1] if val_stack else get_undef()
+                                fn.replace_all_uses(n.uid, cur_v)
+                                fn.remove_node(n.uid)
+                            elif n.uid in store_uids:
+                                val_stack.append(n.args[1])
+                                pushed += 1
+                                fn.remove_node(n.uid)
+                        for s_id in bb.succs:
+                            if s_id in phi_by_bb:
+                                preds_s = pm.get(s_id, [])
+                                if bid in preds_s:
+                                    pidx = preds_s.index(bid)
+                                    phi_by_bb[s_id].args[pidx] = val_stack[-1] if val_stack else get_undef()
+                        for child in dom_children.get(bid, []):
+                            rename_bb(child)
+                        for _ in range(pushed):
+                            val_stack.pop()
+
+                    rename_bb(entry.bb_id)
+                    # Replace any remaining -1 slots (unreachable preds) with UNDEF
+                    for phi in phi_by_bb.values():
+                        phi.args = [get_undef() if a == -1 else a for a in phi.args]
+                    fn.remove_node(slot_uid)
+                    changed = True
             elif not stores and not loads:
                 fn.remove_node(slot_uid)
                 changed = True
