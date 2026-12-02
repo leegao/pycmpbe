@@ -13,10 +13,10 @@ from mali_r54p3_cmpbe.config import CompilerConfig
 from mali_r54p3_cmpbe.lir2llvm import Lir2LlvmLowerer, normalize_llvm_body
 from mali_r54p3_cmpbe.schedules import run_full_lir_pipeline
 
-DEFAULT_ORACLE = "/working_dir/c_0fc8c13da4163da3/artifacts/file_generation/ttl=63d/intermediate/repo/build/ddk_google_r54p3_compiler"
-DEFAULT_DDK = "/working_dir/c_0fc8c13da4163da3/artifacts/file_generation/ttl=63d/intermediate/repo/ddk/libGLES_mali.so"
-DEFAULT_LIBCPP = "/working_dir/c_0fc8c13da4163da3/artifacts/file_generation/ttl=63d/intermediate/repo/ddk/libc++_shared.so"
-DEFAULT_PROBES_DIR = "/working_dir/c_06e29e2ec7d4daeb/repo/shaders/probes"
+DEFAULT_ORACLE = "third_party/prebuilts/r54p3/ddk_google_r54p3_compiler"
+DEFAULT_DDK = "third_party/prebuilts/ddk/libGLES_mali.so"
+DEFAULT_LIBCPP = "third_party/prebuilts/ddk/libc++_shared.so"
+DEFAULT_PROBES_DIR = "shaders/probes"
 
 
 def verify_probes_live(
@@ -28,8 +28,6 @@ def verify_probes_live(
     """Run live differential LIR (#01->#45) and lir2llvm checks on all runnable probes."""
     probes = sorted(glob.glob(os.path.join(probes_dir, "*.spv")))
     env = os.environ.copy()
-    env["MALI_AOT_DRIVER_SO"] = ddk
-    env["MALI_AOT_LIBCPP_SO"] = libcpp
     env["MALI_LIR_DUMP_FULL"] = "1"
 
     lir_exact = lir_total = ll_exact = ll_total = 0
