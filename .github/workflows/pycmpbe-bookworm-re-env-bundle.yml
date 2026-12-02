@@ -117,10 +117,15 @@ jobs:
           cp -L "/usr/lib/llvm-21/bin/${tool}" "stage/tools/llvm-21/bin/${tool}-21"
           ln -sf "${tool}-21" "stage/tools/llvm-21/bin/${tool}"
         done
-        REAL_LIBLLVM="$(readlink -f /usr/lib/llvm-21/lib/libLLVM.so.21.1 || readlink -f /usr/lib/x86_64-linux-gnu/libLLVM-21.so.1)"
-        cp -L "${REAL_LIBLLVM}" "stage/tools/llvm-21/lib/$(basename "${REAL_LIBLLVM}")"
-        ln -sf "$(basename "${REAL_LIBLLVM}")" stage/tools/llvm-21/lib/libLLVM.so.21.1
-        ln -sf "$(basename "${REAL_LIBLLVM}")" stage/tools/llvm-21/lib/libLLVM-21.so.1
+        REAL_LIBLLVM="$(find /usr/lib/llvm-21 /usr/lib/x86_64-linux-gnu -name 'libLLVM*.so*' 2>/dev/null | head -n 1)"
+        if [ -z "${REAL_LIBLLVM}" ]; then
+          echo "ERROR: Could not find libLLVM shared library" >&2
+          exit 1
+        fi
+        # Copy under a fixed canonical name so the versioned symlinks below
+        # can never collide with (and self-reference) the copied file.
+        cp -L "${REAL_LIBLLVM}" stage/tools/llvm-21/lib/libLLVM.so.21.1
+        ln -sf libLLVM.so.21.1 stage/tools/llvm-21/lib/libLLVM-21.so.1
 
     - name: Optionally download r54p3 DDK shared libraries
       if: ${{ inputs.include_r54p3_ddk }}
