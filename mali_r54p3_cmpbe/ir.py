@@ -1,0 +1,172 @@
+"""Layer 1: CMPBE LIR Graph Model (LIRNode, LIRBlock, LIRFunction, LIRModule)."""
+from __future__ import annotations
+
+from collections import Counter
+from dataclasses import dataclass, field
+import re
+from typing import Any, Optional
+
+
+@dataclass
+class LIRNode:
+    uid: int
+    op: str
+    ty: str
+    args: list[int] = field(default_factory=list)
+    imm_text: Optional[str] = None
+    st: int = 0
+    tags: set[str] = field(default_factory=set)
+
+
+@dataclass
+class LIRBlock:
+    bb_id: int
+    nodes: list[LIRNode] = field(default_factory=list)
+    succs: list[int] = field(default_factory=list)
+    rpo_idx: int = -1
+
+
+@dataclass
+class LIRFunction:
+    name: str = "__start"
+    blocks: list[LIRBlock] = field(default_factory=list)
+    next_uid: int = 10000
+    next_bb_id: int = 10
+    metadata: dict[str, object] = field(default_factory=dict)
+
+    def alloc_uid(self) -> int:
+        u = self.next_uid
+        self.next_uid += 1
+        return u
+
+    def block_by_id(self, bid: int) -> Optional[LIRBlock]:
+        for b in self.blocks:
+            if b.bb_id == bid:
+                return b
+        return None
+
+    def preds_map(self) -> dict[int, list[int]]:
+        pm: dict[int, list[int]] = {b.bb_id: [] for b in self.blocks}
+        for b in self.blocks:
+            for s in b.succs:
+                if s in pm:
+                    pm[s].append(b.bb_id)
+        return pm
+
+    def entry_block(self) -> Optional[LIRBlock]:
+        if not self.blocks:
+            return None
+        pm = self.preds_map()
+        roots = [b for b in self.blocks if len(pm[b.bb_id]) == 0]
+        return min(roots, key=lambda b: b.bb_id) if roots else self.blocks[0]
+
+    def node_map(self) -> dict[int, tuple[LIRBlock, LIRNode]]:
+        return {n.uid: (b, n) for b in self.blocks for n in b.nodes}
+
+    def use_counts(self) -> dict[int, int]:
+        uc: dict[int, int] = {}
+        for b in self.blocks:
+            for n in b.nodes:
+                if n.st == 2:
+                    continue
+                for a in n.args:
+                    uc[a] = uc.get(a, 0) + 1
+        return uc
+
+    def replace_all_uses(self, old_uid: int, new_uid: int) -> None:
+        for b in self.blocks:
+            for n in b.nodes:
+                n.args = [new_uid if a == old_uid else a for a in n.args]
+
+    def remove_node(self, uid: int) -> None:
+        for b in self.blocks:
+            b.nodes = [n for n in b.nodes if n.uid != uid]
+
+    def sweep_st2(self) -> bool:
+        changed = False
+        while True:
+            uc = self.use_counts()
+            dead = [n.uid for b in self.blocks for n in b.nodes if n.st == 2 and uc.get(n.uid, 0) == 0]
+            if not dead:
+                break
+            for uid in dead:
+                self.remove_node(uid)
+            changed = True
+        return changed
+
+    def compute_dominators(self) -> dict[int, set[int]]:
+        entry = self.entry_block()
+        all_ids = [b.bb_id for b in self.blocks]
+        dom = {bid: set(all_ids) for bid in all_ids}
+        if not entry:
+            return dom
+        pm = self.preds_map()
+        dom[entry.bb_id] = {entry.bb_id}
+        changed = True
+        while changed:
+            changed = False
+            for bid in all_ids:
+                if bid == entry.bb_id:
+                    continue
+                preds = pm.get(bid, [])
+                nd = {bid} if not preds else (set.intersection(*(dom[p] for p in preds)) | {bid})
+                if nd != dom[bid]:
+                    dom[bid] = nd
+                    changed = True
+        return dom
+
+    def canonical_dump(self) -> str:
+        bb_idx_map = {b.bb_id: i for i, b in enumerate(self.blocks)}
+        uid_to_num: dict[int, int] = {}
+        cur = 0
+        for b in self.blocks:
+            for n in b.nodes:
+                uid_to_num[n.uid] = cur
+                cur += 1
+        lines = []
+        for i, b in enumerate(self.blocks):
+            succ_strs = [f"bb.{bb_idx_map[s]}" for s in b.succs if s in bb_idx_map]
+            if succ_strs:
+                lines.append(f"  bb.{i} (id={b.bb_id}, succs=[{', '.join(succ_strs)}]):")
+            else:
+                lines.append(f"  bb.{i} (id={b.bb_id}):")
+            for n in b.nodes:
+                nid = uid_to_num[n.uid]
+                parts = [f"    %{nid} = {n.op}.{n.ty}"]
+                if n.imm_text is not None:
+                    parts.append(n.imm_text)
+                if n.args:
+                    parts.append(", ".join(f"%{uid_to_num.get(a, a)}" for a in n.args))
+                line = " ".join(parts)
+                if n.st:
+                    line += f" [st={n.st}]"
+                lines.append(line)
+        return "\n".join(lines)
+
+
+@dataclass
+class LIRModule:
+    functions: list[LIRFunction] = field(default_factory=list)
+    metadata: dict[str, object] = field(default_factory=dict)
+    variant_flags: int = 0
+    passes_executed: list[str] = field(default_factory=list)
+
+    @property
+    def entry(self) -> LIRFunction:
+        return self.functions[0]
+
+
+# ---- Parser & Float32 Utilities ----
+
+_BB_RE = re.compile(r"^\s*bb\.(\d+)\s+\(id=(\d+)(?:,\s*succs=\[([^\]]*)\])?\):")
+_NODE_RE = re.compile(r"^\s*%(\d+)\s*=\s*([A-Za-z0-9_]+)\.([A-Za-z0-9_.]+)(?:\s+(.*))?$")
+
+PURE_OPS = {
+    "CONST", "SYMBOL", "BITCAST", "ZEXT", "SEXT", "TRUNC", "EXTRACT",
+    "IADD", "ISUB", "IMUL", "FADD", "FSUB", "op_4", "op_5", "op_9",
+    "AND", "OR", "XOR", "SHL", "LD_BUF_BASE", "LD_GLOBAL_ID",
+    "op_49", "op_61", "op_82", "op_83", "op_85",
+}
+SIDE_EFFECT_OPS = {"ST_BUF", "ST_TILE", "BLEND", "DISCARD", "ATEST", "CALL", "op_53", "ATOMIC", "BARRIER"}
+DCE_PURE_OPS = PURE_OPS | {"LD_BUF", "EXTRACT_0"}
+

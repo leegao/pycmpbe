@@ -221,3 +221,9 @@ __marimo__/
 
 # Streamlit
 .streamlit/secrets.toml
+
+docs/*.md
+prebuilts/r54p3/
+predownloaded/
+third_party/prebuilts/r54p3/
+mkarchive.sh

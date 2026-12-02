@@ -1,0 +1,16 @@
+[build-system]
+requires = ["setuptools>=61.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "mali-r54p3-cmpbe"
+version = "0.2.0"
+description = "Bit-equivalent Python reference model of ARM Mali Valhall r54p3-00eac0 CMPBE LIR and lir2llvm"
+readme = "README.md"
+requires-python = ">=3.10"
+
+[project.scripts]
+mali-r54p3-verify = "mali_r54p3_cmpbe.verify.oracle:verify_probes_live"
+
+[tool.setuptools.packages.find]
+include = ["mali_r54p3_cmpbe*"]

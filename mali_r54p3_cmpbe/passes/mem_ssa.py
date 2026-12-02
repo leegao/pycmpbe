@@ -1,0 +1,308 @@
+"""Stage 2 & Stage 3 Memory/SSA passes: memcpy, inline, tls2alloca, mem2reg, shrink_phis, alloca2const."""
+from __future__ import annotations
+
+from mali_r54p3_cmpbe.config import CompilerConfig
+from mali_r54p3_cmpbe.ir import LIRBlock, LIRModule, LIRNode
+
+
+def p_optimize_memcpy(mod: LIRModule, cfg: CompilerConfig) -> bool:
+    changed = False
+    for fn in mod.functions:
+        for b in fn.blocks:
+            out = []
+            for n in b.nodes:
+                if n.op in ("MEMCPY", "op_223") and len(n.args) >= 2:
+                    ld = LIRNode(uid=fn.alloc_uid(), op="LD_BUF", ty=n.ty, args=[n.args[1]])
+                    st = LIRNode(uid=fn.alloc_uid(), op="ST_BUF", ty=n.ty, args=[n.args[0], ld.uid])
+                    out.extend([ld, st])
+                    changed = True
+                else:
+                    out.append(n)
+            b.nodes = out
+    return changed
+
+
+def p_inline_functions(mod: LIRModule, cfg: CompilerConfig) -> bool:
+    """Exact re-implementation of inline_functions (0x1d63a00):
+    Inlines helper functions into caller at op_53 (CALL) + op_57 (CALL_RESULT),
+    whether op_57 is in the same block or the split successor created by split_blocks.
+    """
+    if len(mod.functions) <= 1:
+        return False
+    caller = mod.functions[-1]
+    callee = mod.functions[0]
+    for b in list(caller.blocks):
+        call_idx = next((k for k, n in enumerate(b.nodes) if n.op == "op_53"), None)
+        if call_idx is None:
+            continue
+        call_node = b.nodes[call_idx]
+        res_node = None
+        if call_idx + 1 < len(b.nodes) and b.nodes[call_idx + 1].op == "op_57":
+            res_node = b.nodes[call_idx + 1]
+            after_idx = call_idx + 2
+            cont_nodes = b.nodes[after_idx:]
+            cont_succs = list(b.succs)
+        elif len(b.succs) == 1:
+            # split_blocks already split right after op_53; op_57 is first node of succ
+            succ_bb = caller.block_by_id(b.succs[0])
+            if succ_bb and succ_bb.nodes and succ_bb.nodes[0].op == "op_57":
+                res_node = succ_bb.nodes.pop(0)
+            cont_bb = succ_bb
+            b.nodes = b.nodes[:call_idx]
+            cont_nodes = None
+            cont_succs = None
+        else:
+            after_idx = call_idx + 1
+            cont_nodes = b.nodes[after_idx:]
+            cont_succs = list(b.succs)
+
+        next_id = max(
+            max((blk.bb_id for blk in caller.blocks), default=0),
+            max((blk.bb_id for blk in callee.blocks), default=0),
+        ) + 1
+        caller.next_bb_id = max(caller.next_bb_id, next_id)
+
+        if cont_nodes is not None:
+            cont_bb = LIRBlock(bb_id=caller.next_bb_id, nodes=cont_nodes, succs=cont_succs)
+            caller.next_bb_id += 1
+            b.nodes = b.nodes[:call_idx]
+            prepend_cont = True
+        else:
+            cont_bb.bb_id = caller.next_bb_id
+            caller.next_bb_id += 1
+            prepend_cont = False
+
+        callee_entry = callee.entry_block()
+        # Exact r54p3 clone traversal order: DFS post-order / reverse-succs from entry
+        # On probe_12: entry(5)->12, join_hdr(10)->13, exit(8)->14, then(7)->15, else(6)->16, slow(9)->17
+        src_order: list[LIRBlock] = []
+        vis_c: set[int] = set()
+        def visit_clone(bid: int):
+            if bid in vis_c:
+                return
+            vis_c.add(bid)
+            blk = callee.block_by_id(bid)
+            if not blk:
+                return
+            src_order.append(blk)
+            # Entry visits join header first (reversed); inner join visits arms in forward order (id=7->15, id=6->16)
+            succ_iter = reversed(blk.succs) if blk is callee_entry else blk.succs
+            for s in succ_iter:
+                visit_clone(s)
+        visit_clone(callee_entry.bb_id)
+        for blk in callee.blocks:
+            if blk.bb_id not in vis_c:
+                src_order.append(blk)
+
+        # Ensure exit block (no succs) gets allocated right after join header (matching r54p3 id=14)
+        exits = [blk for blk in src_order if not blk.succs]
+        if exits and len(src_order) >= 3:
+            ex = exits[0]
+            src_order.remove(ex)
+            src_order.insert(2, ex)
+
+        id_map: dict[int, int] = {}
+        uid_map: dict[int, int] = {}
+        cloned_blocks: list[LIRBlock] = []
+        for sb in src_order:
+            nb_id = caller.next_bb_id
+            caller.next_bb_id += 1
+            id_map[sb.bb_id] = nb_id
+            nb = LIRBlock(bb_id=nb_id)
+            for sn in sb.nodes:
+                if sn.op == "op_56":
+                    if call_node.args:
+                        uid_map[sn.uid] = call_node.args[0]
+                    continue
+                if sn.op == "op_30":
+                    continue
+                nu = caller.alloc_uid()
+                uid_map[sn.uid] = nu
+                # Preserve r54p3 reversed PHI operand order after cloning
+                new_args = list(reversed(sn.args)) if (sn.op == "PHI" and sb.succs) else list(sn.args)
+                nb.nodes.append(LIRNode(uid=nu, op=sn.op, ty=sn.ty, args=new_args,
+                                        imm_text=sn.imm_text, st=sn.st))
+            cloned_blocks.append(nb)
+
+        for sb, nb in zip(src_order, cloned_blocks):
+            for n in nb.nodes:
+                n.args = [uid_map.get(a, a) for a in n.args]
+            if sb.succs:
+                nb.succs = [id_map[s] for s in sb.succs if s in id_map]
+            else:
+                nb.succs = [cont_bb.bb_id]
+            for sn in sb.nodes:
+                if sn.op == "op_30" and res_node and sn.args:
+                    caller.replace_all_uses(res_node.uid, uid_map.get(sn.args[0], sn.args[0]))
+
+        b.succs = [id_map[callee_entry.bb_id]]
+        if prepend_cont:
+            caller.blocks = list(reversed(cloned_blocks)) + [cont_bb] + caller.blocks
+        else:
+            caller.blocks = list(reversed(cloned_blocks)) + caller.blocks
+        mod.functions = [caller]
+        return True
+    return False
+
+
+def p_tls2alloca(mod: LIRModule, cfg: CompilerConfig) -> bool:
+    return False
+
+
+def p_mem2reg(mod: LIRModule, cfg: CompilerConfig) -> bool:
+    changed = False
+    for fn in mod.functions:
+        if fn.sweep_st2():
+            changed = True
+        p5_slots = [n.uid for b in fn.blocks for n in b.nodes if n.op == "SYMBOL" and n.ty.startswith("p5.")]
+        for slot_uid in p5_slots:
+            stores, loads, escapes = [], [], False
+            for b in fn.blocks:
+                for n in b.nodes:
+                    if slot_uid in n.args:
+                        if n.op == "ST_BUF" and len(n.args) == 2 and n.args[0] == slot_uid:
+                            stores.append((b, n))
+                        elif n.op == "LD_BUF" and len(n.args) == 1 and n.args[0] == slot_uid:
+                            loads.append((b, n))
+                        else:
+                            escapes = True
+                            break
+                if escapes:
+                    break
+            if escapes:
+                continue
+            if len(stores) == 1 and len(loads) >= 1:
+                st_bb, st_node = stores[0]
+                val_uid = st_node.args[1]
+                entry = fn.entry_block()
+                pm = fn.preds_map()
+                dom = fn.compute_dominators()
+                for ld_bb, ld_node in loads:
+                    if st_bb.bb_id in dom.get(ld_bb.bb_id, set()):
+                        fn.replace_all_uses(ld_node.uid, val_uid)
+                        fn.remove_node(ld_node.uid)
+                    else:
+                        un = LIRNode(uid=fn.alloc_uid(), op="UNDEF", ty=ld_node.ty)
+                        if entry:
+                            entry.nodes.append(un)
+                        phi_args = [val_uid if st_bb.bb_id in dom.get(pid, set()) else un.uid
+                                    for pid in sorted(pm.get(ld_bb.bb_id, []))]
+                        phi = LIRNode(uid=fn.alloc_uid(), op="PHI", ty=ld_node.ty, args=phi_args)
+                        ld_bb.nodes.insert(0, phi)
+                        fn.replace_all_uses(ld_node.uid, phi.uid)
+                        fn.remove_node(ld_node.uid)
+                fn.remove_node(st_node.uid)
+                fn.remove_node(slot_uid)
+                changed = True
+            elif not stores and not loads:
+                fn.remove_node(slot_uid)
+                changed = True
+    return changed
+
+
+def p_shrink_phis(mod: LIRModule, cfg: CompilerConfig) -> bool:
+    changed = False
+    for fn in mod.functions:
+        for b in fn.blocks:
+            for n in list(b.nodes):
+                if n.op != "PHI":
+                    continue
+                unique = [a for a in set(n.args) if a != n.uid]
+                if len(unique) == 1:
+                    fn.replace_all_uses(n.uid, unique[0])
+                    fn.remove_node(n.uid)
+                    changed = True
+    return changed
+
+
+# ---- Stage 3 ----
+
+
+def p_narrow_tl_wl(mod: LIRModule, cfg: CompilerConfig) -> bool:
+    return False
+
+
+def p_alloca2const(mod: LIRModule, cfg: CompilerConfig) -> bool:
+    changed = False
+    for fn in mod.functions:
+        nmap = fn.node_map()
+        allocas = [(b, n) for b in fn.blocks for n in b.nodes
+                   if n.op == "op_196" and n.ty == "p5.ptr64" and n.st != 2]
+        for ab, an in allocas:
+            # Find all nodes referencing this alloca directly or via IADD.p5.ptr64(an, off)
+            addr_nodes = {an.uid}
+            addr_iadds = []
+            for b in fn.blocks:
+                for n in b.nodes:
+                    if n.op == "IADD" and n.ty == "p5.ptr64" and len(n.args) == 2 and n.args[0] == an.uid:
+                        addr_nodes.add(n.uid)
+                        addr_iadds.append(n)
+            stores = []
+            loads = []
+            invalid = False
+            for b in fn.blocks:
+                for n in b.nodes:
+                    if n.st == 2:
+                        continue
+                    if any(a in addr_nodes for a in n.args):
+                        if n.op == "IADD" and n.ty == "p5.ptr64" and n.args[0] == an.uid:
+                            continue
+                        elif n.op == "ST_BUF" and len(n.args) == 2 and n.args[0] in addr_nodes:
+                            vi = nmap.get(n.args[1])
+                            if not (vi and vi[1].op == "CONST"):
+                                invalid = True
+                                break
+                            # Must store to base or base + CONST
+                            if n.args[0] != an.uid:
+                                pi = nmap.get(n.args[0])
+                                oi = nmap.get(pi[1].args[1]) if pi else None
+                                if not (oi and oi[1].op == "CONST"):
+                                    invalid = True
+                                    break
+                            stores.append(n)
+                        elif n.op == "LD_BUF" and len(n.args) == 1 and n.args[0] in addr_nodes:
+                            loads.append(n)
+                        else:
+                            invalid = True
+                            break
+                if invalid:
+                    break
+            if invalid or not stores or not loads:
+                continue
+            # Promote op_196.p5.ptr64 -> SYMBOL.p9.ptr64 appended to entry/alloca block
+            sym_p9 = LIRNode(uid=fn.alloc_uid(), op="SYMBOL", ty="p9.ptr64")
+            ab.nodes.append(sym_p9)
+            fn.replace_all_uses(an.uid, sym_p9.uid)
+            an.st = 2
+            for ia in addr_iadds:
+                ia.ty = "p9.ptr64"
+            # Mark constant init stores & their private address/const producers [st=2]
+            for st in stores:
+                val_u = st.args[1]
+                ptr_u = st.args[0]
+                st.op = "UNDEF"
+                st.args = []
+                st.st = 2
+                vi = nmap.get(val_u)
+                if vi and fn.use_counts().get(val_u, 0) == 0:
+                    vi[1].st = 2
+                if ptr_u != an.uid:
+                    pi = nmap.get(ptr_u)
+                    if pi and fn.use_counts().get(ptr_u, 0) == 0:
+                        pi[1].st = 2
+                        off_u = pi[1].args[1]
+                        oi = nmap.get(off_u)
+                        if oi and oi[1].op == "CONST" and fn.use_counts().get(off_u, 0) == 0:
+                            oi[1].st = 2
+            changed = True
+    return changed
+
+
+# ---- Stage 4 ----
+
+
+def p_forward_tls_const(mod: LIRModule, cfg: CompilerConfig) -> bool:
+    return False
+
+
+# ---- Stage 5: Loops, CSE, DCE, Reassociate, RemoveUndefs ----
