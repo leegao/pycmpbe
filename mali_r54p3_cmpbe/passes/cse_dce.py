@@ -5,18 +5,50 @@ from mali_r54p3_cmpbe.config import CompilerConfig
 from mali_r54p3_cmpbe.ir import DCE_PURE_OPS, LIRModule, LIRNode, PURE_OPS
 
 
+def _collect_buf_addr_ancestors(b_nodes: list[LIRNode]) -> set[int]:
+    """Match r54p3 cse_nodes helper 0x1d61950: recursively collect all same-block
+    ancestor nodes of LD_BUF (op_222) and ST_BUF (op_231) address operands (arg 0).
+    Only CONST nodes reachable from LD_BUF/ST_BUF addresses enter bucket 0 for CSE.
+    """
+    by_uid = {n.uid: n for n in b_nodes if n.st != 2}
+    visited: set[int] = set()
+
+    def walk(uid: int) -> None:
+        if uid in visited:
+            return
+        node = by_uid.get(uid)
+        if node is None:
+            return
+        visited.add(uid)
+        for a in node.args:
+            walk(a)
+
+    for n in b_nodes:
+        if n.st != 2 and n.op in ("LD_BUF", "ST_BUF") and n.args:
+            walk(n.args[0])
+    return visited
+
+
 def p_cse_nodes(mod: LIRModule, cfg: CompilerConfig) -> bool:
-    """Exact r54p3 cse_nodes (0x1d604d0):
-    1. Deduplicates pure ops (excluding per-LD_VAR mode CONSTs), marking dupes [st=2]
-       and sinking any deduplicated CONST right before its first live consumer
-       (matches probe_10 & probe_14: CONST.i32 4 moves right before CONST.i32 62 + LD_BUF_BASE).
-    2. For 2nd+ LD_VAR in a block, sinks its single-use SYMBOL.p1 operand right before
-       the LD_VAR (matches probe_01..03, 05, 06 exact node order!).
+    """r54p3 cse_nodes (0x1d604d0):
+    1. Bucketed intra-block CSE matching 0x1d60f20..0x1d614e4:
+       - CONST nodes (0-operand) are ONLY CSE-eligible when reachable from a
+         LD_BUF/ST_BUF address operand (0x1d61100 -> 0x1d61950), never for
+         atomics (op_197/op_208), data arithmetic, or image ops.
+       - Non-CONST pure ops compare CONST operands structurally by value
+         (matching 1d9eaa0), preferring the instance whose CONSTs are already
+         in LD_BUF/ST_BUF address trees when merging.
+       - General 0-operand nodes (e.g. op_85) are excluded (0x1d61398..0x1d613b4).
+       - Sinks deduplicated CONSTs right before their first live consumer.
+    2. Phase 1 load-symbol sinking (0x1d60670..0x1d60cd0):
+       - For 2nd+ LD_VAR (op_211) or LD_ATTR (op_214) in a block, sinks its
+         single-use SYMBOL (and mode CONST for LD_VAR) right before its first
+         consumer.
     """
     changed = False
     for fn in mod.functions:
         for b in fn.blocks:
-            # Only deduplicate CONSTs consumed by CSE-eligible ops (never ISUB/LSHR/SELECT/ST_BUF/PHI/LD_VAR)
+            addr_ancestors = _collect_buf_addr_ancestors(b.nodes)
             const_cse_ops = {"IMUL", "IADD", "LD_BUF_BASE", "SHL", "AND", "OR", "XOR", "ZEXT", "SEXT", "TRUNC"}
             skip_consts: set[int] = set()
             for x in b.nodes:
@@ -32,26 +64,68 @@ def p_cse_nodes(mod: LIRModule, cfg: CompilerConfig) -> bool:
                     if x.op == "PHI":
                         for a in x.args:
                             skip_consts.add(a)
-            seen: dict[tuple, int] = {}
+
+            # Pass 1: Deduplicate LD_BUF/ST_BUF address-tree CONSTs (bucket 0)
+            seen_const: dict[tuple, int] = {}
             sunk_consts: set[int] = set()
-            sunk_imuls: list[int] = []
             for n in list(b.nodes):
-                if n.op not in PURE_OPS or n.op == "SYMBOL" or n.st == 2:
+                if n.op != "CONST" or n.st == 2:
                     continue
-                if n.op == "CONST" and n.uid in skip_consts:
+                if n.uid in skip_consts or n.uid not in addr_ancestors:
                     continue
-                key = (n.op, n.ty, n.imm_text, tuple(n.args))
-                if key in seen:
-                    orig_uid = seen[key]
+                ckey = (n.ty, n.imm_text)
+                if ckey in seen_const:
+                    orig_uid = seen_const[ckey]
                     fn.replace_all_uses(n.uid, orig_uid)
                     n.st = 2
-                    if n.op == "CONST":
-                        sunk_consts.add(orig_uid)
-                    elif n.op == "IMUL" and n.ty == "i64" and orig_uid not in sunk_imuls:
-                        sunk_imuls.append(orig_uid)
+                    sunk_consts.add(orig_uid)
                     changed = True
                 else:
-                    seen[key] = n.uid
+                    seen_const[ckey] = n.uid
+
+            # Pass 2: Deduplicate non-CONST pure ops (matching 1d9eaa0 structural CONST equality)
+            by_uid = {x.uid: x for x in b.nodes}
+            seen_ops: dict[tuple, int] = {}
+            sunk_imuls: list[int] = []
+            sunk_reordered: list[int] = []
+
+            def struct_arg(auid: int):
+                an = by_uid.get(auid)
+                if an is not None and an.op == "CONST":
+                    return ("CONST", an.ty, an.imm_text)
+                return auid
+
+            for n in list(b.nodes):
+                if n.op not in PURE_OPS or n.op in ("SYMBOL", "CONST") or n.st == 2:
+                    continue
+                if len(n.args) == 0:
+                    continue
+                key = (n.op, n.ty, n.imm_text, tuple(struct_arg(a) for a in n.args))
+                if key in seen_ops:
+                    orig_uid = seen_ops[key]
+                    orig_node = by_uid[orig_uid]
+                    # If the later copy is in addr_ancestors (so its CONST args were deduplicated
+                    # into canonical bucket-0 CONSTs) and the earlier copy was not, rewrite earlier's
+                    # CONST args to match the canonical bucket-0 CONSTs.
+                    if orig_uid not in addr_ancestors and n.uid in addr_ancestors:
+                        pos_map = {x.uid: idx for idx, x in enumerate(b.nodes)}
+                        orig_pos = pos_map.get(orig_uid, -1)
+                        new_args = []
+                        for oa, na in zip(orig_node.args, n.args):
+                            if pos_map.get(na, 10**9) < orig_pos:
+                                new_args.append(na)
+                            else:
+                                new_args.append(oa)
+                        orig_node.args = new_args
+                    fn.replace_all_uses(n.uid, orig_uid)
+                    n.st = 2
+                    if n.op == "IMUL" and n.ty == "i64" and orig_uid not in sunk_imuls:
+                        sunk_imuls.append(orig_uid)
+                    elif n.op in ("ZEXT", "IMUL") and orig_uid not in sunk_reordered:
+                        sunk_reordered.append(orig_uid)
+                    changed = True
+                else:
+                    seen_ops[key] = n.uid
 
             for cuid in sunk_consts:
                 cidx = next((i for i, x in enumerate(b.nodes) if x.uid == cuid), None)
@@ -65,13 +139,41 @@ def p_cse_nodes(mod: LIRModule, cfg: CompilerConfig) -> bool:
                     cnode = b.nodes.pop(cidx)
                     b.nodes.insert(ins - 1, cnode)
 
-            # Sink deduplicated IMUL.i64 right before its first consumer with a local CONST.i64 copy
+            # Match r54p3 tombstone-replacement placement for CSE'd ZEXT/IMUL.i32:
+            # when the surviving node immediately precedes a CONST that is used by its first consumer,
+            # the replacement sits right before that consumer (after the CONST).
+            for ruid in sunk_reordered:
+                ridx = next((i for i, x in enumerate(b.nodes) if x.uid == ruid), None)
+                if ridx is None:
+                    continue
+                use_idx = next((i for i, x in enumerate(b.nodes) if x.st != 2 and ruid in x.args), None)
+                if use_idx is not None and use_idx > ridx + 1:
+                    if all(b.nodes[k].op == "CONST" or b.nodes[k].st == 2 for k in range(ridx + 1, use_idx)):
+                        rnode = b.nodes[ridx]
+                        if rnode.op == "IMUL":
+                            if len(rnode.args) == 2 and ridx > 0 and b.nodes[ridx - 1].uid == rnode.args[1] and b.nodes[ridx - 1].op == "CONST":
+                                rhs_c = b.nodes[ridx - 1]
+                                if fn.use_counts().get(rhs_c.uid, 0) == 1 and rhs_c.uid not in sunk_consts:
+                                    b.nodes.pop(ridx)
+                                    b.nodes.pop(ridx - 1)
+                                    b.nodes.insert(use_idx - 2, rhs_c)
+                                    b.nodes.insert(use_idx - 1, rnode)
+                        else:
+                            b.nodes.pop(ridx)
+                            b.nodes.insert(use_idx - 1, rnode)
+
+            # Sink deduplicated IMUL.i64 right before its first consumer when its CONST was shared
             for muid in sunk_imuls:
                 midx = next((i for i, x in enumerate(b.nodes) if x.uid == muid), None)
                 if midx is None:
                     continue
                 use_idx = next((i for i, x in enumerate(b.nodes) if x.st != 2 and muid in x.args), None)
                 if use_idx is not None and use_idx > midx + 1:
+                    mnode = b.nodes[midx]
+                    if len(mnode.args) == 2 and midx > 0 and b.nodes[midx - 1].op == "ZEXT" and b.nodes[midx - 1].uid == mnode.args[0]:
+                        # ZEXT was already moved after CONST.i64; keep IMUL.i64 right after ZEXT
+                        if midx >= 2 and b.nodes[midx - 2].uid == mnode.args[1]:
+                            continue
                     mnode = b.nodes.pop(midx)
                     ins = use_idx - 1
                     if len(mnode.args) == 2:
@@ -83,14 +185,16 @@ def p_cse_nodes(mod: LIRModule, cfg: CompilerConfig) -> bool:
                             ins += 1
                     b.nodes.insert(ins, mnode)
 
-            # Sink 2nd+ LD_VAR triple (CONST mode, SYMBOL.p1, LD_VAR) right before LD_VAR's first consumer
+            # Sink 2nd+ LD_VAR (op_211) triple or LD_ATTR (op_214) pair right before first consumer
             ld_var_count = 0
+            ld_attr_count = 0
             for n in list(b.nodes):
+                if n.st == 2:
+                    continue
                 if n.op == "LD_VAR" and len(n.args) >= 2:
                     ld_var_count += 1
                     if ld_var_count >= 2:
                         sym_uid, mode_uid = n.args[0], n.args[1]
-                        # Find first consumer of this LD_VAR
                         use_idx = next((i for i, x in enumerate(b.nodes) if x.st != 2 and n.uid in x.args), None)
                         if use_idx is not None:
                             snode = next((x for x in b.nodes if x.uid == sym_uid and x.op == "SYMBOL"), None)
@@ -102,6 +206,19 @@ def p_cse_nodes(mod: LIRModule, cfg: CompilerConfig) -> bool:
                                 b.nodes.insert(new_use, snode)
                                 b.nodes.insert(new_use, mnode)
                                 changed = True
+                elif n.op == "op_214" and len(n.args) == 1:
+                    ld_attr_count += 1
+                    if ld_attr_count >= 2:
+                        sym_uid = n.args[0]
+                        use_idx = next((i for i, x in enumerate(b.nodes) if x.st != 2 and n.uid in x.args), None)
+                        if use_idx is not None:
+                            snode = next((x for x in b.nodes if x.uid == sym_uid and x.op == "SYMBOL"), None)
+                            if snode is not None and fn.use_counts().get(sym_uid, 0) == 1:
+                                b.nodes = [x for x in b.nodes if x.uid not in (sym_uid, n.uid)]
+                                new_use = next(i for i, x in enumerate(b.nodes) if x.st != 2 and n.uid in x.args)
+                                b.nodes.insert(new_use, n)
+                                b.nodes.insert(new_use, snode)
+                                changed = True
     return changed
 
 
@@ -110,7 +227,6 @@ def p_remove_dead_code(mod: LIRModule, cfg: CompilerConfig) -> bool:
     for fn in mod.functions:
         if fn.sweep_st2():
             changed = True
-        # Dead vector lane narrowing: EXTRACT_0.f32(op_32.v2f32(x)) -> op_32.f32(EXTRACT_0.f16(x))
         uc = fn.use_counts()
         nmap = fn.node_map()
         for b in fn.blocks:
@@ -144,10 +260,5 @@ def p_remove_dead_code(mod: LIRModule, cfg: CompilerConfig) -> bool:
     return changed
 
 
-
-
 def p_remove_undefs(mod: LIRModule, cfg: CompilerConfig) -> bool:
     return False
-
-
-# ---- Stage 6: Conditional Select, Range, Precision ----

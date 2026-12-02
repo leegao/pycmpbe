@@ -35,6 +35,7 @@ from mali_r54p3_cmpbe.passes.mem_ssa import (
 from mali_r54p3_cmpbe.passes.variants_meta import (
     p_mix_fast_path,
     p_noop,
+    p_normalize_before_llvm,
     p_optimize_precision,
     p_program_metadata_pass,
     p_texture_index_masking,
@@ -46,7 +47,7 @@ __all__ = [
     "p_alloca2const", "p_conditional_select", "p_constant_fold_blocks",
     "p_cse_nodes", "p_forward_tls_const", "p_inline_functions",
     "p_legalize_cfg", "p_loop_unroll", "p_mem2reg", "p_mix_fast_path",
-    "p_narrow_tl_wl", "p_noop", "p_optimize_basic_block_joins",
+    "p_narrow_tl_wl", "p_noop", "p_normalize_before_llvm", "p_optimize_basic_block_joins",
     "p_optimize_basic_block_sequences", "p_optimize_memcpy",
     "p_optimize_precision", "p_pre_expand_optimize", "p_program_metadata_pass",
     "p_range_analysis", "p_reassociate_nodes", "p_remove_dead_code",

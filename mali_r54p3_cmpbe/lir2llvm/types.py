@@ -1,6 +1,8 @@
 """Layer 4: Mali Valhall LIR-to-LLVM Type, Address-Space & Constant Lowering."""
 from __future__ import annotations
 
+import struct
+
 import re
 from typing import Optional
 
@@ -47,7 +49,18 @@ def parse_const_int(imm_text: Optional[str]) -> Optional[int]:
 
 
 def format_llvm_float(val: float) -> str:
-    return f"{val:.6e}"
+    # LLVM requires 64-bit IEEE-754 hex (0x...) whenever %.6e is not bit-exact as float32
+    f32 = struct.unpack("<f", struct.pack("<f", val))[0]
+    dec_s = f"{f32:.6e}"
+    try:
+        if struct.pack("<f", float(dec_s)) == struct.pack("<f", f32):
+            # LLVM also uses hex for very small sub-1e-4 powers like 2^-15 (0x38000000)
+            if f32 == 0.0 or abs(f32) >= 1e-4:
+                return dec_s
+    except OverflowError:
+        pass
+    dbits = struct.unpack("<Q", struct.pack("<d", float(f32)))[0]
+    return f"0x{dbits:016X}"
 
 
 def lir_const_to_llvm(node: LIRNode) -> str:

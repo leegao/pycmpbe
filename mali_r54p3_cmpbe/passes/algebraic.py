@@ -112,7 +112,8 @@ def p_simplify_nodes(mod: LIRModule, cfg: CompilerConfig) -> bool:
                                     c_i = b.nodes.index(si[1]) if si[1] in b.nodes else -1
                                     use_i = next((j for j in range(cur_i + 1, len(b.nodes)) if n.uid in b.nodes[j].args), None)
                                     if use_i is not None and c_i == cur_i - 1 and use_i > cur_i + 1:
-                                        if all(b.nodes[k].op == "CONST" for k in range(cur_i + 1, use_i)):
+                                        # Sink newly created IMUL+CONST right before consumer when only pure nodes intervene
+                                        if all(b.nodes[k].op in ("CONST", "op_164", "LSHR", "ASHR", "SHL") for k in range(cur_i + 1, use_i)):
                                             b.nodes.pop(cur_i)
                                             b.nodes.pop(c_i)
                                             ins = use_i - 2
@@ -154,7 +155,6 @@ def p_simplify_nodes(mod: LIRModule, cfg: CompilerConfig) -> bool:
                         b.nodes.insert(idx, tr)
                         if fn.use_counts().get(cn.uid, 0) == 0:
                             fn.remove_node(cn.uid)
-
                         changed = True
                         nmap = fn.node_map()
                 elif n.op == "EXTRACT_0" and len(n.args) == 1:
@@ -169,6 +169,13 @@ def p_simplify_nodes(mod: LIRModule, cfg: CompilerConfig) -> bool:
                         n.args = [inner.args[0]]
                         if fn.use_counts().get(inner.uid, 0) == 0:
                             fn.remove_node(inner.uid)
+                        # Match r54p3: sink newly-rewritten EXTRACT_0 past intervening CONSTs to first consumer
+                        cur_i = b.nodes.index(n)
+                        use_i = next((j for j in range(cur_i + 1, len(b.nodes)) if n.uid in b.nodes[j].args), None)
+                        if use_i is not None and use_i > cur_i + 1:
+                            if all(b.nodes[k].op == "CONST" for k in range(cur_i + 1, use_i)):
+                                b.nodes.pop(cur_i)
+                                b.nodes.insert(use_i - 1, n)
                         changed = True
                         nmap = fn.node_map()
                     elif si and si[1].op == "op_66" and len(si[1].args) >= 1:
@@ -216,6 +223,15 @@ def p_simplify_nodes(mod: LIRModule, cfg: CompilerConfig) -> bool:
                             n.args[1] = src_i[1].uid
                             if fn.use_counts().get(bc.uid, 0) == 0:
                                 fn.remove_node(bc.uid)
+                            # Match r54p3 simplify_nodes: when ST_BUF strips BITCAST over op_66(EXTRACT_0, EXTRACT_0),
+                            # op_66 operands are rebuilt in reverse evaluation order
+                            if src_i[1].op == "op_66" and len(src_i[1].args) == 2:
+                                e0i, e1i = nmap.get(src_i[1].args[0]), nmap.get(src_i[1].args[1])
+                                if (e0i and e1i and e0i[0] is b and e1i[0] is b
+                                        and e0i[1].op == "EXTRACT_0" and e1i[1].op == "EXTRACT_0"):
+                                    i0, i1 = b.nodes.index(e0i[1]), b.nodes.index(e1i[1])
+                                    if i1 == i0 + 1:
+                                        b.nodes[i0], b.nodes[i1] = b.nodes[i1], b.nodes[i0]
                             changed = True
                             nmap = fn.node_map()
 

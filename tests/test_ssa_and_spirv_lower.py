@@ -98,8 +98,8 @@ class TestLir2LlvmNewOpcodes(unittest.TestCase):
         self.assertIn("xor i32", lowered.ir_text)
         self.assertIn("lshr i32", lowered.ir_text)
         self.assertIn("ashr i32", lowered.ir_text)
-        self.assertIn("sitofp i32", lowered.ir_text)
-        self.assertIn("fptosi float", lowered.ir_text)
+        self.assertIn("@llvm.bifrost.sitofp.te.f32.i32(i32", lowered.ir_text)
+        self.assertIn("@llvm.bifrost.fptosi.tz.i32.f32(float", lowered.ir_text)
         # Binding 0 -> offset 8, Binding 1 -> offset 40
         self.assertIn("ld.uniform.p1i8(i32 4, i32 8, i32 62)", lowered.ir_text)
         self.assertIn("ld.uniform.p1i8(i32 4, i32 40, i32 62)", lowered.ir_text)

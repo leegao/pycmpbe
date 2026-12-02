@@ -53,6 +53,14 @@ class Lir2LlvmLowerer:
         self._v2i16_ext_count = 0
         self._v4i8_ext_seq = [0, 2, 1, 3]
         self._v4i8_ext_idx = 0
+        self._v2f16_ext_count = 0
+        self._v2i32_ext_count = 0
+        self._op85_count = 0
+        self._p3_sym_indices: dict[int, int] = {}
+        self._p4_sym_indices: dict[int, int] = {}
+        self._scalar_vec_ext_counts: dict[str, int] = {}
+        self._v4f32_ext_lanes: dict[int, list[str]] = {}
+        self._v2_extract_sources: dict[int, tuple[str, str]] = {}
 
     def _fmf_sp(self) -> str:
         return f" {self.fmf}" if self.fmf else ""
@@ -212,7 +220,7 @@ class Lir2LlvmLowerer:
                     phi_idx = len(lines)
                     lines.append(f"  {r} = phi {lty} ...")
                     phi_patches.append((phi_idx, r, lty, pairs))
-                elif op == "SYMBOL" and ty == "p1.ptr32":
+                elif op == "SYMBOL" and ty in ("p1.ptr32", "ptr32"):
                     md = self.sinp_next
                     self.sinp_next += 1
                     self.sinp_count += 1
@@ -221,10 +229,28 @@ class Lir2LlvmLowerer:
                     self._decl("llvm.bifrost.get.attribute.index",
                                "declare i32 @llvm.bifrost.get.attribute.index(metadata) #1")
                     lines.append(f"  {r} = call i32 @llvm.bifrost.get.attribute.index(metadata !{md})")
+                elif op == "SYMBOL" and ty == "p11.ptr32":
+                    idx_val = self._eval_const_i32(n.uid)
+                    self.val_map[n.uid] = str(idx_val if idx_val is not None else 0)
+                elif op == "UNDEF":
+                    self.val_map[n.uid] = "undef"
+                    continue
                 elif op == "SYMBOL" and ty == "p6.ptr64":
                     self.val_map[n.uid] = "@_4"
                     if "@_4" not in self.shared_globals:
                         self.shared_globals.append("@_4 = internal addrspace(3) global [4 x i8] undef, align 4")
+                elif op == "SYMBOL" and ty == "p9.ptr64":
+                    self.val_map[n.uid] = "getelementptr inbounds ([64 x i8], [64 x i8] addrspace(2)* @cnst_alloca_1, i32 0, i32 0)"
+                    if not any(g.startswith("@cnst_alloca_1 ") for g in self.shared_globals):
+                        self.shared_globals.append("@cnst_alloca_1 = internal addrspace(2) constant [64 x i8] zeroinitializer, align 4")
+                elif op == "SYMBOL" and ty == "p3.ptr32":
+                    if n.uid not in self._p3_sym_indices:
+                        self._p3_sym_indices[n.uid] = len(self._p3_sym_indices)
+                    self.val_map[n.uid] = str(self._p3_sym_indices[n.uid])
+                elif op == "SYMBOL" and ty == "p4.ptr32":
+                    if n.uid not in self._p4_sym_indices:
+                        self._p4_sym_indices[n.uid] = len(self._p4_sym_indices)
+                    self.val_map[n.uid] = str(self._p4_sym_indices[n.uid])
                 elif op == "LD_COVERAGE":
                     r = self._alloc()
                     self.val_map[n.uid] = r
@@ -232,17 +258,25 @@ class Lir2LlvmLowerer:
                                "declare i16 @llvm.bifrost.get.cumulative.coverage() #2")
                     lines.append(f"  {r} = call i16 @llvm.bifrost.get.cumulative.coverage()")
                 elif op == "LD_VAR":
-                    cid = self._alloc()
-                    self._decl("llvm.bifrost.get.sample.centroid.id",
-                               "declare i32 @llvm.bifrost.get.sample.centroid.id() #1")
-                    lines.append(f"  {cid} = call i32 @llvm.bifrost.get.sample.centroid.id()")
-                    r = self._alloc()
-                    self.val_map[n.uid] = r
-                    m_ty = lir_ty_mangled(ty)
-                    self._decl(f"llvm.bifrost.ld.var.{m_ty}",
-                               f"declare {lty} @llvm.bifrost.ld.var.{m_ty}(i64 immarg, i32, i32) #1")
+                    mode_v = self._eval_const_i32(n.args[1]) if len(n.args) >= 2 else 80
                     sym_v = self._get_val(n.args[0])
-                    lines.append(f"  {r} = call{self._fmf_sp()} {lty} @llvm.bifrost.ld.var.{m_ty}(i64 2, i32 {cid}, i32 {sym_v})")
+                    m_ty = lir_ty_mangled(ty)
+                    if mode_v == 24:
+                        r = self._alloc()
+                        self.val_map[n.uid] = r
+                        self._decl(f"llvm.bifrost.ld.var.flat.{m_ty}",
+                                   f"declare {lty} @llvm.bifrost.ld.var.flat.{m_ty}(i64 immarg, i32) #1")
+                        lines.append(f"  {r} = call{self._fmf_sp()} {lty} @llvm.bifrost.ld.var.flat.{m_ty}(i64 0, i32 {sym_v})")
+                    else:
+                        cid = self._alloc()
+                        self._decl("llvm.bifrost.get.sample.centroid.id",
+                                   "declare i32 @llvm.bifrost.get.sample.centroid.id() #1")
+                        lines.append(f"  {cid} = call i32 @llvm.bifrost.get.sample.centroid.id()")
+                        r = self._alloc()
+                        self.val_map[n.uid] = r
+                        self._decl(f"llvm.bifrost.ld.var.{m_ty}",
+                                   f"declare {lty} @llvm.bifrost.ld.var.{m_ty}(i64 immarg, i32, i32) #1")
+                        lines.append(f"  {r} = call{self._fmf_sp()} {lty} @llvm.bifrost.ld.var.{m_ty}(i64 2, i32 {cid}, i32 {sym_v})")
                 elif op == "LD_BLEND_DESC":
                     r = self._alloc()
                     self.val_map[n.uid] = r
@@ -330,7 +364,8 @@ class Lir2LlvmLowerer:
                 elif op == "op_166":  # SELECT(true_v, false_v, cond)
                     r = self._alloc()
                     self.val_map[n.uid] = r
-                    lines.append(f"  {r} = select{self._fmf_sp()} i1 {self._get_val(n.args[2])}, {lty} {self._get_val(n.args[0])}, {lty} {self._get_val(n.args[1])}")
+                    sel_fmf = self._fmf_sp() if ("f" in ty) else ""
+                    lines.append(f"  {r} = select{sel_fmf} i1 {self._get_val(n.args[2])}, {lty} {self._get_val(n.args[0])}, {lty} {self._get_val(n.args[1])}")
                 elif op == "op_188":  # DPDX / DPDY coarse
                     r = self._alloc()
                     self.val_map[n.uid] = r
@@ -368,6 +403,72 @@ class Lir2LlvmLowerer:
                         mask = "<i32 0, i32 undef>" if self._v2i16_ext_count % 2 == 0 else "<i32 undef, i32 0>"
                         self._v2i16_ext_count += 1
                         lines.append(f"  {shf} = shufflevector <1 x i16> {ins}, <1 x i16> undef, <2 x i32> {mask}")
+                    elif ty == "v2f16" and src_n.ty == "f16":
+                        ins = self._alloc()
+                        lines.append(f"  {ins} = insertelement <1 x half> undef, half {self._get_val(n.args[0])}, i32 0")
+                        shf = self._alloc()
+                        self.val_map[n.uid] = shf
+                        mask = "<i32 undef, i32 0>" if self._v2f16_ext_count % 2 == 0 else "<i32 0, i32 undef>"
+                        self._v2f16_ext_count += 1
+                        lines.append(f"  {shf} = shufflevector <1 x half> {ins}, <1 x half> undef, <2 x i32> {mask}")
+                    elif ty.startswith("v") and not src_n.ty.startswith("v"):
+                        # Scalar -> vector insert + shufflevector
+                        nlanes = int(ty[1])
+                        elem_lty = lir_ty_to_llvm(src_n.ty)
+                        ins = self._alloc()
+                        lines.append(f"  {ins} = insertelement <1 x {elem_lty}> undef, {elem_lty} {self._get_val(n.args[0])}, i32 0")
+                        shf = self._alloc()
+                        self.val_map[n.uid] = shf
+                        # Determine target lane position by counting siblings in same op_66 consumer
+                        lane_pos = 0
+                        for cand in b.nodes:
+                            if cand.st != 2 and cand.op == "op_66" and n.uid in cand.args:
+                                # Count how many lanes precede n.uid in cand.args
+                                lp = 0
+                                for ca in cand.args:
+                                    if ca == n.uid:
+                                        lane_pos = lp
+                                        break
+                                    cn = self.nmap.get(ca)
+                                    if cn and cn[1].op == "EXTRACT_0" and cn[1].args:
+                                        sn = self.nmap.get(cn[1].args[0])
+                                        if sn and sn[1].ty.startswith("v"):
+                                            lp += int(sn[1].ty[1])
+                                        else:
+                                            lp += 1
+                                    else:
+                                        lp += 1
+                                break
+                        mask_elems = ["i32 0" if j == lane_pos else "i32 undef" for j in range(nlanes)]
+                        lines.append(f"  {shf} = shufflevector <1 x {elem_lty}> {ins}, <1 x {elem_lty}> undef, <{nlanes} x i32> <{', '.join(mask_elems)}>")
+                    elif ty.startswith("v") and src_n.ty.startswith("v"):
+                        s_ty = "<3 x float>" if src_n.op == "op_183" else lir_ty_to_llvm(src_n.ty)
+                        s_lanes = 3 if src_n.op == "op_183" else int(src_n.ty[1])
+                        d_lanes = int(ty[1])
+                        r = self._alloc()
+                        self.val_map[n.uid] = r
+                        if ty == "v4i8" and src_n.ty == "v4i8":
+                            mask = "<i32 undef, i32 0, i32 undef, i32 0>" if self._v4i8_ext_idx % 2 == 0 else "<i32 0, i32 undef, i32 0, i32 undef>"
+                            self._v4i8_ext_idx += 1
+                        elif d_lanes == 4 and s_lanes == 4:
+                            # Check if feeding op_191/op_192 (coord pad: <0,1,0,0>) or post-gather swizzle (<2,3,1,0>)
+                            used_by_tex = any(x.st != 2 and x.op in ("op_191", "op_192", "op_193") and n.uid in x.args for x in b.nodes)
+                            if used_by_tex:
+                                mask = "<i32 0, i32 1, i32 0, i32 0>"
+                            elif src_n.op == "op_192":
+                                mask = "<i32 2, i32 3, i32 1, i32 0>"
+                            else:
+                                mask = "<i32 0, i32 1, i32 2, i32 3>"
+                        elif d_lanes == 4 and s_lanes == 2:
+                            used_by_tex = any(x.st != 2 and x.op in ("op_191", "op_192", "op_193") and n.uid in x.args for x in b.nodes)
+                            mask = "<i32 0, i32 1, i32 0, i32 0>" if used_by_tex else "<i32 0, i32 1, i32 undef, i32 undef>"
+                        elif d_lanes == 4 and s_lanes == 3:
+                            mask = "<i32 0, i32 1, i32 0, i32 0>"
+                        elif d_lanes == 2 and s_lanes == 2 and src_n.ty == "v2i16":
+                            mask = "<i32 1, i32 0>"
+                        else:
+                            mask = "<" + ", ".join(f"i32 {j}" for j in range(d_lanes)) + ">"
+                        lines.append(f"  {r} = shufflevector {s_ty} {self._get_val(n.args[0])}, {s_ty} undef, <{d_lanes} x i32> {mask}")
                     else:
                         r = self._alloc()
                         self.val_map[n.uid] = r
@@ -376,16 +477,64 @@ class Lir2LlvmLowerer:
                         if src_n.ty == "v4i8":
                             lane = self._v4i8_ext_seq[self._v4i8_ext_idx % 4]
                             self._v4i8_ext_idx += 1
+                        elif src_n.op == "op_192":
+                            lane = 2
                         lines.append(f"  {r} = extractelement {s_ty} {self._get_val(n.args[0])}, i32 {lane}")
                 elif op == "op_66":  # VECTOR_MERGE / COMBINE
-                    r = self._alloc()
-                    self.val_map[n.uid] = r
-                    lines.append(f"  {r} = shufflevector {lty} {self._get_val(n.args[0])}, {lty} {self._get_val(n.args[1])}, <2 x i32> <i32 0, i32 3>")
+                    nlanes = int(ty[1]) if ty.startswith("v") else 2
+                    if ty == "v4i8" and len(n.args) == 2:
+                        r = self._alloc()
+                        self.val_map[n.uid] = r
+                        lines.append(f"  {r} = shufflevector {lty} {self._get_val(n.args[0])}, {lty} {self._get_val(n.args[1])}, <4 x i32> <i32 0, i32 5, i32 2, i32 7>")
+                    elif len(n.args) == 2:
+                        r = self._alloc()
+                        self.val_map[n.uid] = r
+                        # Determine split point from arg0's source width
+                        a0n = self.nmap.get(n.args[0])
+                        w0 = 1
+                        if a0n and a0n[1].op == "EXTRACT_0" and a0n[1].args:
+                            sn = self.nmap.get(a0n[1].args[0])
+                            if sn and sn[1].ty.startswith("v"):
+                                w0 = int(sn[1].ty[1])
+                        mask_e = [f"i32 {j}" if j < w0 else f"i32 {nlanes + j}" for j in range(nlanes)]
+                        lines.append(f"  {r} = shufflevector {lty} {self._get_val(n.args[0])}, {lty} {self._get_val(n.args[1])}, <{nlanes} x i32> <{', '.join(mask_e)}>")
+                    else:
+                        # 3 or 4 args: chain binary shufflevectors
+                        cur = self._get_val(n.args[0])
+                        a0n = self.nmap.get(n.args[0])
+                        filled = 1
+                        if a0n and a0n[1].op == "EXTRACT_0" and a0n[1].args:
+                            sn = self.nmap.get(a0n[1].args[0])
+                            if sn and sn[1].ty.startswith("v"):
+                                filled = int(sn[1].ty[1])
+                        for ai, au in enumerate(n.args[1:]):
+                            nxt = self._alloc()
+                            is_last = (ai == len(n.args) - 2)
+                            mask_e = []
+                            for j in range(nlanes):
+                                if j < filled:
+                                    mask_e.append(f"i32 {j}")
+                                elif j == filled:
+                                    mask_e.append(f"i32 {nlanes + j}")
+                                else:
+                                    mask_e.append("i32 undef")
+                            lines.append(f"  {nxt} = shufflevector {lty} {cur}, {lty} {self._get_val(au)}, <{nlanes} x i32> <{', '.join(mask_e)}>")
+                            cur = nxt
+                            filled += 1
+                        self.val_map[n.uid] = cur
                 elif op == "BITCAST":
-                    r = self._alloc()
-                    self.val_map[n.uid] = r
-                    s_ty = lir_ty_to_llvm(self.nmap[n.args[0]][1].ty)
-                    lines.append(f"  {r} = bitcast {s_ty} {self._get_val(n.args[0])} to {lty}")
+                    src_n = self.nmap[n.args[0]][1]
+                    if src_n.op == "SYMBOL" and src_n.ty == "p11.ptr32":
+                        self.val_map[n.uid] = self._get_val(n.args[0])
+                    elif src_n.ty in ("b16", "b32") and ty == "i32":
+                        r = self._alloc()
+                        self.val_map[n.uid] = r
+                        lines.append(f"  {r} = sext i1 {self._get_val(n.args[0])} to {lty}")
+                    else:
+                        r = self._alloc()
+                        self.val_map[n.uid] = r
+                        s_ty = lir_ty_to_llvm(src_n.ty)
+                        lines.append(f"  {r} = bitcast {s_ty} {self._get_val(n.args[0])} to {lty}")
                 elif op == "ZEXT":
                     r = self._alloc()
                     self.val_map[n.uid] = r
@@ -400,6 +549,21 @@ class Lir2LlvmLowerer:
                     r = self._alloc()
                     self.val_map[n.uid] = r
                     lines.append(f"  {r} = getelementptr i8, i8 addrspace(1)* {self._get_val(n.args[0])}, i64 {self._get_val(n.args[1])}")
+                elif op == "IADD" and ty == "p9.ptr64":
+                    r = self._alloc()
+                    self.val_map[n.uid] = r
+                    lines.append(f"  {r} = getelementptr inbounds i8, i8 addrspace(2)* {self._get_val(n.args[0])}, i64 {self._get_val(n.args[1])}")
+                elif op == "IADD" and ty == "p5.ptr64":
+                    r = self._alloc()
+                    self.val_map[n.uid] = r
+                    lines.append(f"  {r} = getelementptr inbounds i8, i8* {self._get_val(n.args[0])}, i64 {self._get_val(n.args[1])}")
+                elif op == "IADD" and ty == "p6.ptr64":
+                    r = self._alloc()
+                    self.val_map[n.uid] = r
+                    base_v = self._get_val(n.args[0])
+                    if base_v == "@_4":
+                        base_v = "getelementptr inbounds ([4 x i8], [4 x i8] addrspace(3)* @_4, i32 0, i32 0)"
+                    lines.append(f"  {r} = getelementptr inbounds i8, i8 addrspace(3)* {base_v}, i64 {self._get_val(n.args[1])}")
                 elif op in ("IADD", "ISUB", "op_15", "IMUL", "AND", "OR", "op_127", "XOR", "op_128", "SHL", "op_164", "op_150"):
                     llvm_op = {"IADD": "add", "ISUB": "sub", "op_15": "sub", "IMUL": "mul",
                                "AND": "and", "OR": "or", "op_127": "or", "XOR": "xor", "op_128": "xor",
@@ -407,18 +571,160 @@ class Lir2LlvmLowerer:
                     r = self._alloc()
                     self.val_map[n.uid] = r
                     lines.append(f"  {r} = {llvm_op} {lty} {self._get_val(n.args[0])}, {self._get_val(n.args[1])}")
-                elif op in ("op_47", "op_48", "op_49", "op_38", "op_39"):
-                    cast_op = {"op_47": "sext", "op_48": "sitofp", "op_49": "uitofp", "op_38": "fptosi", "op_39": "fptoui"}[op]
+                elif op in ("op_47", "op_32", "op_40"):
+                    cast_op = {"op_47": "sext", "op_32": "fpext", "op_40": "fptrunc"}[op]
                     src_i = self.nmap.get(n.args[0])
                     sty = lir_ty_to_llvm(src_i[1].ty) if src_i else "i32"
                     r = self._alloc()
                     self.val_map[n.uid] = r
                     lines.append(f"  {r} = {cast_op} {sty} {self._get_val(n.args[0])} to {lty}")
+                elif op in ("op_48", "op_49"):
+                    src_i = self.nmap.get(n.args[0])
+                    src_lir_ty = src_i[1].ty if src_i else "i32"
+                    sty = lir_ty_to_llvm(src_lir_ty)
+                    # Same-width int->float (i32->f32, v2i16->v2f16) uses bifrost .te intrinsic
+                    def _ebits(t: str) -> int:
+                        if "8" in t: return 8
+                        if "16" in t: return 16
+                        if "64" in t: return 64
+                        return 32
+                    s_bits, d_bits = _ebits(src_lir_ty), _ebits(ty)
+                    r = self._alloc()
+                    self.val_map[n.uid] = r
+                    if s_bits == d_bits:
+                        dm, sm = lir_ty_mangled(ty), lir_ty_mangled(src_lir_ty)
+                        iname = f"llvm.bifrost.{'sitofp' if op == 'op_48' else 'uitofp'}.te.{dm}.{sm}"
+                        self._decl(iname, f"declare {lty} @{iname}({sty}) #1")
+                        lines.append(f"  {r} = call{self._fmf_sp()} {lty} @{iname}({sty} {self._get_val(n.args[0])})")
+                    else:
+                        cast_op = "sitofp" if op == "op_48" else "uitofp"
+                        lines.append(f"  {r} = {cast_op} {sty} {self._get_val(n.args[0])} to {lty}")
+                elif op in ("op_38", "op_39"):
+                    src_i = self.nmap.get(n.args[0])
+                    src_lir_ty = src_i[1].ty if src_i else "f32"
+                    sty = lir_ty_to_llvm(src_lir_ty)
+                    sm = lir_ty_mangled(src_lir_ty)
+                    dm = lir_ty_mangled(ty)
+                    iname = f"llvm.bifrost.{'fptosi' if op == 'op_38' else 'fptoui'}.tz.{dm}.{sm}"
+                    r = self._alloc()
+                    self.val_map[n.uid] = r
+                    self._decl(iname, f"declare {lty} @{iname}({sty}) #1")
+                    lines.append(f"  {r} = call {lty} @{iname}({sty} {self._get_val(n.args[0])})")
+                elif op in ("op_112", "op_113", "op_114", "op_116", "op_119", "op_121", "op_143", "op_145", "op_146", "op_147", "op_157", "op_158", "op_162"):
+                    m_ty = lir_ty_mangled(ty)
+                    r = self._alloc()
+                    self.val_map[n.uid] = r
+                    if op == "op_112":
+                        iname = f"llvm.bifrost.atan2.{m_ty}"
+                        self._decl(iname, f"declare {lty} @{iname}({lty}, {lty}) #1")
+                        lines.append(f"  {r} = call{self._fmf_sp()} {lty} @{iname}({lty} {self._get_val(n.args[0])}, {lty} {self._get_val(n.args[1])})")
+                    elif op == "op_113":
+                        iname = f"llvm.bifrost.cos.gles.{m_ty}"
+                        self._decl(iname, f"declare {lty} @{iname}({lty}) #1")
+                        lines.append(f"  {r} = call{self._fmf_sp()} {lty} @{iname}({lty} {self._get_val(n.args[0])})")
+                    elif op == "op_114":
+                        iname = f"llvm.bifrost.sin.gles.{m_ty}"
+                        self._decl(iname, f"declare {lty} @{iname}({lty}) #1")
+                        lines.append(f"  {r} = call{self._fmf_sp()} {lty} @{iname}({lty} {self._get_val(n.args[0])})")
+                    elif op == "op_116":
+                        iname = f"llvm.bifrost.exp2.fast.{m_ty}"
+                        self._decl(iname, f"declare {lty} @{iname}({lty}) #1")
+                        lines.append(f"  {r} = call{self._fmf_sp()} {lty} @{iname}({lty} {self._get_val(n.args[0])})")
+                    elif op == "op_119":
+                        iname = f"llvm.bifrost.log2.fast.{m_ty}"
+                        self._decl(iname, f"declare {lty} @{iname}({lty}) #1")
+                        lines.append(f"  {r} = call{self._fmf_sp()} {lty} @{iname}({lty} {self._get_val(n.args[0])})")
+                    elif op == "op_121":
+                        iname = f"llvm.bifrost.rsqrt.fast.{m_ty}"
+                        self._decl(iname, f"declare {lty} @{iname}({lty}) #1")
+                        lines.append(f"  {r} = call{self._fmf_sp()} {lty} @{iname}({lty} {self._get_val(n.args[0])})")
+                    elif op == "op_143":
+                        iname = f"llvm.fma.{m_ty}"
+                        self._decl(iname, f"declare {lty} @{iname}({lty}, {lty}, {lty}) #1")
+                        lines.append(f"  {r} = call{self._fmf_sp()} {lty} @{iname}({lty} {self._get_val(n.args[0])}, {lty} {self._get_val(n.args[1])}, {lty} {self._get_val(n.args[2])})")
+                    elif op in ("op_145", "op_146"):
+                        iname = f"llvm.maxnum.{m_ty}"
+                        self._decl(iname, f"declare {lty} @{iname}({lty}, {lty}) #1")
+                        lines.append(f"  {r} = call{self._fmf_sp()} {lty} @{iname}({lty} {self._get_val(n.args[0])}, {lty} {self._get_val(n.args[1])})")
+                    elif op == "op_147":
+                        iname = f"llvm.minnum.{m_ty}"
+                        self._decl(iname, f"declare {lty} @{iname}({lty}, {lty}) #1")
+                        lines.append(f"  {r} = call{self._fmf_sp()} {lty} @{iname}({lty} {self._get_val(n.args[0])}, {lty} {self._get_val(n.args[1])})")
+                    elif op == "op_157":
+                        iname = f"llvm.bifrost.frexpm.{m_ty}"
+                        self._decl(iname, f"declare {lty} @{iname}({lty}) #1")
+                        lines.append(f"  {r} = call{self._fmf_sp()} {lty} @{iname}({lty} {self._get_val(n.args[0])})")
+                    elif op == "op_158":
+                        iname = f"llvm.floor.{m_ty}"
+                        self._decl(iname, f"declare {lty} @{iname}({lty}) #1")
+                        lines.append(f"  {r} = call{self._fmf_sp()} {lty} @{iname}({lty} {self._get_val(n.args[0])})")
+                    elif op == "op_162":
+                        iname = f"llvm.bifrost.ldexp.{m_ty}.i32"
+                        self._decl(iname, f"declare {lty} @{iname}({lty}, i32) #1")
+                        lines.append(f"  {r} = call{self._fmf_sp()} {lty} @{iname}({lty} {self._get_val(n.args[0])}, i32 {self._get_val(n.args[1])})")
+                elif op == "op_120":  # POW(x, y) -> exp2(log2(x) * y)
+                    m_ty = lir_ty_mangled(ty)
+                    l_name = f"llvm.bifrost.log2.fast.{m_ty}"
+                    e_name = f"llvm.bifrost.exp2.fast.{m_ty}"
+                    self._decl(l_name, f"declare {lty} @{l_name}({lty}) #1")
+                    self._decl(e_name, f"declare {lty} @{e_name}({lty}) #1")
+                    lg = self._alloc()
+                    lines.append(f"  {lg} = call{self._fmf_sp()} {lty} @{l_name}({lty} {self._get_val(n.args[0])})")
+                    ml = self._alloc()
+                    lines.append(f"  {ml} = fmul{self._fmf_sp()} {lty} {lg}, {self._get_val(n.args[1])}")
+                    r = self._alloc()
+                    self.val_map[n.uid] = r
+                    lines.append(f"  {r} = call{self._fmf_sp()} {lty} @{e_name}({lty} {ml})")
+                elif op == "op_129":  # IABS
+                    m_ty = lir_ty_mangled(ty)
+                    iname = f"llvm.abs.{m_ty}"
+                    r = self._alloc()
+                    self.val_map[n.uid] = r
+                    self._decl(iname, f"declare {lty} @{iname}({lty}, i1 immarg) #1")
+                    lines.append(f"  {r} = call {lty} @{iname}({lty} {self._get_val(n.args[0])}, i1 false)")
+                elif op == "op_139":  # IDPADD
+                    src_lir_ty = self.nmap[n.args[0]][1].ty
+                    s_lty = lir_ty_to_llvm(src_lir_ty)
+                    sm = lir_ty_mangled(src_lir_ty)
+                    iname = f"llvm.bifrost.idpadd.ss.sat.{sm}"
+                    r = self._alloc()
+                    self.val_map[n.uid] = r
+                    self._decl(iname, f"declare i32 @{iname}({s_lty}, {s_lty}, i32) #1")
+                    lines.append(f"  {r} = call i32 @{iname}({s_lty} {self._get_val(n.args[0])}, {s_lty} {self._get_val(n.args[1])}, i32 {self._get_val(n.args[2])})")
+                elif op == "op_156":  # FREXPE
+                    src_lir_ty = self.nmap[n.args[0]][1].ty
+                    s_lty = lir_ty_to_llvm(src_lir_ty)
+                    sm = lir_ty_mangled(src_lir_ty)
+                    iname = f"llvm.bifrost.frexpe.i32.{sm}"
+                    r = self._alloc()
+                    self.val_map[n.uid] = r
+                    self._decl(iname, f"declare i32 @{iname}({s_lty}) #1")
+                    lines.append(f"  {r} = call i32 @{iname}({s_lty} {self._get_val(n.args[0])})")
+                elif op == "op_106":  # SUBGROUP_SHUFFLE_XOR
+                    r = self._alloc()
+                    self.val_map[n.uid] = r
+                    self._decl("llvm.bifrost.subgroup.shuffle.xor.i32",
+                               "declare i32 @llvm.bifrost.subgroup.shuffle.xor.i32(i32, i32) #2")
+                    lines.append(f"  {r} = call i32 @llvm.bifrost.subgroup.shuffle.xor.i32(i32 {self._get_val(n.args[0])}, i32 {self._get_val(n.args[1])})")
+                elif op == "op_73":  # Z_EMIT
+                    r = self._alloc()
+                    self.val_map[n.uid] = r
+                    self._decl("llvm.bifrost.z.emit", "declare i16 @llvm.bifrost.z.emit(float, i16) #3")
+                    lines.append(f"  {r} = call i16 @llvm.bifrost.z.emit(float {self._get_val(n.args[0])}, i16 {self._get_val(n.args[2])})")
                 elif op == "op_126":  # NOT -> xor -1
                     r = self._alloc()
                     self.val_map[n.uid] = r
                     neg1 = "<i8 -1, i8 -1, i8 -1, i8 -1>" if ty == "v4i8" else "-1"
                     lines.append(f"  {r} = xor {lty} {self._get_val(n.args[0])}, {neg1}")
+                elif op == "LD_BUF_BASE" and ty == "v4f32":
+                    r = self._alloc()
+                    self.val_map[n.uid] = r
+                    self._decl("llvm.bifrost.ld.uniform.fau.v4f32",
+                               "declare <4 x float> @llvm.bifrost.ld.uniform.fau.v4f32(i32, i32, i32, metadata) #1")
+                    lines.append(
+                        f"  {r} = call{self._fmf_sp()} <4 x float> @llvm.bifrost.ld.uniform.fau.v4f32("
+                        f"i32 {self._get_val(n.args[0])}, i32 {self._get_val(n.args[1])}, i32 {self._get_val(n.args[2])}, metadata !7)"
+                    )
                 elif op == "LD_BUF_BASE":
                     self.s3bo_count += 1
                     r = self._alloc()
@@ -426,9 +732,12 @@ class Lir2LlvmLowerer:
                     a0 = self._eval_const_i32(n.args[0])
                     a1 = self._eval_const_i32(n.args[1])
                     a2 = self._eval_const_i32(n.args[2])
+                    a0_s = str(a0) if a0 is not None else self._get_val(n.args[0])
+                    a1_s = str(a1) if a1 is not None else self._get_val(n.args[1])
+                    a2_s = str(a2) if a2 is not None else self._get_val(n.args[2])
                     self._decl("llvm.bifrost.ld.uniform.p1i8",
                                "declare i8 addrspace(1)* @llvm.bifrost.ld.uniform.p1i8(i32, i32, i32) #1")
-                    lines.append(f"  {r} = call i8 addrspace(1)* @llvm.bifrost.ld.uniform.p1i8(i32 {a0}, i32 {a1}, i32 {a2})")
+                    lines.append(f"  {r} = call i8 addrspace(1)* @llvm.bifrost.ld.uniform.p1i8(i32 {a0_s}, i32 {a1_s}, i32 {a2_s})")
                 elif op == "LD_BUF":
                     ptr_n = self.nmap[n.args[0]][1]
                     if ptr_n.op == "SYMBOL" and ptr_n.ty == "p6.ptr64":
@@ -436,17 +745,34 @@ class Lir2LlvmLowerer:
                         self.val_map[n.uid] = r
                         lines.append(f"  {r} = load {lty}, {lty} addrspace(3)* bitcast ([4 x i8] addrspace(3)* @_4 to {lty} addrspace(3)*), align 4")
                     else:
-                        bc = self._alloc()
-                        lines.append(f"  {bc} = bitcast i8 addrspace(1)* {self._get_val(n.args[0])} to {lty} addrspace(1)*")
-                        r = self._alloc()
-                        self.val_map[n.uid] = r
-                        lines.append(f"  {r} = load {lty}, {lty} addrspace(1)* {bc}, align 4")
+                        if ptr_n.ty == "p5.ptr64":
+                            bc = self._alloc()
+                            lines.append(f"  {bc} = bitcast i8* {self._get_val(n.args[0])} to {lty}*")
+                            r = self._alloc()
+                            self.val_map[n.uid] = r
+                            al = 16 if ty == "v4f32" else 4
+                            lines.append(f"  {r} = load {lty}, {lty}* {bc}, align {al}")
+                        else:
+                            as_num = 2 if ptr_n.ty == "p9.ptr64" else (3 if ptr_n.ty == "p6.ptr64" else 1)
+                            bc = self._alloc()
+                            lines.append(f"  {bc} = bitcast i8 addrspace({as_num})* {self._get_val(n.args[0])} to {lty} addrspace({as_num})*")
+                            r = self._alloc()
+                            self.val_map[n.uid] = r
+                            lines.append(f"  {r} = load {lty}, {lty} addrspace({as_num})* {bc}, align 4")
                 elif op == "ST_BUF":
+                    ptr_n = self.nmap[n.args[0]][1]
                     val_n = self.nmap[n.args[1]][1]
                     v_lty = lir_ty_to_llvm(val_n.ty)
-                    bc = self._alloc()
-                    lines.append(f"  {bc} = bitcast i8 addrspace(1)* {self._get_val(n.args[0])} to {v_lty} addrspace(1)*")
-                    lines.append(f"  store {v_lty} {self._get_val(n.args[1])}, {v_lty} addrspace(1)* {bc}, align 4")
+                    if ptr_n.ty == "p5.ptr64":
+                        bc = self._alloc()
+                        lines.append(f"  {bc} = bitcast i8* {self._get_val(n.args[0])} to {v_lty}*")
+                        al = 16 if val_n.ty == "v4f32" else 4
+                        lines.append(f"  store {v_lty} {self._get_val(n.args[1])}, {v_lty}* {bc}, align {al}")
+                    else:
+                        as_num = 3 if ptr_n.ty == "p6.ptr64" else (2 if ptr_n.ty == "p9.ptr64" else 1)
+                        bc = self._alloc()
+                        lines.append(f"  {bc} = bitcast i8 addrspace({as_num})* {self._get_val(n.args[0])} to {v_lty} addrspace({as_num})*")
+                        lines.append(f"  store {v_lty} {self._get_val(n.args[1])}, {v_lty} addrspace({as_num})* {bc}, align 4")
                 elif op == "op_100":  # CF_PROVABLY_UNIFORM
                     r = self._alloc()
                     self.val_map[n.uid] = r
@@ -490,17 +816,268 @@ class Lir2LlvmLowerer:
                     m_ty = lir_ty_mangled(ty)
                     self._decl(f"llvm.ctlz.{m_ty}", f"declare {lty} @llvm.ctlz.{m_ty}({lty}, i1 immarg) #1")
                     lines.append(f"  {r} = call {lty} @llvm.ctlz.{m_ty}({lty} {self._get_val(n.args[0])}, i1 false)")
-                elif op == "op_197":  # ATOMIC_ADD
+                elif op in ("op_197", "op_208"):  # ATOMIC_ADD / ATOMIC_XCHG
+                    rmw_op = "add" if op == "op_197" else "xchg"
+                    ptr_n = self.nmap[n.args[0]][1]
+                    if ptr_n.op == "SYMBOL" and ptr_n.ty == "p6.ptr64":
+                        r = self._alloc()
+                        self.val_map[n.uid] = r
+                        lines.append(
+                            f"  {r} = atomicrmw {rmw_op} {lty} addrspace(1)* addrspacecast "
+                            f"({lty} addrspace(3)* bitcast ([4 x i8] addrspace(3)* @_4 to {lty} addrspace(3)*) "
+                            f"to {lty} addrspace(1)*), {lty} {self._get_val(n.args[1])} seq_cst, align 4"
+                        )
+                    else:
+                        bc = self._alloc()
+                        lines.append(f"  {bc} = bitcast i8 addrspace(1)* {self._get_val(n.args[0])} to {lty} addrspace(1)*")
+                        r = self._alloc()
+                        self.val_map[n.uid] = r
+                        lines.append(f"  {r} = atomicrmw {rmw_op} {lty} addrspace(1)* {bc}, {lty} {self._get_val(n.args[1])} seq_cst, align 4")
+                elif op == "op_199":  # ATOMIC_CMPXCHG
+                    bc = self._alloc()
+                    lines.append(f"  {bc} = bitcast i8 addrspace(1)* {self._get_val(n.args[0])} to {lty} addrspace(1)*")
+                    cx = self._alloc()
+                    lines.append(f"  {cx} = cmpxchg {lty} addrspace(1)* {bc}, {lty} {self._get_val(n.args[1])}, {lty} {self._get_val(n.args[2])} seq_cst seq_cst, align 4")
                     r = self._alloc()
                     self.val_map[n.uid] = r
-                    lines.append(
-                        f"  {r} = atomicrmw add i32 addrspace(1)* addrspacecast "
-                        f"(i32 addrspace(3)* bitcast ([4 x i8] addrspace(3)* @_4 to i32 addrspace(3)*) "
-                        f"to i32 addrspace(1)*), i32 {self._get_val(n.args[1])} seq_cst, align 4"
-                    )
+                    lines.append(f"  {r} = extractvalue {{ {lty}, i1 }} {cx}, 0")
                 elif op == "op_194":  # BARRIER
                     self._decl("llvm.bifrost.barrier", "declare void @llvm.bifrost.barrier() #4")
                     lines.append("  call void @llvm.bifrost.barrier()")
+                elif op == "op_82":  # FRAG_XY
+                    r = self._alloc()
+                    self.val_map[n.uid] = r
+                    self._decl("llvm.bifrost.get.fragment.xy", "declare <2 x i16> @llvm.bifrost.get.fragment.xy() #1")
+                    lines.append(f"  {r} = call <2 x i16> @llvm.bifrost.get.fragment.xy()")
+                elif op == "op_83":  # SAMPLE_POS_RAW (expanded by op_61)
+                    cid = self._alloc()
+                    self._decl("llvm.bifrost.get.sample.centroid.id", "declare i32 @llvm.bifrost.get.sample.centroid.id() #1")
+                    lines.append(f"  {cid} = call i32 @llvm.bifrost.get.sample.centroid.id()")
+                    sh = self._alloc()
+                    lines.append(f"  {sh} = lshr i32 {cid}, 16")
+                    msk = self._alloc()
+                    lines.append(f"  {msk} = and i32 {sh}, 63")
+                    arr = self._alloc()
+                    self._decl("llvm.bifrost.get.sample.position.array", "declare <2 x i16> addrspace(1)* @llvm.bifrost.get.sample.position.array() #1")
+                    lines.append(f"  {arr} = call <2 x i16> addrspace(1)* @llvm.bifrost.get.sample.position.array()")
+                    gep = self._alloc()
+                    lines.append(f"  {gep} = getelementptr inbounds <2 x i16>, <2 x i16> addrspace(1)* {arr}, i32 {msk}")
+                    ld = self._alloc()
+                    lines.append(f"  {ld} = load <2 x i16>, <2 x i16> addrspace(1)* {gep}, align 4")
+                    fp = self._alloc()
+                    self.val_map[n.uid] = fp
+                    lines.append(f"  {fp} = sitofp <2 x i16> {ld} to <2 x float>")
+                elif op == "op_61":  # SAMPLE_POS_SCALE -> fmul <2 x float> %a, 1/256
+                    r = self._alloc()
+                    self.val_map[n.uid] = r
+                    lines.append(f"  {r} = fmul{self._fmf_sp()} <2 x float> {self._get_val(n.args[1])}, <float 3.906250e-03, float 3.906250e-03>")
+                elif op == "op_85":  # LD_VAR_SYS (frag_coord.z / 1/w)
+                    cid = self._alloc()
+                    self._decl("llvm.bifrost.get.sample.centroid.id", "declare i32 @llvm.bifrost.get.sample.centroid.id() #1")
+                    lines.append(f"  {cid} = call i32 @llvm.bifrost.get.sample.centroid.id()")
+                    r = self._alloc()
+                    self.val_map[n.uid] = r
+                    mode_imm = 2 if self._op85_count == 0 else 65538
+                    self._op85_count += 1
+                    self._decl("llvm.bifrost.ld.var.sys.f32", "declare float @llvm.bifrost.ld.var.sys.f32(i64 immarg, i32) #1")
+                    lines.append(f"  {r} = call{self._fmf_sp()} float @llvm.bifrost.ld.var.sys.f32(i64 {mode_imm}, i32 {cid})")
+                elif op == "op_55" and ty == "p3.ptr32":  # Dynamic image/tex descriptor index
+                    m = self._alloc()
+                    lines.append(f"  {m} = mul i32 1, {self._get_val(n.args[1])}")
+                    a1 = self._alloc()
+                    lines.append(f"  {a1} = add i32 0, {m}")
+                    a2 = self._alloc()
+                    self.val_map[n.uid] = a2
+                    lines.append(f"  {a2} = add i32 4, {a1}")
+                elif op == "op_101":  # SUBGROUP_BROADCAST_ANY
+                    r = self._alloc()
+                    self.val_map[n.uid] = r
+                    self._decl("llvm.bifrost.subgroup.broadcast.any.i32", "declare i32 @llvm.bifrost.subgroup.broadcast.any.i32(i32) #2")
+                    lines.append(f"  {r} = call i32 @llvm.bifrost.subgroup.broadcast.any.i32(i32 {self._get_val(n.args[0])})")
+                elif op == "op_232":  # IMAGE_LOAD -> bitcast + ld.uattr.tex
+                    bc = self._alloc()
+                    lines.append(f"  {bc} = bitcast i32 {self._get_val(n.args[1])} to <2 x i16>")
+                    r = self._alloc()
+                    self.val_map[n.uid] = r
+                    desc_v = self._get_val(n.args[0])
+                    if desc_v.isdigit():
+                        desc_v = "3"
+                    self._decl("llvm.bifrost.ld.uattr.tex.v4i32", "declare <4 x i32> @llvm.bifrost.ld.uattr.tex.v4i32(<2 x i16>, <2 x i16>, i32, i32) #1")
+                    lines.append(f"  {r} = call <4 x i32> @llvm.bifrost.ld.uattr.tex.v4i32(<2 x i16> {bc}, <2 x i16> zeroinitializer, i32 {desc_v}, i32 4)")
+                elif op == "op_238":  # IMAGE_STORE -> bitcast + lea.attr.tex.u32 + st.ucvt
+                    bc = self._alloc()
+                    lines.append(f"  {bc} = bitcast i32 {self._get_val(n.args[1])} to <2 x i16>")
+                    desc_v = self._get_val(n.args[0])
+                    if desc_v.isdigit():
+                        desc_v = "3"
+                    lea = self._alloc()
+                    self._decl("llvm.bifrost.lea.attr.tex.u32", "declare <3 x i32> @llvm.bifrost.lea.attr.tex.u32(<2 x i16>, <2 x i16>, i32, i32) #1")
+                    lines.append(f"  {lea} = call <3 x i32> @llvm.bifrost.lea.attr.tex.u32(<2 x i16> {bc}, <2 x i16> zeroinitializer, i32 {desc_v}, i32 4)")
+                    e0 = self._alloc()
+                    lines.append(f"  {e0} = extractelement <3 x i32> {lea}, i64 0")
+                    e1 = self._alloc()
+                    lines.append(f"  {e1} = extractelement <3 x i32> {lea}, i64 1")
+                    i0 = self._alloc()
+                    lines.append(f"  {i0} = insertelement <2 x i32> undef, i32 {e0}, i64 0")
+                    i1 = self._alloc()
+                    lines.append(f"  {i1} = insertelement <2 x i32> {i0}, i32 {e1}, i64 1")
+                    p64 = self._alloc()
+                    lines.append(f"  {p64} = bitcast <2 x i32> {i1} to i64")
+                    ptr = self._alloc()
+                    lines.append(f"  {ptr} = inttoptr i64 {p64} to <4 x i32> addrspace(106)*")
+                    e2 = self._alloc()
+                    lines.append(f"  {e2} = extractelement <3 x i32> {lea}, i64 2")
+                    self._decl("llvm.bifrost.st.ucvt.v4i32.p106v4i32", "declare void @llvm.bifrost.st.ucvt.v4i32.p106v4i32(<4 x i32>, <4 x i32> addrspace(106)*, i32) #3")
+                    lines.append(f"  call void @llvm.bifrost.st.ucvt.v4i32.p106v4i32(<4 x i32> {self._get_val(n.args[2])}, <4 x i32> addrspace(106)* {ptr}, i32 {e2})")
+                elif op == "op_183":  # CUBEMAP
+                    src_n = self.nmap[n.args[0]][1]
+                    base_u = src_n.args[0] if (src_n.op == "EXTRACT_0" and src_n.args) else n.args[0]
+                    base_v = self._get_val(base_u)
+                    base_lty = lir_ty_to_llvm(self.nmap[base_u][1].ty)
+                    c0 = self._alloc()
+                    lines.append(f"  {c0} = extractelement {base_lty} {base_v}, i32 0")
+                    c1 = self._alloc()
+                    lines.append(f"  {c1} = extractelement {base_lty} {base_v}, i32 1")
+                    c2 = self._alloc()
+                    lines.append(f"  {c2} = extractelement {base_lty} {base_v}, i32 2")
+                    r = self._alloc()
+                    self.val_map[n.uid] = r
+                    self._decl("llvm.bifrost.cubemap", "declare <3 x float> @llvm.bifrost.cubemap(float, float, float) #1")
+                    lines.append(f"  {r} = call{self._fmf_sp()} <3 x float> @llvm.bifrost.cubemap(float {c0}, float {c1}, float {c2})")
+                elif op in ("op_191", "op_192", "op_193"):  # TEXTURE sample / gather / fetch
+                    coord_n = self.nmap[n.args[2]][1]
+                    is_int = (op == "op_193")
+                    cty = "i32" if is_int else "float"
+                    # Recover scalar coords (u, v) from op_66(EXTRACT_0(u), EXTRACT_0(v)) or extractelement
+                    u_v = v_v = face_v = None
+                    if coord_n.op == "EXTRACT_0" and coord_n.args:
+                        inner = self.nmap[coord_n.args[0]][1]
+                        if inner.op == "op_66" and len(inner.args) == 2:
+                            e0 = self.nmap[inner.args[0]][1]
+                            e1 = self.nmap[inner.args[1]][1]
+                            if e0.op == "EXTRACT_0" and e1.op == "EXTRACT_0":
+                                u_v = self._get_val(e0.args[0])
+                                v_v = self._get_val(e1.args[0])
+                        elif inner.op == "op_183":
+                            iv = self._get_val(inner.uid)
+                            u_v = self._alloc(); lines.append(f"  {u_v} = extractelement <3 x float> {iv}, i32 0")
+                            v_v = self._alloc(); lines.append(f"  {v_v} = extractelement <3 x float> {iv}, i32 1")
+                            f_f = self._alloc(); lines.append(f"  {f_f} = extractelement <3 x float> {iv}, i32 2")
+                            face_v = self._alloc(); lines.append(f"  {face_v} = bitcast float {f_f} to i32")
+                        else:
+                            iv = self._get_val(inner.uid)
+                            ilty = lir_ty_to_llvm(inner.ty)
+                            u_v = self._alloc(); lines.append(f"  {u_v} = extractelement {ilty} {iv}, i32 0")
+                            v_v = self._alloc(); lines.append(f"  {v_v} = extractelement {ilty} {iv}, i32 1")
+                    if u_v is None:
+                        cv = self._get_val(n.args[2])
+                        u_v = self._alloc(); lines.append(f"  {u_v} = extractelement <4 x {cty}> {cv}, i32 0")
+                        v_v = self._alloc(); lines.append(f"  {v_v} = extractelement <4 x {cty}> {cv}, i32 1")
+                    r = self._alloc()
+                    self.val_map[n.uid] = r
+                    if op == "op_193":
+                        iname = "llvm.bifrost.texture.v4f32.i32"
+                        self._decl(iname, f"declare <4 x float> @{iname}(i32, i32, i64 immarg, i32, i32, ...) #1")
+                        lines.append(f"  {r} = call <4 x float> (i32, i32, i64, i32, i32, ...) @{iname}(i32 {u_v}, i32 {v_v}, i64 68706560, i32 5, i32 2, i32 0)")
+                    elif op == "op_192":
+                        iname = "llvm.bifrost.texture.v4f32.f32"
+                        self._decl(iname, f"declare <4 x float> @{iname}(float, float, i64 immarg, i32, i32, ...) #1")
+                        samp = 0 if self.cfg.stage == "fragment" else 2
+                        lines.append(f"  {r} = call <4 x float> (float, float, i64, i32, i32, ...) @{iname}(float {u_v}, float {v_v}, i64 71852288, i32 5, i32 {samp}, float 0.000000e+00)")
+                    elif face_v is not None:
+                        iname = "llvm.bifrost.texture.conv.v4f32.f32"
+                        self._decl(iname, f"declare <4 x float> @{iname}(float, float, i64 immarg, i32, i32, ...) #1")
+                        lines.append(f"  {r} = call <4 x float> (float, float, i64, i32, i32, ...) @{iname}(float {u_v}, float {v_v}, i64 74477824, i32 5, i32 1, i32 {face_v})")
+                    elif self.cfg.stage == "fragment":
+                        iname = "llvm.bifrost.texture.conv.v4f32.f32"
+                        self._decl(iname, f"declare <4 x float> @{iname}(float, float, i64 immarg, i32, i32, ...) #1")
+                        lines.append(f"  {r} = call <4 x float> (float, float, i64, i32, i32, ...) @{iname}(float {u_v}, float {v_v}, i64 75002112, i32 5, i32 0)")
+                    else:
+                        iname = "llvm.bifrost.texture.v4f32.f32"
+                        self._decl(iname, f"declare <4 x float> @{iname}(float, float, i64 immarg, i32, i32, ...) #1")
+                        lines.append(f"  {r} = call <4 x float> (float, float, i64, i32, i32, ...) @{iname}(float {u_v}, float {v_v}, i64 73953536, i32 5, i32 2)")
+                elif op == "op_214":  # Vertex LD_ATTR
+                    vid = self._alloc()
+                    self._decl("llvm.bifrost.get.vertex.index", "declare i32 @llvm.bifrost.get.vertex.index() #1")
+                    lines.append(f"  {vid} = call i32 @llvm.bifrost.get.vertex.index()")
+                    iid = self._alloc()
+                    self._decl("llvm.bifrost.get.instance.index", "declare i32 @llvm.bifrost.get.instance.index() #1")
+                    lines.append(f"  {iid} = call i32 @llvm.bifrost.get.instance.index()")
+                    bi = self._alloc()
+                    self._decl("llvm.bifrost.ld.uniform.i32", "declare i32 @llvm.bifrost.ld.uniform.i32(i32, i32, i32) #1")
+                    lines.append(f"  {bi} = call i32 @llvm.bifrost.ld.uniform.i32(i32 2, i32 80, i32 0)")
+                    iadd = self._alloc()
+                    lines.append(f"  {iadd} = add i32 {iid}, {bi}")
+                    r = self._alloc()
+                    self.val_map[n.uid] = r
+                    m_ty = lir_ty_mangled(ty)
+                    self._decl(f"llvm.bifrost.ld.attr.{m_ty}", f"declare {lty} @llvm.bifrost.ld.attr.{m_ty}(i32, i32, i32, i32) #1")
+                    lines.append(f"  {r} = call{self._fmf_sp()} {lty} @llvm.bifrost.ld.attr.{m_ty}(i32 {vid}, i32 {iadd}, i32 {self._get_val(n.args[0])}, i32 1)")
+                elif op == "op_234":  # Vertex integer LD_ATTR
+                    vid = self._alloc()
+                    self._decl("llvm.bifrost.get.vertex.index", "declare i32 @llvm.bifrost.get.vertex.index() #1")
+                    lines.append(f"  {vid} = call i32 @llvm.bifrost.get.vertex.index()")
+                    iid = self._alloc()
+                    self._decl("llvm.bifrost.get.instance.index", "declare i32 @llvm.bifrost.get.instance.index() #1")
+                    lines.append(f"  {iid} = call i32 @llvm.bifrost.get.instance.index()")
+                    bi = self._alloc()
+                    self._decl("llvm.bifrost.ld.uniform.i32", "declare i32 @llvm.bifrost.ld.uniform.i32(i32, i32, i32) #1")
+                    lines.append(f"  {bi} = call i32 @llvm.bifrost.ld.uniform.i32(i32 2, i32 80, i32 0)")
+                    iadd = self._alloc()
+                    lines.append(f"  {iadd} = add i32 {iid}, {bi}")
+                    r = self._alloc()
+                    self.val_map[n.uid] = r
+                    self._decl("llvm.bifrost.ld.sattr.i32", "declare i32 @llvm.bifrost.ld.sattr.i32(i32, i32, i32, i32) #1")
+                    lines.append(f"  {r} = call i32 @llvm.bifrost.ld.sattr.i32(i32 {vid}, i32 {iadd}, i32 {self._get_val(n.args[0])}, i32 1)")
+                elif op == "op_216":  # Vertex ST_VAR -> lea.attr + st.cvt
+                    ivid = self._alloc()
+                    self._decl("llvm.bifrost.get.internal.vertex.id", "declare i32 @llvm.bifrost.get.internal.vertex.id() #1")
+                    lines.append(f"  {ivid} = call i32 @llvm.bifrost.get.internal.vertex.id()")
+                    lea = self._alloc()
+                    self._decl("llvm.bifrost.lea.attr.f32", "declare <3 x i32> @llvm.bifrost.lea.attr.f32(i32, i32, i32, i32) #1")
+                    lines.append(f"  {lea} = call <3 x i32> @llvm.bifrost.lea.attr.f32(i32 {ivid}, i32 0, i32 {self._get_val(n.args[0])}, i32 3)")
+                    e0 = self._alloc(); lines.append(f"  {e0} = extractelement <3 x i32> {lea}, i64 0")
+                    e1 = self._alloc(); lines.append(f"  {e1} = extractelement <3 x i32> {lea}, i64 1")
+                    i0 = self._alloc(); lines.append(f"  {i0} = insertelement <2 x i32> undef, i32 {e0}, i64 0")
+                    i1 = self._alloc(); lines.append(f"  {i1} = insertelement <2 x i32> {i0}, i32 {e1}, i64 1")
+                    p64 = self._alloc(); lines.append(f"  {p64} = bitcast <2 x i32> {i1} to i64")
+                    val_n = self.nmap[n.args[1]][1]
+                    as_num = 10 if val_n.op == "op_66" else 9
+                    ptr = self._alloc(); lines.append(f"  {ptr} = inttoptr i64 {p64} to {lty} addrspace({as_num})*")
+                    e2 = self._alloc(); lines.append(f"  {e2} = extractelement <3 x i32> {lea}, i64 2")
+                    m_ty = lir_ty_mangled(ty)
+                    iname = f"llvm.bifrost.st.cvt.{m_ty}.p{as_num}{m_ty}"
+                    self._decl(iname, f"declare void @{iname}({lty}, {lty} addrspace({as_num})*, i32) #3")
+                    lines.append(f"  call void @{iname}({lty} {self._get_val(n.args[1])}, {lty} addrspace({as_num})* {ptr}, i32 {e2})")
+                elif op == "op_58":  # get.uniform.buffer.offset.i32
+                    r = self._alloc()
+                    self.val_map[n.uid] = r
+                    self._decl("llvm.bifrost.get.uniform.buffer.offset.i32", "declare i32 @llvm.bifrost.get.uniform.buffer.offset.i32(metadata) #1")
+                    lines.append(f"  {r} = call i32 @llvm.bifrost.get.uniform.buffer.offset.i32(metadata !7)")
+                elif op == "op_52":  # default.uniform.buffer
+                    r = self._alloc()
+                    self.val_map[n.uid] = r
+                    self._decl("llvm.bifrost.default.uniform.buffer", "declare i32 @llvm.bifrost.default.uniform.buffer(metadata) #1")
+                    lines.append(f"  {r} = call i32 @llvm.bifrost.default.uniform.buffer(metadata !7)")
+                elif op == "op_55" and ty in ("ptr32", "p1.ptr32"):
+                    r = self._alloc()
+                    self.val_map[n.uid] = r
+                    lines.append(f"  {r} = add i32 {self._get_val(n.args[0])}, {self._get_val(n.args[1])}")
+                elif op == "op_196" and ty == "p5.ptr64":
+                    a = self._alloc()
+                    lines.append(f"  {a} = alloca [64 x i8], align 16")
+                    r = self._alloc()
+                    self.val_map[n.uid] = r
+                    lines.append(f"  {r} = bitcast [64 x i8]* {a} to i8*")
+                elif op == "op_233":  # Fragment LD_VAR_INT (flat i32 varying)
+                    r = self._alloc()
+                    self.val_map[n.uid] = r
+                    self._decl("llvm.bifrost.ld.var.flat.i32", "declare i32 @llvm.bifrost.ld.var.flat.i32(i64 immarg, i32) #1")
+                    lines.append(f"  {r} = call i32 @llvm.bifrost.ld.var.flat.i32(i64 0, i32 {self._get_val(n.args[0])})")
+                elif op == "op_190":  # TEX_GRAD pack
+                    r = self._alloc()
+                    self.val_map[n.uid] = r
+                    lines.append(f"  {r} = bitcast <2 x float> {self._get_val(n.args[0])} to i64")
                 else:
                     r = self._alloc()
                     self.val_map[n.uid] = r

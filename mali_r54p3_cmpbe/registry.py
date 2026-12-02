@@ -49,7 +49,7 @@ PASS_REGISTRY: dict[str, PassDescriptor] = {
     "optimize_precision": PassDescriptor("optimize_precision", 0x1d6c2f0, 1, 0, p_optimize_precision),
     "varying_precision": PassDescriptor("varying_precision", 0x1d8c100, 1, 0, p_varying_precision),
     "mix_fast_path": PassDescriptor("mix_fast_path", 0x1d69180, 1, 0, p_mix_fast_path),
-    "normalize_before_llvm": PassDescriptor("normalize_before_llvm", 0x1c9c940, 1, 0, p_noop),
+    "normalize_before_llvm": PassDescriptor("normalize_before_llvm", 0x1c9c940, 1, 0, p_normalize_before_llvm),
     "spirv_addr_alloc": PassDescriptor("spirv_addr_alloc", 0x1d93790, 0, 0, p_noop),
     "gles_addr_alloc": PassDescriptor("gles_addr_alloc", 0x1c805d0, 0, 0, p_noop),
     "gles_addr_alloc_late": PassDescriptor("gles_addr_alloc_late", 0x1dce230, 0, 0, p_noop),
