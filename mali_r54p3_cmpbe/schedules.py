@@ -1,6 +1,7 @@
 """Layer 2: All 4 Schedule Tables (SPIRV/GLES Early & Late) & Pipeline Runner."""
 from __future__ import annotations
 
+from dataclasses import dataclass
 from typing import Callable, Optional
 
 from mali_r54p3_cmpbe.config import CompilerConfig
@@ -9,6 +10,19 @@ from mali_r54p3_cmpbe.registry import PASS_REGISTRY
 
 
 Pred = Optional[Callable[[CompilerConfig], bool]]
+
+
+@dataclass
+class PassSnapshot:
+    """Captured LIR state immediately after executing one pass in a schedule."""
+    index: int
+    pass_name: str
+    occurrence: int
+    dump: str
+    num_bbs: int
+    num_nodes: int
+    changed: bool
+
 
 SPIRV_EARLY_TABLE: list[tuple[str, int, Pred]] = [
     ("legalize_cfg", 0, None),
@@ -144,25 +158,113 @@ GLES_LATE_TABLE: list[tuple[str, int, Pred]] = [
 ]
 
 
-def run_pass_table(mod: LIRModule, cfg: CompilerConfig, table: list[tuple[str, int, Pred]]) -> LIRModule:
+def _parse_stop_spec(stop_at: Optional[str]) -> tuple[Optional[str], int]:
+    """Parse 'pass_name' or 'pass_name:N' into (pass_name, target_occurrence)."""
+    if not stop_at:
+        return None, 1
+    if ":" in stop_at:
+        name, occ = stop_at.rsplit(":", 1)
+        if occ.isdigit():
+            return name, int(occ)
+    return stop_at, 1
+
+
+def run_pass_table(
+    mod: LIRModule,
+    cfg: CompilerConfig,
+    table: list[tuple[str, int, Pred]],
+    *,
+    stop_at: Optional[str] = None,
+    enable_passes: Optional[set[str]] = None,
+    disable_passes: Optional[set[str]] = None,
+    trace: Optional[list[PassSnapshot]] = None,
+    occurrence_counts: Optional[dict[str, int]] = None,
+) -> tuple[LIRModule, bool]:
+    """Run a pass schedule table with optional stop-at, pass filtering, and snapshot tracing.
+
+    Returns (mod, stopped_early).
+    """
+    stop_name, stop_occ = _parse_stop_spec(stop_at)
+    en = enable_passes or set()
+    dis = disable_passes or set()
+    occ_map = occurrence_counts if occurrence_counts is not None else {}
+
     for pass_name, min_opt, pred in table:
-        if cfg.optimization_level < min_opt:
+        if pass_name in dis:
             continue
-        if pred is not None and not pred(cfg):
-            continue
+        if pass_name not in en:
+            if cfg.optimization_level < min_opt:
+                continue
+            if pred is not None and not pred(cfg):
+                continue
         desc = PASS_REGISTRY[pass_name]
-        desc.impl(mod, cfg)
+        changed = bool(desc.impl(mod, cfg))
         mod.passes_executed.append(pass_name)
+        occ = occ_map.get(pass_name, 0) + 1
+        occ_map[pass_name] = occ
+
+        if trace is not None:
+            entry_fn = mod.entry
+            dump = entry_fn.canonical_dump() if entry_fn else ""
+            num_bbs = len(entry_fn.blocks) if entry_fn else 0
+            num_nodes = sum(len(b.nodes) for b in entry_fn.blocks) if entry_fn else 0
+            trace.append(
+                PassSnapshot(
+                    index=len(mod.passes_executed),
+                    pass_name=pass_name,
+                    occurrence=occ,
+                    dump=dump,
+                    num_bbs=num_bbs,
+                    num_nodes=num_nodes,
+                    changed=changed,
+                )
+            )
+
+        if stop_name is not None and pass_name == stop_name and occ == stop_occ:
+            return mod, True
+    return mod, False
+
+
+def run_full_lir_pipeline(
+    mod: LIRModule,
+    cfg: CompilerConfig,
+    *,
+    stop_at: Optional[str] = None,
+    enable_passes: Optional[set[str]] = None,
+    disable_passes: Optional[set[str]] = None,
+    only_passes: Optional[list[str]] = None,
+    trace: Optional[list[PassSnapshot]] = None,
+) -> LIRModule:
+    """Execute the complete early+late LIR pass pipeline (or a filtered subset)."""
+    occ_map: dict[str, int] = {}
+    if only_passes is not None:
+        custom_table: list[tuple[str, int, Pred]] = [(p, 0, None) for p in only_passes]
+        run_pass_table(
+            mod, cfg, custom_table,
+            stop_at=stop_at,
+            enable_passes=enable_passes,
+            disable_passes=disable_passes,
+            trace=trace,
+            occurrence_counts=occ_map,
+        )
+        return mod
+
+    early, late = (GLES_EARLY_TABLE, GLES_LATE_TABLE) if cfg.language == "gles" else (SPIRV_EARLY_TABLE, SPIRV_LATE_TABLE)
+    _, stopped = run_pass_table(
+        mod, cfg, early,
+        stop_at=stop_at,
+        enable_passes=enable_passes,
+        disable_passes=disable_passes,
+        trace=trace,
+        occurrence_counts=occ_map,
+    )
+    if not stopped:
+        run_pass_table(
+            mod, cfg, late,
+            stop_at=stop_at,
+            enable_passes=enable_passes,
+            disable_passes=disable_passes,
+            trace=trace,
+            occurrence_counts=occ_map,
+        )
     return mod
-
-
-def run_full_lir_pipeline(mod: LIRModule, cfg: CompilerConfig) -> LIRModule:
-    if cfg.language == "gles":
-        run_pass_table(mod, cfg, GLES_EARLY_TABLE)
-        run_pass_table(mod, cfg, GLES_LATE_TABLE)
-    else:
-        run_pass_table(mod, cfg, SPIRV_EARLY_TABLE)
-        run_pass_table(mod, cfg, SPIRV_LATE_TABLE)
-    return mod
-
-

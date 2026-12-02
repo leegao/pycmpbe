@@ -5,7 +5,7 @@ import re
 
 from mali_r54p3_cmpbe.codec import format_f32_const, parse_f32_const
 from mali_r54p3_cmpbe.config import CompilerConfig
-from mali_r54p3_cmpbe.ir import LIRModule, LIRNode
+from mali_r54p3_cmpbe.ir import DCE_PURE_OPS, LIRModule, LIRNode
 
 
 def p_pre_expand_optimize(mod: LIRModule, cfg: CompilerConfig) -> bool:
@@ -26,7 +26,12 @@ def p_simplify_nodes(mod: LIRModule, cfg: CompilerConfig) -> bool:
                     if n.op == "op_4" and len(n.args) == 2:
                         a_u, b_u = n.args
                         rcp = LIRNode(uid=fn.alloc_uid(), op="op_9", ty=n.ty, args=[b_u])
-                        n.op, n.args = "op_5", [a_u, rcp.uid]
+                        # Canonicalize commutative FMUL: keep CONST on RHS (matches 0x1d86e40)
+                        a_node = next((x for blk in fn.blocks for x in blk.nodes if x.uid == a_u), None)
+                        if a_node is not None and a_node.op == "CONST":
+                            n.op, n.args = "op_5", [rcp.uid, a_u]
+                        else:
+                            n.op, n.args = "op_5", [a_u, rcp.uid]
                         b.nodes.insert(i, rcp)
                         changed = True
                         i += 2
@@ -145,11 +150,20 @@ def p_simplify_nodes(mod: LIRModule, cfg: CompilerConfig) -> bool:
                             fn.remove_node(cn.uid)
                         changed = True
                         nmap = fn.node_map()
-                elif n.op == "ST_BUF" and len(n.args) == 2 and n.ty in ("i32", "f32", "i16", "f16", "i64", "f64"):
+                elif n.op == "EXTRACT_0" and len(n.args) == 1:
+                    si = nmap.get(n.args[0])
+                    if si and si[1].op == "EXTRACT_0" and len(si[1].args) == 1:
+                        inner = si[1]
+                        n.args = [inner.args[0]]
+                        if fn.use_counts().get(inner.uid, 0) == 0:
+                            fn.remove_node(inner.uid)
+                        changed = True
+                        nmap = fn.node_map()
+                elif n.op == "ST_BUF" and len(n.args) == 2:
                     vi = nmap.get(n.args[1])
                     if vi and vi[1].op == "BITCAST" and len(vi[1].args) == 1:
                         src_i = nmap.get(vi[1].args[0])
-                        if src_i and src_i[1].ty in ("i32", "f32", "i16", "f16", "i64", "f64"):
+                        if src_i is not None:
                             bc = vi[1]
                             n.ty = src_i[1].ty
                             n.args[1] = src_i[1].uid
@@ -157,16 +171,7 @@ def p_simplify_nodes(mod: LIRModule, cfg: CompilerConfig) -> bool:
                                 fn.remove_node(bc.uid)
                             changed = True
                             nmap = fn.node_map()
-                elif n.op == "BITCAST" and len(n.args) == 1 and n.ty in ("i32", "f32", "i16", "f16", "i64", "f64"):
-                    li = nmap.get(n.args[0])
-                    if li and li[1].op == "LD_BUF" and li[1].ty in ("i32", "f32", "i16", "f16", "i64", "f64"):
-                        if fn.use_counts().get(li[1].uid, 0) == 1:
-                            ld = li[1]
-                            ld.ty = n.ty
-                            fn.replace_all_uses(n.uid, ld.uid)
-                            fn.remove_node(n.uid)
-                            changed = True
-                            nmap = fn.node_map()
+
     return changed
 
 
@@ -205,6 +210,25 @@ def p_constant_fold_blocks(mod: LIRModule, cfg: CompilerConfig) -> bool:
                                 n.args = [live_arg]
                                 n.st = 2
                     changed = True
+        # Sweep dead [st=2] nodes and unused pure nodes (e.g. after alloca2const),
+        # preserving any live branch-condition CONST at the tail of a 2-succ block.
+        if fn.sweep_st2():
+            changed = True
+        while True:
+            uc = fn.use_counts()
+            dead = [
+                n.uid
+                for b in fn.blocks
+                for idx, n in enumerate(b.nodes)
+                if n.op in DCE_PURE_OPS
+                and uc.get(n.uid, 0) == 0
+                and not (len(b.succs) == 2 and idx == len(b.nodes) - 1)
+            ]
+            if not dead:
+                break
+            for uid in dead:
+                fn.remove_node(uid)
+            changed = True
     return changed
 
 

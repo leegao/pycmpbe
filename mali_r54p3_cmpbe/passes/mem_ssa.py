@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 from mali_r54p3_cmpbe.config import CompilerConfig
-from mali_r54p3_cmpbe.ir import LIRBlock, LIRModule, LIRNode
+from mali_r54p3_cmpbe.ir import DCE_PURE_OPS, LIRBlock, LIRModule, LIRNode
 
 
 def p_optimize_memcpy(mod: LIRModule, cfg: CompilerConfig) -> bool:
@@ -119,7 +119,7 @@ def p_inline_functions(mod: LIRModule, cfg: CompilerConfig) -> bool:
                 nu = caller.alloc_uid()
                 uid_map[sn.uid] = nu
                 # Preserve r54p3 reversed PHI operand order after cloning
-                new_args = list(reversed(sn.args)) if (sn.op == "PHI" and sb.succs) else list(sn.args)
+                new_args = list(reversed(sn.args)) if sn.op == "PHI" else list(sn.args)
                 nb.nodes.append(LIRNode(uid=nu, op=sn.op, ty=sn.ty, args=new_args,
                                         imm_text=sn.imm_text, st=sn.st))
             cloned_blocks.append(nb)
@@ -146,7 +146,50 @@ def p_inline_functions(mod: LIRModule, cfg: CompilerConfig) -> bool:
 
 
 def p_tls2alloca(mod: LIRModule, cfg: CompilerConfig) -> bool:
-    return False
+    """Convert indexed/non-scalar SYMBOL.p5.ptr64 TLS slots into op_196.p5.ptr64 allocas (0x1d88f90)."""
+    changed = False
+    for fn in mod.functions:
+        for b in fn.blocks:
+            to_convert = []
+            for n in list(b.nodes):
+                if n.op == "SYMBOL" and n.ty == "p5.ptr64" and n.st != 2:
+                    # Check if any use is an address computation (IADD) or non-scalar access
+                    has_indexed = any(
+                        u.op not in ("ST_BUF", "LD_BUF") and n.uid in u.args
+                        for blk in fn.blocks
+                        for u in blk.nodes
+                        if u.st != 2
+                    )
+                    if has_indexed:
+                        to_convert.append(n)
+            for n in to_convert:
+                alloca = LIRNode(uid=fn.alloc_uid(), op="op_196", ty="p5.ptr64")
+                fn.replace_all_uses(n.uid, alloca.uid)
+                b.nodes.remove(n)
+                b.nodes.append(alloca)
+                changed = True
+    return changed
+
+
+def _sweep_dead_pure_nodes(fn) -> bool:
+    """Mirror lir_function_delete_dead_nodes (0x1da68a0) invoked by mem2reg and remove_dead_code."""
+    changed = False
+    if fn.sweep_st2():
+        changed = True
+    while True:
+        uc = fn.use_counts()
+        dead = [
+            n.uid
+            for b in fn.blocks
+            for n in b.nodes
+            if n.op in DCE_PURE_OPS and uc.get(n.uid, 0) == 0
+        ]
+        if not dead:
+            break
+        for uid in dead:
+            fn.remove_node(uid)
+        changed = True
+    return changed
 
 
 def p_mem2reg(mod: LIRModule, cfg: CompilerConfig) -> bool:
@@ -197,6 +240,8 @@ def p_mem2reg(mod: LIRModule, cfg: CompilerConfig) -> bool:
             elif not stores and not loads:
                 fn.remove_node(slot_uid)
                 changed = True
+        if _sweep_dead_pure_nodes(fn):
+            changed = True
     return changed
 
 
@@ -290,10 +335,17 @@ def p_alloca2const(mod: LIRModule, cfg: CompilerConfig) -> bool:
                     pi = nmap.get(ptr_u)
                     if pi and fn.use_counts().get(ptr_u, 0) == 0:
                         pi[1].st = 2
-                        off_u = pi[1].args[1]
-                        oi = nmap.get(off_u)
-                        if oi and oi[1].op == "CONST" and fn.use_counts().get(off_u, 0) == 0:
-                            oi[1].st = 2
+            # Mirror 0x1d36590: rebuild LD_BUF on promoted p9 slot right before its first consumer
+            for ld in loads:
+                ld_bb = nmap[ld.uid][0]
+                use_i = next((j for j, x in enumerate(ld_bb.nodes) if x.st != 2 and ld.uid in x.args), None)
+                if use_i is not None:
+                    new_ld = LIRNode(uid=fn.alloc_uid(), op="LD_BUF", ty=ld.ty, args=list(ld.args))
+                    fn.replace_all_uses(ld.uid, new_ld.uid)
+                    ld.op = "UNDEF"
+                    ld.args = []
+                    ld.st = 2
+                    ld_bb.nodes.insert(use_i, new_ld)
             changed = True
     return changed
 

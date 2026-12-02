@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 from mali_r54p3_cmpbe.config import CompilerConfig
-from mali_r54p3_cmpbe.ir import LIRBlock, LIRModule, LIRNode
+from mali_r54p3_cmpbe.ir import LIRBlock, LIRModule, LIRNode, PURE_OPS
 
 
 def p_legalize_cfg(mod: LIRModule, cfg: CompilerConfig) -> bool:
@@ -97,6 +97,11 @@ def p_optimize_basic_block_sequences(mod: LIRModule, cfg: CompilerConfig) -> boo
             new_id = fn.next_bb_id
             fn.next_bb_id += 1
             merged_nodes = [n for blk in chain for n in blk.nodes]
+            # Mirror 0x1d6a530: relinking multiple predecessors onto merged_bb reverses PHI arg order
+            if len(pm.get(chain_head.bb_id, [])) >= 2:
+                for n in chain_head.nodes:
+                    if n.op == "PHI" and len(n.args) >= 2:
+                        n.args = list(reversed(n.args))
             merged_bb = LIRBlock(bb_id=new_id, nodes=merged_nodes, succs=list(chain[-1].succs))
             old_ids = {blk.bb_id for blk in chain}
             # Redirect predecessors of chain_head to new_id
@@ -122,6 +127,23 @@ def p_optimize_basic_block_joins(mod: LIRModule, cfg: CompilerConfig) -> bool:
                         p.succs = [b.succs[0] if s == b.bb_id else s for s in p.succs]
                         fn.blocks = [blk for blk in fn.blocks if blk.bb_id != b.bb_id]
                         changed = True
+        # Speculate pure single-predecessor diamond arm into branch block (0x1d6a960)
+        pm = fn.preds_map()
+        for b in list(fn.blocks):
+            if len(b.succs) != 2:
+                continue
+            s0, s1 = b.succs[0], b.succs[1]
+            b0, b1 = fn.block_by_id(s0), fn.block_by_id(s1)
+            if not b0 or not b1:
+                continue
+            if (len(pm.get(s0, [])) == 1 and len(b0.succs) == 1 and len(b1.succs) == 1
+                    and b0.succs[0] == b1.succs[0] and b0.nodes
+                    and all(n.op in PURE_OPS for n in b0.nodes)):
+                join_id = b0.succs[0]
+                b.nodes.extend(b0.nodes)
+                b.succs = [join_id, s1]
+                fn.blocks = [blk for blk in fn.blocks if blk.bb_id != s0]
+                changed = True
     return changed
 
 

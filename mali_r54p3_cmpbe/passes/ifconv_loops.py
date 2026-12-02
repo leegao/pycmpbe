@@ -17,8 +17,11 @@ def p_conditional_select(mod: LIRModule, cfg: CompilerConfig) -> bool:
     changed = False
     for fn in mod.functions:
         for b in fn.blocks:
-            if len(b.succs) == 2 and b.nodes and b.nodes[-1].op in ("FCMP", "ICMP"):
-                cond_uid = b.nodes[-1].uid
+            if len(b.succs) == 2 and b.nodes:
+                cond_node = next((n for n in reversed(b.nodes) if n.op in ("FCMP", "ICMP")), None)
+                if cond_node is None:
+                    continue
+                cond_uid = cond_node.uid
                 # Check if succs[1] contains solely CONST(0xffff) + DISCARD
                 t_bb = fn.block_by_id(b.succs[1])
                 if t_bb and len(t_bb.nodes) == 2 and t_bb.nodes[0].op == "CONST" and t_bb.nodes[1].op == "DISCARD":

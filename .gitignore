@@ -228,3 +228,4 @@ predownloaded/
 third_party/prebuilts/r54p3/
 mkarchive.sh
 corpus_cache/sweep_dashboard.json
+archive-pycmpbe.zip*

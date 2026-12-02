@@ -1,21 +1,28 @@
-"""Differential LIR + lir2llvm verification against ddk_google_r54p3_compiler & caches."""
+"""Differential LIR + lir2llvm verification against ddk_google_r54p3_compiler & caches.
+
+All live oracle invocation, pass pipeline execution, and waterfall comparison
+are routed through mali_r54p3_cmpbe.cli.
+"""
 from __future__ import annotations
 
 import glob
 import json
 import os
 import re
-import subprocess
 from typing import Optional
 
-from mali_r54p3_cmpbe.codec import extract_oracle_pass_dump, parse_oracle_lir_dump
+from mali_r54p3_cmpbe.cli import (
+    DEFAULT_DDK,
+    DEFAULT_LIBCPP,
+    DEFAULT_ORACLE,
+    WaterfallReport,
+    build_lir_module_from_legalize_dumps,
+    compare_waterfall,
+    format_waterfall_report,
+)
 from mali_r54p3_cmpbe.config import CompilerConfig
-from mali_r54p3_cmpbe.lir2llvm import Lir2LlvmLowerer, normalize_llvm_body
 from mali_r54p3_cmpbe.schedules import run_full_lir_pipeline
 
-DEFAULT_ORACLE = "third_party/prebuilts/r54p3/ddk_google_r54p3_compiler"
-DEFAULT_DDK = "third_party/prebuilts/ddk/libGLES_mali.so"
-DEFAULT_LIBCPP = "third_party/prebuilts/ddk/libc++_shared.so"
 DEFAULT_PROBES_DIR = "shaders/probes"
 
 
@@ -24,71 +31,103 @@ def verify_probes_live(
     ddk: str = DEFAULT_DDK,
     libcpp: str = DEFAULT_LIBCPP,
     probes_dir: str = DEFAULT_PROBES_DIR,
+    *,
+    show_waterfall: bool = False,
 ) -> tuple[int, int, int, int]:
-    """Run live differential LIR (#01->#45) and lir2llvm checks on all runnable probes."""
+    """Run live differential LIR (#01->#45) and lir2llvm checks via mali_r54p3_cmpbe.cli."""
     probes = sorted(glob.glob(os.path.join(probes_dir, "*.spv")))
-    env = os.environ.copy()
-    env["MALI_LIR_DUMP_FULL"] = "1"
-
     lir_exact = lir_total = ll_exact = ll_total = 0
+
     for spv in probes:
         bn = os.path.basename(spv)
         if "vert" in bn:
             continue
         stage = "compute" if "comp" in bn else "fragment"
-        res_lir = subprocess.run(
-            [oracle, "--spirv", spv, "--stage", stage, "--emit", "lir", "--timeout", "20"],
-            env=env, capture_output=True, text=True,
-        )
-        in1 = extract_oracle_pass_dump(res_lir.stdout, "legalize_cfg", 1)
-        in2 = extract_oracle_pass_dump(res_lir.stdout, "legalize_cfg", 2)
-        end = extract_oracle_pass_dump(res_lir.stdout, "vectorizer", 1)
-        if not in1 or not end:
+        try:
+            report = compare_waterfall(
+                spv,
+                stage=stage,
+                include_llvm=True,
+                oracle_bin=oracle,
+                ddk_so=ddk,
+                libcpp_so=libcpp,
+            )
+        except Exception as exc:
+            print(f"  {bn:32s} ERROR: {exc}")
             continue
-        cfg = CompilerConfig(language="spirv", stage=stage)
-        mod = parse_oracle_lir_dump(in1, name="fn_0" if in2 else "__start")
-        if in2:
-            mod.functions.append(parse_oracle_lir_dump(in2, name="__start").functions[0])
-        run_full_lir_pipeline(mod, cfg)
+
+        lir_comps = [c for c in report.comparisons if c.layer == "LIR"]
+        ll_comps = [c for c in report.comparisons if c.layer == "LLVM-IR"]
+        if not lir_comps:
+            continue
 
         lir_total += 1
-        ok_lir = (mod.entry.canonical_dump().strip() == end.strip())
+        ok_lir = lir_comps[-1].matched
         if ok_lir:
             lir_exact += 1
 
-        res_ll = subprocess.run(
-            [oracle, "--spirv", spv, "--stage", stage, "--emit", "lir", "--pass", "lir2llvm", "--timeout", "20"],
-            env=env, capture_output=True, text=True,
-        )
-        m = re.search(r"=== \[STAGE: lir2llvm / DummyModulePass Entry\] LLVM Module IR \(\d+ bytes\) ===\n", res_ll.stdout)
         ll_status = "SKIP"
-        if m:
+        if ll_comps:
             ll_total += 1
-            ref_body = normalize_llvm_body(res_ll.stdout[m.end():].strip())
-            py_body = normalize_llvm_body(Lir2LlvmLowerer(mod, cfg).lower().ir_text)
-            if py_body == ref_body:
+            lc = ll_comps[-1]
+            if lc.matched:
                 ll_exact += 1
-                ll_status = f"EXACT-LLVM({len(py_body)})"
+                ll_status = f"EXACT-LLVM({len(lc.py_text.splitlines())})"
             else:
-                ll_status = f"DIFF({len(py_body)}/{len(ref_body)})"
-        print(f"  {bn:32s} LIR={'EXACT-BIT' if ok_lir else 'DIFF':9s} | lir2llvm={ll_status}")
+                ll_status = f"DIFF({len(lc.py_text.splitlines())}/{len(lc.oracle_text.splitlines())})"
+
+        first_div = report.first_divergence.stage_label if report.first_divergence else "NONE"
+        print(
+            f"  {bn:32s} LIR={'EXACT-BIT' if ok_lir else 'DIFF':9s} | "
+            f"lir2llvm={ll_status:18s} | first_div={first_div}"
+        )
+        if show_waterfall and not report.is_exact:
+            print(format_waterfall_report(report))
+
     return lir_exact, lir_total, ll_exact, ll_total
+
+
+def sweep_directory_waterfall(
+    shader_dir: str,
+    *,
+    oracle: str = DEFAULT_ORACLE,
+    ddk: str = DEFAULT_DDK,
+    libcpp: str = DEFAULT_LIBCPP,
+    include_llvm: bool = False,
+    limit: Optional[int] = None,
+    timeout: int = 20,
+) -> list[WaterfallReport]:
+    """Sweep a directory of .spv shaders via cli.compare_waterfall and return per-shader reports."""
+    spvs = sorted(glob.glob(os.path.join(shader_dir, "*.spv")))
+    if limit is not None:
+        spvs = spvs[:limit]
+    reports: list[WaterfallReport] = []
+    for spv in spvs:
+        try:
+            rep = compare_waterfall(
+                spv,
+                stage="auto",
+                include_llvm=include_llvm,
+                oracle_bin=oracle,
+                ddk_so=ddk,
+                libcpp_so=libcpp,
+                timeout=timeout,
+            )
+            reports.append(rep)
+        except Exception:
+            continue
+    return reports
 
 
 def verify_cached_corpus(cache_json: str) -> dict[str, int]:
     """Evaluate LIR pipeline (#01->#45) against a cached corpus JSON file."""
-    with open(cache_json) as f:
+    with open(cache_json, "r", encoding="utf-8") as f:
         data = json.load(f)
     stats = {"total": len(data), "exact_bit": 0, "exact_count": 0, "bb_match": 0, "diff": 0, "err": 0}
     for _, rec in sorted(data.items()):
         try:
             cfg = CompilerConfig(language="spirv", stage=rec["stage"])
-            lds = rec["legalize_dumps"]
-            mod = parse_oracle_lir_dump(lds[0], name="fn_0" if len(lds) > 1 else "__start")
-            for idx, extra in enumerate(lds[1:], 1):
-                mod.functions.append(
-                    parse_oracle_lir_dump(extra, name="__start" if idx == len(lds) - 1 else f"fn_{idx}").functions[0]
-                )
+            mod = build_lir_module_from_legalize_dumps(rec["legalize_dumps"])
             run_full_lir_pipeline(mod, cfg)
             py_dump = mod.entry.canonical_dump().strip()
             ref_dump = rec["vec_dump"].strip()
