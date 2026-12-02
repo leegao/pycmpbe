@@ -561,7 +561,7 @@ def compare_waterfall(
         resolved_stage = STAGE_ALIAS.get(detected or "fragment", "fragment")
 
     stop_base = strip_stop_occurrence(stop_at)
-    oracle_stop = stop_base if (stop_base in IMPLEMENTED_LIR_PASSES) else "DummyModulePass"
+    oracle_stop = stop_base if (stop_base in IMPLEMENTED_LIR_PASSES and (not stop_at or ":" not in stop_at)) else "DummyModulePass"
     ores = run_oracle(
         spirv_path,
         stage=resolved_stage,

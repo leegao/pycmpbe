@@ -1,0 +1,201 @@
+name: pycmpbe Bookworm RE & Test Environment Bundle
+
+# Packages a self-contained Debian 12 (bookworm) x86-64 reverse-engineering,
+# Python testing, and LLVM-IR verification bundle into a maximum-compression
+# (-9) `.tar.xz` archive for an offline Spark agent running inside a gVisor
+# bookworm sandbox (GLIBC 2.36, Python 3.11).
+#
+# Included components:
+#   * tools/python-site/             : pytest, capstone, pyelftools, z3-solver, ruff (native Bookworm cp311 wheels)
+#   * tools/aarch64-binutils/        : aarch64-linux-gnu-objdump, aarch64-linux-gnu-readelf, aarch64-linux-gnu-nm
+#   * tools/llvm-21/bin/             : llvm-objdump-21, llvm-as-21, llvm-dis-21, opt-21 (LLVM-IR verification)
+#   * tools/spirv-tools/bin/         : spirv-as, spirv-dis, spirv-val, spirv-opt
+#   * tools/zip/bin/                 : zip, unzip (enables native mkarchive.sh --slim)
+#   * ddk/ (optional, default true)  : libGLES_mali.so + libc++_shared.so for r54p3 oracle
+#   * env.sh                         : Sourceable environment setup script for gVisor sandboxes
+
+on:
+  workflow_dispatch:
+    inputs:
+      include_r54p3_ddk:
+        description: 'Include r54p3 DDK shared libraries (libGLES_mali.so + libc++_shared.so)'
+        required: false
+        default: true
+        type: boolean
+      include_llvm_tools:
+        description: 'Include LLVM 21 CLI tools (llvm-as, llvm-dis, opt, llvm-objdump) for IR validation'
+        required: false
+        default: true
+        type: boolean
+      include_z3:
+        description: 'Include z3-solver Python package for SMT equivalence checking'
+        required: false
+        default: true
+        type: boolean
+
+permissions:
+  contents: read
+
+env:
+  DDK_BASE_URL: https://github.com/leegao/mali_ddk_compilers-x86-64/releases/download/original-ddk-dump
+
+jobs:
+  package-pycmpbe-env:
+    name: Package pycmpbe Bookworm RE & Test Env (-9 .tar.xz)
+    runs-on: ubuntu-latest
+    container:
+      image: debian:bookworm
+
+    steps:
+    - name: Install Bookworm base, Python 3.11, AArch64 binutils, SPIRV-Tools, and zip
+      shell: bash
+      run: |
+        set -euo pipefail
+        apt-get update
+        apt-get install -y --no-install-recommends \
+          ca-certificates curl gnupg xz-utils zip unzip tar file \
+          python3 python3-pip python3-venv \
+          binutils-aarch64-linux-gnu spirv-tools
+
+    - name: Stage Python 3.11 RE & testing packages (pytest, capstone, pyelftools, ruff, z3)
+      shell: bash
+      run: |
+        set -euo pipefail
+        SITE="stage/tools/python-site"
+        mkdir -p "${SITE}"
+        PKGS=(pytest capstone pyelftools ruff)
+        if [ "${{ inputs.include_z3 }}" = "true" ]; then
+          PKGS+=(z3-solver)
+        fi
+        pip3 install --no-cache-dir --break-system-packages --target "${SITE}" "${PKGS[@]}"
+        PYTHONPATH="${SITE}" python3 -c "import pytest, capstone, elftools; print('Python RE pkgs OK')"
+        if [ "${{ inputs.include_z3 }}" = "true" ]; then
+          PYTHONPATH="${SITE}" python3 -c "import z3; print('z3', z3.get_version_string())"
+        fi
+
+    - name: Stage AArch64 binutils, SPIRV-Tools, and zip binaries
+      shell: bash
+      run: |
+        set -euo pipefail
+        mkdir -p stage/tools/aarch64-binutils/bin stage/tools/aarch64-binutils/lib
+        mkdir -p stage/tools/spirv-tools/bin stage/tools/zip/bin
+
+        for tool in aarch64-linux-gnu-objdump aarch64-linux-gnu-readelf aarch64-linux-gnu-nm aarch64-linux-gnu-strings; do
+          cp -L "/usr/bin/${tool}" "stage/tools/aarch64-binutils/bin/${tool}"
+        done
+        # Bundle non-glibc shared libs required by aarch64-linux-gnu-objdump (e.g. libopcodes, libbfd, libctf)
+        ldd /usr/bin/aarch64-linux-gnu-objdump \
+          | awk '/=> \// {print $3}' \
+          | grep -Ev '/(libc|libm|libdl|libpthread|librt|libz|ld-linux)\.so' \
+          | while read -r lib; do
+              cp -L "${lib}" "stage/tools/aarch64-binutils/lib/$(basename "${lib}")"
+            done
+
+        for tool in spirv-as spirv-dis spirv-val spirv-opt; do
+          if [ -x "/usr/bin/${tool}" ]; then
+            cp -L "/usr/bin/${tool}" "stage/tools/spirv-tools/bin/${tool}"
+          fi
+        done
+
+        cp -L /usr/bin/zip stage/tools/zip/bin/zip
+        cp -L /usr/bin/unzip stage/tools/zip/bin/unzip
+
+    - name: Optionally stage LLVM 21 CLI tools (llvm-as, llvm-dis, opt, llvm-objdump)
+      if: ${{ inputs.include_llvm_tools }}
+      shell: bash
+      run: |
+        set -euo pipefail
+        curl -fsSL https://apt.llvm.org/llvm-snapshot.gpg.key \
+          | gpg --dearmor -o /usr/share/keyrings/llvm.gpg
+        echo "deb [signed-by=/usr/share/keyrings/llvm.gpg] http://apt.llvm.org/bookworm/ llvm-toolchain-bookworm-21 main" \
+          > /etc/apt/sources.list.d/llvm-21.list
+        apt-get update
+        apt-get install -y --no-install-recommends llvm-21 libllvm21
+
+        mkdir -p stage/tools/llvm-21/bin stage/tools/llvm-21/lib
+        for tool in llvm-as llvm-dis opt llvm-objdump; do
+          cp -L "/usr/lib/llvm-21/bin/${tool}" "stage/tools/llvm-21/bin/${tool}-21"
+          ln -sf "${tool}-21" "stage/tools/llvm-21/bin/${tool}"
+        done
+        REAL_LIBLLVM="$(readlink -f /usr/lib/llvm-21/lib/libLLVM.so.21.1 || readlink -f /usr/lib/x86_64-linux-gnu/libLLVM-21.so.1)"
+        cp -L "${REAL_LIBLLVM}" "stage/tools/llvm-21/lib/$(basename "${REAL_LIBLLVM}")"
+        ln -sf "$(basename "${REAL_LIBLLVM}")" stage/tools/llvm-21/lib/libLLVM.so.21.1
+        ln -sf "$(basename "${REAL_LIBLLVM}")" stage/tools/llvm-21/lib/libLLVM-21.so.1
+
+    - name: Optionally download r54p3 DDK shared libraries
+      if: ${{ inputs.include_r54p3_ddk }}
+      shell: bash
+      run: |
+        set -euo pipefail
+        mkdir -p stage/ddk
+        for lib in libGLES_mali.so libc++_shared.so; do
+          curl -fsSL -L -o "stage/ddk/${lib}" "${DDK_BASE_URL}/${lib}"
+          test -s "stage/ddk/${lib}"
+        done
+
+    - name: Generate sandbox env.sh and README.md
+      shell: bash
+      run: |
+        set -euo pipefail
+        cat > stage/env.sh <<'EOF'
+        #!/usr/bin/env bash
+        # Source after extracting with `xz -dc -T0 ... | tar -m -xf -`:
+        _BUNDLE_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+        export PATH="${_BUNDLE_DIR}/tools/aarch64-binutils/bin:${_BUNDLE_DIR}/tools/llvm-21/bin:${_BUNDLE_DIR}/tools/spirv-tools/bin:${_BUNDLE_DIR}/tools/zip/bin:${_BUNDLE_DIR}/tools/python-site/bin:${PATH}"
+        export LD_LIBRARY_PATH="${_BUNDLE_DIR}/tools/aarch64-binutils/lib:${_BUNDLE_DIR}/tools/llvm-21/lib${LD_LIBRARY_PATH:+:${LD_LIBRARY_PATH}}"
+        export PYTHONPATH="${_BUNDLE_DIR}/tools/python-site${PYTHONPATH:+:${PYTHONPATH}}"
+        if [ -f "${_BUNDLE_DIR}/ddk/libGLES_mali.so" ]; then
+          export MALI_AOT_DRIVER_SO="${_BUNDLE_DIR}/ddk/libGLES_mali.so"
+          export MALI_AOT_LIBCPP_SO="${_BUNDLE_DIR}/ddk/libc++_shared.so"
+        fi
+        EOF
+        chmod +x stage/env.sh
+
+        cat > stage/README.md <<'EOF'
+        # pycmpbe Bookworm RE & Test Environment Bundle
+
+        ## Extract (always pass `-m` for `vmaas_tiered_fs` TTL safety)
+        ```bash
+        mkdir -p pycmpbe_env
+        xz -dc -T0 pycmpbe-bookworm-re-env.tar.xz | tar -m -xf - -C pycmpbe_env
+        source pycmpbe_env/env.sh
+        ```
+
+        ## What This Unlocks in Offline gVisor Sandboxes
+        - `aarch64-linux-gnu-objdump -d --start-address=... --stop-address=... libGLES_mali.so`
+        - Python `capstone` + `pyelftools` + `pytest` + `z3` + `ruff`
+        - `llvm-as` / `opt -passes=verify` for validating Python-emitted LLVM-IR
+        - `spirv-as` / `spirv-dis` / `spirv-val` for synthesizing minimal SPIR-V unit tests
+        - `zip` for native `mkarchive.sh --slim`
+        EOF
+
+    - name: Package and verify -9 .tar.xz bundle
+      shell: bash
+      run: |
+        set -euo pipefail
+        find stage -exec touch {} +
+        tar -cf - -C stage . | xz -9 -T0 -c > pycmpbe-bookworm-re-env.tar.xz
+        ls -lh pycmpbe-bookworm-re-env.tar.xz
+
+        mkdir -p verify_extract
+        xz -dc -T0 pycmpbe-bookworm-re-env.tar.xz | tar -m -xf - -C verify_extract
+        bash -c '
+          set -euo pipefail
+          source verify_extract/env.sh
+          aarch64-linux-gnu-objdump --version | head -n 1
+          zip --version | head -n 2
+          spirv-val --version | head -n 1
+          python3 -m pytest --version
+          python3 -c "import capstone, elftools; print(\"capstone\", capstone.__version__)"
+          if [ -x verify_extract/tools/llvm-21/bin/llvm-as-21 ]; then
+            llvm-as-21 --version | head -n 1
+            llvm-objdump-21 --version | head -n 1
+          fi
+        '
+
+    - name: Upload pycmpbe-bookworm-re-env.tar.xz
+      uses: actions/upload-artifact@v4
+      with:
+        name: pycmpbe-bookworm-re-env
+        path: pycmpbe-bookworm-re-env.tar.xz
+        retention-days: 14

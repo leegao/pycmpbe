@@ -248,6 +248,8 @@ def p_mem2reg(mod: LIRModule, cfg: CompilerConfig) -> bool:
 def p_shrink_phis(mod: LIRModule, cfg: CompilerConfig) -> bool:
     changed = False
     for fn in mod.functions:
+        if fn.sweep_st2():
+            changed = True
         for b in fn.blocks:
             for n in list(b.nodes):
                 if n.op != "PHI":

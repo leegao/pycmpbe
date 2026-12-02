@@ -7,6 +7,7 @@ from typing import Optional
 
 from mali_r54p3_cmpbe.config import CompilerConfig
 from mali_r54p3_cmpbe.ir import LIRBlock, LIRModule
+from mali_r54p3_cmpbe.llvm_ir import LLVMModule, build_module_from_ir_lines
 from mali_r54p3_cmpbe.lir2llvm.types import (
     TARGET_DATALAYOUT,
     TARGET_TRIPLE,
@@ -26,6 +27,7 @@ class LoweredLLVMModule:
     s3bo_count: int = 0
     shared_globals: list[str] = field(default_factory=list)
     ir_text: str = ""
+    llvm_module: Optional[LLVMModule] = None
 
 
 class Lir2LlvmLowerer:
@@ -545,6 +547,14 @@ class Lir2LlvmLowerer:
         fn_block = ["define void @__start() #0 {", *lines, "}", ""]
         decl_block = [sig for _, sig in sorted(self.decls.items())]
         ir_text = "\n".join(header + fn_block + decl_block)
+        llvm_mod = build_module_from_ir_lines(
+            fn_name="__start",
+            body_lines=lines,
+            declarations=self.decls,
+            shared_globals=self.shared_globals,
+            data_layout=TARGET_DATALAYOUT,
+            target_triple=TARGET_TRIPLE,
+        )
         return LoweredLLVMModule(
             stage=self.cfg.stage,
             instructions=lines,
@@ -553,6 +563,7 @@ class Lir2LlvmLowerer:
             s3bo_count=self.s3bo_count,
             shared_globals=self.shared_globals,
             ir_text=ir_text,
+            llvm_module=llvm_mod,
         )
 
 

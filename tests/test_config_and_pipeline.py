@@ -55,7 +55,7 @@ class TestConfigAndRegistry(unittest.TestCase):
         cfg0 = CompilerConfig(language="spirv", stage="fragment")
         cfg0.set_cmpbe_option(1, 0)
         run_full_lir_pipeline(mod0, cfg0)
-        self.assertEqual(len(mod0.passes_executed), 24)
+        self.assertEqual(len(mod0.passes_executed), 25)
 
         # DFC_ALLOW_UNSAFE_MATH_OPTIMIZATIONS=0 preserves op_4 FDIV
         mod_safe = parse_oracle_lir_dump(snap["probe_03_frag_fdiv_rcp.spv"]["legalize_dumps"][0])

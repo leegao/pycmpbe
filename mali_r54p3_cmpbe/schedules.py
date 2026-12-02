@@ -68,7 +68,7 @@ SPIRV_LATE_TABLE: list[tuple[str, int, Pred]] = [
     ("rewrite_position_fifo_outputs_for_sb", 0, lambda c: c.stage == "vertex" and not c.gles_disable_idvs),
     ("rewrite_for_structured_buffers", 0, lambda c: c.has_structured_buffers),
     ("remove_per_vertex_passthroughs", 0, lambda c: c.stage in ("vertex", "geometry", "tess_ctrl", "tess_eval")),
-    ("cmpbep_noperspective_interpolation", 0, lambda c: c.stage == "fragment" and c.has_noperspective),
+    ("cmpbep_noperspective_interpolation", 0, lambda c: c.stage == "fragment"),
     ("program_metadata_pass", 0, None),
     ("spirv_inline_blend_shader", 0, lambda c: c.stage == "fragment" and c.has_inline_blend_shader),
     ("inline_functions", 0, None),

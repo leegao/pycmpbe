@@ -134,6 +134,12 @@ def p_simplify_nodes(mod: LIRModule, cfg: CompilerConfig) -> bool:
                         n.args = [n.args[0]]
                         if fn.use_counts().get(cn.uid, 0) == 0:
                             fn.remove_node(cn.uid)
+                        cur_i = b.nodes.index(n)
+                        use_i = next((j for j in range(cur_i + 1, len(b.nodes)) if n.uid in b.nodes[j].args), None)
+                        if use_i is not None and use_i > cur_i + 1:
+                            if all(b.nodes[k].op == "CONST" for k in range(cur_i + 1, use_i)):
+                                b.nodes.pop(cur_i)
+                                b.nodes.insert(use_i - 1, n)
                         changed = True
                         nmap = fn.node_map()
                 elif n.op == "AND" and n.ty == "i32" and len(n.args) == 2:
@@ -148,6 +154,7 @@ def p_simplify_nodes(mod: LIRModule, cfg: CompilerConfig) -> bool:
                         b.nodes.insert(idx, tr)
                         if fn.use_counts().get(cn.uid, 0) == 0:
                             fn.remove_node(cn.uid)
+
                         changed = True
                         nmap = fn.node_map()
                 elif n.op == "EXTRACT_0" and len(n.args) == 1:
@@ -159,6 +166,41 @@ def p_simplify_nodes(mod: LIRModule, cfg: CompilerConfig) -> bool:
                             fn.remove_node(inner.uid)
                         changed = True
                         nmap = fn.node_map()
+                    elif si and si[1].op == "op_66" and len(si[1].args) >= 1:
+                        vc = si[1]
+                        first_lane = nmap.get(vc.args[0])
+                        if first_lane and first_lane[1].op == "EXTRACT_0" and len(first_lane[1].args) == 1:
+                            src_info = nmap.get(first_lane[1].args[0])
+                            if src_info and src_info[1].ty == n.ty:
+                                fn.replace_all_uses(n.uid, src_info[1].uid)
+                                fn.remove_node(n.uid)
+                                for du in (vc.uid, first_lane[1].uid, *vc.args[1:]):
+                                    if fn.use_counts().get(du, 0) == 0:
+                                        fn.remove_node(du)
+                                changed = True
+                                nmap = fn.node_map()
+                elif n.op == "op_40" and n.ty == "v2f16" and len(n.args) == 1:
+                    si = nmap.get(n.args[0])
+                    if si and si[1].op == "op_66" and si[1].ty == "v2f32" and len(si[1].args) == 2:
+                        vc = si[1]
+                        e0, e1 = nmap.get(vc.args[0]), nmap.get(vc.args[1])
+                        if (e0 and e1 and e0[1].op == "EXTRACT_0" and e1[1].op == "EXTRACT_0"
+                                and len(e0[1].args) == 1 and len(e1[1].args) == 1):
+                            a_u, b_u = e0[1].args[0], e1[1].args[0]
+                            idx = b.nodes.index(n)
+                            cv_b = LIRNode(uid=fn.alloc_uid(), op="op_40", ty="f16", args=[b_u])
+                            ex_b = LIRNode(uid=fn.alloc_uid(), op="EXTRACT_0", ty="v2f16", args=[cv_b.uid])
+                            cv_a = LIRNode(uid=fn.alloc_uid(), op="op_40", ty="f16", args=[a_u])
+                            ex_a = LIRNode(uid=fn.alloc_uid(), op="EXTRACT_0", ty="v2f16", args=[cv_a.uid])
+                            n.op = "op_66"
+                            n.args = [ex_a.uid, ex_b.uid]
+                            for offset, node in enumerate((cv_b, ex_b, cv_a, ex_a)):
+                                b.nodes.insert(idx + offset, node)
+                            for du in (vc.uid, e0[1].uid, e1[1].uid):
+                                if fn.use_counts().get(du, 0) == 0:
+                                    fn.remove_node(du)
+                            changed = True
+                            nmap = fn.node_map()
                 elif n.op == "ST_BUF" and len(n.args) == 2:
                     vi = nmap.get(n.args[1])
                     if vi and vi[1].op == "BITCAST" and len(vi[1].args) == 1:
