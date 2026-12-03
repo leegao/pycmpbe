@@ -18,6 +18,7 @@ from mali_r54p3_cmpbe.codec import parse_oracle_lir_dump
 from mali_r54p3_cmpbe.config import CompilerConfig
 from mali_r54p3_cmpbe.ir import LIRModule
 from mali_r54p3_cmpbe.lir2llvm import Lir2LlvmLowerer, annotate_lir_from_spirv, normalize_llvm_body
+from mali_r54p3_cmpbe.llvm_passes.pipeline import NEWPM_PASS_REGISTRY, run_newpm_pipeline
 from mali_r54p3_cmpbe.registry import PASS_REGISTRY
 from mali_r54p3_cmpbe.schedules import PassSnapshot, run_full_lir_pipeline
 from mali_r54p3_cmpbe.spirv.parser import SpirvModule, parse_spirv_file
@@ -164,12 +165,29 @@ ORACLE_PASS_CATALOG: dict[str, list[tuple[str, str]]] = {
 
 IMPLEMENTED_LIR_PASSES: set[str] = set(PASS_REGISTRY.keys())
 IMPLEMENTED_LIR2LLVM_PASSES: set[str] = {"DummyModulePass", "lir2llvm"}
+IMPLEMENTED_NEWPM_PASSES: set[str] = {
+    "mali-simplifycfg",
+    "mali-latesimplifycfg",
+    "MaliScalarizer",
+    "DCEPass",
+    "ADCEPass",
+    "GVNPass",
+    "EarlyCSEPass",
+    "MaliOptimizeNode",
+    "MaliIC",
+}
 UNIMPLEMENTED_PASS_STAGE: dict[str, str] = {
     name: stage
     for stage in ("NewPM(Module)", "NewPM(Function)", "Valhall-MIR")
     for name, _ in ORACLE_PASS_CATALOG[stage]
+    if name not in IMPLEMENTED_NEWPM_PASSES
 }
-ALL_KNOWN_PASSES: set[str] = IMPLEMENTED_LIR_PASSES | IMPLEMENTED_LIR2LLVM_PASSES | set(UNIMPLEMENTED_PASS_STAGE.keys())
+ALL_KNOWN_PASSES: set[str] = (
+    IMPLEMENTED_LIR_PASSES
+    | IMPLEMENTED_LIR2LLVM_PASSES
+    | IMPLEMENTED_NEWPM_PASSES
+    | set(UNIMPLEMENTED_PASS_STAGE.keys())
+)
 
 IMPLEMENTED_EMIT_MODES: set[str] = {"lir", "lir-full", "ll", "llvm-ir"}
 UNIMPLEMENTED_EMIT_MODES: set[str] = {"isa", "isa-objc", "isa-bin", "isa-ir", "bisect", "equiv-bundle", "all"}
@@ -190,12 +208,20 @@ class OraclePassDump:
 
 
 @dataclass
+class OracleNewPMDump:
+    pass_name: str
+    occurrence: int
+    body: str
+
+
+@dataclass
 class OracleRunResult:
     stdout: str
     stderr: str
     returncode: int
     pass_dumps: list[OraclePassDump] = field(default_factory=list)
     llvm_ir: Optional[str] = None
+    newpm_dumps: list[OracleNewPMDump] = field(default_factory=list)
 
     def legalize_dumps(self) -> list[str]:
         return [d.body for d in self.pass_dumps if d.pass_name == "legalize_cfg" and d.body.strip()]
@@ -240,6 +266,9 @@ _PASS_HDR_RE = re.compile(
 )
 _LLVM_ENTRY_RE = re.compile(
     r"^=== \[STAGE: lir2llvm / DummyModulePass Entry\] LLVM Module IR \(\d+ bytes\) ===\s*$"
+)
+_NEWPM_HDR_RE = re.compile(
+    r"^=== \[NewPM PASS: ([^\]]+)\] LLVM IR \(\d+ bytes\) ===\s*$"
 )
 
 
@@ -286,12 +315,53 @@ def format_list_passes() -> str:
     return "\n".join(lines) + "\n"
 
 
-def extract_all_oracle_pass_dumps(stdout: str) -> tuple[list[OraclePassDump], Optional[str]]:
-    """Parse every LIR pass dump and optional lir2llvm entry IR from oracle stdout."""
-    dumps: list[OraclePassDump] = []
+def extract_all_oracle_newpm_dumps(stdout: str) -> list[OracleNewPMDump]:
+    """Parse every === [NewPM PASS: <name>] LLVM IR === block from oracle stdout."""
+    newpm_dumps: list[OracleNewPMDump] = []
     occ_counts: dict[str, int] = {}
+    cur_newpm: Optional[tuple[str, int]] = None
+    cur_buf: list[str] = []
+
+    def flush() -> None:
+        nonlocal cur_newpm, cur_buf
+        if cur_newpm is not None:
+            pname, occ = cur_newpm
+            newpm_dumps.append(OracleNewPMDump(pass_name=pname, occurrence=occ, body="\n".join(cur_buf).strip()))
+            cur_newpm = None
+            cur_buf = []
+
+    for line in stdout.splitlines():
+        mn = _NEWPM_HDR_RE.match(line)
+        if mn:
+            flush()
+            pname = mn.group(1).strip()
+            occ = occ_counts.get(pname, 0) + 1
+            occ_counts[pname] = occ
+            cur_newpm = (pname, occ)
+            cur_buf = []
+            continue
+        if line.startswith("=== [STAGE:") or line.startswith("=== [PASS:") or line.startswith("=== [Valhall") or _PASS_HDR_RE.match(line):
+            flush()
+            continue
+        if cur_newpm is not None:
+            cur_buf.append(line)
+    flush()
+    return newpm_dumps
+
+
+def extract_all_oracle_pass_dumps(
+    stdout: str,
+) -> tuple[list[OraclePassDump], Optional[str]]:
+    """Parse every LIR pass dump, lir2llvm entry IR, and NewPM LLVM-IR pass dumps."""
+    dumps: list[OraclePassDump] = []
+    newpm_dumps: list[OracleNewPMDump] = []
+    occ_counts: dict[str, int] = {}
+    newpm_occ_counts: dict[str, int] = {}
     cur_meta: Optional[tuple[int, str, int, int, int]] = None
     cur_buf: list[str] = []
+
+    cur_newpm: Optional[tuple[str, int]] = None
+    cur_newpm_buf: list[str] = []
 
     llvm_lines: list[str] = []
     in_llvm = False
@@ -313,20 +383,47 @@ def extract_all_oracle_pass_dumps(stdout: str) -> tuple[list[OraclePassDump], Op
             cur_meta = None
             cur_buf = []
 
+    def flush_newpm() -> None:
+        nonlocal cur_newpm, cur_newpm_buf
+        if cur_newpm is not None:
+            pname, occ = cur_newpm
+            newpm_dumps.append(
+                OracleNewPMDump(
+                    pass_name=pname,
+                    occurrence=occ,
+                    body="\n".join(cur_newpm_buf).strip(),
+                )
+            )
+            cur_newpm = None
+            cur_newpm_buf = []
+
     for line in stdout.splitlines():
         if _LLVM_ENTRY_RE.match(line):
             flush_lir()
+            flush_newpm()
             in_llvm = True
             llvm_lines = []
             continue
-        if line.startswith("=== [STAGE:") or line.startswith("=== [NewPM PASS:"):
+        mn = _NEWPM_HDR_RE.match(line)
+        if mn:
             flush_lir()
-            if in_llvm:
-                in_llvm = False
+            flush_newpm()
+            in_llvm = False
+            pname = mn.group(1).strip()
+            occ = newpm_occ_counts.get(pname, 0) + 1
+            newpm_occ_counts[pname] = occ
+            cur_newpm = (pname, occ)
+            cur_newpm_buf = []
+            continue
+        if line.startswith("=== [STAGE:") or line.startswith("=== [PASS:") or line.startswith("=== [Valhall"):
+            flush_lir()
+            flush_newpm()
+            in_llvm = False
             continue
         m = _PASS_HDR_RE.match(line)
         if m:
             flush_lir()
+            flush_newpm()
             in_llvm = False
             pnum = int(m.group(1))
             pname = m.group(2)
@@ -338,10 +435,13 @@ def extract_all_oracle_pass_dumps(stdout: str) -> tuple[list[OraclePassDump], Op
             continue
         if cur_meta is not None:
             cur_buf.append(line)
+        elif cur_newpm is not None:
+            cur_newpm_buf.append(line)
         elif in_llvm:
             llvm_lines.append(line)
 
     flush_lir()
+    flush_newpm()
     llvm_ir = "\n".join(llvm_lines).strip() if llvm_lines else None
     return dumps, llvm_ir
 
@@ -385,12 +485,14 @@ def run_oracle(
 
     proc = subprocess.run(cmd, env=env, capture_output=True, text=True, timeout=timeout + 10)
     dumps, llvm_ir = extract_all_oracle_pass_dumps(proc.stdout)
+    newpm_dumps = extract_all_oracle_newpm_dumps(proc.stdout)
     return OracleRunResult(
         stdout=proc.stdout,
         stderr=proc.stderr,
         returncode=proc.returncode,
         pass_dumps=dumps,
         llvm_ir=llvm_ir,
+        newpm_dumps=newpm_dumps,
     )
 
 
@@ -569,6 +671,7 @@ def compare_waterfall(
     core: str = "Mali-G615",
     stop_at: Optional[str] = None,
     include_llvm: bool = True,
+    include_newpm: bool = True,
     oracle_bin: str = DEFAULT_ORACLE,
     ddk_so: str = DEFAULT_DDK,
     libcpp_so: str = DEFAULT_LIBCPP,
@@ -584,12 +687,21 @@ def compare_waterfall(
         resolved_stage = STAGE_ALIAS.get(detected or "fragment", "fragment")
 
     stop_base = strip_stop_occurrence(stop_at)
-    oracle_stop = stop_base if (stop_base in IMPLEMENTED_LIR_PASSES and (not stop_at or ":" not in stop_at)) else "DummyModulePass"
+    want_newpm = include_llvm and include_newpm and (stop_base not in IMPLEMENTED_LIR_PASSES) and (stop_base not in IMPLEMENTED_LIR2LLVM_PASSES)
+    if stop_base in IMPLEMENTED_LIR_PASSES and (not stop_at or ":" not in stop_at):
+        oracle_emit = "lir-full"
+        oracle_stop = stop_base
+    elif want_newpm:
+        oracle_emit = "all"
+        oracle_stop = stop_base if (stop_base in IMPLEMENTED_NEWPM_PASSES and (not stop_at or ":" not in stop_at)) else "MaliSplitSelects"
+    else:
+        oracle_emit = "lir-full"
+        oracle_stop = "DummyModulePass"
     ores = run_oracle(
         spirv_path,
         stage=resolved_stage,
         entry=entry,
-        emit="lir-full",
+        emit=oracle_emit,
         stop_at=oracle_stop,
         core=core,
         timeout=timeout,
@@ -608,7 +720,7 @@ def compare_waterfall(
         entry=entry,
         core=core,
         emit="llvm-ir" if (include_llvm and stop_base not in IMPLEMENTED_LIR_PASSES) else "lir-full",
-        stop_at=stop_at,
+        stop_at=stop_at if stop_base in (IMPLEMENTED_LIR_PASSES | IMPLEMENTED_LIR2LLVM_PASSES) else None,
         initial_lir_dumps=legalize_dumps,
         oracle_bin=oracle_bin,
         ddk_so=ddk_so,
@@ -692,6 +804,30 @@ def compare_waterfall(
             report.comparisons.append(comp)
             if not comp.matched and report.first_divergence is None:
                 report.first_divergence = comp
+
+            if want_newpm and ores.newpm_dumps:
+                newpm_seq = [d.pass_name for d in ores.newpm_dumps]
+                newpm_stop = stop_at if stop_base in IMPLEMENTED_NEWPM_PASSES else None
+                _, py_newpm_snaps = run_newpm_pipeline(
+                    py_res.llvm_ir,
+                    pass_sequence=newpm_seq,
+                    stop_at=newpm_stop,
+                )
+                for idx, (snap, od) in enumerate(zip(py_newpm_snaps, ores.newpm_dumps), 1):
+                    py_np = "\n".join(normalize_llvm_body(snap.ir_text))
+                    or_np = "\n".join(normalize_llvm_body(od.body))
+                    np_comp = StageComparison(
+                        stage_label=f"NewPM #{idx:02d}: {od.pass_name} (occ={od.occurrence})",
+                        pass_name=od.pass_name,
+                        occurrence=od.occurrence,
+                        layer="NewPM",
+                        matched=(py_np == or_np),
+                        py_text=py_np,
+                        oracle_text=or_np,
+                    )
+                    report.comparisons.append(np_comp)
+                    if not np_comp.matched and report.first_divergence is None:
+                        report.first_divergence = np_comp
 
     if stop_at is not None and report.comparisons:
         report.target_comparison = report.comparisons[-1]

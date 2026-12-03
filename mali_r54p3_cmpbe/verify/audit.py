@@ -78,6 +78,12 @@ class AuditEntry:
             return False
         return all(c.matched for c in self.report.comparisons if c.layer == "LIR")
 
+    @property
+    def lir2llvm_exact(self) -> bool:
+        if self.report is None:
+            return False
+        return all(c.matched for c in self.report.comparisons if c.layer in ("LIR", "LLVM-IR"))
+
 
 @dataclass
 class AuditResult:
@@ -157,32 +163,35 @@ def render_audit_markdown(result: AuditResult, *, max_diff_lines: int = 45) -> s
     # 1. Corpus-level dashboard
     lines.append("## 1. Corpus Summary Dashboard")
     lines.append("")
-    lines.append("| Corpus | Total | Runnable | LIR Exact (All Passes) | Full Waterfall Exact | Remaining Diffs | Errors |")
-    lines.append("| :--- | ---: | ---: | ---: | ---: | ---: | ---: |")
+    lines.append("| Corpus | Total | Runnable | LIR Exact | LIR2LLVM Exact | Full NewPM Exact | Remaining Diffs | Errors |")
+    lines.append("| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |")
 
     by_corpus: dict[str, list[AuditEntry]] = defaultdict(list)
     for e in result.entries:
         by_corpus[e.corpus].append(e)
 
-    tot_all = tot_run = tot_lir = tot_full = tot_diff = tot_err = 0
+    tot_all = tot_run = tot_lir = tot_l2l = tot_full = tot_diff = tot_err = 0
     for corpus in sorted(by_corpus.keys()):
         items = by_corpus[corpus]
         n_tot = len(items)
         n_err = sum(1 for e in items if e.error is not None)
         n_run = n_tot - n_err
         n_lir = sum(1 for e in items if e.lir_exact)
+        n_l2l = sum(1 for e in items if e.lir2llvm_exact)
         n_full = sum(1 for e in items if e.is_exact)
         n_diff = n_run - n_full
         denom = max(n_run, 1)
         lines.append(
             f"| `{corpus}` | {n_tot} | {n_run} | "
             f"{n_lir}/{n_run} ({100.0 * n_lir / denom:.1f}%) | "
+            f"{n_l2l}/{n_run} ({100.0 * n_l2l / denom:.1f}%) | "
             f"{n_full}/{n_run} ({100.0 * n_full / denom:.1f}%) | "
             f"{n_diff} | {n_err} |"
         )
         tot_all += n_tot
         tot_run += n_run
         tot_lir += n_lir
+        tot_l2l += n_l2l
         tot_full += n_full
         tot_diff += n_diff
         tot_err += n_err
@@ -191,6 +200,7 @@ def render_audit_markdown(result: AuditResult, *, max_diff_lines: int = 45) -> s
     lines.append(
         f"| **Total** | **{tot_all}** | **{tot_run}** | "
         f"**{tot_lir}/{tot_run} ({100.0 * tot_lir / denom_all:.1f}%)** | "
+        f"**{tot_l2l}/{tot_run} ({100.0 * tot_l2l / denom_all:.1f}%)** | "
         f"**{tot_full}/{tot_run} ({100.0 * tot_full / denom_all:.1f}%)** | "
         f"**{tot_diff}** | **{tot_err}** |"
     )

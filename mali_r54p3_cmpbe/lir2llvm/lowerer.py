@@ -1514,6 +1514,7 @@ def normalize_llvm_body(ir_text: str) -> list[str]:
             continue
         s = re.sub(r",\s*!alias\.scope\s+!\d+(?:,\s*!noalias\s+!\d+)?", "", s)
         s = re.sub(r",\s*!invariant\.load\s+!\d+", "", s)
+        s = re.sub(r",\s*!tbaa\s+!\d+", "", s)
         s = re.sub(r"^(\d+):\s+; preds =", r"\1: ; preds =", s)
         out.append(s)
     return out

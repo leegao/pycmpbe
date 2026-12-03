@@ -9,7 +9,7 @@ from __future__ import annotations
 from collections import Counter
 import re
 
-from mali_r54p3_cmpbe.llvm_passes.scalarizer import _renumber_body
+from mali_r54p3_cmpbe.llvm_passes.dce_gvn import _renumber_function_lines
 
 _HDR_RE = re.compile(r"^(\d+):\s*(?:;.*)?$")
 _UNCOND_BR_RE = re.compile(r"^br\s+label\s+%(\d+)$")
@@ -80,6 +80,13 @@ def run_mali_simplifycfg(ir_text: str) -> tuple[str, bool]:
                 continue
             blocks[idx] = (lbl, insns[:-1] + t_insns)
             blocks.pop(t_idx)
+            # Rewrite PHI incoming block references from %tgt -> %lbl across all remaining blocks
+            phi_pat = re.compile(rf"(,\s*)%{re.escape(tgt)}(\s*\])")
+            for b_i, (b_lbl, b_insns) in enumerate(blocks):
+                blocks[b_i] = (
+                    b_lbl,
+                    [phi_pat.sub(rf"\g<1>%{lbl}\g<2>", ins) if "= phi " in ins else ins for ins in b_insns],
+                )
             changed = True
             merged = True
             break
@@ -89,14 +96,32 @@ def run_mali_simplifycfg(ir_text: str) -> tuple[str, bool]:
     if not changed:
         return ir_text, False
 
-    if len(blocks) == 1:
-        flat = _renumber_body(blocks[0][1])
-    else:
-        flat = []
-        for idx, (lbl, insns) in enumerate(blocks):
-            if idx > 0:
+    # Compute predecessor lists for block header comments (matching LLVM IR printer)
+    preds_map: dict[str, list[str]] = {lbl: [] for lbl, _ in blocks}
+    for b_lbl, b_insns in blocks:
+        if not b_insns:
+            continue
+        term = b_insns[-1]
+        mu = _UNCOND_BR_RE.match(term)
+        if mu and mu.group(1) in preds_map:
+            preds_map[mu.group(1)].append(f"%{b_lbl}")
+            continue
+        mc = _COND_BR_RE.match(term)
+        if mc:
+            for tgt in (mc.group(1), mc.group(2)):
+                if tgt in preds_map and f"%{b_lbl}" not in preds_map[tgt]:
+                    preds_map[tgt].append(f"%{b_lbl}")
+
+    flat: list[str] = []
+    for idx, (lbl, insns) in enumerate(blocks):
+        if idx > 0:
+            ps = preds_map.get(lbl, [])
+            if ps:
+                flat.append(f"{lbl}: ; preds = {', '.join(ps)}")
+            else:
                 flat.append(f"{lbl}:")
-            flat.extend(f"  {x}" for x in insns)
+        flat.extend(f"  {x}" for x in insns)
+    flat = _renumber_function_lines(flat)
 
     new_ir = ir_text[: m.start()] + prefix + "\n".join(flat) + suffix + ir_text[m.end() :]
     return new_ir, True

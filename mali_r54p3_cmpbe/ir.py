@@ -60,6 +60,40 @@ class LIRFunction:
         roots = [b for b in self.blocks if len(pm[b.bb_id]) == 0]
         return min(roots, key=lambda b: b.bb_id) if roots else self.blocks[0]
 
+    def rpo_blocks(self) -> list[LIRBlock]:
+        """Return reachable blocks in Reverse Post-Order (mirrors 0x1d97f00 + 0x1d980c0 mode 0)."""
+        entry = self.entry_block()
+        if entry is None:
+            return list(self.blocks)
+        by_id = {b.bb_id: b for b in self.blocks}
+        visited: set[int] = set()
+        postorder: list[LIRBlock] = []
+
+        def dfs(bid: int) -> None:
+            stack: list[tuple[int, int]] = [(bid, 0)]
+            visited.add(bid)
+            while stack:
+                cur_id, child_idx = stack[-1]
+                cur_bb = by_id.get(cur_id)
+                if cur_bb is None or child_idx >= len(cur_bb.succs):
+                    stack.pop()
+                    if cur_bb is not None:
+                        postorder.append(cur_bb)
+                    continue
+                stack[-1] = (cur_id, child_idx + 1)
+                nxt = cur_bb.succs[child_idx]
+                if nxt not in visited and nxt in by_id:
+                    visited.add(nxt)
+                    stack.append((nxt, 0))
+
+        dfs(entry.bb_id)
+        rpo = list(reversed(postorder))
+        # Preserve any unreachable blocks after reachable RPO blocks
+        for b in self.blocks:
+            if b.bb_id not in visited:
+                rpo.append(b)
+        return rpo
+
     def node_map(self) -> dict[int, tuple[LIRBlock, LIRNode]]:
         return {n.uid: (b, n) for b in self.blocks for n in b.nodes}
 

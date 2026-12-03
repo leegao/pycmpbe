@@ -198,11 +198,41 @@ def split_large_block(
         cur_bb.nodes.append(n)
 
     cur_bb.succs = orig_succs
+    fixup_phi_nodes_on_block_split(fn, bb, cur_bb)
     bb.nodes = phi_nodes
     bb.succs = [first_bb.bb_id]
     # cmpbe_build_bb prepends each newly allocated block to the function's BB list.
     fn.blocks = list(reversed(new_blocks)) + fn.blocks
     return True
+
+
+def fixup_phi_nodes_on_block_split(
+    fn: LIRFunction,
+    old_bb: LIRBlock,
+    new_tail_bb: LIRBlock,
+) -> int:
+    """Update successor PHI incoming-edge references from old_bb to new_tail_bb.
+
+    Mirrors cmpbep_cfg_fixup_phi_nodes_on_block_split (0x1d971a0..0x1d97228):
+    walks every outgoing edge of new_tail_bb, visits each PHI node in the
+    successor block, and rebinds any incoming edge sourced at old_bb to the
+    corresponding outgoing edge from new_tail_bb.
+    """
+    updated = 0
+    for succ_id in new_tail_bb.succs:
+        succ_bb = fn.block_by_id(succ_id)
+        if succ_bb is None:
+            continue
+        for node in succ_bb.nodes:
+            if node.op != "PHI":
+                continue
+            pred_bbs = node.tags.get("phi_pred_bbs")
+            if isinstance(pred_bbs, list):
+                for idx, pbid in enumerate(pred_bbs):
+                    if pbid == old_bb.bb_id:
+                        pred_bbs[idx] = new_tail_bb.bb_id
+                        updated += 1
+    return updated
 
 
 def p_split_blocks(mod: LIRModule, cfg: CompilerConfig) -> bool:
@@ -228,7 +258,8 @@ def p_split_blocks(mod: LIRModule, cfg: CompilerConfig) -> bool:
             for _b in fn.blocks:
                 _b.nodes = [_n for _n in _b.nodes if _n.uid not in dead_set]
             changed = True
-        for b in list(fn.blocks):
+        # Mirrors cmpbep_bb_iter_init_rpo (0x1d97f00) + cmpbep_bb_iter_next mode 0 (0x1d980c0).
+        for b in fn.rpo_blocks():
             if split_large_block(fn, b, max_nodes_in_bb=max_nodes):
                 changed = True
     return changed
