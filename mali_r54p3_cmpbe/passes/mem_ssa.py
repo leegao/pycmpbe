@@ -2,7 +2,8 @@
 from __future__ import annotations
 
 from mali_r54p3_cmpbe.config import CompilerConfig
-from mali_r54p3_cmpbe.ir import DCE_PURE_OPS, LIRBlock, LIRModule, LIRNode
+from mali_r54p3_cmpbe.ir import DCE_PURE_OPS, LIRBlock, LIRFunction, LIRModule, LIRNode
+from mali_r54p3_cmpbe.passes.cfg_legalize import compute_dominance_information
 
 
 def p_optimize_memcpy(mod: LIRModule, cfg: CompilerConfig) -> bool:
@@ -22,11 +23,40 @@ def p_optimize_memcpy(mod: LIRModule, cfg: CompilerConfig) -> bool:
     return changed
 
 
-def p_inline_functions(mod: LIRModule, cfg: CompilerConfig) -> bool:
-    """Exact re-implementation of inline_functions (0x1d63a00):
-    Inlines helper functions into caller at op_53 (CALL) + op_57 (CALL_RESULT),
-    whether op_57 is in the same block or the split successor created by split_blocks.
-    """
+def postorder_callgraph_worker(
+    fn_idx: int,
+    adj: dict[int, list[int]],
+    visited: set[int],
+    postorder: list[int],
+) -> None:
+    """DFS postorder traversal of the LIR callgraph (postorder_callgraph_worker 0x1d98390)."""
+    if fn_idx in visited:
+        return
+    visited.add(fn_idx)
+    for callee_idx in adj.get(fn_idx, []):
+        postorder_callgraph_worker(callee_idx, adj, visited, postorder)
+    postorder.append(fn_idx)
+
+
+def make_callgraph_lir(mod: LIRModule) -> list[int]:
+    """Build function callgraph and return postorder indices (cmpbep_make_callgraph_lir 0x1d98130)."""
+    n_fns = len(mod.functions)
+    adj: dict[int, list[int]] = {i: [] for i in range(n_fns)}
+    if n_fns > 1:
+        for i, fn in enumerate(mod.functions):
+            has_call = any(n.op in ("CALL", "op_53") for b in fn.blocks for n in b.nodes)
+            if has_call:
+                adj[i] = [j for j in range(n_fns) if j != i]
+    visited: set[int] = set()
+    postorder: list[int] = []
+    for i in range(n_fns - 1, -1, -1):
+        postorder_callgraph_worker(i, adj, visited, postorder)
+    return postorder
+
+
+def do_inline_functions(mod: LIRModule, cfg: CompilerConfig) -> bool:
+    """Core function inliner body (cmpbep_do_inline_functions 0x1d63a00)."""
+
     if len(mod.functions) <= 1:
         return False
     caller = mod.functions[-1]
@@ -124,6 +154,11 @@ def p_inline_functions(mod: LIRModule, cfg: CompilerConfig) -> bool:
                                         imm_text=sn.imm_text, st=sn.st))
             cloned_blocks.append(nb)
 
+        b.succs = [id_map[callee_entry.bb_id]]
+        if prepend_cont:
+            caller.blocks = list(reversed(cloned_blocks)) + [cont_bb] + caller.blocks
+        else:
+            caller.blocks = list(reversed(cloned_blocks)) + caller.blocks
         for sb, nb in zip(src_order, cloned_blocks):
             for n in nb.nodes:
                 n.args = [uid_map.get(a, a) for a in n.args]
@@ -131,18 +166,24 @@ def p_inline_functions(mod: LIRModule, cfg: CompilerConfig) -> bool:
                 nb.succs = [id_map[s] for s in sb.succs if s in id_map]
             else:
                 nb.succs = [cont_bb.bb_id]
+        for sb in src_order:
             for sn in sb.nodes:
                 if sn.op == "op_30" and res_node and sn.args:
                     caller.replace_all_uses(res_node.uid, uid_map.get(sn.args[0], sn.args[0]))
-
-        b.succs = [id_map[callee_entry.bb_id]]
-        if prepend_cont:
-            caller.blocks = list(reversed(cloned_blocks)) + [cont_bb] + caller.blocks
-        else:
-            caller.blocks = list(reversed(cloned_blocks)) + caller.blocks
         mod.functions = [caller]
         return True
     return False
+
+
+def p_inline_functions(mod: LIRModule, cfg: CompilerConfig) -> bool:
+    """Inline helper functions in callgraph postorder (0x1d63a00, 0x1d98130, 0x1d98390)."""
+    make_callgraph_lir(mod)
+    changed = do_inline_functions(mod, cfg)
+    for fn in mod.functions:
+        if fn.sweep_st2():
+            changed = True
+        compute_dominance_information(fn)
+    return changed
 
 
 def p_tls2alloca(mod: LIRModule, cfg: CompilerConfig) -> bool:
@@ -196,32 +237,8 @@ def p_mem2reg(mod: LIRModule, cfg: CompilerConfig) -> bool:
             if not _cfg_cache:
                 _entry = fn.entry_block()
                 _pm = fn.preds_map()
-                _dom = fn.compute_dominators()
-                _idom: dict[int, int] = {}
-                _dom_children: dict[int, list[int]] = {b.bb_id: [] for b in fn.blocks}
-                if _entry is not None:
-                    for _b in fn.blocks:
-                        _bid = _b.bb_id
-                        if _bid == _entry.bb_id:
-                            continue
-                        _strict = _dom.get(_bid, set()) - {_bid}
-                        if not _strict:
-                            continue
-                        _cand = max(_strict, key=lambda d: len(_dom.get(d, set())))
-                        _idom[_bid] = _cand
-                        _dom_children.setdefault(_cand, []).append(_bid)
-                _df: dict[int, set[int]] = {b.bb_id: set() for b in fn.blocks}
-                for _b in fn.blocks:
-                    _preds = _pm.get(_b.bb_id, [])
-                    if len(_preds) >= 2:
-                        for _p in _preds:
-                            _runner = _p
-                            _seen: set[int] = set()
-                            while _runner is not None and _runner != _idom.get(_b.bb_id) and _runner not in _seen:
-                                _seen.add(_runner)
-                                _df[_runner].add(_b.bb_id)
-                                _runner = _idom.get(_runner)
-                _cfg_cache["val"] = (_entry, _pm, _dom, _idom, _dom_children, _df)
+                _dinfo = compute_dominance_information(fn)
+                _cfg_cache["val"] = (_entry, _pm, _dinfo.dom, _dinfo.idom, _dinfo.dom_children, _dinfo.df)
             return _cfg_cache["val"]
         for slot_uid in p5_slots:
             stores, loads, escapes = [], [], False

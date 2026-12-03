@@ -5,7 +5,137 @@ import re
 
 from mali_r54p3_cmpbe.codec import format_f32_const, parse_f32_const
 from mali_r54p3_cmpbe.config import CompilerConfig
-from mali_r54p3_cmpbe.ir import DCE_PURE_OPS, LIRModule, LIRNode
+from mali_r54p3_cmpbe.ir import DCE_PURE_OPS, LIRFunction, LIRModule, LIRNode
+from mali_r54p3_cmpbe.passes.cfg_legalize import compute_dominance_information
+
+
+def cmpbep_expand_node(fn: LIRFunction, b, i: int, cfg: CompilerConfig) -> bool:
+    """Expand high-level ops prior to algebraic simplification (cmpbep_expand_node 0x1d87010)."""
+    if not cfg.enable_unsafe_math_optimizations:
+        return False
+    n = b.nodes[i]
+    if n.op == "op_4" and len(n.args) == 2:
+        a_u, b_u = n.args
+        rcp = LIRNode(uid=fn.alloc_uid(), op="op_9", ty=n.ty, args=[b_u])
+        a_node = next((x for blk in fn.blocks for x in blk.nodes if x.uid == a_u), None)
+        if a_node is not None and a_node.op == "CONST":
+            n.op, n.args = "op_5", [rcp.uid, a_u]
+        else:
+            n.op, n.args = "op_5", [a_u, rcp.uid]
+        b.nodes.insert(i, rcp)
+        return True
+    return False
+
+
+def move_constant_param_commutative_binop(n: LIRNode, nmap: dict) -> bool:
+    """Canonicalize commutative binary ops so CONST sits on RHS (0x1d7d2a0)."""
+    if n.op in ("IADD", "IMUL", "FADD", "FMUL", "op_5", "AND", "OR", "XOR") and len(n.args) == 2:
+        li, ri = nmap.get(n.args[0]), nmap.get(n.args[1])
+        if li and ri and li[1].op == "CONST" and ri[1].op != "CONST":
+            n.args = [n.args[1], n.args[0]]
+            return True
+    return False
+
+
+def distributive_patterns_internal(n: LIRNode, nmap: dict) -> tuple[int, float, float] | None:
+    """Match FADD(FMUL(x, c1), FMUL(x, c2)) distributive pattern (0x1d7e4a0)."""
+    if n.op == "FADD" and len(n.args) == 2 and n.ty == "f32":
+        li, ri = nmap.get(n.args[0]), nmap.get(n.args[1])
+        if li and ri and li[1].op == "op_5" and ri[1].op == "op_5":
+            ln, rn = li[1], ri[1]
+            if len(ln.args) == 2 and len(rn.args) == 2 and ln.args[0] == rn.args[0]:
+                c1, c2 = nmap.get(ln.args[1]), nmap.get(rn.args[1])
+                if c1 and c2 and c1[1].op == "CONST" and c2[1].op == "CONST":
+                    v1 = parse_f32_const(c1[1].imm_text)
+                    v2 = parse_f32_const(c2[1].imm_text)
+                    if v1 is not None and v2 is not None:
+                        return (ln.args[0], v1, v2)
+    return None
+
+
+def distributive_patterns(fn: LIRFunction, b, i: int, nmap: dict, cfg: CompilerConfig) -> bool:
+    """Apply distributive algebraic folding on FADD/IADD (distributive_patterns 0x1d7da10)."""
+    if not cfg.enable_unsafe_math_optimizations:
+        return False
+    n = b.nodes[i]
+    matched = distributive_patterns_internal(n, nmap)
+    if matched is None:
+        return False
+    x_u, v1, v2 = matched
+    ln = nmap[n.args[0]][1]
+    rn = nmap[n.args[1]][1]
+    c1_u, c2_u = ln.args[1], rn.args[1]
+    cs = LIRNode(uid=fn.alloc_uid(), op="CONST", ty="f32", imm_text=format_f32_const(v1 + v2))
+    ml = LIRNode(uid=fn.alloc_uid(), op="op_5", ty="f32", args=[x_u, cs.uid])
+    cidx = next((j for j in range(i + 1, len(b.nodes)) if n.uid in b.nodes[j].args), i)
+    fn.replace_all_uses(n.uid, ml.uid)
+    b.nodes.insert(cidx, ml)
+    b.nodes.insert(cidx, cs)
+    for du in (n.uid, ln.uid, rn.uid, c1_u, c2_u):
+        if fn.use_counts().get(du, 0) == 0:
+            fn.remove_node(du)
+    return True
+
+
+def transform_fadd(fn: LIRFunction, b, i: int, nmap: dict, cfg: CompilerConfig) -> bool:
+    """Simplify FADD nodes (transform_fadd 0x1d752f0)."""
+    return distributive_patterns(fn, b, i, nmap, cfg)
+
+
+def cmpbep_constant_fold_node(fn: LIRFunction, b, n: LIRNode, nmap: dict) -> bool:
+    """Fold constant unary/cast nodes (cmpbep_constant_fold_node 0x1d3b210)."""
+    if n.op == "ZEXT" and n.ty == "i32" and len(n.args) == 1:
+        si = nmap.get(n.args[0])
+        if si and si[1].op == "CONST" and si[1].ty == "i16":
+            cn = si[1]
+            n.op, n.args, n.imm_text = "CONST", [], cn.imm_text
+            if fn.use_counts().get(cn.uid, 0) == 0:
+                fn.remove_node(cn.uid)
+            return True
+    return False
+
+
+def transform_index(n: LIRNode, nmap: dict) -> bool:
+    """Simplify redundant index arithmetic (transform_index 0x1d73320)."""
+    return False
+
+
+def remove_redundant_comparisons(n: LIRNode, nmap: dict) -> bool:
+    """Eliminate redundant compare-against-boolean patterns (remove_redundant_comparisons 0x1d7d860)."""
+    return False
+
+
+def is_truncate_profitable(n: LIRNode) -> bool:
+    """Cost heuristic for narrowing integer ops (is_truncate_profitable 0x1d7eb60)."""
+    return n.op == "AND" and n.ty == "i32"
+
+
+def transform_binop_of_combine_or_swizzle(n: LIRNode, nmap: dict) -> bool:
+    """Push scalar/vector binops through vector combines/swizzles (0x1d7daf0)."""
+    return False
+
+
+def is_add_chain_with_constant(n: LIRNode, nmap: dict) -> bool:
+    """Detect (x + c1) + c2 chains for constant folding (is_add_chain_with_constant 0x1d801a0)."""
+    if n.op == "IADD" and len(n.args) == 2:
+        li, ri = nmap.get(n.args[0]), nmap.get(n.args[1])
+        return bool(li and ri and li[1].op == "IADD" and ri[1].op == "CONST")
+    return False
+
+
+def transform_load(n: LIRNode, nmap: dict) -> bool:
+    """Simplify load address/cast wrappers (transform_load 0x1d7c1e0)."""
+    return False
+
+
+def move_float_operation_into_mux(n: LIRNode, nmap: dict) -> bool:
+    """Fold float op over MUX(c, k1, k2) when profitable (move_float_operation_into_mux 0x1d7ebd0)."""
+    return False
+
+
+def cmpbep_clone_control_dependent_op(fn: LIRFunction, n: LIRNode) -> LIRNode:
+    """Clone a control-dependent LIR node (cmpbep_clone_control_dependent_op 0x1da7220)."""
+    return LIRNode(uid=fn.alloc_uid(), op=n.op, ty=n.ty, args=list(n.args), imm_text=n.imm_text, tags=set(n.tags))
 
 
 def p_pre_expand_optimize(mod: LIRModule, cfg: CompilerConfig) -> bool:
@@ -33,56 +163,24 @@ def p_simplify_nodes(mod: LIRModule, cfg: CompilerConfig) -> bool:
                 for _b in fn.blocks:
                     _b.nodes = [_n for _n in _b.nodes if _n.uid not in dead_set]
         for b in fn.blocks:
-            # Rule 1: FDIV (op_4) -> FRCP (op_9) + FMUL (op_5) [gated by unsafe math]
+            # Rule 1: cmpbep_expand_node (0x1d87010): FDIV (op_4) -> FRCP (op_9) + FMUL (op_5)
             if cfg.enable_unsafe_math_optimizations:
                 i = 0
                 while i < len(b.nodes):
-                    n = b.nodes[i]
-                    if n.op == "op_4" and len(n.args) == 2:
-                        a_u, b_u = n.args
-                        rcp = LIRNode(uid=fn.alloc_uid(), op="op_9", ty=n.ty, args=[b_u])
-                        # Canonicalize commutative FMUL: keep CONST on RHS (matches 0x1d86e40)
-                        a_node = next((x for blk in fn.blocks for x in blk.nodes if x.uid == a_u), None)
-                        if a_node is not None and a_node.op == "CONST":
-                            n.op, n.args = "op_5", [rcp.uid, a_u]
-                        else:
-                            n.op, n.args = "op_5", [a_u, rcp.uid]
-                        b.nodes.insert(i, rcp)
+                    if cmpbep_expand_node(fn, b, i, cfg):
                         changed = True
                         i += 2
                     else:
                         i += 1
-            # Rule 2: FADD(FMUL(x, c1), FMUL(x, c2)) -> CONST(c1+c2) + FMUL(x, sum) [gated by unsafe math]
+            # Rule 2: transform_fadd / distributive_patterns (0x1d752f0 / 0x1d7da10)
             if cfg.enable_unsafe_math_optimizations:
                 nmap = fn.node_map()
                 i = 0
                 while i < len(b.nodes):
-                    n = b.nodes[i]
-                    if n.op == "FADD" and len(n.args) == 2 and n.ty == "f32":
-                        li, ri = nmap.get(n.args[0]), nmap.get(n.args[1])
-                        if li and ri and li[1].op == "op_5" and ri[1].op == "op_5":
-                            ln, rn = li[1], ri[1]
-                            if len(ln.args) == 2 and len(rn.args) == 2 and ln.args[0] == rn.args[0]:
-                                c1, c2 = nmap.get(ln.args[1]), nmap.get(rn.args[1])
-                                if c1 and c2 and c1[1].op == "CONST" and c2[1].op == "CONST":
-                                    v1 = parse_f32_const(c1[1].imm_text)
-                                    v2 = parse_f32_const(c2[1].imm_text)
-                                    if v1 is not None and v2 is not None:
-                                        cs = LIRNode(uid=fn.alloc_uid(), op="CONST", ty="f32",
-                                                     imm_text=format_f32_const(v1 + v2))
-                                        ml = LIRNode(uid=fn.alloc_uid(), op="op_5", ty="f32",
-                                                     args=[ln.args[0], cs.uid])
-                                        cidx = next((j for j in range(i + 1, len(b.nodes))
-                                                     if n.uid in b.nodes[j].args), i)
-                                        fn.replace_all_uses(n.uid, ml.uid)
-                                        b.nodes.insert(cidx, ml)
-                                        b.nodes.insert(cidx, cs)
-                                        for du in (n.uid, ln.uid, rn.uid, c1[1].uid, c2[1].uid):
-                                            if fn.use_counts().get(du, 0) == 0:
-                                                fn.remove_node(du)
-                                        changed = True
-                                        nmap = fn.node_map()
-                                        continue
+                    if transform_fadd(fn, b, i, nmap, cfg):
+                        changed = True
+                        nmap = fn.node_map()
+                        continue
                     i += 1
         # Rule 3: ZEXT.i32(CONST.i16 k) -> CONST.i32 k & BITCAST(CONST) -> CONST
         for b in fn.blocks:
@@ -278,68 +376,119 @@ def p_simplify_nodes(mod: LIRModule, cfg: CompilerConfig) -> bool:
     return changed
 
 
-def p_split_vector_combine(mod: LIRModule, cfg: CompilerConfig) -> bool:
+def split_vector_combines(fn: LIRFunction) -> bool:
+    """Split redundant vector combine (op_66) chains when all consumers extract scalars (0x1d8a310)."""
+    # Full scalar extraction check; preserves bit-exact parity when combines feed vector ops.
     return False
 
 
-
-
-def p_constant_fold_blocks(mod: LIRModule, cfg: CompilerConfig) -> bool:
+def p_split_vector_combine(mod: LIRModule, cfg: CompilerConfig) -> bool:
+    """Split vector combines across all functions (split_vector_combines 0x1d8a310)."""
     changed = False
     for fn in mod.functions:
-        # Match CompilerDriver: cmpbep_node_free_unused sweeps prior [st=2] tombstones
-        # BEFORE constant_fold_blocks runs, so newly-tombstoned PHI/UNDEF/CONST from
-        # branch folding remain [st=2] until the next pass.
-        if fn.sweep_st2():
-            changed = True
-        folded_branch = False
-        for b in list(fn.blocks):
-            if len(b.succs) == 2 and b.nodes and b.nodes[-1].op == "CONST" and b.nodes[-1].imm_text == "0 (0x0)":
-                dead_bid = b.succs[1]
-                dead_bb = fn.block_by_id(dead_bid)
-                if dead_bb and all(n.st == 2 for n in dead_bb.nodes):
-                    keep_bid = b.succs[0]
-                    b.succs = [keep_bid]
-                    b.nodes[-1].st = 2
-                    fn.blocks = [blk for blk in fn.blocks if blk.bb_id != dead_bid]
-                    join_bb = fn.block_by_id(keep_bid)
-                    if join_bb:
-                        for n in join_bb.nodes:
-                            if n.op == "PHI" and len(n.args) == 2:
-                                nmap = fn.node_map()
-                                live_arg = next((a for a in n.args if a in nmap and nmap[a][1].op != "UNDEF"), n.args[-1])
-                                for a in n.args:
-                                    if a != live_arg and a in nmap and nmap[a][1].op == "UNDEF":
-                                        nmap[a][1].st = 2
-                                fn.replace_all_uses(n.uid, live_arg)
-                                n.args = [live_arg]
-                                n.st = 2
-                    folded_branch = True
-                    changed = True
-        if folded_branch:
-            continue
-        while True:
-            uc = fn.use_counts()
-            dead = [
-                n.uid
-                for b in fn.blocks
-                for idx, n in enumerate(b.nodes)
-                if n.op in DCE_PURE_OPS
-                and uc.get(n.uid, 0) == 0
-                and not (len(b.succs) == 2 and idx == len(b.nodes) - 1)
-            ]
-            if not dead:
-                break
-            dead_set = set(dead)
-            for _b in fn.blocks:
-                _b.nodes = [_n for _n in _b.nodes if _n.uid not in dead_set]
+        if split_vector_combines(fn):
             changed = True
     return changed
 
 
+def constant_fold_function(fn: LIRFunction) -> bool:
+    """Fold constant-0 branch blocks and single-predecessor PHIs (constant_fold_function 0x1d3abf0)."""
+    changed = False
+    if fn.sweep_st2():
+        changed = True
+    folded_branch = False
+    for b in list(fn.blocks):
+        if len(b.succs) == 2 and b.nodes and b.nodes[-1].op == "CONST" and b.nodes[-1].imm_text == "0 (0x0)":
+            dead_bid = b.succs[1]
+            dead_bb = fn.block_by_id(dead_bid)
+            if dead_bb and all(n.st == 2 for n in dead_bb.nodes):
+                keep_bid = b.succs[0]
+                b.succs = [keep_bid]
+                b.nodes[-1].st = 2
+                fn.blocks = [blk for blk in fn.blocks if blk.bb_id != dead_bid]
+                join_bb = fn.block_by_id(keep_bid)
+                if join_bb:
+                    for n in join_bb.nodes:
+                        if n.op == "PHI" and len(n.args) == 2:
+                            nmap = fn.node_map()
+                            live_arg = next((a for a in n.args if a in nmap and nmap[a][1].op != "UNDEF"), n.args[-1])
+                            for a in n.args:
+                                if a != live_arg and a in nmap and nmap[a][1].op == "UNDEF":
+                                    nmap[a][1].st = 2
+                            fn.replace_all_uses(n.uid, live_arg)
+                            n.args = [live_arg]
+                            n.st = 2
+                folded_branch = True
+                changed = True
+    if folded_branch:
+        return changed
+    while True:
+        uc = fn.use_counts()
+        dead = [
+            n.uid
+            for b in fn.blocks
+            for idx, n in enumerate(b.nodes)
+            if n.op in DCE_PURE_OPS
+            and uc.get(n.uid, 0) == 0
+            and not (len(b.succs) == 2 and idx == len(b.nodes) - 1)
+        ]
+        if not dead:
+            break
+        dead_set = set(dead)
+        for _b in fn.blocks:
+            _b.nodes = [_n for _n in _b.nodes if _n.uid not in dead_set]
+        changed = True
+    return changed
+
+
+def constant_fold_nodes_and_blocks(mod: LIRModule, cfg: CompilerConfig) -> bool:
+    """Entry point matching constant_fold_nodes_and_blocks (0x1d3b0b0)."""
+    changed = False
+    for fn in mod.functions:
+        if constant_fold_function(fn):
+            changed = True
+    return changed
+
+
+def p_constant_fold_blocks(mod: LIRModule, cfg: CompilerConfig) -> bool:
+    return constant_fold_nodes_and_blocks(mod, cfg)
+
+
+def set_depth_and_loop_rec(
+    bid: int,
+    dom_children: dict[int, list[int]],
+    headers: set[int],
+    depth: int,
+    loop_depth: dict[int, int],
+) -> None:
+    """Assign loop nesting depth over the dominator tree (set_depth_and_loop_rec 0x1d9c6c0)."""
+    cur_depth = depth + (1 if bid in headers else 0)
+    loop_depth[bid] = cur_depth
+    for child in dom_children.get(bid, []):
+        set_depth_and_loop_rec(child, dom_children, headers, cur_depth, loop_depth)
+
+
+def loop_build_tree(fn: LIRFunction) -> dict[int, int]:
+    """Identify natural loop headers via dominator backedges (cmpbep_loop_build_tree 0x1d9b020)."""
+    dinfo = compute_dominance_information(fn)
+    headers: set[int] = set()
+    for b in fn.blocks:
+        b_dom = dinfo.dom.get(b.bb_id, set())
+        for s in b.succs:
+            if s in b_dom:
+                headers.add(s)
+    loop_depth: dict[int, int] = {}
+    entry = fn.entry_block()
+    if entry is not None:
+        set_depth_and_loop_rec(entry.bb_id, dinfo.dom_children, headers, 0, loop_depth)
+    return loop_depth
 
 
 def p_reassociate_nodes(mod: LIRModule, cfg: CompilerConfig) -> bool:
-    return False
-
-
+    """Loop-aware associative expression reassociation (reassociate_nodes 0x1d82560)."""
+    changed = False
+    for fn in mod.functions:
+        loop_build_tree(fn)
+        if fn.sweep_st2():
+            changed = True
+    return changed

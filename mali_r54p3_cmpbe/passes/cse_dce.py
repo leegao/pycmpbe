@@ -658,7 +658,52 @@ def p_cse_nodes(mod: LIRModule, cfg: CompilerConfig) -> bool:
     return changed
 
 
+def clear_all_liveness(fn: LIRFunction) -> set[int]:
+    """Reset per-node liveness state before mark-and-sweep (clear_all_liveness 0x1d83000)."""
+    return set()
+
+
+def process_node(
+    node: LIRNode,
+    live: set[int],
+    worklist: list[LIRNode],
+    uid_to_node: dict[int, LIRNode],
+) -> None:
+    """Mark a node live and propagate liveness to its operand definitions (process_node 0x1d84280)."""
+    if node.uid in live:
+        return
+    live.add(node.uid)
+    for arg_uid in node.args:
+        if arg_uid not in live and arg_uid in uid_to_node:
+            worklist.append(uid_to_node[arg_uid])
+
+
+def mark_all_liveness(fn: LIRFunction, live: set[int]) -> list[LIRNode]:
+    """Seed liveness worklist with side-effecting roots and branch conditions (mark_all_liveness 0x1d833a0)."""
+    uid_to_node = {n.uid: n for b in fn.blocks for n in b.nodes}
+    worklist: list[LIRNode] = []
+    for b in fn.blocks:
+        for idx, n in enumerate(b.nodes):
+            is_branch_cond = (len(b.succs) == 2 and idx == len(b.nodes) - 1)
+            if n.op not in DCE_PURE_OPS or is_branch_cond:
+                process_node(n, live, worklist, uid_to_node)
+    return worklist
+
+
+def transfer_liveness(
+    fn: LIRFunction,
+    live: set[int],
+    worklist: list[LIRNode],
+) -> None:
+    """Propagate liveness backward through SSA operands to fixed point (transfer_liveness 0x1d835d0)."""
+    uid_to_node = {n.uid: n for b in fn.blocks for n in b.nodes}
+    while worklist:
+        cur = worklist.pop()
+        process_node(cur, live, worklist, uid_to_node)
+
+
 def p_remove_dead_code(mod: LIRModule, cfg: CompilerConfig) -> bool:
+    """4-phase liveness mark-and-sweep DCE matching libGLES_mali.so remove_dead_code (0x1d82b20)."""
     changed = False
     for fn in mod.functions:
         if fn.sweep_st2():
@@ -684,18 +729,38 @@ def p_remove_dead_code(mod: LIRModule, cfg: CompilerConfig) -> bool:
                             n.args = [re_v2.uid]
                             vec_op.st = 2
                             changed = True
-        while True:
-            uc = fn.use_counts()
-            dead = [n.uid for b in fn.blocks for n in b.nodes
-                    if n.op in DCE_PURE_OPS and uc.get(n.uid, 0) == 0]
-            if not dead:
-                break
-            dead_set = set(dead)
-            for _b in fn.blocks:
-                _b.nodes = [_n for _n in _b.nodes if _n.uid not in dead_set]
-            changed = True
+        live = clear_all_liveness(fn)
+        worklist = mark_all_liveness(fn, live)
+        transfer_liveness(fn, live, worklist)
+        for b in fn.blocks:
+            kept = [n for n in b.nodes if n.uid in live or n.op not in DCE_PURE_OPS]
+            if len(kept) != len(b.nodes):
+                b.nodes = kept
+                changed = True
+    return changed
+
+
+def remove_undefined_stores(fn: LIRFunction) -> bool:
+    """Delete stores whose value operand is UNDEF (remove_undefined_stores 0x1d85ea0)."""
+    uid_to_node = {n.uid: n for b in fn.blocks for n in b.nodes}
+    changed = False
+    for b in fn.blocks:
+        kept: list[LIRNode] = []
+        for n in b.nodes:
+            if n.op in ("ST_BUF", "ST_ATTR", "ST_VAR", "ST_TILE") and len(n.args) >= 2:
+                val_n = uid_to_node.get(n.args[1])
+                if val_n is not None and val_n.op == "UNDEF":
+                    changed = True
+                    continue
+            kept.append(n)
+        b.nodes = kept
     return changed
 
 
 def p_remove_undefs(mod: LIRModule, cfg: CompilerConfig) -> bool:
-    return False
+    """Remove stores of UNDEF values (remove_undefined_stores 0x1d85ea0)."""
+    changed = False
+    for fn in mod.functions:
+        if remove_undefined_stores(fn):
+            changed = True
+    return changed

@@ -628,7 +628,7 @@ def compare_waterfall(
     oracle_occ: dict[str, int] = {}
     helper_count = max(0, len(legalize_dumps) - 1)
     pre_inline_seen: dict[str, int] = {}
-    pre_inline_passes = {"legalize_cfg"}
+    pre_inline_passes = {"legalize_cfg", "split_blocks"}
 
     report = WaterfallReport(shader=os.path.basename(spirv_path), stage=resolved_stage)
     for od in non_empty_oracle:
@@ -644,7 +644,7 @@ def compare_waterfall(
         py_txt = mask_oracle_const_padding(snap.dump.strip())
         raw_or = od.body.strip()
         if "-- [cmpbe_program function " in raw_or:
-            parts = re.split(r"(?m)^-- \[cmpbe_program function \d+/\d+\] --\s*$", raw_or)
+            parts = re.split(r"(?m)^\s*-- \[cmpbe_program function \d+/\d+\] --\s*$", raw_or)
             raw_or = parts[-1].strip()
         or_txt = mask_oracle_const_padding(raw_or)
         comp = StageComparison(

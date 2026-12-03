@@ -1,43 +1,215 @@
 """Stage 1 & Stage 4 CFG passes: legalize_cfg, split_blocks, bb_sequences, bb_joins."""
 from __future__ import annotations
 
+from dataclasses import dataclass, field
+from typing import Optional
+
 from mali_r54p3_cmpbe.config import CompilerConfig
-from mali_r54p3_cmpbe.ir import DCE_PURE_OPS, LIRBlock, LIRModule, LIRNode, PURE_OPS
+from mali_r54p3_cmpbe.ir import (
+    DCE_PURE_OPS,
+    LIRBlock,
+    LIRFunction,
+    LIRModule,
+    LIRNode,
+    PURE_OPS,
+    SIDE_EFFECT_OPS,
+)
+
+# Default max_nodes_in_bb attribute from cmpbep_attr_get_default_value_uint64 (0x1c9549c).
+DEFAULT_MAX_NODES_IN_BB = 1024
+
+_MEMORY_LOAD_OPS: frozenset[str] = frozenset({
+    "LD_BUF", "LD_BUF_BASE", "LD_VAR", "LD_ATTR", "LD_UNIFORM", "LD_TILE",
+    "op_214", "op_215", "op_220", "op_222", "op_225", "op_226", "op_227",
+})
+_MEMORY_STORE_OPS: frozenset[str] = frozenset({
+    "ST_BUF", "ST_TILE", "ST_ATTR", "ST_VAR", "ST_IMAGE", "MEMCPY", "op_223",
+})
+_VOLATILE_OR_BARRIER_OPS: frozenset[str] = frozenset({
+    "BARRIER", "DISCARD", "ATEST", "BLEND", "ATOMIC_ADD", "ATOMIC_MIN",
+    "ATOMIC_MAX", "ATOMIC_AND", "ATOMIC_OR", "ATOMIC_XOR", "ATOMIC_XCHG",
+    "ATOMIC_CMPXCHG", "op_197", "op_208", "op_209", "op_210", "op_216",
+    "op_231", "op_232",
+})
+
+
+@dataclass
+class DominanceInfo:
+    """Dominance analysis results matching cmpbep_dominfo_compute (0x1d98870)."""
+
+    rpo_order: list[int]
+    dom: dict[int, set[int]]
+    idom: dict[int, int]
+    dom_children: dict[int, list[int]]
+    df: dict[int, set[int]]
+
+
+def compute_dominance_information(fn: LIRFunction) -> DominanceInfo:
+    """Compute RPO, dominators, immediate dominators, and dominance frontiers.
+
+    Mirrors cmpbep_compute_dominance_information (0x1d98570) and
+    cmpbep_dominfo_compute / dominfo_compute (0x1d98870 / 0x1d98930).
+    """
+    entry = fn.entry_block()
+    if entry is None:
+        return DominanceInfo([], {}, {}, {}, {})
+
+    vis: set[int] = set()
+    post: list[int] = []
+
+    def _dfs(bid: int) -> None:
+        if bid in vis:
+            return
+        vis.add(bid)
+        blk = fn.block_by_id(bid)
+        if blk is not None:
+            for s in blk.succs:
+                _dfs(s)
+        post.append(bid)
+
+    _dfs(entry.bb_id)
+    rpo_order = list(reversed(post))
+    for i, bid in enumerate(rpo_order):
+        blk = fn.block_by_id(bid)
+        if blk is not None:
+            blk.rpo_idx = i
+
+    dom = fn.compute_dominators()
+    pm = fn.preds_map()
+    idom: dict[int, int] = {}
+    dom_children: dict[int, list[int]] = {b.bb_id: [] for b in fn.blocks}
+    for b in fn.blocks:
+        bid = b.bb_id
+        if bid == entry.bb_id:
+            continue
+        strict = dom.get(bid, set()) - {bid}
+        if not strict:
+            continue
+        cand = max(strict, key=lambda d: len(dom.get(d, set())))
+        idom[bid] = cand
+        dom_children.setdefault(cand, []).append(bid)
+
+    df: dict[int, set[int]] = {b.bb_id: set() for b in fn.blocks}
+    for b in fn.blocks:
+        preds = pm.get(b.bb_id, [])
+        if len(preds) >= 2:
+            for p in preds:
+                runner: Optional[int] = p
+                seen: set[int] = set()
+                while runner is not None and runner != idom.get(b.bb_id) and runner not in seen:
+                    seen.add(runner)
+                    df[runner].add(b.bb_id)
+                    runner = idom.get(runner)
+
+    return DominanceInfo(
+        rpo_order=rpo_order,
+        dom=dom,
+        idom=idom,
+        dom_children=dom_children,
+        df=df,
+    )
+
+
+def cfg_fixup_backedge(fn: LIRFunction) -> bool:
+    """Validate and normalize CFG backedges (cmpbep_cfg_fixup_backedge 0x1d979b0).
+
+    Removes unreachable blocks and ensures successor lists reference only
+    reachable blocks before dominance calculation.
+    """
+    entry = fn.entry_block()
+    if entry is None:
+        return False
+    vis: set[int] = set()
+
+    def _walk(bid: int) -> None:
+        if bid in vis:
+            return
+        vis.add(bid)
+        blk = fn.block_by_id(bid)
+        if blk is not None:
+            for s in blk.succs:
+                _walk(s)
+
+    _walk(entry.bb_id)
+    if len(vis) < len(fn.blocks):
+        fn.blocks = [b for b in fn.blocks if b.bb_id in vis]
+        for b in fn.blocks:
+            b.succs = [s for s in b.succs if s in vis]
+        return True
+    return False
 
 
 def p_legalize_cfg(mod: LIRModule, cfg: CompilerConfig) -> bool:
+    """Legalize CFG (legalize_cfg_1 0x1d63900): backedge fixup + dominance info."""
     changed = False
     for fn in mod.functions:
-        entry = fn.entry_block()
-        if not entry:
-            continue
-        vis, post = set(), []
-        def dfs(bid: int):
-            if bid in vis:
-                return
-            vis.add(bid)
-            b = fn.block_by_id(bid)
-            if b:
-                for s in b.succs:
-                    dfs(s)
-            post.append(bid)
-        dfs(entry.bb_id)
-        if len(vis) < len(fn.blocks):
-            fn.blocks = [b for b in fn.blocks if b.bb_id in vis]
-            for b in fn.blocks:
-                b.succs = [s for s in b.succs if s in vis]
+        if cfg_fixup_backedge(fn):
             changed = True
-        for i, bid in enumerate(reversed(post)):
-            b = fn.block_by_id(bid)
-            if b:
-                b.rpo_idx = i
+        compute_dominance_information(fn)
     return changed
 
 
+def split_large_block(
+    fn: LIRFunction,
+    bb: LIRBlock,
+    max_nodes_in_bb: int = DEFAULT_MAX_NODES_IN_BB,
+) -> bool:
+    """Split a basic block whose node count exceeds max_nodes_in_bb (0x1d88cb0).
+
+    Mirrors libGLES_mali.so split_blocks (0x1d88cb0..0x1d88f80):
+      1. chunk_size = len(bb.nodes); while chunk_size > max_nodes_in_bb: chunk_size >>= 1
+      2. If chunk_size >= len(bb.nodes), no split is needed.
+      3. PHI nodes stay in bb; non-PHI nodes move into newly created blocks.
+      4. Countdown starts at rem = chunk_size; before moving each non-PHI node,
+         rem -= 1; when rem == 0, allocate a new block, link prev -> new, reset
+         rem = chunk_size, and move the current node into the new block.
+      5. New blocks are prepended to fn.blocks (cmpbe_build_bb list-head order).
+      6. The final split block inherits bb's original successors; bb links to first_bb.
+    """
+    num_nodes = len(bb.nodes)
+    chunk_size = num_nodes
+    while chunk_size > max_nodes_in_bb:
+        chunk_size >>= 1
+    if chunk_size >= num_nodes:
+        return False
+
+    orig_succs = list(bb.succs)
+    phi_nodes: list[LIRNode] = []
+    new_blocks: list[LIRBlock] = []
+
+    first_bb = LIRBlock(bb_id=fn.next_bb_id)
+    fn.next_bb_id += 1
+    new_blocks.append(first_bb)
+    cur_bb = first_bb
+    rem = chunk_size
+
+    for n in bb.nodes:
+        if n.op == "PHI":
+            phi_nodes.append(n)
+            continue
+        rem -= 1
+        if rem == 0:
+            nxt_bb = LIRBlock(bb_id=fn.next_bb_id)
+            fn.next_bb_id += 1
+            cur_bb.succs = [nxt_bb.bb_id]
+            new_blocks.append(nxt_bb)
+            cur_bb = nxt_bb
+            rem = chunk_size
+        cur_bb.nodes.append(n)
+
+    cur_bb.succs = orig_succs
+    bb.nodes = phi_nodes
+    bb.succs = [first_bb.bb_id]
+    # cmpbe_build_bb prepends each newly allocated block to the function's BB list.
+    fn.blocks = list(reversed(new_blocks)) + fn.blocks
+    return True
+
+
 def p_split_blocks(mod: LIRModule, cfg: CompilerConfig) -> bool:
+    """Split oversized basic blocks (0x1d88cb0) after sweeping pre-pass dead nodes."""
     changed = False
+    max_nodes = DEFAULT_MAX_NODES_IN_BB
     for fn in mod.functions:
-        # Mirror r54p3 split_blocks (0x1d88cb0): sweep [st=2] tombstones and dead pure/LD_BUF nodes
         if fn.sweep_st2():
             changed = True
         while True:
@@ -56,27 +228,130 @@ def p_split_blocks(mod: LIRModule, cfg: CompilerConfig) -> bool:
             for _b in fn.blocks:
                 _b.nodes = [_n for _n in _b.nodes if _n.uid not in dead_set]
             changed = True
-        i = 0
-        while i < len(fn.blocks):
-            b = fn.blocks[i]
-            split_at = next((k + 1 for k, n in enumerate(b.nodes)
-                             if n.op in ("CALL", "op_53") and k + 1 < len(b.nodes)), None)
-            if split_at is not None:
-                nb = LIRBlock(bb_id=fn.next_bb_id, nodes=b.nodes[split_at:], succs=list(b.succs))
-                fn.next_bb_id += 1
-                b.nodes, b.succs = b.nodes[:split_at], [nb.bb_id]
-                fn.blocks.insert(i + 1, nb)
+        for b in list(fn.blocks):
+            if split_large_block(fn, b, max_nodes_in_bb=max_nodes):
                 changed = True
-            i += 1
     return changed
+
+
+# ---- Control-dependency tracker (0x1d5f320..0x1d60230) for bb_sequences ----
+
+
+@dataclass
+class CdepTracker:
+    """Tracks control/memory-dependent nodes moved into a merged basic block.
+
+    Mirrors cmpbep_cdep_tracker_init (0x1d5f320), cmpbep_cdep_tracker_add
+    (0x1d5f340), do_nodes_depend_on_each_other (0x1d5f5d0),
+    do_memory_operations_depend_on_each_other (0x1d5ff70),
+    extract_components_from_addr_expr (0x1d5fb40), do_addresses_interfer
+    (0x1d60230), and check_cdep_preds_for_dependencies (0x1d5f920).
+    """
+
+    tracked: list[LIRNode] = field(default_factory=list)
+    edges: list[tuple[int, int]] = field(default_factory=list)
+
+
+def extract_components_from_addr_expr(
+    addr_uid: int,
+    uid_to_node: dict[int, LIRNode],
+) -> tuple[int, int]:
+    """Decompose an address expression into (base_uid, const_byte_offset) (0x1d5fb40)."""
+    cur = addr_uid
+    offset = 0
+    seen: set[int] = set()
+    while cur in uid_to_node and cur not in seen:
+        seen.add(cur)
+        n = uid_to_node[cur]
+        if n.op == "IADD" and len(n.args) == 2:
+            rhs = uid_to_node.get(n.args[1])
+            if rhs is not None and rhs.op == "CONST" and rhs.imm_text:
+                try:
+                    offset += int(rhs.imm_text.split()[0])
+                    cur = n.args[0]
+                    continue
+                except ValueError:
+                    pass
+        break
+    return cur, offset
+
+
+def do_addresses_interfere(
+    a_uid: int,
+    b_uid: int,
+    uid_to_node: dict[int, LIRNode],
+) -> bool:
+    """Return True if two address expressions may alias (do_addresses_interfer 0x1d60230)."""
+    base_a, off_a = extract_components_from_addr_expr(a_uid, uid_to_node)
+    base_b, off_b = extract_components_from_addr_expr(b_uid, uid_to_node)
+    if base_a == base_b:
+        return off_a == off_b
+    na, nb = uid_to_node.get(base_a), uid_to_node.get(base_b)
+    if na is not None and nb is not None and na.op == "SYMBOL" and nb.op == "SYMBOL":
+        return na.uid == nb.uid
+    return True
+
+
+def do_memory_operations_depend_on_each_other(
+    a: LIRNode,
+    b: LIRNode,
+    uid_to_node: dict[int, LIRNode],
+) -> bool:
+    """Check whether two memory ops have a RAW/WAR/WAW hazard (0x1d5ff70)."""
+    if a.op in _VOLATILE_OR_BARRIER_OPS or b.op in _VOLATILE_OR_BARRIER_OPS:
+        return True
+    a_is_load = a.op in _MEMORY_LOAD_OPS
+    b_is_load = b.op in _MEMORY_LOAD_OPS
+    if a_is_load and b_is_load:
+        return False
+    if a.args and b.args:
+        return do_addresses_interfere(a.args[0], b.args[0], uid_to_node)
+    return True
+
+
+def do_nodes_depend_on_each_other(
+    a: LIRNode,
+    b: LIRNode,
+    uid_to_node: dict[int, LIRNode],
+) -> bool:
+    """Check control/memory dependency between two cdep nodes (0x1d5f5d0)."""
+    a_mem = a.op in _MEMORY_LOAD_OPS or a.op in _MEMORY_STORE_OPS
+    b_mem = b.op in _MEMORY_LOAD_OPS or b.op in _MEMORY_STORE_OPS
+    if a_mem and b_mem:
+        return do_memory_operations_depend_on_each_other(a, b, uid_to_node)
+    if a.op in _VOLATILE_OR_BARRIER_OPS or b.op in _VOLATILE_OR_BARRIER_OPS:
+        return True
+    return False
+
+
+def cdep_tracker_add(
+    tracker: CdepTracker,
+    node: LIRNode,
+    uid_to_node: dict[int, LIRNode],
+) -> None:
+    """Register a control-dependent node and record ordering edges (0x1d5f340 / 0x1d5f920)."""
+    if (
+        node.op not in _MEMORY_LOAD_OPS
+        and node.op not in _MEMORY_STORE_OPS
+        and node.op not in _VOLATILE_OR_BARRIER_OPS
+        and node.op not in SIDE_EFFECT_OPS
+    ):
+        return
+    for prev in reversed(tracker.tracked):
+        if do_nodes_depend_on_each_other(prev, node, uid_to_node):
+            tracker.edges.append((prev.uid, node.uid))
+    tracker.tracked.append(node)
 
 
 # ---- Stage 2 ----
 
 
 def p_optimize_basic_block_sequences(mod: LIRModule, cfg: CompilerConfig) -> bool:
+    """Merge maximal linear single-predecessor BB chains (0x1d6a530)."""
     changed = False
     for fn in mod.functions:
+        if len(fn.blocks) <= 1:
+            continue
         while True:
             pm = fn.preds_map()
             entry = fn.entry_block()
@@ -115,7 +390,13 @@ def p_optimize_basic_block_sequences(mod: LIRModule, cfg: CompilerConfig) -> boo
                 cur = nxt
             new_id = fn.next_bb_id
             fn.next_bb_id += 1
-            merged_nodes = [n for blk in chain for n in blk.nodes]
+            tracker = CdepTracker()
+            uid_to_node = {n.uid: n for blk in fn.blocks for n in blk.nodes}
+            merged_nodes: list[LIRNode] = []
+            for blk in chain:
+                for n in blk.nodes:
+                    cdep_tracker_add(tracker, n, uid_to_node)
+                    merged_nodes.append(n)
             # Mirror 0x1d6a530: relinking multiple predecessors onto merged_bb reverses PHI arg order
             if len(pm.get(chain_head.bb_id, [])) >= 2:
                 for n in chain_head.nodes:
@@ -129,6 +410,8 @@ def p_optimize_basic_block_sequences(mod: LIRModule, cfg: CompilerConfig) -> boo
                     blk.succs = [new_id if s == chain_head.bb_id else s for s in blk.succs]
             fn.blocks = [merged_bb] + [blk for blk in fn.blocks if blk.bb_id not in old_ids]
             changed = True
+        if changed:
+            compute_dominance_information(fn)
     return changed
 
 
@@ -136,6 +419,8 @@ def p_optimize_basic_block_joins(mod: LIRModule, cfg: CompilerConfig) -> bool:
     """Eliminate empty trampoline blocks (A -> Empty -> C) as seen on probe_07."""
     changed = False
     for fn in mod.functions:
+        if len(fn.blocks) <= 1:
+            continue
         for b in list(fn.blocks):
             if len(b.nodes) == 0 and len(b.succs) == 1:
                 pm = fn.preds_map()
@@ -164,5 +449,3 @@ def p_optimize_basic_block_joins(mod: LIRModule, cfg: CompilerConfig) -> bool:
                 fn.blocks = [blk for blk in fn.blocks if blk.bb_id != s0]
                 changed = True
     return changed
-
-

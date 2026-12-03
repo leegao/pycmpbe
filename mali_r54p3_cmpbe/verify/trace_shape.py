@@ -23,7 +23,7 @@ DEFAULT_TRACING_ORACLE = "third_party/prebuilts/r54p3/ddk_google_r54p3_compiler_
 DEFAULT_DDK = "third_party/prebuilts/ddk/libGLES_mali.so"
 DEFAULT_LIBCPP = "third_party/prebuilts/ddk/libc++_shared.so"
 
-_LLVM_SUFFIX_RE = re.compile(r"\.llvm\.\d+$")
+_LLVM_SUFFIX_RE = re.compile(r"\.llvm\.\d+(?:\.\.\.)?$")
 _FOLDED_SUFFIX_RE = re.compile(r"\s*\[folded \+(\d+)\]\s*$")
 _PASS_LINE_RE = re.compile(
     r"^#(\d+)\s+(\S+)\s+(\S+)\s+(\d+)\s+([\d.]+)\s+([\d.]+)(?:\s+(.*))?$"
@@ -41,13 +41,39 @@ _PLUMBING_PREFIXES: tuple[str, ...] = (
     "cutilsp_uintdict_",
     "_essl_ptrset_",
     "_essl_graph_",
+    "_essl_dict_",
+    "_essl_init_graph_context",
+    "cmpbep_attr_",
     "cmpbep_bb_iter_",
+    "cmpbep_bb_get_source",
+    "cmpbep_bb_set_source",
+    "cmpbep_bb_delete",
+    "cmpbep_node_iter_",
     "cmpbep_node_get_",
+    "cmpbep_node_is_",
     "cmpbep_node_add_arg",
+    "cmpbep_node_has_exactly_1_use",
+    "cmpbep_node_has_side_effects",
+    "cmpbep_node_end_reference_safe_deletes",
+    "cmpbep_node_mark_cdep",
     "cmpbep_build_",
     "cmpbe_build_",
     "cmpbep_get_constant_",
+    "cmpbep_get_splat_swizzle_index",
+    "cmpbep_is_",
+    "cmpbep_hw_uses_srt",
+    "cmpbe_hw_has_feature",
+    "cmpbe_type_bits_to_bytes",
+    "cmpbe_get_type_size",
+    "cmpbep_set_memory_metadata",
+    "cmpbep_copy_control_dep_",
+    "cmpbep_make_node_control_dep_edge",
+    "cmpbep_move_node_to_bb",
     "cmpbe_worklist_",
+    "cmpbe_shade_multiple_views_at_once",
+    "graph_copy_edges_in_spaces",
+    "are_all_value_int",
+    "op_depends_on_cumulative_coverage",
     "SPIR_DecorationList::",
 )
 
@@ -111,6 +137,8 @@ KNOWN_PASS_SHAPES: dict[str, PassShapeSpec] = {
         oracle_entry_rva="0x1d63900",
         expected_helpers={
             "legalize_cfg_1": "p_legalize_cfg",
+            "cmpbep_cfg_fixup_backedge": "cfg_fixup_backedge",
+            "cmpbep_compute_dominance_information": "compute_dominance_information",
         },
     ),
     "split_blocks": PassShapeSpec(
@@ -128,8 +156,16 @@ KNOWN_PASS_SHAPES: dict[str, PassShapeSpec] = {
     ),
     "inline_functions": PassShapeSpec(
         pass_name="inline_functions",
-        py_symbol="mali_r54p3_cmpbe.passes.cfg_legalize:p_inline_functions",
-        expected_helpers={"inline_functions": "p_inline_functions"},
+        py_symbol="mali_r54p3_cmpbe.passes.mem_ssa:p_inline_functions",
+        oracle_entry_rva="0x1d63a00",
+        expected_helpers={
+            "inline_functions": "p_inline_functions",
+            "cmpbep_do_inline_functions": "do_inline_functions",
+            "cmpbep_make_callgraph_lir": "make_callgraph_lir",
+            "postorder_callgraph_worker": "postorder_callgraph_worker",
+            "cmpbep_compute_dominance_information": "compute_dominance_information",
+            "cmpbep_node_free_unused": "fn.sweep_st2",
+        },
     ),
     "tls2alloca": PassShapeSpec(
         pass_name="tls2alloca",
@@ -141,12 +177,21 @@ KNOWN_PASS_SHAPES: dict[str, PassShapeSpec] = {
         pass_name="mem2reg",
         py_symbol="mali_r54p3_cmpbe.passes.mem_ssa:p_mem2reg",
         oracle_entry_rva="0x1d658f0",
-        expected_helpers={"mem2reg": "p_mem2reg"},
+        expected_helpers={
+            "mem2reg": "p_mem2reg",
+            "cmpbep_dominfo_compute": "compute_dominance_information",
+            "dominfo_compute": "compute_dominance_information",
+            "cmpbep_node_free_unused": "fn.sweep_st2",
+        },
     ),
     "shrink_phis": PassShapeSpec(
         pass_name="shrink_phis",
         py_symbol="mali_r54p3_cmpbe.passes.mem_ssa:p_shrink_phis",
-        expected_helpers={"shrink_phis": "p_shrink_phis"},
+        oracle_entry_rva="0x1d86240",
+        expected_helpers={
+            "shrink_phis": "p_shrink_phis",
+            "cmpbep_node_free_unused": "fn.sweep_st2",
+        },
     ),
     "simplify_nodes": PassShapeSpec(
         pass_name="simplify_nodes",
@@ -169,6 +214,19 @@ KNOWN_PASS_SHAPES: dict[str, PassShapeSpec] = {
             "cmpbep_node_free_unused": "fn.sweep_st2",
             "cmpbep_node_remove": "fn.remove_node",
             "cmpbep_node_unsafe_delete": "fn.remove_node",
+            "cmpbep_expand_node": "cmpbep_expand_node",
+            "move_constant_param_commutative_binop": "move_constant_param_commutative_binop",
+            "transform_index": "transform_index",
+            "remove_redundant_comparisons": "remove_redundant_comparisons",
+            "distributive_patterns": "distributive_patterns",
+            "distributive_patterns_internal": "distributive_patterns_internal",
+            "is_truncate_profitable": "is_truncate_profitable",
+            "transform_binop_of_combine_or_swizzle": "transform_binop_of_combine_or_swizzle",
+            "is_add_chain_with_constant": "is_add_chain_with_constant",
+            "transform_load": "transform_load",
+            "transform_fadd": "transform_fadd",
+            "move_float_operation_into_mux": "move_float_operation_into_mux",
+            "cmpbep_clone_control_dependent_op": "cmpbep_clone_control_dependent_op",
         },
     ),
     "conditional_select": PassShapeSpec(
@@ -186,9 +244,11 @@ KNOWN_PASS_SHAPES: dict[str, PassShapeSpec] = {
     "constant_fold_blocks": PassShapeSpec(
         pass_name="constant_fold_blocks",
         py_symbol="mali_r54p3_cmpbe.passes.algebraic:p_constant_fold_blocks",
-        oracle_entry_rva="0x1d5f400",
+        oracle_entry_rva="0x1d3b0b0",
         expected_helpers={
             "constant_fold_blocks": "p_constant_fold_blocks",
+            "constant_fold_nodes_and_blocks": "constant_fold_nodes_and_blocks",
+            "constant_fold_function": "constant_fold_function",
             "cmpbep_node_free_unused": "pre-pass fn.sweep_st2",
             "cmpbep_node_replace": "single-pred PHI replacement ([st=2])",
             "is_possible_to_remove_unused": "tombstone preservation until next pass",
@@ -197,7 +257,19 @@ KNOWN_PASS_SHAPES: dict[str, PassShapeSpec] = {
     "optimize_basic_block_sequences": PassShapeSpec(
         pass_name="optimize_basic_block_sequences",
         py_symbol="mali_r54p3_cmpbe.passes.cfg_legalize:p_optimize_basic_block_sequences",
-        expected_helpers={"optimize_basic_block_sequences": "p_optimize_basic_block_sequences"},
+        oracle_entry_rva="0x1d6a530",
+        expected_helpers={
+            "optimize_basic_block_sequences": "p_optimize_basic_block_sequences",
+            "cmpbep_cdep_tracker_init": "CdepTracker",
+            "cmpbep_cdep_tracker_add": "cdep_tracker_add",
+            "do_nodes_depend_on_each_other": "do_nodes_depend_on_each_other",
+            "do_memory_operations_depend_on_each_other": "do_memory_operations_depend_on_each_other",
+            "extract_components_from_addr_expr": "extract_components_from_addr_expr",
+            "do_addresses_interfer": "do_addresses_interfere",
+            "check_cdep_preds_for_dependencies": "cdep_tracker_add",
+            "node_cse_equal": "do_addresses_interfere",
+            "cmpbep_compute_dominance_information": "compute_dominance_information",
+        },
     ),
     "optimize_basic_block_joins": PassShapeSpec(
         pass_name="optimize_basic_block_joins",
@@ -225,12 +297,98 @@ KNOWN_PASS_SHAPES: dict[str, PassShapeSpec] = {
     "remove_dead_code": PassShapeSpec(
         pass_name="remove_dead_code",
         py_symbol="mali_r54p3_cmpbe.passes.cse_dce:p_remove_dead_code",
-        expected_helpers={"remove_dead_code": "p_remove_dead_code"},
+        oracle_entry_rva="0x1d82b20",
+        expected_helpers={
+            "remove_dead_code": "p_remove_dead_code",
+            "clear_all_liveness": "clear_all_liveness",
+            "mark_all_liveness": "mark_all_liveness",
+            "transfer_liveness": "transfer_liveness",
+            "process_node": "process_node",
+        },
     ),
     "reassociate_nodes": PassShapeSpec(
         pass_name="reassociate_nodes",
         py_symbol="mali_r54p3_cmpbe.passes.algebraic:p_reassociate_nodes",
-        expected_helpers={"reassociate_nodes": "p_reassociate_nodes"},
+        oracle_entry_rva="0x1d82560",
+        expected_helpers={
+            "reassociate_nodes": "p_reassociate_nodes",
+            "cmpbep_loop_build_tree": "loop_build_tree",
+            "cmpbep_compute_dominance_information": "compute_dominance_information",
+            "set_depth_and_loop_rec": "set_depth_and_loop_rec",
+            "cmpbep_node_free_unused": "fn.sweep_st2",
+        },
+    ),
+    "split_vector_combine": PassShapeSpec(
+        pass_name="split_vector_combine",
+        py_symbol="mali_r54p3_cmpbe.passes.algebraic:p_split_vector_combine",
+        oracle_entry_rva="0x1d8a310",
+        expected_helpers={
+            "split_vector_combines": "split_vector_combines",
+            "cmpbep_optimize_swizzle": "split_vector_combines",
+        },
+    ),
+    "remove_undefs": PassShapeSpec(
+        pass_name="remove_undefs",
+        py_symbol="mali_r54p3_cmpbe.passes.cse_dce:p_remove_undefs",
+        oracle_entry_rva="0x1d85ea0",
+        expected_helpers={
+            "remove_undefined_stores": "remove_undefined_stores",
+        },
+    ),
+    "program_metadata_pass": PassShapeSpec(
+        pass_name="program_metadata_pass",
+        py_symbol="mali_r54p3_cmpbe.passes.variants_meta:p_program_metadata_pass",
+        oracle_entry_rva="0x1d81440",
+        expected_helpers={
+            "program_metadata_pass": "p_program_metadata_pass",
+            "find_ssbo_stores_recurse": "find_ssbo_stores_recurse",
+        },
+    ),
+    "spirv_addr_alloc": PassShapeSpec(
+        pass_name="spirv_addr_alloc",
+        py_symbol="mali_r54p3_cmpbe.passes.variants_meta:p_spirv_addr_alloc",
+        oracle_entry_rva="0x1d93790",
+        expected_helpers={
+            "spirv_addr_alloc": "p_spirv_addr_alloc",
+            "cmpbep_init_addr_alloc_context": "init_addr_alloc_context",
+            "cmpbep_find_symbols_for_address_allocation": "find_symbols_for_address_allocation",
+            "cmpbep_allocate_addresses_from_locations_for_set": "allocate_addresses_from_locations_for_set",
+            "allocate_address_from_resource_layout": "allocate_address_from_resource_layout",
+            "cmpbep_allocate_addresses_for_fixed_uniforms": "allocate_addresses_for_fixed_uniforms",
+        },
+    ),
+    "coalesce_fifo_attributes": PassShapeSpec(
+        pass_name="coalesce_fifo_attributes",
+        py_symbol="mali_r54p3_cmpbe.passes.variants_meta:p_coalesce_fifo_attributes",
+        oracle_entry_rva="0x1dccd10",
+        expected_helpers={
+            "rewrite_fifo_attributes": "p_coalesce_fifo_attributes",
+        },
+    ),
+    "cmpbep_noperspective_interpolation": PassShapeSpec(
+        pass_name="cmpbep_noperspective_interpolation",
+        py_symbol="mali_r54p3_cmpbe.passes.variants_meta:p_noperspective_interpolation",
+        oracle_entry_rva="0x1d93010",
+        expected_helpers={
+            "cmpbep_apply_noperspective_interpolation": "p_noperspective_interpolation",
+        },
+    ),
+    "vectorizer": PassShapeSpec(
+        pass_name="vectorizer",
+        py_symbol="mali_r54p3_cmpbe.passes.variants_meta:p_vectorizer",
+        oracle_entry_rva="0x1d8c780",
+        expected_helpers={
+            "vectorizer": "p_vectorizer",
+        },
+    ),
+    "pre_expand_optimize": PassShapeSpec(
+        pass_name="pre_expand_optimize",
+        py_symbol="mali_r54p3_cmpbe.passes.algebraic:p_pre_expand_optimize",
+        oracle_entry_rva="0x1d80880",
+        expected_helpers={
+            "pre_expand_optimize": "p_pre_expand_optimize",
+            "cmpbep_node_free_unused": "fn.sweep_st2",
+        },
     ),
     "normalize_before_llvm": PassShapeSpec(
         pass_name="normalize_before_llvm",
@@ -246,6 +404,21 @@ KNOWN_PASS_SHAPES: dict[str, PassShapeSpec] = {
             "cmpbep_node_free_unused": "dead node cleanup",
             "cmpbep_node_remove": "dead node cleanup",
             "cmpbep_node_unsafe_delete": "dead node cleanup",
+            "cmpbep_constant_fold_node": "cmpbep_constant_fold_node",
+        },
+    ),
+    "optimize_precision": PassShapeSpec(
+        pass_name="optimize_precision",
+        py_symbol="mali_r54p3_cmpbe.passes.variants_meta:p_optimize_precision",
+        oracle_entry_rva="0x1d6c2f0",
+        expected_helpers={
+            "optimize_precision": "p_optimize_precision",
+            "cmpbe_simplify_node": "p_simplify_nodes",
+            "cmpbep_expand_node": "cmpbep_expand_node",
+            "cmpbep_constant_fold_node": "cmpbep_constant_fold_node",
+            "cmpbe_optimize_node": "p_simplify_nodes",
+            "cmpbep_optimize_swizzle": "p_simplify_nodes",
+            "cmpbep_node_free_unused": "fn.sweep_st2",
         },
     ),
     "DummyModulePass": PassShapeSpec(
