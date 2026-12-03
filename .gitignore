@@ -229,3 +229,7 @@ third_party/prebuilts/r54p3/
 mkarchive.sh
 corpus_cache/sweep_dashboard.json
 archive-pycmpbe.zip*
+traces/
+.mali_jit_cache/google_r54p3_6eda0781/
+aot_seeds.txt
+unhandled_jit.txt
