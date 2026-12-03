@@ -51,12 +51,178 @@ def _format_lir_type(vec: int, base: str, bits: int) -> str:
     return f"v{vec}{base}{bits}" if vec > 1 else f"{base}{bits}"
 
 
+def _default_int_type(byte_size: int) -> str:
+    """Mirror 0x1d66340..0x1d66368: pick i32/i16/i8 vector type from byte size."""
+    if byte_size % 4 == 0:
+        return _format_lir_type(byte_size // 4, "i", 32)
+    if byte_size % 2 == 0:
+        return _format_lir_type(byte_size // 2, "i", 16)
+    return _format_lir_type(byte_size, "i", 8)
+
+
+def _finalize_memcpy_interval_type(iv: _AccessInterval) -> None:
+    """Mirror 0x1d66314..0x1d66378: keep existing base/bits if divisible, else i32/i16/i8."""
+    bsz = iv.byte_size
+    if iv.ty is not None:
+        parsed = _parse_lir_type(iv.ty)
+        if parsed is not None:
+            _, base, bits = parsed
+            eb = max(1, bits // 8)
+            if bsz % eb == 0:
+                iv.ty = _format_lir_type(bsz // eb, base, bits)
+                return
+    iv.ty = _default_int_type(bsz)
+
+
 def _type_byte_size(ty: str) -> Optional[int]:
     parsed = _parse_lir_type(ty)
     if parsed is None:
         return None
     vec, _, bits = parsed
     return vec * (bits // 8)
+
+
+_MEMORY_CDEP_OPS: frozenset[str] = frozenset({
+    "LD_BUF", "ST_BUF", "ST_OUT", "LD_TILE", "ST_TILE", "BARRIER", "DISCARD",
+    "CALL", "ATOMIC", "IMAGE_LD", "IMAGE_ST",
+})
+
+
+def _is_memory_cdep_op(op: str) -> bool:
+    """Mirror `cmpbep_node_is_memory` (0x1da1970) for cdep-barrier placement."""
+    if op in _MEMORY_CDEP_OPS:
+        return True
+    if op.startswith("op_"):
+        try:
+            code = int(op[3:])
+        except ValueError:
+            return False
+        if 0xDE <= code <= 0xF6:
+            return True
+        if 0x108 <= code <= 0x11E and ((1 << (code - 0x108)) & 0x007FD1E1):
+            return True
+        if code in (0x43, 0x44):
+            return True
+    return False
+
+
+def _transfer_type_for_interval(div: _AccessInterval, sz: int) -> str:
+    """Mirror 0x1d66850..0x1d668b8: compute MEMCPY load/store transfer type from dst interval."""
+    if div.ty is not None:
+        parsed = _parse_lir_type(div.ty)
+        if parsed is not None:
+            _, base, bits = parsed
+            eb = max(1, bits // 8)
+            if sz % eb == 0:
+                return _format_lir_type(sz // eb, base, bits)
+    return _default_int_type(sz)
+
+
+def _lower_memcpy_edges(
+    fn: LIRFunction,
+    infos: list[_AllocaInfo],
+    memcpy_edges: dict[int, _MemcpyEdge],
+) -> bool:
+    """Mirror 0x1d667a0..0x1d66a0c: lower promotable op_223 MEMCPYs to LD_BUF + ST_BUF.
+
+    Each lowered LD_BUF + ST_BUF pair inherits `op_223`'s outgoing cdep edge,
+    which places it immediately before the next memory/cdep-barrier instruction
+    in `edge.bb` (or at the end of `edge.bb` if none follows).
+    """
+    if not memcpy_edges:
+        return False
+    info_by_slot = {inf.slot_uid: inf for inf in infos if inf.promotable}
+    lowered_any = False
+
+    # Group edges by basic block to preserve original block order
+    edges_by_bb: dict[int, list[_MemcpyEdge]] = {}
+    for edge in memcpy_edges.values():
+        edges_by_bb.setdefault(edge.bb.bb_id, []).append(edge)
+
+    for bb in fn.blocks:
+        bb_edges = edges_by_bb.get(bb.bb_id)
+        if not bb_edges:
+            continue
+        edge_by_uid = {e.node.uid: e for e in bb_edges}
+        nodes = bb.nodes
+        n_len = len(nodes)
+        # Map each target index (or n_len for end-of-block) -> nodes to insert before it
+        inserts_before: dict[int, list[LIRNode]] = {}
+        removed_uids: set[int] = set()
+
+        for idx, n in enumerate(nodes):
+            edge = edge_by_uid.get(n.uid)
+            if edge is None:
+                continue
+            src_inf = info_by_slot.get(edge.src_slot)
+            dst_inf = info_by_slot.get(edge.dst_slot)
+            if not src_inf or not dst_inf:
+                continue
+
+            # Find first subsequent memory/cdep-barrier op in bb (not another removed op_223?
+            # Wait: another op_223 IS a memory op, so cdep chain links consecutive op_223s too!)
+            target_idx = n_len
+            for j in range(idx + 1, n_len):
+                if _is_memory_cdep_op(nodes[j].op):
+                    target_idx = j
+                    break
+
+            emitted: list[LIRNode] = []
+            for siv in src_inf.intervals:
+                if siv.hi < edge.src_off or siv.lo >= edge.src_off + edge.copy_size:
+                    continue
+                ov_lo = max(siv.lo, edge.src_off)
+                ov_hi = min(siv.hi, edge.src_off + edge.copy_size - 1)
+                sz = ov_hi - ov_lo + 1
+                d_off = (ov_lo - edge.src_off) + edge.dst_off
+                div = next(
+                    (iv for iv in dst_inf.intervals if iv.lo <= d_off and (d_off + sz - 1) <= iv.hi),
+                    None,
+                )
+                if div is None:
+                    continue
+                xfer_ty = _transfer_type_for_interval(div, sz)
+
+                # Build src GEP (or use slot directly when offset == 0) + LD_BUF
+                if ov_lo == 0:
+                    src_ptr = src_inf.slot_uid
+                else:
+                    sc = LIRNode(uid=fn.alloc_uid(), op="CONST", ty="i64", imm_text=f"{ov_lo} (0x{ov_lo:x})")
+                    sg = LIRNode(uid=fn.alloc_uid(), op="IADD", ty="p5.ptr64", args=[src_inf.slot_uid, sc.uid])
+                    src_inf.gep_uids.add(sg.uid)
+                    emitted.extend([sc, sg])
+                    src_ptr = sg.uid
+                ld = LIRNode(uid=fn.alloc_uid(), op="LD_BUF", ty=xfer_ty, args=[src_ptr])
+                emitted.append(ld)
+
+                # Build dst GEP (or use slot directly when offset == 0) + ST_BUF
+                if d_off == 0:
+                    dst_ptr = dst_inf.slot_uid
+                else:
+                    dc = LIRNode(uid=fn.alloc_uid(), op="CONST", ty="i64", imm_text=f"{d_off} (0x{d_off:x})")
+                    dg = LIRNode(uid=fn.alloc_uid(), op="IADD", ty="p5.ptr64", args=[dst_inf.slot_uid, dc.uid])
+                    dst_inf.gep_uids.add(dg.uid)
+                    emitted.extend([dc, dg])
+                    dst_ptr = dg.uid
+                st = LIRNode(uid=fn.alloc_uid(), op="ST_BUF", ty=xfer_ty, args=[dst_ptr, ld.uid])
+                emitted.append(st)
+
+            inserts_before.setdefault(target_idx, []).extend(emitted)
+            removed_uids.add(n.uid)
+            lowered_any = True
+
+        if removed_uids:
+            new_bb_nodes: list[LIRNode] = []
+            for idx, n in enumerate(nodes):
+                if idx in inserts_before:
+                    new_bb_nodes.extend(inserts_before[idx])
+                if n.uid not in removed_uids:
+                    new_bb_nodes.append(n)
+            if n_len in inserts_before:
+                new_bb_nodes.extend(inserts_before[n_len])
+            bb.nodes = new_bb_nodes
+
+    return lowered_any
 
 
 def _parse_const_int(imm_text: str) -> Optional[int]:
@@ -139,7 +305,7 @@ def _update_ai_type(ai: _AccessInterval, new_ty: str, off: int) -> None:
     ai.ty = _format_lir_type(vec_size, chosen_base, elem_bits)
 
 
-def _insert_interval(info: _AllocaInfo, off: int, size: int, ty: str) -> bool:
+def _insert_interval(info: _AllocaInfo, off: int, size: int, ty: Optional[str]) -> bool:
     """Insert `[off, off+size-1]` into sorted disjoint `info.intervals`, merging overlaps."""
     if size <= 0 or size > 16 or off < 0:
         return False
@@ -154,6 +320,8 @@ def _insert_interval(info: _AllocaInfo, off: int, size: int, ty: str) -> bool:
 
     if idx == len(intervals) or intervals[idx].lo > hi:
         iv = _AccessInterval(lo=lo, hi=hi, ty=ty)
+        if ty is None:
+            _finalize_memcpy_interval_type(iv)
         intervals.insert(idx, iv)
         return True
 
@@ -176,7 +344,10 @@ def _insert_interval(info: _AllocaInfo, off: int, size: int, ty: str) -> bool:
         if other.ty is not None:
             _update_ai_type(iv, other.ty, other.lo)
 
-    _update_ai_type(iv, ty, off)
+    if ty is not None:
+        _update_ai_type(iv, ty, off)
+    else:
+        _finalize_memcpy_interval_type(iv)
     return True
 
 
@@ -271,16 +442,11 @@ def _create_access_intervals(
                         None,
                     )
                     if covering is None:
-                        if not _insert_interval(b_inf, t_lo, t_sz, iv.ty or "b32"):
+                        if not _insert_interval(b_inf, t_lo, t_sz, None):
                             a_inf.promotable = False
                             b_inf.promotable = False
                             break
                         changed = True
-                    elif iv.ty is not None:
-                        prev_ty = covering.ty
-                        _update_ai_type(covering, iv.ty, t_lo)
-                        if covering.ty != prev_ty:
-                            changed = True
 
     # Re-filter active edges after propagation
     active_edges = {
@@ -466,18 +632,19 @@ def _compute_live_in(
     return live_in
 
 
-def _sweep_dead_pure_nodes(fn: LIRFunction) -> bool:
+def _sweep_dead_pure_nodes(fn: LIRFunction, protected_uids: Optional[set[int]] = None) -> bool:
     """Mirror `cmpbep_node_free_unused` / dead pure node cleanup after mem2reg."""
     changed = False
     if fn.sweep_st2():
         changed = True
+    prot = protected_uids or set()
     while True:
         uc = fn.use_counts()
         dead = [
             n.uid
             for b in fn.blocks
             for n in b.nodes
-            if n.op in DCE_PURE_OPS and uc.get(n.uid, 0) == 0
+            if n.op in DCE_PURE_OPS and uc.get(n.uid, 0) == 0 and n.uid not in prot
         ]
         if not dead:
             break
@@ -588,6 +755,16 @@ def run_mem2reg_function(fn: LIRFunction) -> bool:
                 uses_by_uid.setdefault(arg_u, []).append((b, n, idx))
 
     infos, memcpy_edges = _create_access_intervals(fn, uses_by_uid, nmap)
+    if memcpy_edges and _lower_memcpy_edges(fn, infos, memcpy_edges):
+        changed = True
+        nmap = {}
+        uses_by_uid = {}
+        for b in fn.blocks:
+            for n in b.nodes:
+                nmap[n.uid] = (b, n)
+                for idx, arg_u in enumerate(n.args):
+                    uses_by_uid.setdefault(arg_u, []).append((b, n, idx))
+        memcpy_edges = {}
     promotable_infos = [inf for inf in infos if inf.promotable]
     if not promotable_infos:
         if _sweep_dead_pure_nodes(fn):
@@ -640,8 +817,7 @@ def run_mem2reg_function(fn: LIRFunction) -> bool:
                     if y_bb is None:
                         continue
                     phi_inserted.add(y_bid)
-                    npreds = len(pm.get(y_bid, []))
-                    phi = LIRNode(uid=fn.alloc_uid(), op="PHI", ty=ai_ty, args=[-1] * npreds)
+                    phi = LIRNode(uid=fn.alloc_uid(), op="PHI", ty=ai_ty, args=[])
                     y_bb.nodes.insert(0, phi)
                     phis_by_bb.setdefault(y_bid, []).append((iv, phi))
                     worklist.append(y_bid)
@@ -650,6 +826,11 @@ def run_mem2reg_function(fn: LIRFunction) -> bool:
             entry_bb.nodes.append(undef_n)
             created_undef_uids.add(undef_n.uid)
             iv.val_stack.append(undef_n.uid)
+
+    # Record 2-successor block branch conditions before renaming (implicit use in LIR)
+    branch_cond_uids: list[int] = [
+        b.nodes[-1].uid for b in fn.blocks if len(b.succs) == 2 and b.nodes
+    ]
 
     # Dominator-tree DFS renaming (0x1d67a00..0x1d683dc)
     replacements: dict[int, int] = {}
@@ -714,12 +895,9 @@ def run_mem2reg_function(fn: LIRFunction) -> bool:
                         slice_ty = _format_lir_type(max(1, sz // eb), s_parsed[1], s_parsed[2])
                     else:
                         slice_ty = src_ty
-                    before_l = len(appended_nodes)
-                    val_u = _emit_load_rewrite(fn, siv, ld_rec, slice_ty, appended_nodes)
+                    val_u = _emit_load_rewrite(fn, siv, ld_rec, slice_ty, new_nodes)
                     st_rec = _AccessRecord(ai=div, off=d_off, size=sz, is_store=True)
-                    new_val_u = _emit_store_rewrite(fn, div, st_rec, val_u, slice_ty, appended_nodes)
-                    for an in appended_nodes[before_l:]:
-                        appended_by_uid[an.uid] = an
+                    new_val_u = _emit_store_rewrite(fn, div, st_rec, val_u, slice_ty, new_nodes)
                     div.val_stack.append(new_val_u)
                     pushed.append(div)
                 continue
@@ -750,13 +928,10 @@ def run_mem2reg_function(fn: LIRFunction) -> bool:
             succ_phis = phis_by_bb.get(sid)
             if not succ_phis:
                 continue
-            preds_s = sorted(pm.get(sid, []))
-            if bid in preds_s:
-                pidx = preds_s.index(bid)
-                for iv, phi in succ_phis:
-                    phi.args[pidx] = iv.val_stack[-1]
+            for iv, phi in succ_phis:
+                phi.args.append(iv.val_stack[-1])
 
-        for child_bid in dinfo.dom_children.get(bid, []):
+        for child_bid in sorted(dinfo.dom_children.get(bid, [])):
             _rename_bb(child_bid)
 
         for iv in pushed:
@@ -771,18 +946,20 @@ def run_mem2reg_function(fn: LIRFunction) -> bool:
                 if n.args:
                     n.args = [_resolve(a) if a != -1 else a for a in n.args]
 
-    # Replace any unreachable PHI slots (-1) with the interval's entry UNDEF
-    for bb_phis in phis_by_bb.values():
+    # Pad any unreachable predecessor slots with the interval's entry UNDEF
+    for y_bid, bb_phis in phis_by_bb.items():
+        npreds = len(pm.get(y_bid, []))
         for iv, phi in bb_phis:
-            if -1 in phi.args:
+            if len(phi.args) < npreds:
                 undef_u = iv.val_stack[0]
-                phi.args = [undef_u if a == -1 else a for a in phi.args]
+                phi.args.extend([undef_u] * (npreds - len(phi.args)))
 
+    protected_uids = {_resolve(u) for u in branch_cond_uids}
     uc = fn.use_counts()
-    dead_undefs = {u for u in created_undef_uids if uc.get(u, 0) == 0}
+    dead_undefs = {u for u in created_undef_uids if uc.get(u, 0) == 0 and u not in protected_uids}
     if dead_undefs:
         entry_bb.nodes = [n for n in entry_bb.nodes if n.uid not in dead_undefs]
-    _sweep_dead_pure_nodes(fn)
+    _sweep_dead_pure_nodes(fn, protected_uids=protected_uids)
     return True
 
 

@@ -308,6 +308,22 @@ def run_mali_ic(ir_text: str) -> tuple[str, bool]:
                 nsw = " nsw" if (lhs_lz > sh or "nsw" in flags) else ""
                 work[i] = f"  {dst} = shl{nuw}{nsw} {ty} {lhs}, {sh}"
                 changed = True
+        elif mb and mb.group(2) == "add":
+            dst, _, flags, ty, lhs, imm_s = mb.groups()
+            if ty == "i32" and ("nuw" not in flags or "nsw" not in flags):
+                imm = int(imm_s)
+                if 0 <= imm <= 0xFFFF:
+                    and_pat = re.compile(rf"^\s*{re.escape(lhs)}\s*=\s*and\s+i32\s+%\d+,\s*(\d+)$")
+                    and_m = None
+                    for w in work:
+                        and_m = and_pat.match(w.strip())
+                        if and_m:
+                            break
+                    if and_m and int(and_m.group(1)) <= 0xFFFF:
+                        new_line = f"  {dst} = add nuw nsw {ty} {lhs}, {imm}"
+                        if new_line != l:
+                            work[i] = new_line
+                            changed = True
 
     # Pass 3: Fold nested zext(zext x) -> zext x
     zext_src: dict[str, tuple[int, str]] = {}
@@ -652,6 +668,17 @@ def run_mali_ic(ir_text: str) -> tuple[str, bool]:
                 replacements.append((dst, "0"))
                 changed = True
                 continue
+            if op == "add" and 0 <= imm <= 0xFFFF:
+                and_pat = re.compile(rf"^\s*{re.escape(rhs_r)}\s*=\s*and\s+i32\s+%\d+,\s*(\d+)$")
+                and_m = None
+                for w in work:
+                    and_m = and_pat.match(w.strip())
+                    if and_m:
+                        break
+                if and_m and int(and_m.group(1)) <= 0xFFFF:
+                    new_work.append(f"  {dst} = add nuw nsw i32 {rhs_r}, {imm}")
+                    changed = True
+                    continue
 
         # Unary 2-lane shufflevector <N x T> %v, undef, <2 x i32> <i32 k0, i32 k1>
         # -> extractelement + insertelement pair (canonical i64 indices)
@@ -816,7 +843,7 @@ def run_mali_ic(ir_text: str) -> tuple[str, bool]:
         if m_s and m_s.group(2) in and_b2 and u_b2.get(m_s.group(2), 0) == 1:
             base_x, mask_c = and_b2[m_s.group(2)]
             k_sh = int(m_s.group(3))
-            if 0 < k_sh < 32 and lz_b2.get(base_x, 0) >= k_sh:
+            if 0 < k_sh < 32:
                 nuw = " nuw" if lz_b2.get(base_x, 0) >= k_sh else ""
                 nsw = " nsw" if lz_b2.get(base_x, 0) > k_sh else ""
                 t_sh = f"%_p7sh_{len(p7b2_out)}"
@@ -960,9 +987,40 @@ def run_mali_ic(ir_text: str) -> tuple[str, bool]:
         p7c_out.append(line)
     new_work = p7c_out
 
-    # (d) Fold GEP-of-constant-array-GEP and widen i32 GEP indices to i64
+    # (d) Fold bitcast/GEP through `bitcast [N x i8]* %a to i8*`, fold
+    #     GEP-of-constant-array-GEP, and widen i32 GEP indices to i64
+    alloca_i8_cast: dict[str, tuple[str, str]] = {}  # i8_ptr_reg -> (arr_ty, alloca_reg)
     p7d_out: list[str] = []
     for line in new_work:
+        s = line.strip()
+        m_abc = re.match(
+            r"^(%[a-zA-Z0-9_.]+)\s*=\s*bitcast\s+(\[\d+\s+x\s+i8\])\*\s+(%[a-zA-Z0-9_.]+)\s+to\s+i8\*$",
+            s,
+        )
+        if m_abc:
+            alloca_i8_cast[m_abc.group(1)] = (m_abc.group(2), m_abc.group(3))
+            p7d_out.append(line)
+            continue
+        m_bc_thru = re.match(
+            r"^(%[a-zA-Z0-9_.]+)\s*=\s*bitcast\s+i8\*\s+(%[a-zA-Z0-9_.]+)\s+to\s+(.+\*)$",
+            s,
+        )
+        if m_bc_thru and m_bc_thru.group(2) in alloca_i8_cast:
+            arr_ty, base_a = alloca_i8_cast[m_bc_thru.group(2)]
+            p7d_out.append(f"  {m_bc_thru.group(1)} = bitcast {arr_ty}* {base_a} to {m_bc_thru.group(3)}")
+            changed = True
+            continue
+        m_gep_thru = re.match(
+            r"^(%[a-zA-Z0-9_.]+)\s*=\s*getelementptr\s+inbounds\s+i8,\s*i8\*\s+(%[a-zA-Z0-9_.]+),\s*i64\s+(\S+)$",
+            s,
+        )
+        if m_gep_thru and m_gep_thru.group(2) in alloca_i8_cast:
+            arr_ty, base_a = alloca_i8_cast[m_gep_thru.group(2)]
+            p7d_out.append(
+                f"  {m_gep_thru.group(1)} = getelementptr inbounds {arr_ty}, {arr_ty}* {base_a}, i64 0, i64 {m_gep_thru.group(3)}"
+            )
+            changed = True
+            continue
         s = line.strip()
         m_gep_arr = re.match(
             r"^(%[a-zA-Z0-9_.]+)\s*=\s*getelementptr\s+inbounds\s+i8,\s*i8\s+addrspace\((\d+)\)\*\s+getelementptr\s+inbounds\s+\((\[\d+\s+x\s+i8\]),\s*\[\d+\s+x\s+i8\]\s+addrspace\(\d+\)\*\s+(@[^,]+),\s*i32\s+0,\s*i32\s+0\),\s*i64\s+(\S+)$",

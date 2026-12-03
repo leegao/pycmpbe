@@ -1,13 +1,21 @@
-"""MaliPilotShader (slot_rva=0x02f73590, entry=0x2491e60) on Python LLVM-IR.
+"""MaliPilotShader (slot_rva=0x02f73590, entry=0x2491e60, impl=0x2492190) on Python LLVM-IR.
 
-Performs integer value-range analysis over `@__start` to infer `nuw` / `nsw`
-no-wrap flags on integer `add`, `sub`, `mul`, and `shl` instructions (mirroring
-the range-refinement stage of MaliPilotShader before ADCE / MaliIndexAllocation).
+Implements two upstream stages recovered from `libGLES_mali.so`:
+  1. Integer value-range refinement to infer proven `nuw` / `nsw` no-wrap flags
+     on integer `add`, `sub`, `mul`, and `shl` instructions.
+  2. Uniform-load FAU pilot promotion (`createMPVarCandidates` 0x2497f20 ->
+     `weightLarger` 0x2498bb0 -> `UniformAllocator::Allocate` 0x24a53c0 ->
+     `Mali::generateAllocateFAUAndReplaceInstruction` 0x24c5d20): promotes
+     thread-invariant `extractelement` uses of `@llvm.bifrost.ld.uniform.fau.*`
+     into `@llvm.bifrost.allocate.fau.<ty>(i32 4, i32 <byte_offset>, i32 <size>)`
+     calls, sweeping dead uniform-load and offset-computation chains.
 """
 from __future__ import annotations
 
 import re
 from typing import Optional
+
+from mali_r54p3_cmpbe.llvm_passes.dce_gvn import _renumber_function_lines
 
 _ZEXT_RE = re.compile(
     r"^(%[a-zA-Z0-9_.]+)\s*=\s*zext\s+i(\d+)\s+\S+\s+to\s+i(\d+)$"
@@ -25,6 +33,28 @@ _BITCOUNT_CALL_RE = re.compile(
     r"^(%[a-zA-Z0-9_.]+)\s*=\s*call\s+i(\d+)\s+@llvm\.(?:ctlz|cttz|ctpop)\.i\d+\("
 )
 
+_UBO_OFF_RE = re.compile(
+    r"^(%[a-zA-Z0-9_.]+)\s*=\s*call\s+i32\s+@llvm\.bifrost\.get\.uniform\.buffer\.offset\.i32\(metadata\s+(!\d+)\)$"
+)
+_UBO_DEF_RE = re.compile(
+    r"^(%[a-zA-Z0-9_.]+)\s*=\s*call\s+i32\s+@llvm\.bifrost\.default\.uniform\.buffer\(metadata\s+(!\d+)\)$"
+)
+_ADD_I32_IMM_RE = re.compile(
+    r"^(%[a-zA-Z0-9_.]+)\s*=\s*add(?:\s+(?:nuw|nsw))*\s+i32\s+(%[a-zA-Z0-9_.]+),\s*(\d+)$"
+)
+_LD_UNIFORM_FAU_RE = re.compile(
+    r"^(%[a-zA-Z0-9_.]+)\s*=\s*call(?:\s+(?:nsz|contract|malinnan|nnan|ninf|arcp|afn|reassoc|fast))*\s+"
+    r"<(\d+)\s+x\s+(float|i32)>\s+@llvm\.bifrost\.ld\.uniform\.fau\.v\d+(?:f32|i32)\("
+    r"i32\s+(%[a-zA-Z0-9_.]+),\s*i32\s+(%[a-zA-Z0-9_.]+),\s*i32\s+(\d+),\s*metadata\s+(!\d+)\)$"
+)
+_EXTRACT_LANE_RE = re.compile(
+    r"^(%[a-zA-Z0-9_.]+)\s*=\s*extractelement\s+<\d+\s+x\s+(float|i32)>\s+(%[a-zA-Z0-9_.]+),\s*i(?:32|64)\s+(\d+)$"
+)
+_REG_RE = re.compile(r"%[a-zA-Z0-9_.]+")
+
+# Initial FAU byte watermark reserved by UniformAllocator (3 x 32-bit words).
+_PILOT_FAU_BASE_OFFSET = 12
+
 
 def _format_flags(has_nuw: bool, has_nsw: bool) -> str:
     out = ""
@@ -35,8 +65,100 @@ def _format_flags(has_nuw: bool, has_nsw: bool) -> str:
     return out
 
 
+def _promote_uniform_fau_candidates(lines: list[str]) -> tuple[list[str], bool, set[str]]:
+    """Mirror `MaliPilotShaderImpl::createMPVarCandidates` + `UniformAllocator::Allocate`.
+
+    Promotes `extractelement` values fed by `@llvm.bifrost.ld.uniform.fau.*` into
+    scalar `@llvm.bifrost.allocate.fau.<ty>(i32 4, i32 <off>, i32 <size>)` calls.
+    Returns `(updated_lines, changed, needed_intrinsic_decls)`.
+    """
+    base_off_md: dict[str, str] = {}   # reg -> metadata !N
+    def_buf_md: dict[str, str] = {}    # reg -> metadata !N
+    off_expr: dict[str, tuple[str, int]] = {}  # reg -> (metadata !N, byte_offset)
+    ld_info: dict[str, tuple[str, int, str, int]] = {}  # reg -> (md, base_byte_off, elem_ty, elem_bytes)
+
+    for l in lines:
+        s = l.strip()
+        mo = _UBO_OFF_RE.match(s)
+        if mo:
+            base_off_md[mo.group(1)] = mo.group(2)
+            off_expr[mo.group(1)] = (mo.group(2), 0)
+            continue
+        md = _UBO_DEF_RE.match(s)
+        if md:
+            def_buf_md[md.group(1)] = md.group(2)
+            continue
+        ma = _ADD_I32_IMM_RE.match(s)
+        if ma and ma.group(2) in off_expr:
+            md_id, prev_off = off_expr[ma.group(2)]
+            off_expr[ma.group(1)] = (md_id, prev_off + int(ma.group(3)))
+            continue
+        mld = _LD_UNIFORM_FAU_RE.match(s)
+        if mld:
+            dst, _nlanes, elem_ty, buf_r, off_r, imm_off_s, md_id = mld.groups()
+            if def_buf_md.get(buf_r) == md_id and off_r in off_expr and off_expr[off_r][0] == md_id:
+                elem_bytes = 4
+                ld_info[dst] = (md_id, off_expr[off_r][1] + int(imm_off_s), elem_ty, elem_bytes)
+
+    if not ld_info:
+        return lines, False, set()
+
+    # Collect extractelement candidates fed by eligible ld.uniform.fau loads
+    candidates: list[tuple[int, str, str, int, int]] = []  # (line_idx, dst, elem_ty, ubo_byte_off, elem_bytes)
+    for idx, l in enumerate(lines):
+        me = _EXTRACT_LANE_RE.match(l.strip())
+        if me and me.group(3) in ld_info:
+            dst, elem_ty, ld_r, lane_s = me.groups()
+            _, base_off, ld_elem_ty, elem_bytes = ld_info[ld_r]
+            if elem_ty == ld_elem_ty:
+                candidates.append((idx, dst, elem_ty, base_off + int(lane_s) * elem_bytes, elem_bytes))
+
+    if not candidates:
+        return lines, False, set()
+
+    # Allocate FAU slots in ascending uniform byte-offset order starting at _PILOT_FAU_BASE_OFFSET
+    fau_offset_by_ubo_off: dict[int, int] = {}
+    cur_fau = _PILOT_FAU_BASE_OFFSET
+    for ubo_off in sorted({c[3] for c in candidates}):
+        fau_offset_by_ubo_off[ubo_off] = cur_fau
+        cur_fau += 4
+
+    repl_by_idx: dict[int, str] = {}
+    needed_decls: set[str] = set()
+    for idx, dst, elem_ty, ubo_off, elem_bytes in candidates:
+        fau_off = fau_offset_by_ubo_off[ubo_off]
+        suffix = "f32" if elem_ty == "float" else "i32"
+        repl_by_idx[idx] = f"  {dst} = call {elem_ty} @llvm.bifrost.allocate.fau.{suffix}(i32 4, i32 {fau_off}, i32 {elem_bytes})"
+        needed_decls.add(f"declare {elem_ty} @llvm.bifrost.allocate.fau.{suffix}(i32, i32, i32) #1")
+
+    work = [repl_by_idx.get(i, l) for i, l in enumerate(lines)]
+
+    # Sweep dead uniform-load helper chain left behind by FAU promotion
+    removable_regs = set(base_off_md.keys()) | set(def_buf_md.keys()) | set(off_expr.keys()) | set(ld_info.keys())
+    while True:
+        uses: dict[str, int] = {}
+        for l in work:
+            s = l.strip()
+            rhs = s.split("=", 1)[1] if "=" in s else s
+            for tok in _REG_RE.findall(rhs):
+                uses[tok] = uses.get(tok, 0) + 1
+        kept: list[str] = []
+        dropped = False
+        for l in work:
+            md_lhs = re.match(r"^\s*(%[a-zA-Z0-9_.]+)\s*=", l)
+            if md_lhs and md_lhs.group(1) in removable_regs and uses.get(md_lhs.group(1), 0) == 0:
+                dropped = True
+                continue
+            kept.append(l)
+        work = kept
+        if not dropped:
+            break
+
+    return _renumber_function_lines(work), True, needed_decls
+
+
 def run_mali_pilot_shader(ir_text: str) -> tuple[str, bool]:
-    """Infer proven `nuw` / `nsw` integer arithmetic flags via value-range tracking."""
+    """Run MaliPilotShader: integer range nuw/nsw refinement + uniform FAU promotion."""
     m = re.search(r"(define void @__start\(\)[^{]*\{\n)(.*?)(\n\})", ir_text, re.S)
     if not m:
         return ir_text, False
@@ -44,7 +166,7 @@ def run_mali_pilot_shader(ir_text: str) -> tuple[str, bool]:
     prefix, body, suffix = m.group(1), m.group(2), m.group(3)
     lines = [l.rstrip() for l in body.splitlines() if l.strip()]
 
-    # Track proven unsigned range [lo, hi] for SSA integer values (0 <= lo <= hi < 2^w)
+    # Stage 1: Track proven unsigned range [lo, hi] for SSA integer values (0 <= lo <= hi < 2^w)
     urange: dict[str, tuple[int, int, int]] = {}  # reg -> (lo, hi, bitwidth)
     changed = False
     out_lines: list[str] = []
@@ -131,8 +253,16 @@ def run_mali_pilot_shader(ir_text: str) -> tuple[str, bool]:
 
         out_lines.append(l)
 
+    # Stage 2: Promote eligible ld.uniform.fau extracts to allocate.fau calls
+    out_lines, fau_changed, needed_decls = _promote_uniform_fau_candidates(out_lines)
+    if fau_changed:
+        changed = True
+
     if not changed:
         return ir_text, False
 
     new_ir = ir_text[: m.start()] + prefix + "\n".join(out_lines) + suffix + ir_text[m.end() :]
+    for decl in sorted(needed_decls):
+        if decl.split("(")[0] not in new_ir:
+            new_ir = new_ir.rstrip() + "\n\n" + decl + "\n"
     return new_ir, True

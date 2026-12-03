@@ -411,6 +411,7 @@ def main(argv: Optional[list[str]] = None) -> int:
     parser.add_argument("--corpus", default="sweep-200", help="Shader directory under shaders/")
     parser.add_argument("--limit", type=int, default=0, help="Optional cap on shader count")
     parser.add_argument("--cache-dir", default=None, help="Directory for persistent oracle dump cache")
+    parser.add_argument("--stop-at", default="vectorizer", help="Stop LIR pass (e.g. mem2reg:1 or simplify_nodes:1)")
     parser.add_argument("--timeout", type=int, default=15, help="Per-shader timeout in seconds")
     parser.add_argument("--unhooked", default=None, help="Single SPIR-V file to check for unhooked NewPM passes")
     parser.add_argument("--out", default=None, help="Write Markdown report to this path")
@@ -430,7 +431,7 @@ def main(argv: Optional[list[str]] = None) -> int:
     spvs = sorted(glob.glob(os.path.join("shaders", args.corpus, "*.spv")))
     if args.limit > 0:
         spvs = spvs[: args.limit]
-    rep = triage_corpus(spvs, corpus_label=args.corpus, cache_dir=args.cache_dir, timeout=args.timeout)
+    rep = triage_corpus(spvs, corpus_label=args.corpus, stop_at=args.stop_at, cache_dir=args.cache_dir, timeout=args.timeout)
     md = format_triage_markdown(rep)
     if args.out:
         os.makedirs(os.path.dirname(os.path.abspath(args.out)), exist_ok=True)

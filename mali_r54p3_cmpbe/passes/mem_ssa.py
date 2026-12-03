@@ -7,19 +7,64 @@ from mali_r54p3_cmpbe.passes.cfg_legalize import compute_dominance_information
 
 
 def p_optimize_memcpy(mod: LIRModule, cfg: CompilerConfig) -> bool:
+    """Eliminate redundant alloca-to-alloca op_223 copies before CALL (0x1d6b390)."""
     changed = False
     for fn in mod.functions:
+        nmap = fn.node_map()
+        uses_by_uid: dict[int, list[tuple[LIRBlock, LIRNode, int]]] = {}
         for b in fn.blocks:
-            out = []
             for n in b.nodes:
-                if n.op == "MEMCPY" and len(n.args) >= 2:
-                    ld = LIRNode(uid=fn.alloc_uid(), op="LD_BUF", ty=n.ty, args=[n.args[1]])
-                    st = LIRNode(uid=fn.alloc_uid(), op="ST_BUF", ty=n.ty, args=[n.args[0], ld.uid])
-                    out.extend([ld, st])
-                    changed = True
-                else:
-                    out.append(n)
-            b.nodes = out
+                for idx, a in enumerate(n.args):
+                    uses_by_uid.setdefault(a, []).append((b, n, idx))
+
+        for b in fn.blocks:
+            for i, n in enumerate(b.nodes):
+                if n.op != "op_223" or len(n.args) < 3:
+                    continue
+                dst_u, src_u, sz_u = n.args[0], n.args[1], n.args[2]
+                dst_rec = nmap.get(dst_u)
+                src_rec = nmap.get(src_u)
+                if not dst_rec or not src_rec:
+                    continue
+                if dst_rec[1].op != "op_196" or src_rec[1].op != "op_196":
+                    continue
+                dst_uses = uses_by_uid.get(dst_u, [])
+                # dst must only be used by this op_223 (arg 0) and op_53 (CALL) nodes
+                call_uses = [
+                    (ub, un, uidx)
+                    for ub, un, uidx in dst_uses
+                    if un.uid != n.uid
+                ]
+                if not call_uses or any(un.op != "op_53" for _, un, _ in call_uses):
+                    continue
+                # Verify src is not mutated between op_223 and any same-block CALL
+                safe = True
+                for ub, un, _ in call_uses:
+                    if ub.bb_id == b.bb_id:
+                        call_pos = next((k for k, x in enumerate(b.nodes) if x.uid == un.uid), -1)
+                        if call_pos < i:
+                            safe = False
+                            break
+                        for mid in b.nodes[i + 1 : call_pos]:
+                            if mid.op in ("ST_BUF", "op_223") and mid.args and mid.args[0] == src_u:
+                                safe = False
+                                break
+                    if not safe:
+                        break
+                if not safe:
+                    continue
+
+                # Replace dst with src in all CALL uses and mark op_223/size/dst dead [st=2]
+                for _, un, uidx in call_uses:
+                    un.args[uidx] = src_u
+                n.op = "UNDEF"
+                n.args = []
+                n.st = 2
+                dst_rec[1].st = 2
+                sz_rec = nmap.get(sz_u)
+                if sz_rec and len(uses_by_uid.get(sz_u, [])) == 1:
+                    sz_rec[1].st = 2
+                changed = True
     return changed
 
 

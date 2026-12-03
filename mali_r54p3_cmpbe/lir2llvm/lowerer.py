@@ -77,6 +77,9 @@ def annotate_lir_from_spirv(mod: LIRModule, spv_mod: object) -> None:
     const_ints: dict[int, int] = {}
     ptr_pointee: dict[int, int] = {}
     ssbo_vars: set[int] = set()
+    input_vars: dict[int, int] = {}
+    input_loc: dict[int, int] = {}
+    scalar_int_types: set[int] = set()
     workgroup_var: Optional[tuple[str, int]] = None
 
     for ins in insns:
@@ -90,15 +93,19 @@ def annotate_lir_from_spirv(mod: LIRModule, spv_mod: object) -> None:
         elif op == "OpDecorate" and len(ins.operands) >= 2:
             target_id = ins.operands[0].value
             dec = ins.operands[1].value
-            if dec in ("Binding", 33):
+            if dec in ("Binding", 33, "Location", 30):
                 bval = None
                 if ins.operands[1].extra_operands:
                     bval = ins.operands[1].extra_operands[0].value
                 elif len(ins.operands) >= 3:
                     bval = ins.operands[2].value
                 if isinstance(bval, int):
-                    bindings[target_id] = bval
+                    if dec in ("Binding", 33):
+                        bindings[target_id] = bval
+                    else:
+                        input_loc[target_id] = bval
         elif op == "OpTypeInt" and ins.result_id is not None and len(ins.operands) >= 2:
+            scalar_int_types.add(ins.result_id)
             w = ins.operands[1].value
             if isinstance(w, int):
                 type_size_bytes[ins.result_id] = max(1, w // 8)
@@ -124,6 +131,8 @@ def annotate_lir_from_spirv(mod: LIRModule, spv_mod: object) -> None:
             sc = ins.operands[2].value
             if sc in ("StorageBuffer", 12):
                 ssbo_vars.add(ins.result_id)
+            elif sc in ("Input", 1):
+                input_vars[ins.result_id] = ins.operands[0].value
             elif sc in ("Workgroup", 4) and workgroup_var is None:
                 pty = ins.operands[0].value
                 pointee = ptr_pointee.get(pty)
@@ -132,6 +141,8 @@ def annotate_lir_from_spirv(mod: LIRModule, spv_mod: object) -> None:
 
     # Trace pointer chains from StorageBuffer variables to live OpLoad / OpStore / OpAtomic*.
     ptr_root: dict[int, int] = {vid: vid for vid in ssbo_vars}
+    for vid in input_vars:
+        ptr_root[vid] = vid
     ssbo_reads: set[int] = set()
     ssbo_writes: set[int] = set()
     ssbo_is_array: set[int] = set()
@@ -237,6 +248,16 @@ def annotate_lir_from_spirv(mod: LIRModule, spv_mod: object) -> None:
         mod.metadata["p11_bindings"] = referenced_bindings
     if p11_uid_binding:
         mod.metadata["p11_uid_binding"] = p11_uid_binding
+
+    # Store live SPIR-V Input Locations for vertex Input SYMBOL.ptr32 resolution in Lir2LlvmLowerer
+    if input_vars:
+        live_in = [vid for vid in sorted(input_vars) if vid in input_loc and vid in ssbo_reads]
+        arr_in = [input_loc[vid] for vid in live_in if ptr_pointee.get(input_vars[vid]) in array_types]
+        int_in = [input_loc[vid] for vid in live_in if ptr_pointee.get(input_vars[vid]) in scalar_int_types]
+        vec_in = [input_loc[vid] for vid in live_in if ptr_pointee.get(input_vars[vid]) not in array_types and ptr_pointee.get(input_vars[vid]) not in scalar_int_types]
+        all_in = [input_loc[vid] for vid in live_in]
+        if all_in:
+            mod.metadata["_spv_input_locs"] = (arr_in, int_in, vec_in, all_in)
 
 
 class Lir2LlvmLowerer:
@@ -399,27 +420,62 @@ class Lir2LlvmLowerer:
                     lines.append(f"  {_r} = bitcast [64 x i8]* {_a} to i8*")
         lines.append(f"  br label %{self.next_reg}")
 
-        # Precompute attribute metadata !N indices: integer index symbols (op_233/op_234) that precede
-        # array/vec4 symbols (op_55/op_214) are declared after them in SPIR-V Location order.
-        attr_syms = [
+        # Precompute attribute metadata !N indices, separating !symb.sinp (inputs) and !symb.sout (outputs)
+        all_attr_syms = [
             _n for _b in ordered_bbs for _n in _b.nodes
             if _n.st != 2 and _n.op == "SYMBOL" and _n.ty in ("p1.ptr32", "ptr32")
         ]
+        if self.cfg.stage == "vertex":
+            inp_syms = [_s for _s in all_attr_syms if _s.ty == "ptr32"]
+            out_syms = [_s for _s in all_attr_syms if _s.ty == "p1.ptr32"]
+        else:
+            inp_syms = all_attr_syms
+            out_syms = []
+
+        attr_in_loc: dict[int, int] = dict(self.mod.metadata.get("attr_in_loc", {}))
+        spv_in_locs = self.mod.metadata.get("_spv_input_locs")
+        if self.cfg.stage == "vertex" and spv_in_locs and inp_syms:
+            arr_in, int_in, vec_in, all_in = spv_in_locs
+            used_locs: set[int] = set()
+            for _sym in inp_syms:
+                if _sym.uid in attr_in_loc:
+                    used_locs.add(attr_in_loc[_sym.uid])
+                    continue
+                _uops = {_u.op for _b in ordered_bbs for _u in _b.nodes if _u.st != 2 and _sym.uid in _u.args}
+                _pool = int_in if ("op_234" in _uops) else (arr_in if ("op_55" in _uops) else vec_in)
+                _picked = next((loc for loc in _pool if loc not in used_locs), None)
+                if _picked is None:
+                    _picked = next((loc for loc in all_in if loc not in used_locs), None)
+                if _picked is not None:
+                    attr_in_loc[_sym.uid] = _picked
+                    used_locs.add(_picked)
+
         attr_md_map: dict[int, int] = {}
-        md_ids = [self.sinp_next + i for i in range(len(attr_syms))]
-        # Check if sym[1] is used by op_233/op_234 and sym[2] is used by op_55/op_214
-        if len(attr_syms) >= 3:
+        sinp_slot_info: dict[int, tuple[int, Optional[int]]] = {}
+        sout_slot_counts: dict[int, int] = {}
+
+        inp_md_ids = [self.sinp_next + i for i in range(len(inp_syms))]
+        if len(inp_syms) >= 3:
             def _sym_users(suid: int) -> set[str]:
                 return {_u.op for _b in ordered_bbs for _u in _b.nodes if _u.st != 2 and suid in _u.args}
-            u1 = _sym_users(attr_syms[1].uid)
-            u2 = _sym_users(attr_syms[2].uid)
+            u1 = _sym_users(inp_syms[1].uid)
+            u2 = _sym_users(inp_syms[2].uid)
             if (u1 & {"op_233", "op_234"}) and (u2 & {"op_55", "op_214"}):
-                md_ids[1], md_ids[2] = md_ids[2], md_ids[1]
-        attr_slot_counts: dict[int, int] = {}
-        for _sym, _mid in zip(attr_syms, md_ids):
+                inp_md_ids[1], inp_md_ids[2] = inp_md_ids[2], inp_md_ids[1]
+
+        for _sym, _mid in zip(inp_syms, inp_md_ids):
             attr_md_map[_sym.uid] = _mid
             _uops = {_u.op for _b in ordered_bbs for _u in _b.nodes if _u.st != 2 and _sym.uid in _u.args}
-            attr_slot_counts[_mid] = 4 if (_uops & {"op_55", "IADD"}) else 1
+            _slots = 4 if (_uops & {"op_55", "IADD"}) else 1
+            sinp_slot_info[_mid] = (_slots, attr_in_loc.get(_sym.uid))
+
+        out_base_md = self.sinp_next + len(inp_syms)
+        for _i, _sym in enumerate(out_syms):
+            _mid = out_base_md + _i
+            attr_md_map[_sym.uid] = _mid
+            _uops = {_u.op for _b in ordered_bbs for _u in _b.nodes if _u.st != 2 and _sym.uid in _u.args}
+            sout_slot_counts[_mid] = 4 if (_uops & {"op_55", "IADD"}) else 1
+        attr_syms = all_attr_syms
         sysval_md = self.sinp_next + len(attr_syms)
         bb_labels: dict[int, str] = {}
         # Track line indices needing label / forward-value backpatching
@@ -1485,12 +1541,22 @@ class Lir2LlvmLowerer:
         fn_block = ["define void @__start() #0 {", *lines, "}", ""]
         decl_block = [sig for _, sig in sorted(self.decls.items())]
         md_block: list[str] = []
-        if attr_slot_counts:
-            sinp_refs = ", ".join(f"!{mid}" for mid in sorted(attr_slot_counts))
+        if sinp_slot_info or sout_slot_counts:
             md_block.append("")
+        if sinp_slot_info:
+            sinp_refs = ", ".join(f"!{mid}" for mid in sorted(sinp_slot_info))
             md_block.append(f"!symb.sinp = !{{{sinp_refs}}}")
-            for ord_i, mid in enumerate(sorted(attr_slot_counts)):
-                md_block.append(f'!{mid} = !{{!"sinp", i32 {attr_slot_counts[mid]}, i32 {ord_i}}}')
+            for ord_i, mid in enumerate(sorted(sinp_slot_info)):
+                slots, fixed_loc = sinp_slot_info[mid]
+                if fixed_loc is not None:
+                    md_block.append(f'!{mid} = !{{!"sinp", i32 {slots}, i32 {ord_i}, i32 {fixed_loc}}}')
+                else:
+                    md_block.append(f'!{mid} = !{{!"sinp", i32 {slots}, i32 {ord_i}}}')
+        if sout_slot_counts:
+            sout_refs = ", ".join(f"!{mid}" for mid in sorted(sout_slot_counts))
+            md_block.append(f"!symb.sout = !{{{sout_refs}}}")
+            for ord_i, mid in enumerate(sorted(sout_slot_counts)):
+                md_block.append(f'!{mid} = !{{!"sout", i32 {sout_slot_counts[mid]}, i32 {ord_i}}}')
         ir_text = "\n".join(header + fn_block + decl_block + md_block)
         llvm_mod = build_module_from_ir_lines(
             fn_name="__start",

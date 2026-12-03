@@ -239,7 +239,13 @@ def p_split_blocks(mod: LIRModule, cfg: CompilerConfig) -> bool:
     """Split oversized basic blocks (0x1d88cb0) after sweeping pre-pass dead nodes."""
     changed = False
     max_nodes = DEFAULT_MAX_NODES_IN_BB
+    mod_next_bb_id = max(
+        (b.bb_id for f in mod.functions for b in f.blocks),
+        default=-1,
+    ) + 1
     for fn in mod.functions:
+        if fn.next_bb_id < mod_next_bb_id:
+            fn.next_bb_id = mod_next_bb_id
         if fn.sweep_st2():
             changed = True
         while True:
@@ -262,6 +268,8 @@ def p_split_blocks(mod: LIRModule, cfg: CompilerConfig) -> bool:
         for b in fn.rpo_blocks():
             if split_large_block(fn, b, max_nodes_in_bb=max_nodes):
                 changed = True
+        if fn.next_bb_id > mod_next_bb_id:
+            mod_next_bb_id = fn.next_bb_id
     return changed
 
 
