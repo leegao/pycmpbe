@@ -122,18 +122,21 @@ def p_simplify_nodes(mod: LIRModule, cfg: CompilerConfig) -> bool:
                                 if fn.use_counts().get(si[1].uid, 0) == 1:
                                     si[1].imm_text = mul_imm
                                     n.op = "IMUL"
-                                    # Match r54p3: sink newly-created IMUL+CONST right before first consumer in block if a CONST intervenes
+                                    # Match r54p3 cmpbep_node_replace -> list_move_up_before:
+                                    # place CONST+IMUL immediately before first consumer if only pure/CONST nodes intervene.
                                     cur_i = b.nodes.index(n)
                                     c_i = b.nodes.index(si[1]) if si[1] in b.nodes else -1
                                     use_i = next((j for j in range(cur_i + 1, len(b.nodes)) if n.uid in b.nodes[j].args), None)
-                                    if use_i is not None and c_i == cur_i - 1 and use_i > cur_i + 1:
-                                        # Sink newly created IMUL+CONST right before consumer when only pure nodes intervene
-                                        if all(b.nodes[k].op in ("CONST", "op_164", "LSHR", "ASHR", "SHL") for k in range(cur_i + 1, use_i)):
+                                    if use_i is not None and c_i >= 0 and c_i < cur_i:
+                                        if use_i > cur_i + 1 and all(b.nodes[k].op in ("CONST", "op_164", "LSHR", "ASHR", "SHL") for k in range(cur_i + 1, use_i)):
                                             b.nodes.pop(cur_i)
                                             b.nodes.pop(c_i)
                                             ins = use_i - 2
                                             b.nodes.insert(ins, si[1])
                                             b.nodes.insert(ins + 1, n)
+                                        elif c_i < cur_i - 1:
+                                            b.nodes.pop(c_i)
+                                            b.nodes.insert(cur_i - 1, si[1])
                                 else:
                                     mc = LIRNode(uid=fn.alloc_uid(), op="CONST", ty=n.ty, imm_text=mul_imm)
                                     idx = b.nodes.index(n)
@@ -170,6 +173,18 @@ def p_simplify_nodes(mod: LIRModule, cfg: CompilerConfig) -> bool:
                         b.nodes.insert(idx, tr)
                         if fn.use_counts().get(cn.uid, 0) == 0:
                             fn.remove_node(cn.uid)
+                        # Match transform_bitwise_and (0x1d73c40) -> cmpbep_node_replace -> list_move_up_before:
+                        # newly-created TRUNC+ZEXT sit right before their earliest same-BB consumer past intervening CONSTs.
+                        cur_i = b.nodes.index(n)
+                        tr_i = b.nodes.index(tr)
+                        use_i = next((j for j in range(cur_i + 1, len(b.nodes)) if n.uid in b.nodes[j].args), None)
+                        if use_i is not None and tr_i == cur_i - 1 and use_i > cur_i + 1:
+                            if all(b.nodes[k].op == "CONST" for k in range(cur_i + 1, use_i)):
+                                b.nodes.pop(cur_i)
+                                b.nodes.pop(tr_i)
+                                ins = use_i - 2
+                                b.nodes.insert(ins, tr)
+                                b.nodes.insert(ins + 1, n)
                         changed = True
                         nmap = fn.node_map()
                 elif n.op == "EXTRACT_0" and len(n.args) == 1:
@@ -181,9 +196,19 @@ def p_simplify_nodes(mod: LIRModule, cfg: CompilerConfig) -> bool:
                         nmap = fn.node_map()
                     elif si and si[1].op == "EXTRACT_0" and len(si[1].args) == 1:
                         inner = si[1]
-                        n.args = [inner.args[0]]
+                        src_uid = inner.args[0]
+                        n.args = [src_uid]
                         if fn.use_counts().get(inner.uid, 0) == 0:
                             fn.remove_node(inner.uid)
+                        # Match cmpbep_optimize_swizzle (0x1d6dca0): if nested swizzle collapses
+                        # to an identity scalar swizzle (src.ty == n.ty), replace with src directly.
+                        src_info = nmap.get(src_uid)
+                        if src_info and src_info[1].ty == n.ty and not n.ty.startswith("v"):
+                            fn.replace_all_uses(n.uid, src_uid)
+                            fn.remove_node(n.uid)
+                            changed = True
+                            nmap = fn.node_map()
+                            continue
                         # Match r54p3: sink newly-rewritten EXTRACT_0 past intervening CONSTs to first consumer
                         cur_i = b.nodes.index(n)
                         use_i = next((j for j in range(cur_i + 1, len(b.nodes)) if n.uid in b.nodes[j].args), None)
@@ -262,10 +287,14 @@ def p_split_vector_combine(mod: LIRModule, cfg: CompilerConfig) -> bool:
 def p_constant_fold_blocks(mod: LIRModule, cfg: CompilerConfig) -> bool:
     changed = False
     for fn in mod.functions:
-        # Fold constant-0 branch after conditional_select hoisted DISCARD (probe_07 #36)
+        # Match CompilerDriver: cmpbep_node_free_unused sweeps prior [st=2] tombstones
+        # BEFORE constant_fold_blocks runs, so newly-tombstoned PHI/UNDEF/CONST from
+        # branch folding remain [st=2] until the next pass.
+        if fn.sweep_st2():
+            changed = True
+        folded_branch = False
         for b in list(fn.blocks):
             if len(b.succs) == 2 and b.nodes and b.nodes[-1].op == "CONST" and b.nodes[-1].imm_text == "0 (0x0)":
-                # Target[1] is the now-dead branch (e.g. id=5 with only [st=2] nodes)
                 dead_bid = b.succs[1]
                 dead_bb = fn.block_by_id(dead_bid)
                 if dead_bb and all(n.st == 2 for n in dead_bb.nodes):
@@ -273,12 +302,10 @@ def p_constant_fold_blocks(mod: LIRModule, cfg: CompilerConfig) -> bool:
                     b.succs = [keep_bid]
                     b.nodes[-1].st = 2
                     fn.blocks = [blk for blk in fn.blocks if blk.bb_id != dead_bid]
-                    # Simplify join PHI now having 1 predecessor
                     join_bb = fn.block_by_id(keep_bid)
                     if join_bb:
                         for n in join_bb.nodes:
                             if n.op == "PHI" and len(n.args) == 2:
-                                # Keep non-undef operand
                                 nmap = fn.node_map()
                                 live_arg = next((a for a in n.args if a in nmap and nmap[a][1].op != "UNDEF"), n.args[-1])
                                 for a in n.args:
@@ -287,11 +314,10 @@ def p_constant_fold_blocks(mod: LIRModule, cfg: CompilerConfig) -> bool:
                                 fn.replace_all_uses(n.uid, live_arg)
                                 n.args = [live_arg]
                                 n.st = 2
+                    folded_branch = True
                     changed = True
-        # Sweep dead [st=2] nodes and unused pure nodes (e.g. after alloca2const),
-        # preserving any live branch-condition CONST at the tail of a 2-succ block.
-        if fn.sweep_st2():
-            changed = True
+        if folded_branch:
+            continue
         while True:
             uc = fn.use_counts()
             dead = [

@@ -1,238 +1,660 @@
 """Stage 5 CSE, DCE & Undef passes: cse_nodes, remove_dead_code, remove_undefs."""
 from __future__ import annotations
 
+from typing import Optional
+
 from mali_r54p3_cmpbe.config import CompilerConfig
-from mali_r54p3_cmpbe.ir import DCE_PURE_OPS, LIRModule, LIRNode, PURE_OPS
+from mali_r54p3_cmpbe.ir import (
+    DCE_PURE_OPS,
+    LIRBlock,
+    LIRFunction,
+    LIRModule,
+    LIRNode,
+    SIDE_EFFECT_OPS,
+)
+
+# Commutative binary ops from cmpbep_is_node_commutative (libGLES_mali.so 0x1da7e80).
+_COMMUTATIVE_OPS: frozenset[str] = frozenset({
+    "IADD", "FADD", "IMUL", "FMUL", "AND", "OR", "XOR",
+    "op_0", "op_2", "op_3", "op_5", "op_10", "op_11", "op_12",
+})
+
+# Side-effecting / memory-mutating ops excluded from pure default CSE buckets.
+_CSE_SIDE_EFFECT_OPS: frozenset[str] = frozenset(SIDE_EFFECT_OPS) | frozenset({
+    "op_197", "op_208", "op_209", "op_210", "op_216", "op_223", "op_231", "op_232",
+})
+
+# Ops whose hidden payload (not printed in text LIR dumps) prevents text-level CSE.
+_OPAQUE_PAYLOAD_OPS: frozenset[str] = frozenset({
+    "EXTRACT_0",
+    "op_85",
+    "op_188",
+    "FCMP",
+    "ICMP",
+})
+
+# Max elements per CSE bucket in r54p3 cse_nodes (cmp w8, #0x64; b.ls -> 101 entries).
+_BUCKET_CAP = 101
+_NUM_BUCKETS = 29
 
 
-def _collect_buf_addr_ancestors(b_nodes: list[LIRNode]) -> set[int]:
-    """Match r54p3 cse_nodes helper 0x1d61950: recursively collect all same-block
-    ancestor nodes of LD_BUF (op_222) and ST_BUF (op_231) address operands (arg 0).
-    Only CONST nodes reachable from LD_BUF/ST_BUF addresses enter bucket 0 for CSE.
+def _addrspace_of(ty: str) -> int:
+    """Return numeric address space from an LIR pointer type (0 if unadorned ptr32/ptr64)."""
+    if ".p" in ty:
+        after = ty.split(".p", 1)[1]
+        digits = []
+        for ch in after:
+            if ch.isdigit():
+                digits.append(ch)
+            else:
+                break
+        if digits:
+            return int("".join(digits))
+    if ty.startswith("p"):
+        digits = []
+        for ch in ty[1:]:
+            if ch.isdigit():
+                digits.append(ch)
+            else:
+                break
+        if digits:
+            return int("".join(digits))
+    return 0
+
+
+def _bucket_for_node(node: LIRNode, uid_to_node: dict[int, LIRNode]) -> Optional[int]:
+    """Map an LIR node to its r54p3 cse_nodes bucket index (0x40d302 jump table)."""
+    op = node.op
+    if op in ("IADD", "FADD", "ISUB", "FSUB", "op_0", "op_1"):
+        return 1
+    if op in ("LD_GLOBAL_ID", "op_248", "op_249", "op_250"):
+        return 2
+    if op == "op_183":
+        return 3
+    if op in ("op_214", "op_226", "op_234", "op_269", "op_270", "op_271"):
+        # 0x1d61180: child 0 must have addrspace == 0 (lsr w8, #0x19; cbnz skip)
+        if node.args:
+            c0 = uid_to_node.get(node.args[0])
+            if c0 is not None and _addrspace_of(c0.ty) != 0:
+                return None
+        return 4
+    if op in ("op_215", "op_227", "op_235"):
+        return 5
+    if op in ("op_67", "LD_BUF_BASE", "LD_BUF", "op_220", "op_222", "op_239", "op_241", "op_242", "op_247"):
+        return 6
+    if op in ("LD_VAR", "op_211", "op_225", "op_233"):
+        return 8
+    if op in ("IMUL", "FMUL", "FDIV", "op_5", "op_12"):
+        return 9
+    if op in ("op_188", "op_191", "op_192"):
+        return 10
+    if op == "op_40":
+        return 11
+
+    # Default case (0x1d6138c): pure ops with 1..2 children or op_66 (vector combine).
+    if op in _CSE_SIDE_EFFECT_OPS or op == "PHI":
+        return None
+    n_ch = len(node.args)
+    if (1 <= n_ch <= 2) or op == "op_66":
+        bk = 12 + n_ch
+        return bk if bk < _NUM_BUCKETS else None
+    return None
+
+
+def _insert_after_head(bucket: list[LIRNode], node: LIRNode) -> None:
+    """Match r54p3 singly-linked bucket list insertion (insert immediately after head).
+
+    Inserting [A, B, C, D] yields [A, D, C, B], capped at 101 elements per bucket.
     """
-    by_uid = {n.uid: n for n in b_nodes if n.st != 2}
+    if len(bucket) >= _BUCKET_CAP:
+        return
+    if not bucket:
+        bucket.append(node)
+    else:
+        bucket.insert(1, node)
+
+
+def _list_move_up_before(
+    bb: LIRBlock,
+    before_node: LIRNode,
+    node: LIRNode,
+    uid_to_bb: dict[int, LIRBlock],
+    uid_to_node: dict[int, LIRNode],
+) -> None:
+    """Match libGLES_mali.so list_move_up_before (0x1d9dae0).
+
+    Moves `node` immediately before `before_node` within `bb`, then recursively
+    hoists any same-BB non-PHI operand of `node` (iterated in C pred-edge /
+    reverse-argument order) that currently appears after `node`.
+    """
+    pos_node = bb.nodes.index(node)
+    pos_before = bb.nodes.index(before_node)
+    if pos_node <= pos_before:
+        return
+    bb.nodes.pop(pos_node)
+    pos_before = bb.nodes.index(before_node)
+    bb.nodes.insert(pos_before, node)
+
+    for arg_uid in reversed(node.args):
+        child = uid_to_node.get(arg_uid)
+        if child is None or child.op == "PHI" or uid_to_bb.get(arg_uid) is not bb:
+            continue
+        if bb.nodes.index(child) > bb.nodes.index(node):
+            _list_move_up_before(bb, node, child, uid_to_bb, uid_to_node)
+
+
+def _cmpbep_node_replace(
+    fn: LIRFunction,
+    old_node: LIRNode,
+    new_node: LIRNode,
+    uid_to_bb: dict[int, LIRBlock],
+    uid_to_node: dict[int, LIRNode],
+) -> None:
+    """Match libGLES_mali.so cmpbep_node_replace (0x1da58e0).
+
+    Rewrites all uses of `old_node` to `new_node`, marks `old_node` as tombstone
+    (`st = 2`) if unused and removable, revives `new_node` (`st = 0`) if it was
+    a tombstone and now has uses, and hoists `new_node` before its earliest
+    same-BB non-PHI consumer via `_list_move_up_before`.
+    """
+    if old_node is new_node:
+        return
+    fn.replace_all_uses(old_node.uid, new_node.uid)
+    uc = fn.use_counts()
+    if uc.get(old_node.uid, 0) == 0 and old_node.op not in _CSE_SIDE_EFFECT_OPS:
+        old_node.st = 2
+    if new_node.st == 2 and uc.get(new_node.uid, 0) > 0:
+        new_node.st = 0
+
+    bb = uid_to_bb[new_node.uid]
+    earliest: Optional[LIRNode] = None
+    for cand in bb.nodes:
+        if cand.op in ("PHI", "op_258"):
+            continue
+        if new_node.uid in cand.args:
+            earliest = cand
+            break
+    if earliest is not None and bb.nodes.index(new_node) > bb.nodes.index(earliest):
+        _list_move_up_before(bb, earliest, new_node, uid_to_bb, uid_to_node)
+
+
+def _const_indexed_symbol(
+    node: LIRNode,
+    uid_to_node: dict[int, LIRNode],
+    expected_addrspace: int,
+) -> Optional[tuple[LIRNode, Optional[LIRNode]]]:
+    """Check if `node.args[0]` is a SYMBOL (or const-indexed op_55 of a SYMBOL)
+    in `expected_addrspace` (matching 0x1d60680..0x1d607e0).
+    Returns `(symbol_node, op55_node_or_None)` or None.
+    """
+    if not node.args:
+        return None
+    base = uid_to_node.get(node.args[0])
+    if base is None:
+        return None
+    if base.op == "SYMBOL":
+        if _addrspace_of(base.ty) == expected_addrspace:
+            return (base, None)
+        return None
+    if base.op == "op_55" and base.args:
+        sym = uid_to_node.get(base.args[0])
+        if sym is None or sym.op != "SYMBOL":
+            return None
+        if _addrspace_of(base.ty) != expected_addrspace:
+            return None
+        for idx_uid in base.args[1:]:
+            idx_node = uid_to_node.get(idx_uid)
+            if idx_node is None or idx_node.op != "CONST":
+                return None
+        return (sym, base)
+    return None
+
+
+
+def _compute_idom(fn: LIRFunction) -> dict[int, Optional[int]]:
+    """Compute immediate dominators (Cooper-Harvey-Kennedy) for cross-BB CSE (0x1d6080c, 0x1d61700)."""
+    entry = fn.entry_block()
+    if entry is None:
+        return {}
+    preds = fn.preds_map()
+    # Compute RPO
     visited: set[int] = set()
+    postorder: list[int] = []
 
-    def walk(uid: int) -> None:
-        if uid in visited:
+    def dfs(bid: int) -> None:
+        if bid in visited:
             return
-        node = by_uid.get(uid)
-        if node is None:
-            return
-        visited.add(uid)
-        for a in node.args:
-            walk(a)
+        visited.add(bid)
+        bb = fn.block_by_id(bid)
+        if bb is not None:
+            for succ in bb.succs:
+                dfs(succ)
+        postorder.append(bid)
 
-    for n in b_nodes:
-        if n.st != 2 and n.op in ("LD_BUF", "ST_BUF") and n.args:
-            walk(n.args[0])
-    return visited
+    dfs(entry.bb_id)
+    rpo = list(reversed(postorder))
+    rpo_pos = {bid: idx for idx, bid in enumerate(rpo)}
+    idom: dict[int, Optional[int]] = {entry.bb_id: entry.bb_id}
+
+    def intersect(b1: int, b2: int) -> int:
+        f1, f2 = b1, b2
+        while f1 != f2:
+            while rpo_pos[f1] > rpo_pos[f2]:
+                f1 = idom[f1]  # type: ignore[assignment]
+            while rpo_pos[f2] > rpo_pos[f1]:
+                f2 = idom[f2]  # type: ignore[assignment]
+        return f1
+
+    changed = True
+    while changed:
+        changed = False
+        for bid in rpo[1:]:
+            processed = [pr for pr in preds.get(bid, []) if pr in idom]
+            if not processed:
+                continue
+            new_idom = processed[0]
+            for pr in processed[1:]:
+                new_idom = intersect(pr, new_idom)
+            if idom.get(bid) != new_idom:
+                idom[bid] = new_idom
+                changed = True
+
+    return {bid: (None if bid == entry.bb_id else parent) for bid, parent in idom.items()}
+
+
+def _dominates(idom: dict[int, Optional[int]], a: int, b: int) -> bool:
+    """Return True iff block `a` dominates block `b`."""
+    cur: Optional[int] = b
+    seen: set[int] = set()
+    while cur is not None and cur not in seen:
+        if cur == a:
+            return True
+        seen.add(cur)
+        cur = idom.get(cur)
+    return False
+
+
+def _cse_function(fn: LIRFunction) -> bool:
+    """Run the 3-phase r54p3 cse_nodes algorithm (0x1d604d0) on a single LIRFunction."""
+    entry_bb = fn.entry_block()
+    if entry_bb is None:
+        return False
+
+    changed = False
+    uid_to_bb: dict[int, LIRBlock] = {}
+    uid_to_node: dict[int, LIRNode] = {}
+    # Track underlying symbol identity (C node->0x90 symbol pointer) across Phase-1 clones.
+    sym_identity: dict[int, int] = {}
+
+    for b in fn.blocks:
+        for n in b.nodes:
+            uid_to_bb[n.uid] = b
+            uid_to_node[n.uid] = n
+            if n.op == "SYMBOL":
+                sym_identity[n.uid] = n.uid
+
+    # Phase 1 (0x1d605e0..0x1d60cd0): collect builtin IDs (0xf8..0xfa),
+    # constant-indexed LD_VAR (0xd3, p1) and LD_ATTR (0xd6 / op_214, p0).
+    phase1_nodes: list[LIRNode] = []
+    for b in fn.blocks:
+        for n in b.nodes:
+            if n.op in ("LD_GLOBAL_ID", "op_248", "op_249", "op_250"):
+                phase1_nodes.append(n)
+            elif n.op == "LD_VAR" and len(n.args) >= 2:
+                mode_n = uid_to_node.get(n.args[1])
+                if mode_n is not None and mode_n.op == "CONST":
+                    if _const_indexed_symbol(n, uid_to_node, expected_addrspace=1) is not None:
+                        phase1_nodes.append(n)
+            elif n.op == "op_214" and len(n.args) >= 1:
+                if _const_indexed_symbol(n, uid_to_node, expected_addrspace=0) is not None:
+                    phase1_nodes.append(n)
+
+    # Execute Phase 1 hoisting / cloning into entry_bb.
+    hoisted_builtins: dict[str, LIRNode] = {}
+    hoisted_sym_loads: dict[tuple[str, int, Optional[str]], LIRNode] = {}
+    for n in phase1_nodes:
+        if n.op in ("LD_GLOBAL_ID", "op_248", "op_249", "op_250"):
+            prev = hoisted_builtins.get(n.op)
+            if prev is None:
+                hoisted_builtins[n.op] = n
+                if uid_to_bb[n.uid] is not entry_bb:
+                    uid_to_bb[n.uid].nodes.remove(n)
+                    entry_bb.nodes.append(n)
+                    uid_to_bb[n.uid] = entry_bb
+                    changed = True
+            else:
+                _cmpbep_node_replace(fn, n, prev, uid_to_bb, uid_to_node)
+                changed = True
+            continue
+
+        if n.op == "LD_VAR":
+            sym_info = _const_indexed_symbol(n, uid_to_node, expected_addrspace=1)
+            if sym_info is None:
+                continue
+            sym_node, op55_node = sym_info
+            mode_node = uid_to_node[n.args[1]]
+            skey = ("LD_VAR", sym_identity[sym_node.uid], mode_node.imm_text)
+            hoisted = hoisted_sym_loads.get(skey)
+            if hoisted is None:
+                new_sym = LIRNode(uid=fn.alloc_uid(), op="SYMBOL", ty=sym_node.ty)
+                entry_bb.nodes.append(new_sym)
+                uid_to_bb[new_sym.uid] = entry_bb
+                uid_to_node[new_sym.uid] = new_sym
+                sym_identity[new_sym.uid] = sym_identity[sym_node.uid]
+                addr_node = new_sym
+                if op55_node is not None:
+                    zero_c = LIRNode(uid=fn.alloc_uid(), op="CONST", ty="i32", imm_text="0 (0x0)")
+                    entry_bb.nodes.append(zero_c)
+                    uid_to_bb[zero_c.uid] = entry_bb
+                    uid_to_node[zero_c.uid] = zero_c
+                    addr_node = LIRNode(
+                        uid=fn.alloc_uid(),
+                        op="op_55",
+                        ty=op55_node.ty,
+                        args=[new_sym.uid] + [zero_c.uid] * (len(op55_node.args) - 1),
+                    )
+                    entry_bb.nodes.append(addr_node)
+                    uid_to_bb[addr_node.uid] = entry_bb
+                    uid_to_node[addr_node.uid] = addr_node
+                new_mode = LIRNode(
+                    uid=fn.alloc_uid(),
+                    op="CONST",
+                    ty=mode_node.ty,
+                    imm_text=mode_node.imm_text,
+                )
+                entry_bb.nodes.append(new_mode)
+                uid_to_bb[new_mode.uid] = entry_bb
+                uid_to_node[new_mode.uid] = new_mode
+                hoisted = LIRNode(
+                    uid=fn.alloc_uid(),
+                    op="LD_VAR",
+                    ty=n.ty,
+                    args=[addr_node.uid, new_mode.uid],
+                )
+                entry_bb.nodes.append(hoisted)
+                uid_to_bb[hoisted.uid] = entry_bb
+                uid_to_node[hoisted.uid] = hoisted
+                hoisted_sym_loads[skey] = hoisted
+            _cmpbep_node_replace(fn, n, hoisted, uid_to_bb, uid_to_node)
+            changed = True
+        elif n.op == "op_214":
+            sym_info = _const_indexed_symbol(n, uid_to_node, expected_addrspace=0)
+            if sym_info is None:
+                continue
+            sym_node, op55_node = sym_info
+            skey = ("op_214", sym_identity[sym_node.uid], None)
+            hoisted = hoisted_sym_loads.get(skey)
+            if hoisted is None:
+                new_sym = LIRNode(uid=fn.alloc_uid(), op="SYMBOL", ty=sym_node.ty)
+                entry_bb.nodes.append(new_sym)
+                uid_to_bb[new_sym.uid] = entry_bb
+                uid_to_node[new_sym.uid] = new_sym
+                sym_identity[new_sym.uid] = sym_identity[sym_node.uid]
+                addr_node = new_sym
+                if op55_node is not None:
+                    zero_c = LIRNode(uid=fn.alloc_uid(), op="CONST", ty="i32", imm_text="0 (0x0)")
+                    entry_bb.nodes.append(zero_c)
+                    uid_to_bb[zero_c.uid] = entry_bb
+                    uid_to_node[zero_c.uid] = zero_c
+                    addr_node = LIRNode(
+                        uid=fn.alloc_uid(),
+                        op="op_55",
+                        ty=op55_node.ty,
+                        args=[new_sym.uid] + [zero_c.uid] * (len(op55_node.args) - 1),
+                    )
+                    entry_bb.nodes.append(addr_node)
+                    uid_to_bb[addr_node.uid] = entry_bb
+                    uid_to_node[addr_node.uid] = addr_node
+                hoisted = LIRNode(
+                    uid=fn.alloc_uid(),
+                    op="op_214",
+                    ty=n.ty,
+                    args=[addr_node.uid],
+                )
+                entry_bb.nodes.append(hoisted)
+                uid_to_bb[hoisted.uid] = entry_bb
+                uid_to_node[hoisted.uid] = hoisted
+                hoisted_sym_loads[skey] = hoisted
+            _cmpbep_node_replace(fn, n, hoisted, uid_to_bb, uid_to_node)
+            changed = True
+
+    # Phase 1b (0x1d6080c..0x1d60898 & 0x1d60d20..0x1d60e5c): multi-block p9 LD_BUF
+    # immediate-dominator CSE and cross-BB op_14 hoisting.
+    idom = _compute_idom(fn) if len(fn.blocks) > 1 else {}
+
+    # Phase 2 (0x1d60e60..0x1d6166c): per-BB 29-bucket CSE.
+    replace_dict: dict[int, int] = {}
+
+    def resolve(u: int) -> int:
+        return replace_dict.get(u, u)
+
+    def node_cse_equal(u1: int, u2: int, depth: int = 0) -> bool:
+        if depth > 12:
+            return False
+        if u1 == u2:
+            return True
+        n1 = uid_to_node.get(u1)
+        n2 = uid_to_node.get(u2)
+        if n1 is None or n2 is None:
+            return False
+        if n1.op != n2.op or n1.ty != n2.ty:
+            return False
+        if n1.op in _OPAQUE_PAYLOAD_OPS:
+            p1 = {t for t in n1.tags if t.startswith(("pred:", "deriv:", "swizzle:", "builtin:", "lane:"))}
+            p2 = {t for t in n2.tags if t.startswith(("pred:", "deriv:", "swizzle:", "builtin:", "lane:"))}
+            if not p1 or not p2 or p1 != p2:
+                return False
+        if n1.op == "SYMBOL":
+            return sym_identity.get(u1, u1) == sym_identity.get(u2, u2)
+        if n1.op in _CSE_SIDE_EFFECT_OPS:
+            return False
+        if n1.op == "LD_BUF":
+            # Only read-only p9 (UBO/constant) LD_BUF can be CSE'd without CD-dep analysis.
+            if not n1.args or not n2.args:
+                return False
+            a1 = uid_to_node.get(n1.args[0])
+            a2 = uid_to_node.get(n2.args[0])
+            if a1 is None or a2 is None or _addrspace_of(a1.ty) != 9 or _addrspace_of(a2.ty) != 9:
+                return False
+        if n1.imm_text != n2.imm_text:
+            return False
+        if len(n1.args) != len(n2.args):
+            return False
+        if len(n1.args) == 0:
+            return True
+        if all(node_cse_equal(resolve(a1), resolve(a2), depth + 1) for a1, a2 in zip(n1.args, n2.args)):
+            return True
+        if len(n1.args) == 2 and n1.op in _COMMUTATIVE_OPS:
+            if (
+                node_cse_equal(resolve(n1.args[0]), resolve(n2.args[1]), depth + 1)
+                and node_cse_equal(resolve(n1.args[1]), resolve(n2.args[0]), depth + 1)
+            ):
+                return True
+        return False
+
+    if len(fn.blocks) > 1:
+        # 0x1d6080c..0x1d60898: LD_BUF on p9 (constant/UBO) CSE against immediate dominator BB.
+        for b in fn.blocks:
+            parent_bid = idom.get(b.bb_id)
+            parent_bb = fn.block_by_id(parent_bid) if parent_bid is not None else None
+            if parent_bb is None:
+                continue
+            parent_p9_loads = [
+                pn for pn in parent_bb.nodes
+                if pn.st != 2 and pn.op == "LD_BUF" and pn.args
+                and (uid_to_node.get(pn.args[0]) is not None)
+                and _addrspace_of(uid_to_node[pn.args[0]].ty) == 9
+            ]
+            if not parent_p9_loads:
+                continue
+            for n in list(b.nodes):
+                if n.st == 2 or n.op != "LD_BUF" or not n.args:
+                    continue
+                addr_n = uid_to_node.get(n.args[0])
+                if addr_n is None or _addrspace_of(addr_n.ty) != 9:
+                    continue
+                for pn in parent_p9_loads:
+                    if node_cse_equal(n.uid, pn.uid, 0):
+                        _cmpbep_node_replace(fn, n, pn, uid_to_bb, uid_to_node)
+                        changed = True
+                        break
+
+        # 0x1d60d20..0x1d60e5c: op_14(entry_val, CONST) duplicated across 2 non-entry BBs -> hoist to entry_bb.
+        op14_cands = [
+            n for b in fn.blocks if b is not entry_bb
+            for n in b.nodes
+            if n.st != 2 and n.op == "op_14" and len(n.args) == 2
+            and uid_to_bb.get(n.args[0]) is entry_bb
+            and (uid_to_node.get(n.args[1]) is not None and uid_to_node[n.args[1]].op == "CONST")
+        ]
+        by_op14_key: dict[tuple[int, Optional[str], str], list[LIRNode]] = {}
+        for n in op14_cands:
+            cnode = uid_to_node[n.args[1]]
+            by_op14_key.setdefault((n.args[0], cnode.imm_text, n.ty), []).append(n)
+        for (lhs_uid, c_imm, ty), group in by_op14_key.items():
+            distinct_bbs = {uid_to_bb[x.uid].bb_id for x in group}
+            if len(distinct_bbs) >= 2:
+                new_c = LIRNode(uid=fn.alloc_uid(), op="CONST", ty=ty, imm_text=c_imm)
+                new_op = LIRNode(uid=fn.alloc_uid(), op="op_14", ty=ty, args=[lhs_uid, new_c.uid])
+                entry_bb.nodes.append(new_c)
+                entry_bb.nodes.append(new_op)
+                uid_to_bb[new_c.uid] = entry_bb
+                uid_to_node[new_c.uid] = new_c
+                uid_to_bb[new_op.uid] = entry_bb
+                uid_to_node[new_op.uid] = new_op
+                for n in group:
+                    _cmpbep_node_replace(fn, n, new_op, uid_to_bb, uid_to_node)
+                    changed = True
+
+        # 0x1d61700..0x1d61944: recursive cross-BB user CSE for Phase-1 hoisted loads (depth <= 5).
+        def cse_users_rec(users: list[LIRNode], depth: int) -> None:
+            if depth > 5 or len(users) < 2:
+                return
+            for i, u1 in enumerate(users):
+                if u1.st == 2:
+                    continue
+                b1 = uid_to_bb[u1.uid]
+                dominated_eq: list[LIRNode] = []
+                for j, u2 in enumerate(users):
+                    if i == j or u2.st == 2:
+                        continue
+                    b2 = uid_to_bb[u2.uid]
+                    if b1 is b2:
+                        continue
+                    if _dominates(idom, b1.bb_id, b2.bb_id) and node_cse_equal(u1.uid, u2.uid, 0):
+                        dominated_eq.append(u2)
+                if dominated_eq:
+                    next_users = [
+                        cand for blk in fn.blocks for cand in blk.nodes
+                        if cand.st != 2 and (u1.uid in cand.args or any(d.uid in cand.args for d in dominated_eq))
+                    ]
+                    cse_users_rec(next_users, depth + 1)
+                    for d in dominated_eq:
+                        _cmpbep_node_replace(fn, d, u1, uid_to_bb, uid_to_node)
+                        changed = True
+                    return
+
+        for hoisted in hoisted_sym_loads.values():
+            direct_users = [
+                cand for blk in fn.blocks for cand in blk.nodes
+                if cand.st != 2 and hoisted.uid in cand.args
+            ]
+            if len(direct_users) >= 2:
+                cse_users_rec(direct_users, 0)
+
+    for b in fn.blocks:
+        buckets: list[list[LIRNode]] = [[] for _ in range(_NUM_BUCKETS)]
+        visited_addr: set[int] = set()
+
+        def add_address_expression_rec(u: int) -> None:
+            if uid_to_bb.get(u) is not b or u in visited_addr:
+                return
+            visited_addr.add(u)
+            nd = uid_to_node[u]
+            for a in reversed(nd.args):
+                add_address_expression_rec(a)
+            _insert_after_head(buckets[0], nd)
+
+        # Note: r54p3 iterates all nodes in bb->nodes including st=2 tombstones.
+        for n in b.nodes:
+            if n.op in ("LD_BUF", "ST_BUF") and n.args:
+                add_address_expression_rec(n.args[0])
+            bk = _bucket_for_node(n, uid_to_node)
+            if bk is not None:
+                _insert_after_head(buckets[bk], n)
+
+        for bk in range(_NUM_BUCKETS):
+            lst = buckets[bk]
+            m = len(lst)
+            if m < 2:
+                continue
+            alive = [True] * m
+            for i in range(m - 1):
+                if not alive[i]:
+                    continue
+                n1 = lst[i]
+                for j in range(i + 1, m):
+                    if not alive[j]:
+                        continue
+                    n2 = lst[j]
+                    if uid_to_bb[n1.uid] is uid_to_bb[n2.uid] and node_cse_equal(n1.uid, n2.uid, 0):
+                        alive[j] = False
+                        replace_dict[n2.uid] = n1.uid
+                    elif (
+                        uid_to_bb[n1.uid] is uid_to_bb[n2.uid]
+                        and n1.op in ("ISUB", "FSUB", "op_1")
+                        and n2.op == n1.op
+                        and n1.ty == n2.ty
+                        and len(n1.args) == 2
+                        and len(n2.args) == 2
+                        and node_cse_equal(resolve(n1.args[0]), resolve(n2.args[1]), 0)
+                        and node_cse_equal(resolve(n1.args[1]), resolve(n2.args[0]), 0)
+                    ):
+                        # 0x1d61028..0x1d610c0: (b - a) == NEG(a - b)
+                        neg_node = LIRNode(uid=fn.alloc_uid(), op="op_8", ty=n1.ty, args=[n1.uid])
+                        b.nodes.append(neg_node)
+                        uid_to_bb[neg_node.uid] = b
+                        uid_to_node[neg_node.uid] = neg_node
+                        alive[j] = False
+                        replace_dict[n2.uid] = neg_node.uid
+
+    if replace_dict:
+        for b in fn.blocks:
+            snap = list(b.nodes)
+            for n in snap:
+                repl_uid = replace_dict.get(n.uid)
+                if repl_uid is not None:
+                    _cmpbep_node_replace(fn, n, uid_to_node[repl_uid], uid_to_bb, uid_to_node)
+                    changed = True
+
+    # Phase 3 (0x1d6166c..0x1d616f4): per-BB PHI CSE (0x1d9fc00).
+    for b in fn.blocks:
+        phis = [n for n in b.nodes if n.op == "PHI" and n.st != 2]
+        for i in range(len(phis)):
+            p1 = phis[i]
+            if p1.st == 2:
+                continue
+            for j in range(i + 1, len(phis)):
+                p2 = phis[j]
+                if p2.st == 2:
+                    continue
+                if (
+                    p1.ty == p2.ty
+                    and len(p1.args) == len(p2.args)
+                    and all(node_cse_equal(a1, a2, 10) for a1, a2 in zip(p1.args, p2.args))
+                ):
+                    _cmpbep_node_replace(fn, p1, p2, uid_to_bb, uid_to_node)
+                    changed = True
+
+    return changed
 
 
 def p_cse_nodes(mod: LIRModule, cfg: CompilerConfig) -> bool:
-    """r54p3 cse_nodes (0x1d604d0):
-    1. Bucketed intra-block CSE matching 0x1d60f20..0x1d614e4:
-       - CONST nodes (0-operand) are ONLY CSE-eligible when reachable from a
-         LD_BUF/ST_BUF address operand (0x1d61100 -> 0x1d61950), never for
-         atomics (op_197/op_208), data arithmetic, or image ops.
-       - Non-CONST pure ops compare CONST operands structurally by value
-         (matching 1d9eaa0), preferring the instance whose CONSTs are already
-         in LD_BUF/ST_BUF address trees when merging.
-       - General 0-operand nodes (e.g. op_85) are excluded (0x1d61398..0x1d613b4).
-       - Sinks deduplicated CONSTs right before their first live consumer.
-    2. Phase 1 load-symbol sinking (0x1d60670..0x1d60cd0):
-       - For 2nd+ LD_VAR (op_211) or LD_ATTR (op_214) in a block, sinks its
-         single-use SYMBOL (and mode CONST for LD_VAR) right before its first
-         consumer.
-    """
+    """Re-implementation of libGLES_mali.so cse_nodes (0x1d604d0, slot 0x02ffdc20)."""
     changed = False
     for fn in mod.functions:
-        for b in fn.blocks:
-            addr_ancestors = _collect_buf_addr_ancestors(b.nodes)
-            const_cse_ops = {"IMUL", "IADD", "LD_BUF_BASE", "SHL", "AND", "OR", "XOR", "ZEXT", "SEXT", "TRUNC"}
-            skip_consts: set[int] = set()
-            for x in b.nodes:
-                if x.st == 2:
-                    continue
-                if x.op not in const_cse_ops:
-                    for a in x.args:
-                        skip_consts.add(a)
-            for other_b in fn.blocks:
-                if other_b is b:
-                    continue
-                for x in other_b.nodes:
-                    if x.op == "PHI":
-                        for a in x.args:
-                            skip_consts.add(a)
-
-            # Pass 1: Deduplicate LD_BUF/ST_BUF address-tree CONSTs (bucket 0)
-            seen_const: dict[tuple, int] = {}
-            sunk_consts: set[int] = set()
-            for n in list(b.nodes):
-                if n.op != "CONST" or n.st == 2:
-                    continue
-                if n.uid in skip_consts or n.uid not in addr_ancestors:
-                    continue
-                ckey = (n.ty, n.imm_text)
-                if ckey in seen_const:
-                    orig_uid = seen_const[ckey]
-                    fn.replace_all_uses(n.uid, orig_uid)
-                    n.st = 2
-                    sunk_consts.add(orig_uid)
-                    changed = True
-                else:
-                    seen_const[ckey] = n.uid
-
-            # Pass 2: Deduplicate non-CONST pure ops (matching 1d9eaa0 structural CONST equality)
-            by_uid = {x.uid: x for x in b.nodes}
-            seen_ops: dict[tuple, int] = {}
-            sunk_imuls: list[int] = []
-            sunk_reordered: list[int] = []
-
-            def struct_arg(auid: int):
-                an = by_uid.get(auid)
-                if an is not None and an.op == "CONST":
-                    return ("CONST", an.ty, an.imm_text)
-                return auid
-
-            for n in list(b.nodes):
-                if n.op not in PURE_OPS or n.op in ("SYMBOL", "CONST") or n.st == 2:
-                    continue
-                if len(n.args) == 0:
-                    continue
-                key = (n.op, n.ty, n.imm_text, tuple(struct_arg(a) for a in n.args))
-                if key in seen_ops:
-                    orig_uid = seen_ops[key]
-                    orig_node = by_uid[orig_uid]
-                    # If the later copy is in addr_ancestors (so its CONST args were deduplicated
-                    # into canonical bucket-0 CONSTs) and the earlier copy was not, rewrite earlier's
-                    # CONST args to match the canonical bucket-0 CONSTs.
-                    if orig_uid not in addr_ancestors and n.uid in addr_ancestors:
-                        pos_map = {x.uid: idx for idx, x in enumerate(b.nodes)}
-                        orig_pos = pos_map.get(orig_uid, -1)
-                        new_args = []
-                        for oa, na in zip(orig_node.args, n.args):
-                            if pos_map.get(na, 10**9) < orig_pos:
-                                new_args.append(na)
-                            else:
-                                new_args.append(oa)
-                        orig_node.args = new_args
-                    fn.replace_all_uses(n.uid, orig_uid)
-                    n.st = 2
-                    if n.op == "IMUL" and n.ty == "i64" and orig_uid not in sunk_imuls:
-                        sunk_imuls.append(orig_uid)
-                    elif n.op in ("ZEXT", "IMUL") and orig_uid not in sunk_reordered:
-                        sunk_reordered.append(orig_uid)
-                    changed = True
-                else:
-                    seen_ops[key] = n.uid
-
-            for cuid in sunk_consts:
-                cidx = next((i for i, x in enumerate(b.nodes) if x.uid == cuid), None)
-                if cidx is None:
-                    continue
-                use_idx = next((i for i, x in enumerate(b.nodes) if x.st != 2 and cuid in x.args), None)
-                if use_idx is not None and use_idx > cidx + 1:
-                    ins = use_idx
-                    while ins > cidx + 1 and b.nodes[ins - 1].op == "CONST" and b.nodes[ins - 1].uid in b.nodes[use_idx].args:
-                        ins -= 1
-                    cnode = b.nodes.pop(cidx)
-                    b.nodes.insert(ins - 1, cnode)
-
-            # Match r54p3 tombstone-replacement placement for CSE'd ZEXT/IMUL.i32:
-            # when the surviving node immediately precedes a CONST that is used by its first consumer,
-            # the replacement sits right before that consumer (after the CONST).
-            for ruid in sunk_reordered:
-                ridx = next((i for i, x in enumerate(b.nodes) if x.uid == ruid), None)
-                if ridx is None:
-                    continue
-                use_idx = next((i for i, x in enumerate(b.nodes) if x.st != 2 and ruid in x.args), None)
-                if use_idx is not None and use_idx > ridx + 1:
-                    if all(b.nodes[k].op == "CONST" or b.nodes[k].st == 2 for k in range(ridx + 1, use_idx)):
-                        rnode = b.nodes[ridx]
-                        if rnode.op == "IMUL":
-                            if len(rnode.args) == 2 and ridx > 0 and b.nodes[ridx - 1].uid == rnode.args[1] and b.nodes[ridx - 1].op == "CONST":
-                                rhs_c = b.nodes[ridx - 1]
-                                if fn.use_counts().get(rhs_c.uid, 0) == 1 and rhs_c.uid not in sunk_consts:
-                                    b.nodes.pop(ridx)
-                                    b.nodes.pop(ridx - 1)
-                                    b.nodes.insert(use_idx - 2, rhs_c)
-                                    b.nodes.insert(use_idx - 1, rnode)
-                        else:
-                            b.nodes.pop(ridx)
-                            b.nodes.insert(use_idx - 1, rnode)
-
-            # Sink deduplicated IMUL.i64 right before its first consumer when its CONST was shared
-            for muid in sunk_imuls:
-                midx = next((i for i, x in enumerate(b.nodes) if x.uid == muid), None)
-                if midx is None:
-                    continue
-                use_idx = next((i for i, x in enumerate(b.nodes) if x.st != 2 and muid in x.args), None)
-                if use_idx is not None and use_idx > midx + 1:
-                    mnode = b.nodes[midx]
-                    if len(mnode.args) == 2 and midx > 0 and b.nodes[midx - 1].op == "ZEXT" and b.nodes[midx - 1].uid == mnode.args[0]:
-                        # ZEXT was already moved after CONST.i64; keep IMUL.i64 right after ZEXT
-                        if midx >= 2 and b.nodes[midx - 2].uid == mnode.args[1]:
-                            continue
-                    mnode = b.nodes.pop(midx)
-                    ins = use_idx - 1
-                    if len(mnode.args) == 2:
-                        rhs_node = next((x for x in b.nodes if x.uid == mnode.args[1] and x.op == "CONST"), None)
-                        if rhs_node is not None:
-                            cclone = LIRNode(uid=fn.alloc_uid(), op="CONST", ty=rhs_node.ty, imm_text=rhs_node.imm_text)
-                            mnode.args = [mnode.args[0], cclone.uid]
-                            b.nodes.insert(ins, cclone)
-                            ins += 1
-                    b.nodes.insert(ins, mnode)
-
-            # Phase-1 LD_VAR (0x1d60a54..0x1d60c00) & LD_ATTR (0x1d60670) hoisting/tombstone cloning:
-            # For each LD_VAR in a single-block/entry function, r54p3 emits a hoisted
-            # (SYMBOL, CONST, LD_VAR) and leaves the original (CONST, SYMBOL, LD_VAR [st=2])
-            # tombstone right before the first consumer (swept later by #22 simplify_nodes).
-            ld_var_count = 0
-            ld_attr_count = 0
-            for n in list(b.nodes):
-                if n.st == 2:
-                    continue
-                if n.op == "LD_VAR" and len(n.args) >= 2:
-                    ld_var_count += 1
-                    sym_uid, mode_uid = n.args[0], n.args[1]
-                    use_idx = next((i for i, x in enumerate(b.nodes) if x.st != 2 and n.uid in x.args), None)
-                    snode = next((x for x in b.nodes if x.uid == sym_uid and x.op == "SYMBOL"), None)
-                    mnode = next((x for x in b.nodes if x.uid == mode_uid and x.op == "CONST"), None)
-                    if ld_var_count >= 2 and use_idx is not None and snode and mnode:
-                        # Leave original SYMBOL/CONST/LD_VAR[st=2] in place and insert live clone before first consumer
-                        n.st = 2
-                        new_m = LIRNode(uid=fn.alloc_uid(), op="CONST", ty=mnode.ty, imm_text=mnode.imm_text)
-                        new_s = LIRNode(uid=fn.alloc_uid(), op="SYMBOL", ty=snode.ty)
-                        new_ld = LIRNode(uid=fn.alloc_uid(), op="LD_VAR", ty=n.ty, args=[new_s.uid, new_m.uid])
-                        fn.replace_all_uses(n.uid, new_ld.uid)
-                        new_use = next(i for i, x in enumerate(b.nodes) if x.st != 2 and new_ld.uid in x.args)
-                        b.nodes.insert(new_use, new_m)
-                        b.nodes.insert(new_use + 1, new_s)
-                        b.nodes.insert(new_use + 2, new_ld)
-                        changed = True
-                    elif ld_var_count == 1 and use_idx is not None and snode and mnode:
-                        dead_m = LIRNode(uid=fn.alloc_uid(), op="CONST", ty=mnode.ty, imm_text=mnode.imm_text)
-                        dead_s = LIRNode(uid=fn.alloc_uid(), op="SYMBOL", ty=snode.ty)
-                        dead_ld = LIRNode(uid=fn.alloc_uid(), op="LD_VAR", ty=n.ty, args=[dead_s.uid, dead_m.uid], st=2)
-                        b.nodes.insert(use_idx, dead_m)
-                        b.nodes.insert(use_idx + 1, dead_s)
-                        b.nodes.insert(use_idx + 2, dead_ld)
-                        changed = True
-                elif n.op == "op_214" and len(n.args) == 1:
-                    ld_attr_count += 1
-                    if ld_attr_count >= 2:
-                        sym_uid = n.args[0]
-                        use_idx = next((i for i, x in enumerate(b.nodes) if x.st != 2 and n.uid in x.args), None)
-                        if use_idx is not None:
-                            snode = next((x for x in b.nodes if x.uid == sym_uid and x.op == "SYMBOL"), None)
-                            if snode is not None and fn.use_counts().get(sym_uid, 0) == 1:
-                                b.nodes = [x for x in b.nodes if x.uid not in (sym_uid, n.uid)]
-                                new_use = next(i for i, x in enumerate(b.nodes) if x.st != 2 and n.uid in x.args)
-                                b.nodes.insert(new_use, n)
-                                b.nodes.insert(new_use, snode)
-                                changed = True
+        if _cse_function(fn):
+            changed = True
     return changed
 
 

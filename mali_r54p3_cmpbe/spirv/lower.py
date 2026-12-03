@@ -419,7 +419,7 @@ def lower_spirv_module_to_lir(spv: SpirvModule, entry_name: Optional[str] = None
                 _, bvar, lane_id, _ = ptr_origin[ptr_id]
                 if builtin_vars.get(bvar) == "GlobalInvocationId":
                     gid = ensure_global_id(cur_bb)
-                    ex = LIRNode(uid=fn.alloc_uid(), op="EXTRACT_0", ty=res_ty, args=[gid])
+                    ex = LIRNode(uid=fn.alloc_uid(), op="EXTRACT_0", ty=res_ty, args=[gid], tags={"swizzle:0", "lane:0"})
                     cur_bb.nodes.append(ex)
                     spv_to_uid[inst.result_id] = ex.uid
                     continue
@@ -467,7 +467,7 @@ def lower_spirv_module_to_lir(spv: SpirvModule, entry_name: Optional[str] = None
         if op in _FCMP_OPS and inst.result_id is not None:
             lhs = ensure_val(int(inst.operands[2].value))
             rhs = ensure_val(int(inst.operands[3].value))
-            node = LIRNode(uid=fn.alloc_uid(), op="FCMP", ty="b32", args=[lhs, rhs])
+            node = LIRNode(uid=fn.alloc_uid(), op="FCMP", ty="b32", args=[lhs, rhs], tags={f"pred:{op}"})
             cur_bb.nodes.append(node)
             spv_to_uid[inst.result_id] = node.uid
             continue
@@ -475,7 +475,7 @@ def lower_spirv_module_to_lir(spv: SpirvModule, entry_name: Optional[str] = None
         if op in _ICMP_OPS and inst.result_id is not None:
             lhs = ensure_val(int(inst.operands[2].value))
             rhs = ensure_val(int(inst.operands[3].value))
-            node = LIRNode(uid=fn.alloc_uid(), op="ICMP", ty="b32", args=[lhs, rhs])
+            node = LIRNode(uid=fn.alloc_uid(), op="ICMP", ty="b32", args=[lhs, rhs], tags={f"pred:{op}"})
             cur_bb.nodes.append(node)
             spv_to_uid[inst.result_id] = node.uid
             continue
@@ -555,7 +555,7 @@ def lower_spirv_module_to_lir(spv: SpirvModule, entry_name: Optional[str] = None
         if op in ("OpDPdx", "OpDPdxCoarse", "OpDPdy", "OpDPdyCoarse") and inst.result_id is not None and inst.result_type_id is not None:
             res_ty = _spirv_type_to_lir(spv, inst.result_type_id)
             src = ensure_val(int(inst.operands[2].value))
-            node = LIRNode(uid=fn.alloc_uid(), op="op_188", ty=res_ty, args=[src])
+            node = LIRNode(uid=fn.alloc_uid(), op="op_188", ty=res_ty, args=[src], tags={f"deriv:{'x' if 'DPdx' in op else 'y'}"})
             cur_bb.nodes.append(node)
             spv_to_uid[inst.result_id] = node.uid
             continue

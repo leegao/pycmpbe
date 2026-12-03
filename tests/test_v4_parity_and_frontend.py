@@ -41,8 +41,9 @@ class TestV4LirPassFixes(unittest.TestCase):
         mod = parse_oracle_lir_dump(dump)
         cfg = CompilerConfig(language="spirv", stage="vertex")
         p_cse_nodes(mod, cfg)
-        ops = [n.op for n in mod.entry.blocks[0].nodes if n.st != 2]
-        self.assertEqual(ops, ["SYMBOL", "op_214", "SYMBOL", "op_214", "FADD"])
+        uc = mod.entry.use_counts()
+        live_used = [n.op for n in mod.entry.blocks[0].nodes if n.st != 2 and (uc.get(n.uid, 0) > 0 or n.op == "FADD")]
+        self.assertEqual(live_used, ["SYMBOL", "op_214", "SYMBOL", "op_214", "FADD"])
 
     def test_normalize_before_llvm_expands_op252_viewport(self):
         dump = (

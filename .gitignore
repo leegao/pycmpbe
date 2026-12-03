@@ -233,3 +233,4 @@ traces/
 .mali_jit_cache/google_r54p3_6eda0781/
 aot_seeds.txt
 unhandled_jit.txt
+*_notes/*.md

@@ -153,6 +153,9 @@ class LIRModule:
 
     @property
     def entry(self) -> LIRFunction:
+        for fn in self.functions:
+            if fn.name == "__start":
+                return fn
         return self.functions[0]
 
 

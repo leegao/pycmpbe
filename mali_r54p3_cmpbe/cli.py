@@ -17,7 +17,7 @@ from typing import Optional
 from mali_r54p3_cmpbe.codec import parse_oracle_lir_dump
 from mali_r54p3_cmpbe.config import CompilerConfig
 from mali_r54p3_cmpbe.ir import LIRModule
-from mali_r54p3_cmpbe.lir2llvm import Lir2LlvmLowerer, normalize_llvm_body
+from mali_r54p3_cmpbe.lir2llvm import Lir2LlvmLowerer, annotate_lir_from_spirv, normalize_llvm_body
 from mali_r54p3_cmpbe.registry import PASS_REGISTRY
 from mali_r54p3_cmpbe.schedules import PassSnapshot, run_full_lir_pipeline
 from mali_r54p3_cmpbe.spirv.parser import SpirvModule, parse_spirv_file
@@ -454,6 +454,7 @@ def compile_spirv_to_lir_and_llvm(
             raise RuntimeError(f"Oracle produced no legalize_cfg LIR dump for {spirv_path}")
 
     mod = build_lir_module_from_legalize_dumps(initial_lir_dumps)
+    annotate_lir_from_spirv(mod, spv_mod)
 
     stop_base = strip_stop_occurrence(stop_at)
     lir_stop = stop_at if (stop_base in IMPLEMENTED_LIR_PASSES) else None
@@ -538,6 +539,28 @@ def format_side_by_side_diff(
     return "\n".join(out)
 
 
+_CONST_SCALAR_INT_RE = re.compile(
+    r"(CONST\.(?:i|b)(8|16|32)\s+)(\d+)\s+\(0x([0-9a-fA-F]+)\)"
+)
+
+
+def mask_oracle_const_padding(lir_text: str) -> str:
+    """Mask uninitialized upper-bit padding emitted by the C oracle's 64-bit CONST dumper.
+
+    In libGLES_mali.so, cmpbe_build_constant_generic_broadcast (0x1da0f60) writes
+    only elem_bytes (1/2/4 bytes) for scalar i8/b8/i16/b16/i32/b32 constants while
+    the text dumper reads a 64-bit word. Masking to the declared scalar bitwidth
+    normalizes e.g. CONST.b16 0x8000a0000 -> 0 (0x0) and CONST.i32 0x100000010 -> 16 (0x10).
+    """
+    def _repl(m: re.Match[str]) -> str:
+        prefix, bits_s, _, hex_s = m.group(1), m.group(2), m.group(3), m.group(4)
+        mask = (1 << int(bits_s)) - 1
+        val = int(hex_s, 16) & mask
+        return f"{prefix}{val} ({hex(val)})"
+
+    return _CONST_SCALAR_INT_RE.sub(_repl, lir_text)
+
+
 def compare_waterfall(
     spirv_path: str,
     *,
@@ -604,21 +627,26 @@ def compare_waterfall(
     # Count non-empty oracle dumps per pass_name (skipping helper fn dumps before inline_functions)
     oracle_occ: dict[str, int] = {}
     helper_count = max(0, len(legalize_dumps) - 1)
-    seen_leg = 0
+    pre_inline_seen: dict[str, int] = {}
+    pre_inline_passes = {"legalize_cfg"}
 
     report = WaterfallReport(shader=os.path.basename(spirv_path), stage=resolved_stage)
     for od in non_empty_oracle:
-        if od.pass_name == "legalize_cfg":
-            seen_leg += 1
-            if seen_leg <= helper_count:
+        if helper_count > 0 and od.pass_name in pre_inline_passes:
+            pre_inline_seen[od.pass_name] = pre_inline_seen.get(od.pass_name, 0) + 1
+            if pre_inline_seen[od.pass_name] <= helper_count:
                 continue
         occ = oracle_occ.get(od.pass_name, 0) + 1
         oracle_occ[od.pass_name] = occ
         snap = py_by_key.get((od.pass_name, occ))
         if snap is None:
             continue
-        py_txt = snap.dump.strip()
-        or_txt = od.body.strip()
+        py_txt = mask_oracle_const_padding(snap.dump.strip())
+        raw_or = od.body.strip()
+        if "-- [cmpbe_program function " in raw_or:
+            parts = re.split(r"(?m)^-- \[cmpbe_program function \d+/\d+\] --\s*$", raw_or)
+            raw_or = parts[-1].strip()
+        or_txt = mask_oracle_const_padding(raw_or)
         comp = StageComparison(
             stage_label=f"LIR #{od.pass_num:02d}: {od.pass_name} (occ={occ})",
             pass_name=od.pass_name,

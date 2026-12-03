@@ -72,22 +72,35 @@ def p_normalize_before_llvm(mod: LIRModule, cfg: CompilerConfig) -> bool:
                     pos_u, vp_u = n.args[0], n.args[1]
                     seq: list[LIRNode] = []
 
-                    def emit(op: str, ty: str, args: list[int] | None = None, imm: str | None = None) -> int:
-                        nd = LIRNode(uid=fn.alloc_uid(), op=op, ty=ty, args=list(args or []), imm_text=imm)
+                    def emit(
+                        op: str,
+                        ty: str,
+                        args: list[int] | None = None,
+                        imm: str | None = None,
+                        tags: set[str] | None = None,
+                    ) -> int:
+                        nd = LIRNode(
+                            uid=fn.alloc_uid(),
+                            op=op,
+                            ty=ty,
+                            args=list(args or []),
+                            imm_text=imm,
+                            tags=set(tags or ()),
+                        )
                         seq.append(nd)
                         return nd.uid
 
                     c0 = emit("CONST", "f32", imm="0 (0x0)")
-                    w = emit("EXTRACT_0", "f32", [pos_u])
+                    w = emit("EXTRACT_0", "f32", [pos_u], tags={"lane:3"})
                     w_lt0 = emit("FCMP", "b32", [w, c0])
                     ceps = emit("CONST", "f32", imm="2.27817e-15 (0x272428e0)")
-                    z = emit("EXTRACT_0", "f32", [pos_u])
+                    z = emit("EXTRACT_0", "f32", [pos_u], tags={"lane:2"})
                     az = emit("op_142", "f32", [z])
                     t1 = emit("op_5", "f32", [az, ceps])
-                    y = emit("EXTRACT_0", "f32", [pos_u])
+                    y = emit("EXTRACT_0", "f32", [pos_u], tags={"lane:1"})
                     ay = emit("op_142", "f32", [y])
                     t2 = emit("op_143", "f32", [ay, ceps, t1])
-                    x = emit("EXTRACT_0", "f32", [pos_u])
+                    x = emit("EXTRACT_0", "f32", [pos_u], tags={"lane:0"})
                     ax = emit("op_142", "f32", [x])
                     t3 = emit("op_143", "f32", [ax, ceps, t2])
                     cmin = emit("CONST", "f32", imm="3.05176e-05 (0x38000000)")
@@ -108,7 +121,7 @@ def p_normalize_before_llvm(mod: LIRModule, cfg: CompilerConfig) -> bool:
                     addr_off = emit("IADD", "i32", [sys_base1, off_p16])
                     p10_1 = emit("op_52", "p10.ptr32")
                     vp_offset = emit("LD_BUF_BASE", "v4f32", [p10_1, addr_off, ci0])
-                    oz = emit("EXTRACT_0", "f32", [vp_offset])
+                    oz = emit("EXTRACT_0", "f32", [vp_offset], tags={"lane:2"})
 
                     ci0_2 = emit("CONST", "i32", imm="0 (0x0)")
                     sys_base2 = emit("op_58", "i32")

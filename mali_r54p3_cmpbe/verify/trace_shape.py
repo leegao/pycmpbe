@@ -1,0 +1,745 @@
+"""Trace-shape analyzer comparing mali-trace oracle call trees against mali_r54p3_cmpbe.
+
+For passes/functions implemented in this codebase, matches observed oracle call
+trees (from `timeline_flat.ndjson` or `timeline_flat.txt`) against our known
+Python pass & helper structure and highlights any unmodeled oracle helpers.
+For unknown or unimplemented passes, outputs the tracing oracle's call tree
+verbatim with call counts, RVAs, timings, and IR deltas.
+"""
+from __future__ import annotations
+
+import argparse
+from dataclasses import dataclass, field
+import json
+import os
+import re
+import subprocess
+import tempfile
+from typing import Optional
+
+from mali_r54p3_cmpbe.registry import PASS_REGISTRY
+
+DEFAULT_TRACING_ORACLE = "third_party/prebuilts/r54p3/ddk_google_r54p3_compiler_tracing"
+DEFAULT_DDK = "third_party/prebuilts/ddk/libGLES_mali.so"
+DEFAULT_LIBCPP = "third_party/prebuilts/ddk/libc++_shared.so"
+
+_LLVM_SUFFIX_RE = re.compile(r"\.llvm\.\d+$")
+_FOLDED_SUFFIX_RE = re.compile(r"\s*\[folded \+(\d+)\]\s*$")
+_PASS_LINE_RE = re.compile(
+    r"^#(\d+)\s+(\S+)\s+(\S+)\s+(\d+)\s+([\d.]+)\s+([\d.]+)(?:\s+(.*))?$"
+)
+_CHILD_LINE_RE = re.compile(
+    r"^([\s│├└─]+)(?:\[subpass\]\s+)?(.+?)\s+(\d+)\s+([\d.]+)\s+([\d.]+)\s*$"
+)
+_MINOR_HELPERS_RE = re.compile(r"^\(\+\d+ minor helpers\)$")
+_BB_DELTA_RE = re.compile(r"BB=(\d+)->(\d+)\s+N=(\d+)->(\d+)")
+
+# Data-structure and graph-iterator plumbing helpers in libGLES_mali.so that
+# do not represent distinct algorithmic sub-phases when matching trace shapes.
+_PLUMBING_PREFIXES: tuple[str, ...] = (
+    "cutils_uintdict_",
+    "cutilsp_uintdict_",
+    "_essl_ptrset_",
+    "_essl_graph_",
+    "cmpbep_bb_iter_",
+    "cmpbep_node_get_",
+    "cmpbep_node_add_arg",
+    "cmpbep_build_",
+    "cmpbe_build_",
+    "cmpbep_get_constant_",
+    "cmpbe_worklist_",
+    "SPIR_DecorationList::",
+)
+
+
+def canonicalize_symbol(name: str) -> str:
+    """Strip LLVM LTO `.llvm.<hash>` and `[folded +N]` suffixes from an oracle symbol."""
+    s = _FOLDED_SUFFIX_RE.sub("", name.strip())
+    s = _LLVM_SUFFIX_RE.sub("", s)
+    return s
+
+
+@dataclass
+class TraceCallNode:
+    name: str
+    canonical_name: str
+    rva: Optional[str] = None
+    depth: int = 1
+    calls: int = 0
+    folded_calls: int = 0
+    incl_us: float = 0.0
+    excl_us: float = 0.0
+    children: list[TraceCallNode] = field(default_factory=list)
+
+
+@dataclass
+class TracePassEntry:
+    pass_seq: int
+    layer: str
+    pass_name: str
+    status: str = "RAN"
+    dur_us: float = 0.0
+    bbs_before: Optional[int] = None
+    bbs_after: Optional[int] = None
+    insts_before: Optional[int] = None
+    insts_after: Optional[int] = None
+    calls: list[TraceCallNode] = field(default_factory=list)
+
+    @property
+    def ir_delta_str(self) -> str:
+        if self.bbs_before is not None and self.insts_before is not None:
+            return f"BB={self.bbs_before}->{self.bbs_after} N={self.insts_before}->{self.insts_after}"
+        return "-"
+
+
+@dataclass(frozen=True)
+class PassShapeSpec:
+    """Expected oracle trace-shape mapping for an implemented Python pass."""
+
+    pass_name: str
+    py_symbol: str
+    oracle_entry_rva: Optional[str] = None
+    # Maps canonical oracle helper name -> Python function/component in our codebase.
+    expected_helpers: dict[str, str] = field(default_factory=dict)
+
+
+# Structured shape registry for known passes in mali_r54p3_cmpbe.
+KNOWN_PASS_SHAPES: dict[str, PassShapeSpec] = {
+    "legalize_cfg": PassShapeSpec(
+        pass_name="legalize_cfg",
+        py_symbol="mali_r54p3_cmpbe.passes.cfg_legalize:p_legalize_cfg",
+        oracle_entry_rva="0x1d63900",
+        expected_helpers={
+            "legalize_cfg_1": "p_legalize_cfg",
+        },
+    ),
+    "split_blocks": PassShapeSpec(
+        pass_name="split_blocks",
+        py_symbol="mali_r54p3_cmpbe.passes.cfg_legalize:p_split_blocks",
+        oracle_entry_rva="0x1d88cb0",
+        expected_helpers={
+            "split_blocks": "p_split_blocks",
+        },
+    ),
+    "optimize_memcpy": PassShapeSpec(
+        pass_name="optimize_memcpy",
+        py_symbol="mali_r54p3_cmpbe.passes.mem_ssa:p_optimize_memcpy",
+        expected_helpers={"optimize_memcpy": "p_optimize_memcpy"},
+    ),
+    "inline_functions": PassShapeSpec(
+        pass_name="inline_functions",
+        py_symbol="mali_r54p3_cmpbe.passes.cfg_legalize:p_inline_functions",
+        expected_helpers={"inline_functions": "p_inline_functions"},
+    ),
+    "tls2alloca": PassShapeSpec(
+        pass_name="tls2alloca",
+        py_symbol="mali_r54p3_cmpbe.passes.mem_ssa:p_tls2alloca",
+        oracle_entry_rva="0x1d88f90",
+        expected_helpers={"tls2alloca": "p_tls2alloca"},
+    ),
+    "mem2reg": PassShapeSpec(
+        pass_name="mem2reg",
+        py_symbol="mali_r54p3_cmpbe.passes.mem_ssa:p_mem2reg",
+        oracle_entry_rva="0x1d658f0",
+        expected_helpers={"mem2reg": "p_mem2reg"},
+    ),
+    "shrink_phis": PassShapeSpec(
+        pass_name="shrink_phis",
+        py_symbol="mali_r54p3_cmpbe.passes.mem_ssa:p_shrink_phis",
+        expected_helpers={"shrink_phis": "p_shrink_phis"},
+    ),
+    "simplify_nodes": PassShapeSpec(
+        pass_name="simplify_nodes",
+        py_symbol="mali_r54p3_cmpbe.passes.algebraic:p_simplify_nodes",
+        oracle_entry_rva="0x1d86e40",
+        expected_helpers={
+            "simplify_nodes": "p_simplify_nodes",
+            "cmpbe_simplify_node": "p_simplify_nodes main loop",
+            "cmpbe_optimize_node": "p_simplify_nodes algebraic rules",
+            "cmpbep_constant_fold_node": "p_simplify_nodes constant folding",
+            "cmpbep_optimize_swizzle": "EXTRACT/EXTRACT_0 identity & nested folding",
+            "transform_bitwise_and": "AND 0xffff/0xff -> TRUNC + ZEXT",
+            "transform_bitwise_cast": "BITCAST(CONST) / ST_BUF(BITCAST) folding",
+            "transform_mul": "SHL -> IMUL + distributive FMUL",
+            "transform_add": "FADD(FMUL, FMUL) distributive folding",
+            "transform_store": "ST_BUF bitcast stripping",
+            "cmpbep_node_replace": "fn.replace_all_uses",
+            "list_move_up_before": "consumer-adjacent placement",
+            "is_possible_to_remove_unused": "fn.sweep_st2",
+            "cmpbep_node_free_unused": "fn.sweep_st2",
+            "cmpbep_node_remove": "fn.remove_node",
+            "cmpbep_node_unsafe_delete": "fn.remove_node",
+        },
+    ),
+    "conditional_select": PassShapeSpec(
+        pass_name="conditional_select",
+        py_symbol="mali_r54p3_cmpbe.passes.ifconv_loops:p_conditional_select",
+        oracle_entry_rva="0x1d38e30",
+        expected_helpers={
+            "cmpbep_do_optimize_conditional_selects": "p_conditional_select",
+            "try_rewrite_discard": "if-discard hoisting to predicated DISCARD",
+            "cmpbep_node_change_arg": "DISCARD condition rewiring",
+            "is_possible_to_remove_unused": "dead branch CONST [st=2] marking",
+            "cmpbep_bb_set_source": "branch condition CONST.b16 0 update",
+        },
+    ),
+    "constant_fold_blocks": PassShapeSpec(
+        pass_name="constant_fold_blocks",
+        py_symbol="mali_r54p3_cmpbe.passes.algebraic:p_constant_fold_blocks",
+        oracle_entry_rva="0x1d5f400",
+        expected_helpers={
+            "constant_fold_blocks": "p_constant_fold_blocks",
+            "cmpbep_node_free_unused": "pre-pass fn.sweep_st2",
+            "cmpbep_node_replace": "single-pred PHI replacement ([st=2])",
+            "is_possible_to_remove_unused": "tombstone preservation until next pass",
+        },
+    ),
+    "optimize_basic_block_sequences": PassShapeSpec(
+        pass_name="optimize_basic_block_sequences",
+        py_symbol="mali_r54p3_cmpbe.passes.cfg_legalize:p_optimize_basic_block_sequences",
+        expected_helpers={"optimize_basic_block_sequences": "p_optimize_basic_block_sequences"},
+    ),
+    "optimize_basic_block_joins": PassShapeSpec(
+        pass_name="optimize_basic_block_joins",
+        py_symbol="mali_r54p3_cmpbe.passes.cfg_legalize:p_optimize_basic_block_joins",
+        expected_helpers={"optimize_basic_block_joins": "p_optimize_basic_block_joins"},
+    ),
+    "cse_nodes": PassShapeSpec(
+        pass_name="cse_nodes",
+        py_symbol="mali_r54p3_cmpbe.passes.cse_dce:p_cse_nodes",
+        oracle_entry_rva="0x1d604d0",
+        expected_helpers={
+            "cse_nodes": "p_cse_nodes -> _cse_function",
+            "add_address_expression_rec": "_cse_function.add_address_expression_rec (Bucket 0)",
+            "node_hash": "_cse_function pairwise bucket scan",
+            "node_cse_equal": "_cse_function.node_cse_equal",
+            "cmpbep_is_node_commutative": "_COMMUTATIVE_OPS check in node_cse_equal",
+            "cmpbep_node_replace": "_cmpbep_node_replace",
+            "list_move_up_before": "_list_move_up_before",
+            "cmpbep_move_node_to_bb": "Phase-1 builtin hoist to entry_bb",
+            "is_possible_to_remove_unused": "_CSE_SIDE_EFFECT_OPS tombstone check",
+            "is_node_cd_deps_stand_for_node": "side-effect exclusion in node_cse_equal",
+            "cmpbep_node_remove": "dead side-effect node removal",
+        },
+    ),
+    "remove_dead_code": PassShapeSpec(
+        pass_name="remove_dead_code",
+        py_symbol="mali_r54p3_cmpbe.passes.cse_dce:p_remove_dead_code",
+        expected_helpers={"remove_dead_code": "p_remove_dead_code"},
+    ),
+    "reassociate_nodes": PassShapeSpec(
+        pass_name="reassociate_nodes",
+        py_symbol="mali_r54p3_cmpbe.passes.algebraic:p_reassociate_nodes",
+        expected_helpers={"reassociate_nodes": "p_reassociate_nodes"},
+    ),
+    "normalize_before_llvm": PassShapeSpec(
+        pass_name="normalize_before_llvm",
+        py_symbol="mali_r54p3_cmpbe.passes.variants_meta:p_normalize_before_llvm",
+        oracle_entry_rva="0x1c9c940",
+        expected_helpers={
+            "normalize_before_llvm": "p_normalize_before_llvm",
+            "cmpbe_rewrite_gl_Position": "67-node op_252 viewport transform expansion",
+            "cmpbep_load_internal_symbol": "sysval viewport offset SYMBOL load",
+            "cmpbep_node_replace": "op_252 replacement",
+            "list_move_up_before": "inline viewport node ordering",
+            "is_possible_to_remove_unused": "op_252 removal",
+            "cmpbep_node_free_unused": "dead node cleanup",
+            "cmpbep_node_remove": "dead node cleanup",
+            "cmpbep_node_unsafe_delete": "dead node cleanup",
+        },
+    ),
+    "DummyModulePass": PassShapeSpec(
+        pass_name="DummyModulePass",
+        py_symbol="mali_r54p3_cmpbe.lir2llvm.lowerer:Lir2LlvmLowerer",
+        expected_helpers={"DummyModulePass": "Lir2LlvmLowerer.lower"},
+    ),
+    "MaliScalarizer": PassShapeSpec(
+        pass_name="MaliScalarizer",
+        py_symbol="mali_r54p3_cmpbe.llvm_passes.scalarizer:run_mali_scalarizer",
+        oracle_entry_rva="0x1f62500",
+        expected_helpers={"MaliScalarizer": "run_mali_scalarizer"},
+    ),
+    "MaliOptimizeNode": PassShapeSpec(
+        pass_name="MaliOptimizeNode",
+        py_symbol="mali_r54p3_cmpbe.llvm_passes.optimize_node:run_mali_optimize_node",
+        oracle_entry_rva="0x1f62aa0",
+        expected_helpers={"MaliOptimizeNode": "run_mali_optimize_node"},
+    ),
+    "MaliIC": PassShapeSpec(
+        pass_name="MaliIC",
+        py_symbol="mali_r54p3_cmpbe.llvm_passes.mali_ic:run_mali_ic",
+        oracle_entry_rva="0x2325970",
+        expected_helpers={
+            "Mali::MaliIC::run": "run_mali_ic",
+            "InstCombinerImpl::run": "run_mali_ic fixed-point pass",
+            "Mali::MaliInstCombiner::visitExtractElementInst": "extractelement i32->i64 + insert forwarding",
+            "InstCombinerImpl::visitExtractElementInst": "extractelement forwarding",
+            "getPreferredVectorIndex": "i32->i64 vector index canonicalization",
+            "Mali::MaliInstCombiner::visitInsertElementInst": "insertelement i32->i64 canonicalization",
+            "ConstantFoldInstOperandsImpl": "integer identity folding",
+        },
+    ),
+    "mali-simplifycfg": PassShapeSpec(
+        pass_name="mali-simplifycfg",
+        py_symbol="mali_r54p3_cmpbe.llvm_passes.simplifycfg:run_mali_simplifycfg",
+        oracle_entry_rva="0x1f62380",
+        expected_helpers={
+            "mali-simplifycfg": "run_mali_simplifycfg",
+        },
+    ),
+}
+
+
+def _spec_for_pass(pass_name: str) -> Optional[PassShapeSpec]:
+    if pass_name in KNOWN_PASS_SHAPES:
+        return KNOWN_PASS_SHAPES[pass_name]
+    desc = PASS_REGISTRY.get(pass_name)
+    if desc is not None:
+        fn = getattr(desc, "fn", desc)
+        fn_name = getattr(fn, "__name__", pass_name)
+        fn_mod = getattr(fn, "__module__", "mali_r54p3_cmpbe.passes")
+        return PassShapeSpec(
+            pass_name=pass_name,
+            py_symbol=f"{fn_mod}:{fn_name}",
+            expected_helpers={pass_name: fn_name},
+        )
+    return None
+
+
+def _is_plumbing(canonical: str) -> bool:
+    return any(canonical.startswith(p) for p in _PLUMBING_PREFIXES)
+
+
+def _flatten_calls(nodes: list[TraceCallNode]) -> list[TraceCallNode]:
+    out: list[TraceCallNode] = []
+    for n in nodes:
+        out.append(n)
+        out.extend(_flatten_calls(n.children))
+    return out
+
+
+@dataclass
+class PassShapeMatch:
+    pass_seq: int
+    layer: str
+    pass_name: str
+    known: bool
+    py_symbol: Optional[str]
+    status: str  # "MATCHED" | "PARTIAL" | "UNIMPLEMENTED" | "DRIVER_OVERHEAD"
+    ir_delta: str
+    dur_us: float
+    matched_helpers: list[tuple[str, str, int]] = field(default_factory=list)
+    unmodeled_helpers: list[tuple[str, Optional[str], int]] = field(default_factory=list)
+    plumbing_helpers: list[tuple[str, int]] = field(default_factory=list)
+    oracle_tree: list[TraceCallNode] = field(default_factory=list)
+
+
+def parse_trace_ndjson(path: str) -> list[TracePassEntry]:
+    """Parse `timeline_flat.ndjson` produced by `ddk_google_r54p3_compiler_tracing`."""
+    entries: list[TracePassEntry] = []
+    by_seq: dict[int, TracePassEntry] = {}
+    stack_by_seq: dict[int, list[TraceCallNode]] = {}
+
+    with open(path, "r", encoding="utf-8") as f:
+        for raw in f:
+            line = raw.strip()
+            if not line:
+                continue
+            rec = json.loads(line)
+            kind = rec.get("kind")
+            if kind == "pass":
+                entry = TracePassEntry(
+                    pass_seq=int(rec["pass_seq"]),
+                    layer=str(rec.get("layer", "")),
+                    pass_name=str(rec.get("name", "")),
+                    status=str(rec.get("status", "RAN")),
+                    dur_us=float(rec.get("dur_us", 0.0)),
+                    bbs_before=rec.get("bbs_before"),
+                    bbs_after=rec.get("bbs_after"),
+                    insts_before=rec.get("insts_before"),
+                    insts_after=rec.get("insts_after"),
+                )
+                entries.append(entry)
+                by_seq[entry.pass_seq] = entry
+                stack_by_seq[entry.pass_seq] = []
+            elif kind == "func":
+                seq = int(rec["pass_seq"])
+                entry = by_seq.get(seq)
+                if entry is None:
+                    continue
+                depth = int(rec.get("depth", 1))
+                name = str(rec.get("name", ""))
+                node = TraceCallNode(
+                    name=name,
+                    canonical_name=canonicalize_symbol(name),
+                    rva=rec.get("rva"),
+                    depth=depth,
+                    calls=int(rec.get("calls", 0)),
+                    folded_calls=int(rec.get("folded_calls", 0)),
+                    incl_us=float(rec.get("incl_us", 0.0)),
+                    excl_us=float(rec.get("excl_us", 0.0)),
+                )
+                stk = stack_by_seq[seq]
+                while stk and stk[-1].depth >= depth:
+                    stk.pop()
+                if stk:
+                    stk[-1].children.append(node)
+                else:
+                    entry.calls.append(node)
+                stk.append(node)
+    return entries
+
+
+def parse_trace_flat_txt(path: str) -> list[TracePassEntry]:
+    """Parse human-readable `timeline_flat.txt` produced by `mali-trace`."""
+    entries: list[TracePassEntry] = []
+    cur: Optional[TracePassEntry] = None
+    stk: list[TraceCallNode] = []
+
+    with open(path, "r", encoding="utf-8") as f:
+        for raw in f:
+            line = raw.rstrip("\n")
+            if not line or line.startswith("# ") or line.startswith("---"):
+                continue
+            m_pass = _PASS_LINE_RE.match(line)
+            if m_pass:
+                seq = int(m_pass.group(1))
+                layer = m_pass.group(2)
+                pname = m_pass.group(3)
+                dur_us = float(m_pass.group(5))
+                tail = (m_pass.group(7) or "").strip()
+                bbs_b = bbs_a = insts_b = insts_a = None
+                m_delta = _BB_DELTA_RE.search(tail)
+                if m_delta:
+                    bbs_b, bbs_a, insts_b, insts_a = (int(m_delta.group(i)) for i in range(1, 5))
+                cur = TracePassEntry(
+                    pass_seq=seq,
+                    layer=layer,
+                    pass_name=pname,
+                    dur_us=dur_us,
+                    bbs_before=bbs_b,
+                    bbs_after=bbs_a,
+                    insts_before=insts_b,
+                    insts_after=insts_a,
+                )
+                entries.append(cur)
+                stk = []
+                continue
+            if cur is None:
+                continue
+            m_child = _CHILD_LINE_RE.match(line)
+            if not m_child:
+                continue
+            prefix = m_child.group(1)
+            raw_name = m_child.group(2).strip()
+            if _MINOR_HELPERS_RE.match(raw_name):
+                continue
+            folded = 0
+            m_fold = _FOLDED_SUFFIX_RE.search(raw_name)
+            if m_fold:
+                folded = int(m_fold.group(1))
+            # Indentation depth: top-level `[subpass]` starts at ~2 cols, each nested level adds ~5 cols.
+            depth = max(1, (len(prefix) // 5) + 1)
+            node = TraceCallNode(
+                name=raw_name,
+                canonical_name=canonicalize_symbol(raw_name),
+                depth=depth,
+                calls=int(m_child.group(3)),
+                folded_calls=folded,
+                incl_us=float(m_child.group(4)),
+                excl_us=float(m_child.group(5)),
+            )
+            while stk and stk[-1].depth >= depth:
+                stk.pop()
+            if stk:
+                stk[-1].children.append(node)
+            else:
+                cur.calls.append(node)
+            stk.append(node)
+    return entries
+
+
+def load_trace_dir(trace_dir: str) -> list[TracePassEntry]:
+    """Load trace entries from a `mali-trace` output directory (prefers NDJSON over text)."""
+    ndjson = os.path.join(trace_dir, "timeline_flat.ndjson")
+    if os.path.isfile(ndjson):
+        return parse_trace_ndjson(ndjson)
+    txt = os.path.join(trace_dir, "timeline_flat.txt")
+    if os.path.isfile(txt):
+        return parse_trace_flat_txt(txt)
+    raise FileNotFoundError(f"No timeline_flat.ndjson or timeline_flat.txt found in {trace_dir}")
+
+
+def _has_trace_file(trace_dir: str) -> bool:
+    return any(
+        os.path.isfile(os.path.join(trace_dir, fn))
+        for fn in ("timeline_flat.ndjson", "timeline_flat.txt")
+    )
+
+
+def _build_tracing_env(tracing_oracle_bin: str, ddk_so: str, libcpp_so: str) -> dict[str, str]:
+    env = os.environ.copy()
+    env["MALI_AOT_DRIVER_SO"] = os.path.abspath(ddk_so)
+    env["MALI_AOT_LIBCPP_SO"] = os.path.abspath(libcpp_so)
+    ld_dirs: list[str] = []
+    for candidate in (
+        os.path.dirname(os.path.abspath(tracing_oracle_bin)),
+        os.path.dirname(os.path.realpath(tracing_oracle_bin)),
+        os.path.join(os.path.dirname(os.path.abspath(tracing_oracle_bin)), "lib"),
+        os.path.dirname(os.path.abspath(ddk_so)),
+    ):
+        if candidate and os.path.isdir(candidate) and candidate not in ld_dirs:
+            ld_dirs.append(candidate)
+    prev_ld = env.get("LD_LIBRARY_PATH", "")
+    if prev_ld:
+        ld_dirs.append(prev_ld)
+    env["LD_LIBRARY_PATH"] = ":".join(ld_dirs)
+    return env
+
+
+def run_tracing_oracle(
+    spirv_path: str,
+    *,
+    out_dir: Optional[str] = None,
+    stop_at: Optional[str] = None,
+    trace_filter: str = "standard",
+    tracing_oracle_bin: str = DEFAULT_TRACING_ORACLE,
+    ddk_so: str = DEFAULT_DDK,
+    libcpp_so: str = DEFAULT_LIBCPP,
+    timeout: int = 30,
+) -> list[TracePassEntry]:
+    """Run `ddk_google_r54p3_compiler_tracing` on `spirv_path` and parse its trace.
+
+    Prefers structured NDJSON (`--trace-views flat --trace-flat-format json`),
+    automatically falls back to default text views (`--trace-out <dir>`) if an
+    older tracing binary rejects JSON flags, and raises a detailed RuntimeError
+    with stderr/stdout on failure instead of an opaque FileNotFoundError.
+    """
+    if not os.path.isfile(tracing_oracle_bin):
+        raise FileNotFoundError(
+            f"Tracing oracle binary not found at {tracing_oracle_bin!r}. "
+            "Pass --oracle or unpack ddk_google_r54p3_compiler_tracing."
+        )
+    if not os.path.isfile(spirv_path):
+        raise FileNotFoundError(f"SPIR-V input file not found: {spirv_path!r}")
+
+    cleanup_dir = None
+    if out_dir is None:
+        cleanup_dir = tempfile.TemporaryDirectory(prefix="mali_trace_shape_")
+        out_dir = cleanup_dir.name
+    else:
+        os.makedirs(out_dir, exist_ok=True)
+
+    try:
+        env = _build_tracing_env(tracing_oracle_bin, ddk_so, libcpp_so)
+        stop_args = ["--stop-at", stop_at] if stop_at else []
+        attempts = [
+            [
+                tracing_oracle_bin,
+                "--trace-out", out_dir,
+                "--trace-views", "flat",
+                "--trace-flat-format", "json",
+                "--trace-filter", trace_filter,
+                os.path.abspath(spirv_path),
+                *stop_args,
+            ],
+            [
+                tracing_oracle_bin,
+                "--trace-out", out_dir,
+                os.path.abspath(spirv_path),
+                *stop_args,
+            ],
+        ]
+        last_proc = None
+        last_cmd: list[str] = []
+        for cmd in attempts:
+            last_cmd = cmd
+            last_proc = subprocess.run(
+                cmd, env=env, capture_output=True, text=True, timeout=timeout, check=False
+            )
+            if _has_trace_file(out_dir):
+                return load_trace_dir(out_dir)
+        rc = last_proc.returncode if last_proc is not None else -1
+        stderr = (last_proc.stderr or "").strip() if last_proc is not None else ""
+        stdout = (last_proc.stdout or "").strip() if last_proc is not None else ""
+        raise RuntimeError(
+            f"Tracing oracle produced no timeline_flat.ndjson or timeline_flat.txt "
+            f"(exit={rc}).\n"
+            f"  cmd: {' '.join(last_cmd)}\n"
+            f"  LD_LIBRARY_PATH: {env.get('LD_LIBRARY_PATH', '')}\n"
+            f"  MALI_AOT_DRIVER_SO: {env.get('MALI_AOT_DRIVER_SO', '')}\n"
+            f"  stderr: {stderr[:500]}\n"
+            f"  stdout: {stdout[:300]}"
+        )
+    finally:
+        if cleanup_dir is not None:
+            cleanup_dir.cleanup()
+
+
+def analyze_trace(
+    entries: list[TracePassEntry],
+    *,
+    pass_filter: Optional[str] = None,
+    skip_driver: bool = True,
+) -> list[PassShapeMatch]:
+    """Match parsed oracle trace entries against known passes/helpers in `mali_r54p3_cmpbe`."""
+    results: list[PassShapeMatch] = []
+    for entry in entries:
+        if skip_driver and entry.pass_name == "CompilerDriver":
+            continue
+        if pass_filter and entry.pass_name != pass_filter:
+            continue
+
+        if entry.pass_name == "CompilerDriver":
+            results.append(
+                PassShapeMatch(
+                    pass_seq=entry.pass_seq,
+                    layer=entry.layer,
+                    pass_name=entry.pass_name,
+                    known=False,
+                    py_symbol=None,
+                    status="DRIVER_OVERHEAD",
+                    ir_delta=entry.ir_delta_str,
+                    dur_us=entry.dur_us,
+                    oracle_tree=entry.calls,
+                )
+            )
+            continue
+
+        spec = _spec_for_pass(entry.pass_name)
+        flat = _flatten_calls(entry.calls)
+
+        if spec is None:
+            results.append(
+                PassShapeMatch(
+                    pass_seq=entry.pass_seq,
+                    layer=entry.layer,
+                    pass_name=entry.pass_name,
+                    known=False,
+                    py_symbol=None,
+                    status="UNIMPLEMENTED",
+                    ir_delta=entry.ir_delta_str,
+                    dur_us=entry.dur_us,
+                    oracle_tree=entry.calls,
+                )
+            )
+            continue
+
+        # Aggregate calls by canonical symbol name.
+        agg_calls: dict[str, int] = {}
+        agg_rva: dict[str, Optional[str]] = {}
+        for c in flat:
+            agg_calls[c.canonical_name] = agg_calls.get(c.canonical_name, 0) + c.calls
+            if c.rva and c.canonical_name not in agg_rva:
+                agg_rva[c.canonical_name] = c.rva
+
+        matched: list[tuple[str, str, int]] = []
+        unmodeled: list[tuple[str, Optional[str], int]] = []
+        plumbing: list[tuple[str, int]] = []
+
+        for cname, total_calls in agg_calls.items():
+            if cname in spec.expected_helpers:
+                matched.append((cname, spec.expected_helpers[cname], total_calls))
+            elif _is_plumbing(cname):
+                plumbing.append((cname, total_calls))
+            else:
+                unmodeled.append((cname, agg_rva.get(cname), total_calls))
+
+        status = "MATCHED" if not unmodeled else "PARTIAL"
+        results.append(
+            PassShapeMatch(
+                pass_seq=entry.pass_seq,
+                layer=entry.layer,
+                pass_name=entry.pass_name,
+                known=True,
+                py_symbol=spec.py_symbol,
+                status=status,
+                ir_delta=entry.ir_delta_str,
+                dur_us=entry.dur_us,
+                matched_helpers=matched,
+                unmodeled_helpers=unmodeled,
+                plumbing_helpers=plumbing,
+                oracle_tree=entry.calls,
+            )
+        )
+    return results
+
+
+def _format_oracle_tree(nodes: list[TraceCallNode], indent: int = 2) -> list[str]:
+    lines: list[str] = []
+    pad = " " * indent
+    for n in nodes:
+        rva_part = f" [{n.rva}]" if n.rva else ""
+        lines.append(
+            f"{pad}- {n.canonical_name}{rva_part} "
+            f"(calls={n.calls}, incl={n.incl_us:.1f}us, excl={n.excl_us:.1f}us)"
+        )
+        if n.children:
+            lines.extend(_format_oracle_tree(n.children, indent + 2))
+    return lines
+
+
+def format_trace_shape_report(matches: list[PassShapeMatch], *, verbose: bool = False) -> str:
+    """Format a human-readable trace-shape report."""
+    lines: list[str] = []
+    lines.append("=== MALI R54P3 TRACE-SHAPE ANALYZER ===")
+    for m in matches:
+        header = (
+            f"#{m.pass_seq:02d} [{m.status:13s}] {m.layer:10s} {m.pass_name} "
+            f"({m.dur_us:.1f}us | {m.ir_delta})"
+        )
+        lines.append(header)
+        if m.known:
+            lines.append(f"  py_impl: {m.py_symbol}")
+            if m.matched_helpers:
+                for ofn, py_eq, cnt in m.matched_helpers:
+                    lines.append(f"  [MATCH] {ofn} (calls={cnt})  <-->  {py_eq}")
+            if m.unmodeled_helpers:
+                for ofn, rva, cnt in m.unmodeled_helpers:
+                    rva_s = f" [{rva}]" if rva else ""
+                    lines.append(f"  [GAP  ] {ofn}{rva_s} (calls={cnt})  <-- unmodeled in Python")
+            if verbose and m.plumbing_helpers:
+                plumb_s = ", ".join(f"{n}({c})" for n, c in m.plumbing_helpers)
+                lines.append(f"  [PLUMB] {plumb_s}")
+        else:
+            lines.append("  oracle_trace:")
+            if m.oracle_tree:
+                lines.extend(_format_oracle_tree(m.oracle_tree, indent=4))
+            else:
+                lines.append("    (no child calls recorded)")
+    return "\n".join(lines)
+
+
+def main(argv: Optional[list[str]] = None) -> int:
+    parser = argparse.ArgumentParser(description="Analyze mali-trace oracle call shapes against mali_r54p3_cmpbe.")
+    src = parser.add_mutually_exclusive_group(required=True)
+    src.add_argument("--trace-dir", help="Existing mali-trace output directory containing timeline_flat.{ndjson,txt}")
+    src.add_argument("--spirv", help="SPIR-V binary to trace live via ddk_google_r54p3_compiler_tracing")
+    parser.add_argument("--stop-at", default=None, help="Pass name to stop tracing at (with --spirv)")
+    parser.add_argument("--pass", dest="pass_filter", default=None, help="Filter report to a single pass name")
+    parser.add_argument("--trace-filter", default="standard", choices=["minimal", "standard", "verbose"])
+    parser.add_argument("--oracle", default=DEFAULT_TRACING_ORACLE, help="Path to ddk_google_r54p3_compiler_tracing")
+    parser.add_argument("--ddk", default=DEFAULT_DDK, help="Path to libGLES_mali.so")
+    parser.add_argument("--libcpp", default=DEFAULT_LIBCPP, help="Path to libc++_shared.so")
+    parser.add_argument("--include-driver", action="store_true", help="Include CompilerDriver overhead slices")
+    parser.add_argument("--verbose", action="store_true", help="Also print container/iterator plumbing helpers")
+    args = parser.parse_args(argv)
+
+    if args.trace_dir:
+        entries = load_trace_dir(args.trace_dir)
+    else:
+        entries = run_tracing_oracle(
+            args.spirv,
+            stop_at=args.stop_at,
+            trace_filter=args.trace_filter,
+            tracing_oracle_bin=args.oracle,
+            ddk_so=args.ddk,
+            libcpp_so=args.libcpp,
+        )
+    matches = analyze_trace(entries, pass_filter=args.pass_filter, skip_driver=not args.include_driver)
+    print(format_trace_shape_report(matches, verbose=args.verbose))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

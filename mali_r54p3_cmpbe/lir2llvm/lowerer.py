@@ -30,6 +30,210 @@ class LoweredLLVMModule:
     llvm_module: Optional[LLVMModule] = None
 
 
+
+_SPV_FCMP_PRED: dict[str, str] = {
+    "OpFOrdEqual": "oeq",
+    "OpFUnordEqual": "ueq",
+    "OpFOrdNotEqual": "one",
+    "OpFUnordNotEqual": "une",
+    "OpFOrdLessThan": "olt",
+    "OpFUnordLessThan": "ult",
+    "OpFOrdGreaterThan": "ogt",
+    "OpFUnordGreaterThan": "ugt",
+    "OpFOrdLessThanEqual": "ole",
+    "OpFUnordLessThanEqual": "ule",
+    "OpFOrdGreaterThanEqual": "oge",
+    "OpFUnordGreaterThanEqual": "uge",
+}
+
+_SPV_ICMP_PRED: dict[str, str] = {
+    "OpIEqual": "eq",
+    "OpINotEqual": "ne",
+    "OpUGreaterThan": "ugt",
+    "OpSGreaterThan": "sgt",
+    "OpUGreaterThanEqual": "uge",
+    "OpSGreaterThanEqual": "sge",
+    "OpULessThan": "ult",
+    "OpSLessThan": "slt",
+    "OpULessThanEqual": "ule",
+    "OpSLessThanEqual": "sle",
+}
+
+
+def annotate_lir_from_spirv(mod: LIRModule, spv_mod: object) -> None:
+    """Populate LIRModule.metadata with SPIR-V payloads omitted from text LIR dumps.
+
+    Extracts ordered fcmp/icmp predicates, Workgroup shared-memory global symbol
+    name & byte size, and referenced StorageBuffer binding indices in first-use order.
+    """
+    insns = getattr(spv_mod, "instructions", None)
+    if not insns:
+        return
+    fcmp_preds: list[str] = []
+    icmp_preds: list[str] = []
+    bindings: dict[int, int] = {}
+    type_size_bytes: dict[int, int] = {}
+    const_ints: dict[int, int] = {}
+    ptr_pointee: dict[int, int] = {}
+    ssbo_vars: set[int] = set()
+    workgroup_var: Optional[tuple[str, int]] = None
+
+    for ins in insns:
+        op = ins.opname
+        if op in _SPV_FCMP_PRED:
+            fcmp_preds.append(_SPV_FCMP_PRED[op])
+        elif op in _SPV_ICMP_PRED:
+            icmp_preds.append(_SPV_ICMP_PRED[op])
+        elif op == "OpDecorate" and len(ins.operands) >= 2:
+            target_id = ins.operands[0].value
+            dec = ins.operands[1].value
+            if dec in ("Binding", 33):
+                bval = None
+                if ins.operands[1].extra_operands:
+                    bval = ins.operands[1].extra_operands[0].value
+                elif len(ins.operands) >= 3:
+                    bval = ins.operands[2].value
+                if isinstance(bval, int):
+                    bindings[target_id] = bval
+        elif op == "OpTypeInt" and ins.result_id is not None and len(ins.operands) >= 2:
+            w = ins.operands[1].value
+            if isinstance(w, int):
+                type_size_bytes[ins.result_id] = max(1, w // 8)
+        elif op == "OpTypeFloat" and ins.result_id is not None and len(ins.operands) >= 2:
+            w = ins.operands[1].value
+            if isinstance(w, int):
+                type_size_bytes[ins.result_id] = max(1, w // 8)
+        elif op == "OpTypeVector" and ins.result_id is not None and len(ins.operands) >= 3:
+            elem_id, cnt = ins.operands[1].value, ins.operands[2].value
+            if elem_id in type_size_bytes and isinstance(cnt, int):
+                type_size_bytes[ins.result_id] = type_size_bytes[elem_id] * cnt
+        elif op == "OpConstant" and ins.result_id is not None and len(ins.operands) >= 3:
+            val = ins.operands[2].value
+            if isinstance(val, int):
+                const_ints[ins.result_id] = val
+        elif op == "OpTypeArray" and ins.result_id is not None and len(ins.operands) >= 3:
+            elem_id, len_id = ins.operands[1].value, ins.operands[2].value
+            if elem_id in type_size_bytes and len_id in const_ints:
+                type_size_bytes[ins.result_id] = type_size_bytes[elem_id] * const_ints[len_id]
+        elif op == "OpTypePointer" and ins.result_id is not None and len(ins.operands) >= 3:
+            ptr_pointee[ins.result_id] = ins.operands[2].value
+        elif op == "OpVariable" and ins.result_id is not None and len(ins.operands) >= 3:
+            sc = ins.operands[2].value
+            if sc in ("StorageBuffer", 12):
+                ssbo_vars.add(ins.result_id)
+            elif sc in ("Workgroup", 4) and workgroup_var is None:
+                pty = ins.operands[0].value
+                pointee = ptr_pointee.get(pty)
+                sz = type_size_bytes.get(pointee, 4)
+                workgroup_var = (f"@_{ins.result_id}", sz)
+
+    # Trace pointer chains from StorageBuffer variables to live OpLoad / OpStore / OpAtomic*.
+    ptr_root: dict[int, int] = {vid: vid for vid in ssbo_vars}
+    ssbo_reads: set[int] = set()
+    ssbo_writes: set[int] = set()
+    ssbo_is_array: set[int] = set()
+    array_types: set[int] = set()
+    for ins in insns:
+        if ins.opname in ("OpTypeArray", "OpTypeRuntimeArray") and ins.result_id is not None:
+            array_types.add(ins.result_id)
+    for ins in insns:
+        if ins.opname == "OpVariable" and ins.result_id in ssbo_vars:
+            pty = ins.operands[0].value
+            if ptr_pointee.get(pty) in array_types:
+                ssbo_is_array.add(ins.result_id)
+
+    in_fn = False
+    for ins in insns:
+        if ins.opname == "OpFunction":
+            in_fn = True
+        elif ins.opname == "OpFunctionEnd":
+            in_fn = False
+        elif in_fn:
+            op = ins.opname
+            if op in ("OpAccessChain", "OpInBoundsAccessChain", "OpBitcast", "OpCopyObject") and ins.result_id is not None:
+                for opnd in ins.operands:
+                    if isinstance(opnd.value, int) and opnd.value in ptr_root:
+                        ptr_root[ins.result_id] = ptr_root[opnd.value]
+                        break
+            elif op == "OpLoad":
+                for opnd in ins.operands:
+                    if isinstance(opnd.value, int) and opnd.value in ptr_root:
+                        ssbo_reads.add(ptr_root[opnd.value])
+                        break
+            elif op == "OpStore" or op.startswith("OpAtomic"):
+                for opnd in ins.operands:
+                    if isinstance(opnd.value, int) and opnd.value in ptr_root:
+                        ssbo_writes.add(ptr_root[opnd.value])
+                        break
+
+    # Assign bindings per LIR SYMBOL.p11.ptr32 by matching its LIR usage (dynamic IADD / ST_BUF+ATOMIC / LD_BUF).
+    p11_uid_binding: dict[int, int] = {}
+    if mod.functions:
+        fn = mod.entry
+        nmap = fn.node_map()
+        def _sym_uses(suid: int) -> tuple[bool, bool, bool]:
+            # BFS forward from SYMBOL.p11 to see if it feeds dynamic IADD(idx), ST_BUF/ATOMIC, or LD_BUF.
+            visited = {suid}
+            queue = [suid]
+            has_dyn = has_write = has_read = False
+            while queue:
+                cur = queue.pop(0)
+                for blk in fn.blocks:
+                    for nd in blk.nodes:
+                        if nd.st == 2 or cur not in nd.args:
+                            continue
+                        if nd.op == "IADD" and nd.ty == "i32":
+                            # Dynamic binding index (e.g. cs_ld_pka: add(sym_p11, dyn_idx))
+                            other = [a for a in nd.args if a != cur]
+                            if other and other[0] in nmap and nmap[other[0]][1].op != "CONST":
+                                has_dyn = True
+                        if nd.op in ("ST_BUF", "ATOMIC", "op_197", "op_208", "op_209", "op_210"):
+                            has_write = True
+                        elif nd.op == "LD_BUF":
+                            has_read = True
+                        if nd.uid not in visited and nd.op in ("BITCAST", "IADD", "IMUL", "LD_BUF_BASE"):
+                            visited.add(nd.uid)
+                            queue.append(nd.uid)
+            return has_dyn, has_write, has_read
+
+        arr_pool = [bindings[v] for v in sorted(ssbo_vars) if v in bindings and v in ssbo_is_array and (v in ssbo_reads or v in ssbo_writes)]
+        write_pool = [bindings[v] for v in sorted(ssbo_vars) if v in bindings and v not in ssbo_is_array and v in ssbo_writes]
+        read_pool = [bindings[v] for v in sorted(ssbo_vars) if v in bindings and v not in ssbo_is_array and v in ssbo_reads and v not in ssbo_writes]
+        all_live = [bindings[v] for v in sorted(ssbo_vars) if v in bindings and (v in ssbo_reads or v in ssbo_writes)]
+
+        p11_nodes = [nd for blk in fn.blocks for nd in blk.nodes if nd.st != 2 and nd.op == "SYMBOL" and nd.ty == "p11.ptr32"]
+        used_b: set[int] = set()
+        for nd in p11_nodes:
+            has_dyn, has_w, has_r = _sym_uses(nd.uid)
+            picked = None
+            if has_dyn and arr_pool:
+                picked = next((b for b in arr_pool if b not in used_b), arr_pool[0])
+            elif has_w and not has_r and write_pool:
+                picked = next((b for b in write_pool if b not in used_b), write_pool[0])
+            elif has_r and not has_w and read_pool:
+                picked = next((b for b in read_pool if b not in used_b), read_pool[0])
+            elif has_w and write_pool:
+                picked = next((b for b in write_pool if b not in used_b), write_pool[0])
+            elif all_live:
+                picked = next((b for b in all_live if b not in used_b), all_live[0])
+            if picked is not None:
+                p11_uid_binding[nd.uid] = picked
+                used_b.add(picked)
+
+    referenced_bindings = [p11_uid_binding[k] for k in p11_uid_binding]
+
+    if fcmp_preds:
+        mod.metadata["fcmp_preds"] = fcmp_preds
+    if icmp_preds:
+        mod.metadata["icmp_preds"] = icmp_preds
+    if workgroup_var is not None:
+        mod.metadata["workgroup_var"] = workgroup_var
+    if referenced_bindings:
+        mod.metadata["p11_bindings"] = referenced_bindings
+    if p11_uid_binding:
+        mod.metadata["p11_uid_binding"] = p11_uid_binding
+
+
 class Lir2LlvmLowerer:
     """Deterministic Python model of Mali r54p3 `lir2llvm` (0x1c84280)."""
 
@@ -42,6 +246,15 @@ class Lir2LlvmLowerer:
         self.val_map: dict[int, str] = {}
         self.const_int_map: dict[int, int] = {}
         self._p11_sym_indices: dict[int, int] = {}
+        self._p11_bindings: list[int] = list(mod.metadata.get('p11_bindings', []))
+        self._p11_uid_binding: dict[int, int] = dict(mod.metadata.get('p11_uid_binding', {}))
+        self._fcmp_preds: list[str] = list(mod.metadata.get('fcmp_preds', []))
+        self._fcmp_idx: int = 0
+        self._icmp_preds: list[str] = list(mod.metadata.get('icmp_preds', []))
+        self._icmp_idx: int = 0
+        wg = mod.metadata.get('workgroup_var')
+        self._wg_name: str = wg[0] if isinstance(wg, tuple) else '@_4'
+        self._wg_bytes: int = int(wg[1]) if isinstance(wg, tuple) else 4
         self.global_id_lane0: Optional[str] = None
         self.decls: dict[str, str] = {}
         self.sinp_next = 2
@@ -95,7 +308,11 @@ class Lir2LlvmLowerer:
             return v
         if n.op == "SYMBOL" and n.ty == "p11.ptr32":
             if uid not in self._p11_sym_indices:
-                self._p11_sym_indices[uid] = len(self._p11_sym_indices)
+                if uid in self._p11_uid_binding:
+                    self._p11_sym_indices[uid] = self._p11_uid_binding[uid]
+                else:
+                    pos = len(self._p11_sym_indices)
+                    self._p11_sym_indices[uid] = self._p11_bindings[pos] if pos < len(self._p11_bindings) else pos
             idx_val = self._p11_sym_indices[uid]
             self.const_int_map[uid] = idx_val
             return idx_val
@@ -237,9 +454,10 @@ class Lir2LlvmLowerer:
                     self.val_map[n.uid] = "undef"
                     continue
                 elif op == "SYMBOL" and ty == "p6.ptr64":
-                    self.val_map[n.uid] = "@_4"
-                    if "@_4" not in self.shared_globals:
-                        self.shared_globals.append("@_4 = internal addrspace(3) global [4 x i8] undef, align 4")
+                    self.val_map[n.uid] = self._wg_name
+                    gdecl = f"{self._wg_name} = internal addrspace(3) global [{self._wg_bytes} x i8] undef, align 4"
+                    if not any(g.startswith(f"{self._wg_name} ") for g in self.shared_globals):
+                        self.shared_globals.append(gdecl)
                 elif op == "SYMBOL" and ty == "p9.ptr64":
                     self.val_map[n.uid] = "getelementptr inbounds ([64 x i8], [64 x i8] addrspace(2)* @cnst_alloca_1, i32 0, i32 0)"
                     if not any(g.startswith("@cnst_alloca_1 ") for g in self.shared_globals):
@@ -265,9 +483,11 @@ class Lir2LlvmLowerer:
                     if mode_v == 24:
                         r = self._alloc()
                         self.val_map[n.uid] = r
-                        self._decl(f"llvm.bifrost.ld.var.flat.{m_ty}",
-                                   f"declare {lty} @llvm.bifrost.ld.var.flat.{m_ty}(i64 immarg, i32) #1")
-                        lines.append(f"  {r} = call{self._fmf_sp()} {lty} @llvm.bifrost.ld.var.flat.{m_ty}(i64 0, i32 {sym_v})")
+                        flat_kind = "flat" if "f" in ty else "uflat"
+                        fmf_flat = self._fmf_sp() if "f" in ty else ""
+                        self._decl(f"llvm.bifrost.ld.var.{flat_kind}.{m_ty}",
+                                   f"declare {lty} @llvm.bifrost.ld.var.{flat_kind}.{m_ty}(i64 immarg, i32) #1")
+                        lines.append(f"  {r} = call{fmf_flat} {lty} @llvm.bifrost.ld.var.{flat_kind}.{m_ty}(i64 0, i32 {sym_v})")
                     else:
                         cid = self._alloc()
                         self._decl("llvm.bifrost.get.sample.centroid.id",
@@ -357,7 +577,11 @@ class Lir2LlvmLowerer:
                     is_disc = any(x.op == "DISCARD" and n.uid in x.args for bb in self.fn.blocks for x in bb.nodes)
                     rhs_n = self.nmap.get(n.args[1])
                     rhs_zero = (rhs_n is not None and rhs_n[1].op == "CONST" and rhs_n[1].imm_text == "0 (0x0)")
-                    pred = "olt" if (is_disc or self.cfg.stage == "compute" or (self.cfg.stage == "vertex" and rhs_zero)) else "ogt"
+                    if self._fcmp_idx < len(self._fcmp_preds):
+                        pred = self._fcmp_preds[self._fcmp_idx]
+                        self._fcmp_idx += 1
+                    else:
+                        pred = "olt" if (is_disc or self.cfg.stage == "compute" or (self.cfg.stage == "vertex" and rhs_zero)) else "ogt"
                     lines.append(f"  {r} = fcmp{self._fmf_sp()} {pred} {a_ty} {self._get_val(n.args[0])}, {self._get_val(n.args[1])}")
                 elif op == "ICMP":
                     r = self._alloc()
@@ -366,7 +590,11 @@ class Lir2LlvmLowerer:
                     a_ty = lir_ty_to_llvm(self.nmap[n.args[0]][1].ty)
                     rhs_n = self.nmap.get(n.args[1])
                     rhs_const = (rhs_n is not None and rhs_n[1].op == "CONST")
-                    pred = "eq" if rhs_const else "ult"
+                    if self._icmp_idx < len(self._icmp_preds):
+                        pred = self._icmp_preds[self._icmp_idx]
+                        self._icmp_idx += 1
+                    else:
+                        pred = "eq" if rhs_const else "ult"
                     lines.append(f"  {r} = icmp {pred} {a_ty} {self._get_val(n.args[0])}, {self._get_val(n.args[1])}")
                 elif op == "op_166":  # SELECT(true_v, false_v, cond)
                     r = self._alloc()
@@ -481,7 +709,10 @@ class Lir2LlvmLowerer:
                         self.val_map[n.uid] = r
                         s_ty = lir_ty_to_llvm(src_n.ty)
                         lane = 0
-                        if src_n.ty == "v4i8":
+                        tagged_lane = next((int(t[5:]) for t in n.tags if t.startswith("lane:") and t[5:].isdigit()), None)
+                        if tagged_lane is not None:
+                            lane = tagged_lane
+                        elif src_n.ty == "v4i8":
                             lane = self._v4i8_ext_seq[self._v4i8_ext_idx % 4]
                             self._v4i8_ext_idx += 1
                         elif src_n.op == "op_192":
@@ -568,8 +799,8 @@ class Lir2LlvmLowerer:
                     r = self._alloc()
                     self.val_map[n.uid] = r
                     base_v = self._get_val(n.args[0])
-                    if base_v == "@_4":
-                        base_v = "getelementptr inbounds ([4 x i8], [4 x i8] addrspace(3)* @_4, i32 0, i32 0)"
+                    if base_v == self._wg_name:
+                        base_v = f"getelementptr inbounds ([{self._wg_bytes} x i8], [{self._wg_bytes} x i8] addrspace(3)* {self._wg_name}, i32 0, i32 0)"
                     lines.append(f"  {r} = getelementptr inbounds i8, i8 addrspace(3)* {base_v}, i64 {self._get_val(n.args[1])}")
                 elif op in ("IADD", "ISUB", "op_15", "IMUL", "AND", "OR", "op_127", "XOR", "op_128", "SHL", "op_164", "op_150"):
                     llvm_op = {"IADD": "add", "ISUB": "sub", "op_15": "sub", "IMUL": "mul",
@@ -750,7 +981,7 @@ class Lir2LlvmLowerer:
                     if ptr_n.op == "SYMBOL" and ptr_n.ty == "p6.ptr64":
                         r = self._alloc()
                         self.val_map[n.uid] = r
-                        lines.append(f"  {r} = load {lty}, {lty} addrspace(3)* bitcast ([4 x i8] addrspace(3)* @_4 to {lty} addrspace(3)*), align 4")
+                        lines.append(f"  {r} = load {lty}, {lty} addrspace(3)* bitcast ([{self._wg_bytes} x i8] addrspace(3)* {self._wg_name} to {lty} addrspace(3)*), align 4")
                     else:
                         if ptr_n.ty == "p5.ptr64":
                             bc = self._alloc()
@@ -831,7 +1062,7 @@ class Lir2LlvmLowerer:
                         self.val_map[n.uid] = r
                         lines.append(
                             f"  {r} = atomicrmw {rmw_op} {lty} addrspace(1)* addrspacecast "
-                            f"({lty} addrspace(3)* bitcast ([4 x i8] addrspace(3)* @_4 to {lty} addrspace(3)*) "
+                            f"({lty} addrspace(3)* bitcast ([{self._wg_bytes} x i8] addrspace(3)* {self._wg_name} to {lty} addrspace(3)*) "
                             f"to {lty} addrspace(1)*), {lty} {self._get_val(n.args[1])} seq_cst, align 4"
                         )
                     else:
@@ -1066,7 +1297,15 @@ class Lir2LlvmLowerer:
                     self.val_map[n.uid] = r
                     self._decl("llvm.bifrost.default.uniform.buffer", "declare i32 @llvm.bifrost.default.uniform.buffer(metadata) #1")
                     lines.append(f"  {r} = call i32 @llvm.bifrost.default.uniform.buffer(metadata !7)")
-                elif op == "op_55" and ty in ("ptr32", "p1.ptr32"):
+                elif op == "op_55" and ty == "p1.ptr32":
+                    m = self._alloc()
+                    lines.append(f"  {m} = mul i32 1, {self._get_val(n.args[1])}")
+                    a1 = self._alloc()
+                    lines.append(f"  {a1} = add i32 0, {m}")
+                    r = self._alloc()
+                    self.val_map[n.uid] = r
+                    lines.append(f"  {r} = add i32 {self._get_val(n.args[0])}, {a1}")
+                elif op == "op_55" and ty == "ptr32":
                     r = self._alloc()
                     self.val_map[n.uid] = r
                     lines.append(f"  {r} = add i32 {self._get_val(n.args[0])}, {self._get_val(n.args[1])}")
@@ -1112,7 +1351,9 @@ class Lir2LlvmLowerer:
             else:
                 p_lbls = [f"%{bb_labels[p]}" for p in pred_bbs[bid] if p in bb_labels]
                 # Match oracle: merge block with forward-defined pred lists later pred first when both exist
-                if len(p_lbls) == 2 and int(bb_labels[pred_bbs[bid][1]]) > int(lbl):
+                b_obj = self.fn.block_by_id(bid)
+                has_phi = b_obj is not None and any(n.op == "PHI" and n.st != 2 for n in b_obj.nodes)
+                if len(p_lbls) == 2 and has_phi and int(bb_labels[pred_bbs[bid][1]]) > int(lbl):
                     p_lbls = list(reversed(p_lbls))
                 p_str = ", ".join(p_lbls)
             lines[hdr_idx] = f"{lbl}:{' ' * max(1, 49 - len(lbl))}; preds = {p_str}"
