@@ -187,19 +187,40 @@ def p_inline_functions(mod: LIRModule, cfg: CompilerConfig) -> bool:
 
 
 def p_tls2alloca(mod: LIRModule, cfg: CompilerConfig) -> bool:
-    """Convert SYMBOL.p5.ptr64 TLS slots into op_196.p5.ptr64 allocas with [st=2] tombstone (0x1d88f90)."""
+    """Convert SYMBOL.p5.ptr64 TLS slots into entry-block op_196.p5.ptr64 allocas (0x1d88f90).
+
+    Mirrors upstream `tls2alloca` (libGLES_mali.so 0x1d88f90):
+      1. Scan all basic blocks in fast-iterator order for SYMBOL (op 0x33) nodes
+         in address space 5 (p5.ptr64).
+      2. Deduplicate by symbol identity via a per-function map, emitting each
+         `op_196.p5.ptr64` alloca into `fn.entry_block()` via `cmpbe_build_alloca`
+         (0x1da1f10) rather than the defining SYMBOL's block.
+      3. Replace all uses of each collected SYMBOL node with its entry-block alloca
+         and leave the SYMBOL marked `[st=2]` (tombstone swept by subsequent passes).
+    """
     changed = False
     for fn in mod.functions:
+        entry_bb = fn.entry_block()
+        if entry_bb is None:
+            continue
+        sym_entries: dict[object, tuple[LIRNode, list[LIRNode]]] = {}
+        sym_order: list[object] = []
         for b in fn.blocks:
-            to_convert = [
-                n for n in list(b.nodes)
-                if n.op == "SYMBOL" and n.ty == "p5.ptr64" and n.st != 2
-            ]
-            for n in to_convert:
-                alloca = LIRNode(uid=fn.alloc_uid(), op="op_196", ty="p5.ptr64")
-                fn.replace_all_uses(n.uid, alloca.uid)
-                n.st = 2
-                b.nodes.append(alloca)
+            for n in list(b.nodes):
+                if n.op == "SYMBOL" and n.ty == "p5.ptr64" and n.st != 2:
+                    sym_key: object = ("name", n.imm_text) if n.imm_text else ("uid", n.uid)
+                    if sym_key not in sym_entries:
+                        alloca = LIRNode(uid=fn.alloc_uid(), op="op_196", ty="p5.ptr64")
+                        entry_bb.nodes.append(alloca)
+                        sym_entries[sym_key] = (alloca, [n])
+                        sym_order.append(sym_key)
+                    else:
+                        sym_entries[sym_key][1].append(n)
+        for sym_key in sym_order:
+            alloca, sym_nodes = sym_entries[sym_key]
+            for sym_node in sym_nodes:
+                fn.replace_all_uses(sym_node.uid, alloca.uid)
+                sym_node.st = 2
                 changed = True
     return changed
 

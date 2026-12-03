@@ -6,6 +6,7 @@ from typing import Callable, Optional
 
 from mali_r54p3_cmpbe.llvm_passes.dce_gvn import run_dce_pass, run_gvn_pass
 from mali_r54p3_cmpbe.llvm_passes.index_alloc import run_mali_index_allocation
+from mali_r54p3_cmpbe.llvm_passes.invariant_contract import run_mali_invariant_contract
 from mali_r54p3_cmpbe.llvm_passes.mali_ic import run_mali_ic
 from mali_r54p3_cmpbe.llvm_passes.optimize_node import run_mali_optimize_node
 from mali_r54p3_cmpbe.llvm_passes.pilot_shader import run_mali_pilot_shader
@@ -91,7 +92,9 @@ NEWPM_PASS_REGISTRY: dict[str, NewPMPassFn] = {
     "ADCEPass": run_dce_pass,
     "GVNPass": run_gvn_pass,
     "EarlyCSEPass": run_gvn_pass,
-    "MaliTexGatherOptimize": _noop_pass,
+    # Upstream runs MaliInvariantContract right before MaliTexGatherOptimize
+    # without a separate oracle dump hook, so its IR changes surface here.
+    "MaliTexGatherOptimize": run_mali_invariant_contract,
     "MaliOptimizeNode": run_mali_optimize_node,
     "MaliIC": run_mali_ic,
     "mali-loop-schedule": _noop_pass,

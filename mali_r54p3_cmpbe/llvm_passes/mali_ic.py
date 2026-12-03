@@ -137,7 +137,7 @@ def _pow2_shift(n: int) -> Optional[int]:
 
 def _sweep_dead_arith(lines: list[str]) -> list[str]:
     """Remove dead integer/float pure arithmetic left behind by InstCombine rewrites."""
-    dead_ops = ("shl ", "lshr ", "add ", "sub ", "mul ", "or ", "zext ", "fneg ", "bitcast ")
+    dead_ops = ("shl ", "lshr ", "add ", "sub ", "mul ", "or ", "zext ", "fneg ", "fadd ", "fmul ", "bitcast ")
     while True:
         uses = _count_uses(lines)
         kept: list[str] = []
@@ -153,6 +153,118 @@ def _sweep_dead_arith(lines: list[str]) -> list[str]:
         if not dropped:
             break
     return lines
+
+
+def _sink_single_bb_uses(work: list[str]) -> tuple[list[str], bool]:
+    """Mirror InstCombinerImpl::TryToSinkInstruction for single-pred successor blocks.
+
+    When an instruction in block B0 is used exclusively inside a single successor
+    block B1 whose sole predecessor is B0 (`preds = %<B0>`), and sinking is legal
+    (pure arithmetic/cast/gep or a load with no intervening stores/calls in B0),
+    sink the instruction and its single-use operand chain to the top of B1.
+    """
+    # Partition lines into basic blocks: (label_id, header_line_or_None, [body_lines])
+    blocks: list[tuple[str, Optional[str], list[str]]] = []
+    cur_id = "0"
+    cur_hdr: Optional[str] = None
+    cur_body: list[str] = []
+    for l in work:
+        s = l.strip()
+        m_lbl = re.match(r"^(\d+):(.*)$", s)
+        if m_lbl:
+            blocks.append((cur_id, cur_hdr, cur_body))
+            cur_id = m_lbl.group(1)
+            cur_hdr = l
+            cur_body = []
+        else:
+            cur_body.append(l)
+    blocks.append((cur_id, cur_hdr, cur_body))
+    if len(blocks) <= 1:
+        return work, False
+
+    # Identify blocks with a single predecessor from "; preds = %X"
+    single_pred: dict[str, str] = {}
+    for bid, hdr, _ in blocks:
+        if hdr:
+            mp = re.search(r";\s*preds\s*=\s*(.+)$", hdr)
+            if mp:
+                preds = [p.strip().lstrip("%") for p in mp.group(1).split(",") if p.strip()]
+                if len(preds) == 1:
+                    single_pred[bid] = preds[0]
+
+    if not single_pred:
+        return work, False
+
+    changed = False
+    sinkable_pure = ("add ", "sub ", "mul ", "shl ", "lshr ", "ashr ", "and ", "or ", "xor ",
+                     "zext ", "sext ", "trunc ", "bitcast ", "getelementptr ")
+
+    while True:
+        # Map every SSA reg -> (block_idx, line_idx) and collect uses per block_idx
+        def_loc: dict[str, tuple[int, int]] = {}
+        use_blocks: dict[str, set[int]] = {}
+        use_counts: dict[str, int] = {}
+        for bi, (_, _, body) in enumerate(blocks):
+            for li, l in enumerate(body):
+                s = l.strip()
+                md = re.match(r"^(%[a-zA-Z0-9_.]+)\s*=(.+)$", s)
+                rhs = md.group(2) if md else s
+                if md:
+                    def_loc[md.group(1)] = (bi, li)
+                for tok in _REG_RE.findall(rhs):
+                    use_blocks.setdefault(tok, set()).add(bi)
+                    use_counts[tok] = use_counts.get(tok, 0) + 1
+
+        sank_any = False
+        for bi, (bid, _, body) in enumerate(blocks):
+            # Scan backwards so consumers sink first, exposing their single-use operands
+            for li in range(len(body) - 1, -1, -1):
+                s = body[li].strip()
+                md = re.match(r"^(%[a-zA-Z0-9_.]+)\s*=\s*(.+)$", s)
+                if not md:
+                    continue
+                reg, rhs = md.group(1), md.group(2)
+                ub = use_blocks.get(reg)
+                if not ub or len(ub) != 1:
+                    continue
+                tgt_bi = next(iter(ub))
+                if tgt_bi == bi:
+                    continue
+                tgt_bid = blocks[tgt_bi][0]
+                if single_pred.get(tgt_bid) != bid:
+                    continue
+                is_pure = rhs.startswith(sinkable_pure)
+                is_load = rhs.startswith("load ")
+                if not (is_pure or is_load):
+                    continue
+                if is_load:
+                    # Ensure no store or side-effecting call after li in this block
+                    later = body[li + 1 :]
+                    if any(x.strip().startswith("store ") or "call void " in x for x in later):
+                        continue
+                # Move body[li] to the top of target block (after any PHI nodes)
+                line_to_move = body.pop(li)
+                tgt_body = blocks[tgt_bi][2]
+                ins_pos = 0
+                while ins_pos < len(tgt_body) and "= phi " in tgt_body[ins_pos]:
+                    ins_pos += 1
+                tgt_body.insert(ins_pos, line_to_move)
+                sank_any = True
+                changed = True
+                break
+            if sank_any:
+                break
+        if not sank_any:
+            break
+
+    if not changed:
+        return work, False
+    out: list[str] = []
+    for _, hdr, body in blocks:
+        if hdr is not None:
+            out.append(hdr)
+        out.extend(body)
+    return out, True
 
 
 def run_mali_ic(ir_text: str) -> tuple[str, bool]:
@@ -211,6 +323,12 @@ def run_mali_ic(ir_text: str) -> tuple[str, bool]:
                 changed = True
             else:
                 zext_src[dst] = (sw, sr)
+
+    # Pass 3b: Sink single-block-used instructions into single-predecessor successor blocks
+    if not single_bb:
+        work, sank = _sink_single_bb_uses(work)
+        if sank:
+            changed = True
 
     # Pass 4: Narrow shl (zext i32 X to i64), k2 -> zext (shl i32 X, k2) to i64 when safe.
     # Snapshot original shl/add definitions before mutating so multi-use base shifts are
@@ -293,7 +411,11 @@ def run_mali_ic(ir_text: str) -> tuple[str, bool]:
                 if base_lz >= tot_k:
                     nuw = " nuw" if base_lz >= tot_k else ""
                     nsw = " nsw" if base_lz > tot_k else ""
-                    if rem_uses.get(add_lhs, 0) <= 1:
+                    same_bb_add = not any(
+                        re.match(r"^\d+:", work[k].strip())
+                        for k in range(defs_by_reg[add_lhs] + 1, i)
+                    )
+                    if rem_uses.get(add_lhs, 0) <= 1 and same_bb_add:
                         work[defs_by_reg[add_lhs]] = f"  {add_lhs} = shl{nuw}{nsw} i32 {base_r}, {tot_k}"
                         s_reg = add_lhs
                     else:
@@ -648,6 +770,36 @@ def run_mali_ic(ir_text: str) -> tuple[str, bool]:
         p7b_out.append(line)
     new_work = p7b_out
 
+    # (b1) Canonicalize `add i32 C, %x` -> `add i32 %x, C` and distribute single-use
+    #      `shl (add i32 %x, C1), k` -> `add (shl i32 %x, k), C1<<k`
+    for _i_c, _l_c in enumerate(new_work):
+        _m_ca = re.match(r"^\s*(%[a-zA-Z0-9_.]+)\s*=\s*add((?:\s+(?:nuw|nsw))*)\s+i32\s+(-?\d+),\s*(%[a-zA-Z0-9_.]+)$", _l_c)
+        if _m_ca:
+            new_work[_i_c] = f"  {_m_ca.group(1)} = add{_m_ca.group(2)} i32 {_m_ca.group(4)}, {_m_ca.group(3)}"
+            changed = True
+    u_b1 = _count_uses(new_work)
+    add_b1: dict[str, tuple[str, int]] = {}
+    p7b1_out: list[str] = []
+    for line in new_work:
+        s = line.strip()
+        m_a1 = re.match(r"^(%[a-zA-Z0-9_.]+)\s*=\s*add(?:\s+(?:nuw|nsw))*\s+i32\s+(%[a-zA-Z0-9_.]+),\s*(-?\d+)$", s)
+        if m_a1:
+            add_b1[m_a1.group(1)] = (m_a1.group(2), int(m_a1.group(3)))
+            p7b1_out.append(line)
+            continue
+        m_s1 = re.match(r"^(%[a-zA-Z0-9_.]+)\s*=\s*shl(?:\s+(?:nuw|nsw))*\s+i32\s+(%[a-zA-Z0-9_.]+),\s*(\d+)$", s)
+        if m_s1 and m_s1.group(2) in add_b1 and u_b1.get(m_s1.group(2), 0) == 1:
+            base_x, c1 = add_b1[m_s1.group(2)]
+            k_sh = int(m_s1.group(3))
+            if 0 < k_sh < 32:
+                t_sh = f"%_p7sa_{len(p7b1_out)}"
+                p7b1_out.append(f"  {t_sh} = shl i32 {base_x}, {k_sh}")
+                p7b1_out.append(f"  {m_s1.group(1)} = add i32 {t_sh}, {(c1 << k_sh) & 0xFFFFFFFF}")
+                changed = True
+                continue
+        p7b1_out.append(line)
+    new_work = _sweep_dead_arith(p7b1_out)
+
     # (b2) Fold single-use `shl (and i32 %x, C1), k -> and (shl [nuw] [nsw] i32 %x, k), C1<<k`
     u_b2 = _count_uses(new_work)
     lz_b2 = _compute_leading_zeros(new_work)
@@ -674,6 +826,110 @@ def run_mali_ic(ir_text: str) -> tuple[str, bool]:
                 continue
         p7b2_out.append(line)
     new_work = p7b2_out
+
+    # (b3) Fold single-use `add (add i32 %x, C1), C2` -> `add [nuw] [nsw] i32 %x, C1+C2`
+    u_b3 = _count_uses(new_work)
+    lz_b3 = _compute_leading_zeros(new_work)
+    add_b3: dict[str, tuple[str, int]] = {}
+    p7b3_out: list[str] = []
+    for line in new_work:
+        s = line.strip()
+        m_a3 = re.match(r"^(%[a-zA-Z0-9_.]+)\s*=\s*add(?:\s+(?:nuw|nsw))*\s+i32\s+(%[a-zA-Z0-9_.]+),\s*(\d+)$", s)
+        if m_a3:
+            dst3, lhs3, c3_s = m_a3.groups()
+            c3 = int(c3_s)
+            if lhs3 in add_b3 and u_b3.get(lhs3, 0) == 1:
+                orig_x, c1 = add_b3[lhs3]
+                tot = (c1 + c3) & 0xFFFFFFFF
+                xlz = lz_b3.get(orig_x, 0)
+                max_x = (1 << (32 - xlz)) - 1 if xlz > 0 else 0xFFFFFFFF
+                nuw = " nuw" if (max_x + tot) <= 0xFFFFFFFF else ""
+                nsw = " nsw" if (xlz > 0 and (max_x + tot) <= 0x7FFFFFFF) else ""
+                p7b3_out.append(f"  {dst3} = add{nuw}{nsw} i32 {orig_x}, {tot}")
+                add_b3[dst3] = (orig_x, tot)
+                changed = True
+                continue
+            add_b3[dst3] = (lhs3, c3)
+        p7b3_out.append(line)
+    new_work = p7b3_out
+
+    # (b4) MaliInstCombiner::visitShuffleVectorInst: scalarize 4-lane combine of two unary shuffles
+    #      into extractelement (placed right after each source def) + 4x insertelement (i64 0..3)
+    shuf4_unary: dict[str, tuple[str, str, list[Optional[int]]]] = {}
+    shuf4_combine: list[tuple[int, str, str, str, list[tuple[str, int]]]] = []
+    for idx_s4, ls4 in enumerate(new_work):
+        ss4 = ls4.strip()
+        m_u4 = re.match(
+            r"^(%[a-zA-Z0-9_.]+)\s*=\s*shufflevector\s+<4\s+x\s+([a-z0-9]+)>\s+(%[a-zA-Z0-9_.]+),\s*<4\s+x\s+[a-z0-9]+>\s+undef,\s*<4\s+x\s+i32>\s+<([^>]+)>$",
+            ss4,
+        )
+        if m_u4:
+            lanes = [None if "undef" in p else int(p.strip().split()[-1]) for p in m_u4.group(4).split(",")]
+            if len(lanes) == 4:
+                shuf4_unary[m_u4.group(1)] = (m_u4.group(2), m_u4.group(3), lanes)
+            continue
+        m_c4 = re.match(
+            r"^(%[a-zA-Z0-9_.]+)\s*=\s*shufflevector\s+<4\s+x\s+([a-z0-9]+)>\s+(%[a-zA-Z0-9_.]+),\s*<4\s+x\s+[a-z0-9]+>\s+(%[a-zA-Z0-9_.]+),\s*<4\s+x\s+i32>\s+<([^>]+)>$",
+            ss4,
+        )
+        if m_c4 and m_c4.group(3) in shuf4_unary and m_c4.group(4) in shuf4_unary:
+            ety_a, src_a, la = shuf4_unary[m_c4.group(3)]
+            ety_b, src_b, lb = shuf4_unary[m_c4.group(4)]
+            if ety_a == ety_b == m_c4.group(2):
+                mask = [int(p.strip().split()[-1]) for p in m_c4.group(5).split(",") if "undef" not in p]
+                if len(mask) == 4:
+                    resolved: list[tuple[str, int]] = []
+                    ok = True
+                    for mv in mask:
+                        if 0 <= mv < 4 and la[mv] is not None:
+                            resolved.append((src_a, la[mv]))
+                        elif 4 <= mv < 8 and lb[mv - 4] is not None:
+                            resolved.append((src_b, lb[mv - 4]))
+                        else:
+                            ok = False
+                            break
+                    if ok:
+                        shuf4_combine.append((idx_s4, m_c4.group(1), ety_a, m_c4.group(3), resolved))
+    if shuf4_combine:
+        def_idx_s4 = {}
+        for idx_d, ld in enumerate(new_work):
+            md = re.match(r"^\s*(%[a-zA-Z0-9_.]+)\s*=", ld)
+            if md:
+                def_idx_s4[md.group(1)] = idx_d
+        after_def_ins: dict[int, list[str]] = {}
+        replace_idx_s4: dict[int, list[str]] = {}
+        ext_cache: dict[tuple[str, int], str] = {}
+        ext_seq = 0
+        for idx_s4, dst_s4, ety, _, resolved in shuf4_combine:
+            lane_regs: list[str] = []
+            for sreg, slane in resolved:
+                key = (sreg, slane)
+                if key not in ext_cache:
+                    ext_seq += 1
+                    ereg = f"%_sh4e_{ext_seq}"
+                    ext_cache[key] = ereg
+                    ins_at = def_idx_s4.get(sreg, idx_s4)
+                    after_def_ins.setdefault(ins_at, []).append(
+                        f"  {ereg} = extractelement <4 x {ety}> {sreg}, i64 {slane}"
+                    )
+                lane_regs.append(ext_cache[key])
+            ins_lines = []
+            prev = "undef"
+            for lane_i, lreg in enumerate(lane_regs):
+                out_r = dst_s4 if lane_i == 3 else f"%_sh4i_{idx_s4}_{lane_i}"
+                ins_lines.append(f"  {out_r} = insertelement <4 x {ety}> {prev}, {ety} {lreg}, i64 {lane_i}")
+                prev = out_r
+            replace_idx_s4[idx_s4] = ins_lines
+            changed = True
+        rebuilt_s4: list[str] = []
+        for idx_d, ld in enumerate(new_work):
+            if idx_d in replace_idx_s4:
+                rebuilt_s4.extend(replace_idx_s4[idx_d])
+            else:
+                rebuilt_s4.append(ld)
+            if idx_d in after_def_ins:
+                rebuilt_s4.extend(after_def_ins[idx_d])
+        new_work = rebuilt_s4
 
     # (c) Hoist constant addition out of @llvm.bifrost.subgroup.broadcast.any.i32
     add_const_map: dict[str, tuple[str, int]] = {}
@@ -815,7 +1071,7 @@ def run_mali_ic(ir_text: str) -> tuple[str, bool]:
                 changed = True
 
     # Sweep dead instructions including shufflevector/insertelement/xor/bitcast left behind
-    _dead_p7 = ("shl ", "lshr ", "add ", "sub ", "mul ", "or ", "xor ", "and ", "zext ", "fneg ", "bitcast ", "shufflevector ")
+    _dead_p7 = ("shl ", "lshr ", "add ", "sub ", "mul ", "or ", "xor ", "and ", "zext ", "fneg ", "fadd ", "fmul ", "bitcast ", "shufflevector ")
     _dead_ins1_only = set(ins1_map.keys())
     _pre_len = len(new_work)
     while True:

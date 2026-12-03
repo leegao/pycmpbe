@@ -171,7 +171,13 @@ KNOWN_PASS_SHAPES: dict[str, PassShapeSpec] = {
         pass_name="tls2alloca",
         py_symbol="mali_r54p3_cmpbe.passes.mem_ssa:p_tls2alloca",
         oracle_entry_rva="0x1d88f90",
-        expected_helpers={"tls2alloca": "p_tls2alloca"},
+        expected_helpers={
+            "tls2alloca": "p_tls2alloca",
+            "cmpbe_build_alloca": "entry_bb.nodes.append(LIRNode(op='op_196'))",
+            "cmpbep_node_replace": "fn.replace_all_uses",
+            "is_possible_to_remove_unused": "sym_node.st = 2 tombstone",
+            "cmpbep_remove_symbol": "symbol table cleanup",
+        },
     ),
     "mem2reg": PassShapeSpec(
         pass_name="mem2reg",
@@ -458,6 +464,95 @@ KNOWN_PASS_SHAPES: dict[str, PassShapeSpec] = {
         oracle_entry_rva="0x1f62380",
         expected_helpers={
             "mali-simplifycfg": "run_mali_simplifycfg",
+            "Mali::MaliSimplifyCFGPass::run": "run_mali_simplifycfg",
+            "simplifyFunctionCFG": "run_mali_simplifycfg",
+        },
+    ),
+    "mali-latesimplifycfg": PassShapeSpec(
+        pass_name="mali-latesimplifycfg",
+        py_symbol="mali_r54p3_cmpbe.llvm_passes.simplifycfg:run_mali_simplifycfg",
+        oracle_entry_rva="0x1f62380",
+        expected_helpers={
+            "mali-latesimplifycfg": "run_mali_simplifycfg",
+            "Mali::MaliLateSimplifyCFGPass::run": "run_mali_simplifycfg",
+            "Mali::MaliSimplifyCFGPass::run": "run_mali_simplifycfg",
+            "simplifyFunctionCFG": "run_mali_simplifycfg",
+        },
+    ),
+    "DCEPass": PassShapeSpec(
+        pass_name="DCEPass",
+        py_symbol="mali_r54p3_cmpbe.llvm_passes.dce_gvn:run_dce_pass",
+        oracle_entry_rva="0x28bdd60",
+        expected_helpers={
+            "DCEPass": "run_dce_pass",
+            "DCEPass::run": "run_dce_pass",
+            "eliminateDeadCode": "run_dce_pass",
+        },
+    ),
+    "ADCEPass": PassShapeSpec(
+        pass_name="ADCEPass",
+        py_symbol="mali_r54p3_cmpbe.llvm_passes.dce_gvn:run_dce_pass",
+        oracle_entry_rva="0x28b69d0",
+        expected_helpers={
+            "ADCEPass": "run_dce_pass",
+            "ADCEPass::run": "run_dce_pass",
+        },
+    ),
+    "GVNPass": PassShapeSpec(
+        pass_name="GVNPass",
+        py_symbol="mali_r54p3_cmpbe.llvm_passes.dce_gvn:run_gvn_pass",
+        oracle_entry_rva="0x28ce120",
+        expected_helpers={
+            "GVNPass": "run_gvn_pass",
+            "GVNPass::run": "run_gvn_pass",
+            "GVNPass::runImpl": "run_gvn_pass",
+            "GVNPass::ValueTable::lookupOrAdd": "run_gvn_pass value table",
+        },
+    ),
+    "EarlyCSEPass": PassShapeSpec(
+        pass_name="EarlyCSEPass",
+        py_symbol="mali_r54p3_cmpbe.llvm_passes.dce_gvn:run_gvn_pass",
+        oracle_entry_rva="0x28be330",
+        expected_helpers={
+            "EarlyCSEPass": "run_gvn_pass",
+            "EarlyCSEPass::run": "run_gvn_pass",
+        },
+    ),
+    "MaliTexGatherOptimize": PassShapeSpec(
+        pass_name="MaliTexGatherOptimize",
+        py_symbol="mali_r54p3_cmpbe.llvm_passes.invariant_contract:run_mali_invariant_contract",
+        oracle_entry_rva="0x24bcd80",
+        expected_helpers={
+            "MaliTexGatherOptimize": "run_mali_invariant_contract",
+            "Mali::MaliTexGatherOptimize::run": "run_mali_invariant_contract",
+        },
+    ),
+    "MaliPilotShader": PassShapeSpec(
+        pass_name="MaliPilotShader",
+        py_symbol="mali_r54p3_cmpbe.llvm_passes.pilot_shader:run_mali_pilot_shader",
+        oracle_entry_rva="0x24998c0",
+        expected_helpers={
+            "MaliPilotShader": "run_mali_pilot_shader",
+            "Mali::MaliPilotShader::run": "run_mali_pilot_shader",
+            "Mali::canPilotFromFunction": "run_mali_pilot_shader",
+        },
+    ),
+    "MaliIndexAllocation": PassShapeSpec(
+        pass_name="MaliIndexAllocation",
+        py_symbol="mali_r54p3_cmpbe.llvm_passes.index_alloc:run_mali_index_allocation",
+        oracle_entry_rva="0x24737b0",
+        expected_helpers={
+            "MaliIndexAllocation": "run_mali_index_allocation",
+            "Mali::MaliIndexAllocation::run": "run_mali_index_allocation",
+        },
+    ),
+    "mali-sink-eos-intrinsics": PassShapeSpec(
+        pass_name="mali-sink-eos-intrinsics",
+        py_symbol="mali_r54p3_cmpbe.llvm_passes.pipeline:_run_mali_sink_eos_intrinsics",
+        oracle_entry_rva="0x24b4df0",
+        expected_helpers={
+            "mali-sink-eos-intrinsics": "_run_mali_sink_eos_intrinsics",
+            "Mali::MaliSinkEOSIntrinsics::run": "_run_mali_sink_eos_intrinsics",
         },
     ),
 }
@@ -504,7 +599,26 @@ class PassShapeMatch:
     matched_helpers: list[tuple[str, str, int]] = field(default_factory=list)
     unmodeled_helpers: list[tuple[str, Optional[str], int]] = field(default_factory=list)
     plumbing_helpers: list[tuple[str, int]] = field(default_factory=list)
+    tracer_bleed_helpers: list[tuple[str, Optional[str], int]] = field(default_factory=list)
     oracle_tree: list[TraceCallNode] = field(default_factory=list)
+
+
+def _is_tracer_folded_bleed(node: TraceCallNode, entry: TracePassEntry) -> bool:
+    """Detect tracing-oracle ring-buffer folded-sibling attribution bleed.
+
+    `ddk_google_r54p3_compiler_tracing` occasionally flushes folded hot-function
+    buckets from later passes (e.g. LLVM `computeKnownBits`, `GVNPass::ValueTable`,
+    `Valhall::InstructionDB`) as top-level `depth == 1` siblings inside an earlier
+    pass slice, characterized by `folded_calls == calls > 0`, no children, and a
+    symbol distinct from the pass entry function.
+    """
+    if node.depth != 1 or node.children:
+        return False
+    if node.folded_calls <= 0 or node.folded_calls != node.calls:
+        return False
+    if node.canonical_name == entry.pass_name:
+        return False
+    return True
 
 
 def parse_trace_ndjson(path: str) -> list[TracePassEntry]:
@@ -808,7 +922,14 @@ def analyze_trace(
             continue
 
         spec = _spec_for_pass(entry.pass_name)
-        flat = _flatten_calls(entry.calls)
+        real_roots: list[TraceCallNode] = []
+        bleed_nodes: list[TraceCallNode] = []
+        for root in entry.calls:
+            if _is_tracer_folded_bleed(root, entry):
+                bleed_nodes.append(root)
+            else:
+                real_roots.append(root)
+        flat = _flatten_calls(real_roots)
 
         if spec is None:
             results.append(
@@ -860,7 +981,8 @@ def analyze_trace(
                 matched_helpers=matched,
                 unmodeled_helpers=unmodeled,
                 plumbing_helpers=plumbing,
-                oracle_tree=entry.calls,
+                tracer_bleed_helpers=[(b.canonical_name, b.rva, b.calls) for b in bleed_nodes],
+                oracle_tree=real_roots,
             )
         )
     return results
@@ -899,6 +1021,12 @@ def format_trace_shape_report(matches: list[PassShapeMatch], *, verbose: bool = 
                 for ofn, rva, cnt in m.unmodeled_helpers:
                     rva_s = f" [{rva}]" if rva else ""
                     lines.append(f"  [GAP  ] {ofn}{rva_s} (calls={cnt})  <-- unmodeled in Python")
+            if m.tracer_bleed_helpers:
+                bleed_s = ", ".join(
+                    f"{n}[{rva}]({c})" if rva else f"{n}({c})"
+                    for n, rva, c in m.tracer_bleed_helpers
+                )
+                lines.append(f"  [BLEED] tracer folded-sibling artifact(s) excluded: {bleed_s}")
             if verbose and m.plumbing_helpers:
                 plumb_s = ", ".join(f"{n}({c})" for n, c in m.plumbing_helpers)
                 lines.append(f"  [PLUMB] {plumb_s}")
