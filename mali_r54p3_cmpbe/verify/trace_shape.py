@@ -477,19 +477,47 @@ def _has_trace_file(trace_dir: str) -> bool:
     )
 
 
+def _system_llvm_21_available() -> bool:
+    """Return True if the system already provides LLVM 21 (via llvm-config-21).
+
+    When the system has LLVM 21, the tracing binary can resolve libLLVM.so.21
+    from the normal search path and we should NOT prepend
+    third_party/prebuilts/r54p3/ to LD_LIBRARY_PATH: its bundled
+    libLLVM.so.21.1 overrides the system one and interferes with the tracing
+    binary's JIT/PLT instrumentation, causing an "Unhandled indirect/PLT
+    target" SIGABRT.
+
+    On machines without a system LLVM 21 (e.g. a bookworm gvisor sandbox),
+    we keep the override so the bundled libLLVM.so.21.1 is found.
+    """
+    try:
+        proc = subprocess.run(
+            ["llvm-config-21", "--version"],
+            capture_output=True, text=True, timeout=5,
+        )
+        return proc.returncode == 0
+    except (FileNotFoundError, subprocess.TimeoutExpired, OSError):
+        return False
+
+
 def _build_tracing_env(tracing_oracle_bin: str, ddk_so: str, libcpp_so: str) -> dict[str, str]:
     env = os.environ.copy()
     env["MALI_AOT_DRIVER_SO"] = os.path.abspath(ddk_so)
     env["MALI_AOT_LIBCPP_SO"] = os.path.abspath(libcpp_so)
     ld_dirs: list[str] = []
-    for candidate in (
-        os.path.dirname(os.path.abspath(tracing_oracle_bin)),
-        os.path.dirname(os.path.realpath(tracing_oracle_bin)),
-        os.path.join(os.path.dirname(os.path.abspath(tracing_oracle_bin)), "lib"),
-        os.path.dirname(os.path.abspath(ddk_so)),
-    ):
-        if candidate and os.path.isdir(candidate) and candidate not in ld_dirs:
-            ld_dirs.append(candidate)
+    # Only add the tracing binary's own directory (which ships
+    # libLLVM.so.21.1 and libmali_jit.so) when the system does NOT already
+    # provide LLVM 21.  On machines with a system LLVM 21, the bundled
+    # override causes an "Unhandled indirect/PLT target" SIGABRT.
+    if not _system_llvm_21_available():
+        r54p3_dir = os.path.dirname(os.path.abspath(tracing_oracle_bin))
+        if r54p3_dir and os.path.isdir(r54p3_dir):
+            ld_dirs.append(r54p3_dir)
+    # Always prepend the DDK directory (holds libGLES_mali.so and
+    # libc++_shared.so).
+    ddk_dir = os.path.dirname(os.path.abspath(ddk_so))
+    if ddk_dir and os.path.isdir(ddk_dir):
+        ld_dirs.append(ddk_dir)
     prev_ld = env.get("LD_LIBRARY_PATH", "")
     if prev_ld:
         ld_dirs.append(prev_ld)
