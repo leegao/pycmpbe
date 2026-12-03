@@ -1,0 +1,446 @@
+"""Automated gap-finding, early-exit corpus triage, unhooked-pass detection, and oracle caching.
+
+Provides three focused diagnostics:
+  1. `OracleDumpCache`: content-addressed disk cache for C oracle pass dumps
+     keyed by `(sha256(spv), sha256(oracle_bin), emit, stop_at)` with refreshed
+     mtimes so `vmaas_tiered_fs` never sweeps cached entries.
+  2. `triage_corpus`: fast early-exit first-divergence triager across shader
+     corpora (such as `sweep-200/`) that clusters divergences by `(layer, pass,
+     occ, diff_signature)` without wasting time on downstream passes.
+  3. `detect_unhooked_passes`: cross-references oracle NewPM IR dump deltas
+     against `timeline_flat.ndjson` call trees to flag hidden passes that mutate
+     IR without their own dump hook (e.g. `MaliInvariantContract`).
+"""
+from __future__ import annotations
+
+import argparse
+from collections import Counter, defaultdict
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import asdict, dataclass, field
+import glob
+import hashlib
+import json
+import os
+import re
+import time
+from typing import Optional
+
+from mali_r54p3_cmpbe.cli import (
+    DEFAULT_DDK,
+    DEFAULT_LIBCPP,
+    DEFAULT_ORACLE,
+    OraclePassDump,
+    OracleRunResult,
+    compile_spirv_to_lir_and_llvm,
+    mask_oracle_const_padding,
+    STAGE_ALIAS,
+    run_oracle,
+)
+from mali_r54p3_cmpbe.spirv import parse_spirv_file
+from mali_r54p3_cmpbe.verify.trace_shape import (
+    DEFAULT_TRACING_ORACLE,
+    _is_tracer_folded_bleed,
+    run_tracing_oracle,
+)
+
+_SSA_NUM_RE = re.compile(r"%\d+")
+_OP_EXTRACT_RE = re.compile(r"=\s*([A-Za-z0-9_.]+)")
+
+
+def _sha256_file(path: str) -> str:
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        while True:
+            chunk = f.read(1 << 20)
+            if not chunk:
+                break
+            h.update(chunk)
+    return h.hexdigest()[:16]
+
+
+class OracleDumpCache:
+    """Persistent SHA-256-keyed cache for `OracleRunResult` LIR/NewPM dumps."""
+
+    def __init__(self, cache_dir: str, oracle_bin: str = DEFAULT_ORACLE) -> None:
+        self.cache_dir = cache_dir
+        self.oracle_bin = oracle_bin
+        os.makedirs(cache_dir, exist_ok=True)
+        self._oracle_sig = _sha256_file(oracle_bin) if os.path.isfile(oracle_bin) else "no-oracle"
+
+    def _key_path(self, spirv_path: str, emit: str, stop_at: Optional[str]) -> str:
+        spv_sig = _sha256_file(spirv_path)
+        stop_slug = (stop_at or "none").replace(":", "_")
+        return os.path.join(self.cache_dir, f"{spv_sig}_{self._oracle_sig}_{emit}_{stop_slug}.json")
+
+    def get_or_run(
+        self,
+        spirv_path: str,
+        *,
+        stage: str,
+        emit: str = "lir-full",
+        stop_at: Optional[str] = "vectorizer",
+        timeout: int = 15,
+        ddk_so: str = DEFAULT_DDK,
+        libcpp_so: str = DEFAULT_LIBCPP,
+    ) -> OracleRunResult:
+        path = self._key_path(spirv_path, emit, stop_at)
+        if os.path.isfile(path):
+            os.utime(path, None)
+            with open(path, "r", encoding="utf-8") as f:
+                data = json.load(f)
+            return OracleRunResult(
+                returncode=int(data.get("returncode", 0)),
+                stdout="",
+                stderr="",
+                pass_dumps=[OraclePassDump(**d) for d in data.get("pass_dumps", [])],
+                llvm_ir=data.get("llvm_ir"),
+                newpm_dumps=[],
+            )
+        res = run_oracle(
+            spirv_path,
+            stage=stage,
+            emit=emit,
+            stop_at=stop_at,
+            timeout=timeout,
+            oracle_bin=self.oracle_bin,
+            ddk_so=ddk_so,
+            libcpp_so=libcpp_so,
+        )
+        payload = {
+            "returncode": res.returncode,
+            "pass_dumps": [asdict(d) for d in res.pass_dumps],
+            "llvm_ir": res.llvm_ir,
+        }
+        with open(path, "w", encoding="utf-8") as f:
+            json.dump(payload, f)
+        os.utime(path, None)
+        return res
+
+
+def classify_diff_signature(py_text: str, oracle_text: str) -> str:
+    """Produce a compact structural signature describing the first divergence."""
+    py_lines = py_text.splitlines()
+    or_lines = oracle_text.splitlines()
+    for a, b in zip(py_lines, or_lines):
+        if a == b:
+            continue
+        ma = _OP_EXTRACT_RE.search(a)
+        mb = _OP_EXTRACT_RE.search(b)
+        if ma and mb:
+            op_a, op_b = ma.group(1), mb.group(1)
+            if op_a == op_b:
+                if _SSA_NUM_RE.sub("%N", a) == _SSA_NUM_RE.sub("%N", b):
+                    return f"ssa-id-shift({op_a})"
+                return f"operand-diff({op_a})"
+            return f"op-mismatch({op_a} vs {op_b})"
+        if a.strip().startswith("bb.") or b.strip().startswith("bb."):
+            return "cfg-block-diff"
+        return f"line-diff({a.strip()[:28]} vs {b.strip()[:28]})"
+    if len(py_lines) != len(or_lines):
+        return f"length-diff(py={len(py_lines)} vs or={len(or_lines)})"
+    return "exact"
+
+
+@dataclass
+class TriageResult:
+    shader: str
+    path: str
+    stage: str = ""
+    exact: bool = False
+    first_pass: Optional[str] = None
+    first_occ: int = 0
+    diff_signature: str = ""
+    py_lines: int = 0
+    oracle_lines: int = 0
+    error: Optional[str] = None
+    elapsed_sec: float = 0.0
+
+
+def triage_shader_lir(
+    spirv_path: str,
+    *,
+    stop_at: str = "vectorizer",
+    cache: Optional[OracleDumpCache] = None,
+    timeout: int = 15,
+    oracle_bin: str = DEFAULT_ORACLE,
+    ddk_so: str = DEFAULT_DDK,
+    libcpp_so: str = DEFAULT_LIBCPP,
+) -> TriageResult:
+    """Fast early-exit LIR divergence triager stopping at the first differing pass."""
+    t0 = time.time()
+    shader = os.path.basename(spirv_path)
+    try:
+        spv_mod = parse_spirv_file(spirv_path)
+        detected = spv_mod.detect_stage(None)
+        stage = STAGE_ALIAS.get(detected or "fragment", "fragment")
+        if cache is not None:
+            ores = cache.get_or_run(
+                spirv_path,
+                stage=stage,
+                emit="lir-full",
+                stop_at=stop_at,
+                timeout=timeout,
+                ddk_so=ddk_so,
+                libcpp_so=libcpp_so,
+            )
+        else:
+            ores = run_oracle(
+                spirv_path,
+                stage=stage,
+                emit="lir-full",
+                stop_at=stop_at,
+                timeout=timeout,
+                oracle_bin=oracle_bin,
+                ddk_so=ddk_so,
+                libcpp_so=libcpp_so,
+            )
+        legalize_dumps = ores.legalize_dumps()
+        if not legalize_dumps:
+            return TriageResult(
+                shader=shader,
+                path=spirv_path,
+                stage=stage,
+                error="oracle emitted no legalize_cfg dump",
+                elapsed_sec=round(time.time() - t0, 2),
+            )
+        py_res = compile_spirv_to_lir_and_llvm(
+            spirv_path,
+            stage=stage,
+            emit="lir-full",
+            stop_at=stop_at,
+            initial_lir_dumps=legalize_dumps,
+            oracle_bin=oracle_bin,
+            ddk_so=ddk_so,
+            libcpp_so=libcpp_so,
+            timeout=timeout,
+            record_trace=True,
+        )
+        py_by_key = {(s.pass_name, s.occurrence): s for s in py_res.trace}
+        non_empty = [d for d in ores.pass_dumps if d.body.strip()]
+        oracle_occ: dict[str, int] = {}
+        helper_count = max(0, len(legalize_dumps) - 1)
+        pre_inline_seen: dict[str, int] = {}
+        pre_inline_passes = {"legalize_cfg", "split_blocks"}
+
+        for od in non_empty:
+            if helper_count > 0 and od.pass_name in pre_inline_passes:
+                pre_inline_seen[od.pass_name] = pre_inline_seen.get(od.pass_name, 0) + 1
+                if pre_inline_seen[od.pass_name] <= helper_count:
+                    continue
+            occ = oracle_occ.get(od.pass_name, 0) + 1
+            oracle_occ[od.pass_name] = occ
+            snap = py_by_key.get((od.pass_name, occ))
+            if snap is None:
+                continue
+            py_txt = mask_oracle_const_padding(snap.dump.strip())
+            raw_or = od.body.strip()
+            if "-- [cmpbe_program function " in raw_or:
+                parts = re.split(r"(?m)^\s*-- \[cmpbe_program function \d+/\d+\] --\s*$", raw_or)
+                raw_or = parts[-1].strip()
+            or_txt = mask_oracle_const_padding(raw_or)
+            if py_txt != or_txt:
+                return TriageResult(
+                    shader=shader,
+                    path=spirv_path,
+                    stage=stage,
+                    exact=False,
+                    first_pass=od.pass_name,
+                    first_occ=occ,
+                    diff_signature=classify_diff_signature(py_txt, or_txt),
+                    py_lines=len(py_txt.splitlines()),
+                    oracle_lines=len(or_txt.splitlines()),
+                    elapsed_sec=round(time.time() - t0, 2),
+                )
+        return TriageResult(
+            shader=shader,
+            path=spirv_path,
+            stage=stage,
+            exact=True,
+            elapsed_sec=round(time.time() - t0, 2),
+        )
+    except Exception as exc:
+        return TriageResult(
+            shader=shader,
+            path=spirv_path,
+            error=str(exc)[:160],
+            elapsed_sec=round(time.time() - t0, 2),
+        )
+
+
+@dataclass
+class CorpusTriageReport:
+    corpus: str
+    elapsed_sec: float
+    results: list[TriageResult] = field(default_factory=list)
+
+
+def triage_corpus(
+    spirv_paths: list[str],
+    *,
+    corpus_label: str = "custom",
+    stop_at: str = "vectorizer",
+    cache_dir: Optional[str] = None,
+    max_workers: int = 2,
+    timeout: int = 15,
+) -> CorpusTriageReport:
+    """Run early-exit LIR triage across a list of SPIR-V files."""
+    t0 = time.time()
+    cache = OracleDumpCache(cache_dir) if cache_dir else None
+    workers = max(1, min(max_workers, 2))
+    with ThreadPoolExecutor(max_workers=workers) as ex:
+        results = list(
+            ex.map(
+                lambda p: triage_shader_lir(p, stop_at=stop_at, cache=cache, timeout=timeout),
+                spirv_paths,
+            )
+        )
+    return CorpusTriageReport(
+        corpus=corpus_label,
+        elapsed_sec=round(time.time() - t0, 2),
+        results=results,
+    )
+
+
+def format_triage_markdown(report: CorpusTriageReport) -> str:
+    """Render a clustered first-divergence summary table in Markdown."""
+    total = len(report.results)
+    errors = [r for r in report.results if r.error]
+    runnable = total - len(errors)
+    exact = [r for r in report.results if r.exact]
+    diffs = [r for r in report.results if not r.exact and not r.error]
+
+    lines = [
+        f"# LIR Early-Exit Divergence Triage (`{report.corpus}`)",
+        "",
+        f"**Total:** {total} | **Runnable:** {runnable} | **LIR Exact:** {len(exact)}/{max(runnable,1)} ({100.0*len(exact)/max(runnable,1):.1f}%) | **Diffs:** {len(diffs)} | **Errors:** {len(errors)} | **Elapsed:** {report.elapsed_sec:.2f}s",
+        "",
+        "## First-Divergence Clusters",
+        "",
+        "| Count | Pass (occ) | Signature | Example Shaders |",
+        "| ---: | :--- | :--- | :--- |",
+    ]
+    by_cluster: dict[tuple[str, int, str], list[str]] = defaultdict(list)
+    by_pass: Counter[tuple[str, int]] = Counter()
+    for r in diffs:
+        key = (r.first_pass or "unknown", r.first_occ, r.diff_signature)
+        by_cluster[key].append(r.shader)
+        by_pass[(r.first_pass or "unknown", r.first_occ)] += 1
+
+    for (pname, occ, sig), shaders in sorted(by_cluster.items(), key=lambda kv: (-len(kv[1]), kv[0])):
+        ex = ", ".join(f"`{s[:20]}`" for s in shaders[:3])
+        lines.append(f"| {len(shaders)} | `{pname}` (occ={occ}) | `{sig}` | {ex} |")
+
+    lines.append("")
+    lines.append("## Per-Pass First-Divergence Totals")
+    lines.append("")
+    lines.append("| Pass (occ) | First-Divergence Count |")
+    lines.append("| :--- | ---: |")
+    for (pname, occ), cnt in by_pass.most_common():
+        lines.append(f"| `{pname}` (occ={occ}) | {cnt} |")
+    lines.append("")
+    return "\n".join(lines)
+
+
+@dataclass
+class UnhookedPassAnomaly:
+    prev_pass: str
+    curr_pass: str
+    prev_bytes: int
+    curr_bytes: int
+    trace_dur_us: float
+    trace_callee_count: int
+
+
+def detect_unhooked_passes(
+    spirv_path: str,
+    *,
+    oracle_bin: str = DEFAULT_ORACLE,
+    tracing_oracle_bin: str = DEFAULT_TRACING_ORACLE,
+    ddk_so: str = DEFAULT_DDK,
+    libcpp_so: str = DEFAULT_LIBCPP,
+) -> list[UnhookedPassAnomaly]:
+    """Detect hidden passes that mutate IR between consecutive NewPM oracle dumps."""
+    ores = run_oracle(
+        spirv_path,
+        emit="all",
+        stop_at="MaliSplitSelects",
+        oracle_bin=oracle_bin,
+        ddk_so=ddk_so,
+        libcpp_so=libcpp_so,
+    )
+    entries = run_tracing_oracle(
+        spirv_path,
+        tracing_oracle_bin=tracing_oracle_bin,
+        ddk_so=ddk_so,
+        libcpp_so=libcpp_so,
+    )
+    trace_by_key: dict[tuple[str, int], tuple[float, int]] = {}
+    occ_seen: dict[str, int] = {}
+    for e in entries:
+        if e.layer != "LLVM-NewPM" or e.pass_name == "CompilerDriver":
+            continue
+        occ = occ_seen.get(e.pass_name, 0) + 1
+        occ_seen[e.pass_name] = occ
+        real_roots = [r for r in e.calls if not _is_tracer_folded_bleed(r, e)]
+        child_count = sum(len(r.children) for r in real_roots)
+        trace_by_key[(e.pass_name, occ)] = (e.dur_us, child_count)
+
+    anomalies: list[UnhookedPassAnomaly] = []
+    for i in range(1, len(ores.newpm_dumps)):
+        prev_d = ores.newpm_dumps[i - 1]
+        curr_d = ores.newpm_dumps[i]
+        if prev_d.body == curr_d.body:
+            continue
+        dur_us, child_cnt = trace_by_key.get((curr_d.pass_name, curr_d.occurrence), (-1.0, -1))
+        if child_cnt == 0 and dur_us >= 0.0:
+            anomalies.append(
+                UnhookedPassAnomaly(
+                    prev_pass=prev_d.pass_name,
+                    curr_pass=curr_d.pass_name,
+                    prev_bytes=len(prev_d.body),
+                    curr_bytes=len(curr_d.body),
+                    trace_dur_us=dur_us,
+                    trace_callee_count=child_cnt,
+                )
+            )
+    return anomalies
+
+
+def main(argv: Optional[list[str]] = None) -> int:
+    parser = argparse.ArgumentParser(description="Early-exit LIR triage & unhooked-pass detector.")
+    parser.add_argument("--corpus", default="sweep-200", help="Shader directory under shaders/")
+    parser.add_argument("--limit", type=int, default=0, help="Optional cap on shader count")
+    parser.add_argument("--cache-dir", default=None, help="Directory for persistent oracle dump cache")
+    parser.add_argument("--timeout", type=int, default=15, help="Per-shader timeout in seconds")
+    parser.add_argument("--unhooked", default=None, help="Single SPIR-V file to check for unhooked NewPM passes")
+    parser.add_argument("--out", default=None, help="Write Markdown report to this path")
+    args = parser.parse_args(argv)
+
+    if args.unhooked:
+        anomalies = detect_unhooked_passes(args.unhooked)
+        for a in anomalies:
+            print(
+                f"[UNHOOKED] between {a.prev_pass} ({a.prev_bytes}B) and {a.curr_pass} ({a.curr_bytes}B): "
+                f"trace dur={a.trace_dur_us:.1f}us, callees={a.trace_callee_count}"
+            )
+        if not anomalies:
+            print("No unhooked NewPM pass anomalies detected.")
+        return 0
+
+    spvs = sorted(glob.glob(os.path.join("shaders", args.corpus, "*.spv")))
+    if args.limit > 0:
+        spvs = spvs[: args.limit]
+    rep = triage_corpus(spvs, corpus_label=args.corpus, cache_dir=args.cache_dir, timeout=args.timeout)
+    md = format_triage_markdown(rep)
+    if args.out:
+        os.makedirs(os.path.dirname(os.path.abspath(args.out)), exist_ok=True)
+        with open(args.out, "w", encoding="utf-8") as f:
+            f.write(md)
+        print(f"Wrote triage report to {args.out}")
+    else:
+        print(md)
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
