@@ -185,7 +185,10 @@ def p_cse_nodes(mod: LIRModule, cfg: CompilerConfig) -> bool:
                             ins += 1
                     b.nodes.insert(ins, mnode)
 
-            # Sink 2nd+ LD_VAR (op_211) triple or LD_ATTR (op_214) pair right before first consumer
+            # Phase-1 LD_VAR (0x1d60a54..0x1d60c00) & LD_ATTR (0x1d60670) hoisting/tombstone cloning:
+            # For each LD_VAR in a single-block/entry function, r54p3 emits a hoisted
+            # (SYMBOL, CONST, LD_VAR) and leaves the original (CONST, SYMBOL, LD_VAR [st=2])
+            # tombstone right before the first consumer (swept later by #22 simplify_nodes).
             ld_var_count = 0
             ld_attr_count = 0
             for n in list(b.nodes):
@@ -193,19 +196,30 @@ def p_cse_nodes(mod: LIRModule, cfg: CompilerConfig) -> bool:
                     continue
                 if n.op == "LD_VAR" and len(n.args) >= 2:
                     ld_var_count += 1
-                    if ld_var_count >= 2:
-                        sym_uid, mode_uid = n.args[0], n.args[1]
-                        use_idx = next((i for i, x in enumerate(b.nodes) if x.st != 2 and n.uid in x.args), None)
-                        if use_idx is not None:
-                            snode = next((x for x in b.nodes if x.uid == sym_uid and x.op == "SYMBOL"), None)
-                            mnode = next((x for x in b.nodes if x.uid == mode_uid and x.op == "CONST"), None)
-                            if snode and mnode:
-                                b.nodes = [x for x in b.nodes if x.uid not in (sym_uid, mode_uid, n.uid)]
-                                new_use = next(i for i, x in enumerate(b.nodes) if x.st != 2 and n.uid in x.args)
-                                b.nodes.insert(new_use, n)
-                                b.nodes.insert(new_use, snode)
-                                b.nodes.insert(new_use, mnode)
-                                changed = True
+                    sym_uid, mode_uid = n.args[0], n.args[1]
+                    use_idx = next((i for i, x in enumerate(b.nodes) if x.st != 2 and n.uid in x.args), None)
+                    snode = next((x for x in b.nodes if x.uid == sym_uid and x.op == "SYMBOL"), None)
+                    mnode = next((x for x in b.nodes if x.uid == mode_uid and x.op == "CONST"), None)
+                    if ld_var_count >= 2 and use_idx is not None and snode and mnode:
+                        # Leave original SYMBOL/CONST/LD_VAR[st=2] in place and insert live clone before first consumer
+                        n.st = 2
+                        new_m = LIRNode(uid=fn.alloc_uid(), op="CONST", ty=mnode.ty, imm_text=mnode.imm_text)
+                        new_s = LIRNode(uid=fn.alloc_uid(), op="SYMBOL", ty=snode.ty)
+                        new_ld = LIRNode(uid=fn.alloc_uid(), op="LD_VAR", ty=n.ty, args=[new_s.uid, new_m.uid])
+                        fn.replace_all_uses(n.uid, new_ld.uid)
+                        new_use = next(i for i, x in enumerate(b.nodes) if x.st != 2 and new_ld.uid in x.args)
+                        b.nodes.insert(new_use, new_m)
+                        b.nodes.insert(new_use + 1, new_s)
+                        b.nodes.insert(new_use + 2, new_ld)
+                        changed = True
+                    elif ld_var_count == 1 and use_idx is not None and snode and mnode:
+                        dead_m = LIRNode(uid=fn.alloc_uid(), op="CONST", ty=mnode.ty, imm_text=mnode.imm_text)
+                        dead_s = LIRNode(uid=fn.alloc_uid(), op="SYMBOL", ty=snode.ty)
+                        dead_ld = LIRNode(uid=fn.alloc_uid(), op="LD_VAR", ty=n.ty, args=[dead_s.uid, dead_m.uid], st=2)
+                        b.nodes.insert(use_idx, dead_m)
+                        b.nodes.insert(use_idx + 1, dead_s)
+                        b.nodes.insert(use_idx + 2, dead_ld)
+                        changed = True
                 elif n.op == "op_214" and len(n.args) == 1:
                     ld_attr_count += 1
                     if ld_attr_count >= 2:
@@ -254,8 +268,9 @@ def p_remove_dead_code(mod: LIRModule, cfg: CompilerConfig) -> bool:
                     if n.op in DCE_PURE_OPS and uc.get(n.uid, 0) == 0]
             if not dead:
                 break
-            for uid in dead:
-                fn.remove_node(uid)
+            dead_set = set(dead)
+            for _b in fn.blocks:
+                _b.nodes = [_n for _n in _b.nodes if _n.uid not in dead_set]
             changed = True
     return changed
 

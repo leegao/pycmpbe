@@ -146,26 +146,18 @@ def p_inline_functions(mod: LIRModule, cfg: CompilerConfig) -> bool:
 
 
 def p_tls2alloca(mod: LIRModule, cfg: CompilerConfig) -> bool:
-    """Convert indexed/non-scalar SYMBOL.p5.ptr64 TLS slots into op_196.p5.ptr64 allocas (0x1d88f90)."""
+    """Convert SYMBOL.p5.ptr64 TLS slots into op_196.p5.ptr64 allocas with [st=2] tombstone (0x1d88f90)."""
     changed = False
     for fn in mod.functions:
         for b in fn.blocks:
-            to_convert = []
-            for n in list(b.nodes):
-                if n.op == "SYMBOL" and n.ty == "p5.ptr64" and n.st != 2:
-                    # Check if any use is an address computation (IADD) or non-scalar access
-                    has_indexed = any(
-                        u.op not in ("ST_BUF", "LD_BUF") and n.uid in u.args
-                        for blk in fn.blocks
-                        for u in blk.nodes
-                        if u.st != 2
-                    )
-                    if has_indexed:
-                        to_convert.append(n)
+            to_convert = [
+                n for n in list(b.nodes)
+                if n.op == "SYMBOL" and n.ty == "p5.ptr64" and n.st != 2
+            ]
             for n in to_convert:
                 alloca = LIRNode(uid=fn.alloc_uid(), op="op_196", ty="p5.ptr64")
                 fn.replace_all_uses(n.uid, alloca.uid)
-                b.nodes.remove(n)
+                n.st = 2
                 b.nodes.append(alloca)
                 changed = True
     return changed
@@ -186,8 +178,9 @@ def _sweep_dead_pure_nodes(fn) -> bool:
         ]
         if not dead:
             break
-        for uid in dead:
-            fn.remove_node(uid)
+        dead_set = set(dead)
+        for _b in fn.blocks:
+            _b.nodes = [_n for _n in _b.nodes if _n.uid not in dead_set]
         changed = True
     return changed
 
@@ -197,9 +190,42 @@ def p_mem2reg(mod: LIRModule, cfg: CompilerConfig) -> bool:
     for fn in mod.functions:
         if fn.sweep_st2():
             changed = True
-        p5_slots = [n.uid for b in fn.blocks for n in b.nodes if n.op == "SYMBOL" and n.ty.startswith("p5.")]
+        p5_slots = [n.uid for b in fn.blocks for n in b.nodes if n.op in ("SYMBOL", "op_196") and n.ty.startswith("p5.")]
+        _cfg_cache: dict = {}
+        def _get_cfg_dom():
+            if not _cfg_cache:
+                _entry = fn.entry_block()
+                _pm = fn.preds_map()
+                _dom = fn.compute_dominators()
+                _idom: dict[int, int] = {}
+                _dom_children: dict[int, list[int]] = {b.bb_id: [] for b in fn.blocks}
+                if _entry is not None:
+                    for _b in fn.blocks:
+                        _bid = _b.bb_id
+                        if _bid == _entry.bb_id:
+                            continue
+                        _strict = _dom.get(_bid, set()) - {_bid}
+                        if not _strict:
+                            continue
+                        _cand = max(_strict, key=lambda d: len(_dom.get(d, set())))
+                        _idom[_bid] = _cand
+                        _dom_children.setdefault(_cand, []).append(_bid)
+                _df: dict[int, set[int]] = {b.bb_id: set() for b in fn.blocks}
+                for _b in fn.blocks:
+                    _preds = _pm.get(_b.bb_id, [])
+                    if len(_preds) >= 2:
+                        for _p in _preds:
+                            _runner = _p
+                            _seen: set[int] = set()
+                            while _runner is not None and _runner != _idom.get(_b.bb_id) and _runner not in _seen:
+                                _seen.add(_runner)
+                                _df[_runner].add(_b.bb_id)
+                                _runner = _idom.get(_runner)
+                _cfg_cache["val"] = (_entry, _pm, _dom, _idom, _dom_children, _df)
+            return _cfg_cache["val"]
         for slot_uid in p5_slots:
             stores, loads, escapes = [], [], False
+            const_geps: dict[int, tuple[LIRBlock, LIRNode, int]] = {}  # gep_uid -> (bb, gep_node, const_uid)
             for b in fn.blocks:
                 for n in b.nodes:
                     if slot_uid in n.args:
@@ -207,6 +233,14 @@ def p_mem2reg(mod: LIRModule, cfg: CompilerConfig) -> bool:
                             stores.append((b, n))
                         elif n.op == "LD_BUF" and len(n.args) == 1 and n.args[0] == slot_uid:
                             loads.append((b, n))
+                        elif n.op == "IADD" and n.ty == "p5.ptr64" and len(n.args) == 2 and n.args[0] == slot_uid:
+                            # Check if RHS is CONST.i64 and GEP is only used by scalar ST_BUF
+                            c_info = fn.node_map().get(n.args[1])
+                            if c_info and c_info[1].op == "CONST":
+                                const_geps[n.uid] = (b, n, n.args[1])
+                            else:
+                                escapes = True
+                                break
                         else:
                             escapes = True
                             break
@@ -214,12 +248,58 @@ def p_mem2reg(mod: LIRModule, cfg: CompilerConfig) -> bool:
                     break
             if escapes:
                 continue
+            if const_geps:
+                # Check if all uses of const_geps are ST_BUF in the same block as direct stores,
+                # and loads are vector loads dominated by that block (matches r54p3 sub-vector mem2reg)
+                gep_stores: list[tuple[LIRBlock, LIRNode]] = []
+                gep_ok = True
+                for g_uid in const_geps:
+                    for b in fn.blocks:
+                        for n in b.nodes:
+                            if g_uid in n.args:
+                                if n.op == "ST_BUF" and len(n.args) == 2 and n.args[0] == g_uid:
+                                    gep_stores.append((b, n))
+                                else:
+                                    gep_ok = False
+                                    break
+                        if not gep_ok:
+                            break
+                    if not gep_ok:
+                        break
+                all_sts = stores + gep_stores
+                if gep_ok and all_sts and loads and len({sb.bb_id for sb, _ in all_sts}) == 1:
+                    st_bb = all_sts[0][0]
+                    vec_ty = loads[0][1].ty
+                    if vec_ty.startswith("v") and all(ld.ty == vec_ty for _, ld in loads):
+                        entry, pm, dom, _, _, _ = _get_cfg_dom()
+                        if entry is not None and all(st_bb.bb_id in dom.get(lb.bb_id, set()) for lb, _ in loads):
+                            undef_n = LIRNode(uid=fn.alloc_uid(), op="UNDEF", ty=vec_ty)
+                            entry.nodes.append(undef_n)
+                            cur_vec = undef_n.uid
+                            st_uids = {sn.uid for _, sn in all_sts}
+                            dead_uids = {slot_uid} | set(const_geps.keys()) | {cu for _, _, cu in const_geps.values()}
+                            # Rewrite each scalar store in block order into EXTRACT_0 + op_66(ext, cur_vec)
+                            new_nodes = []
+                            for n in st_bb.nodes:
+                                if n.uid in st_uids:
+                                    ex = LIRNode(uid=fn.alloc_uid(), op="EXTRACT_0", ty=vec_ty, args=[n.args[1]])
+                                    cb = LIRNode(uid=fn.alloc_uid(), op="op_66", ty=vec_ty, args=[ex.uid, cur_vec])
+                                    new_nodes.extend([ex, cb])
+                                    cur_vec = cb.uid
+                                elif n.uid not in dead_uids:
+                                    new_nodes.append(n)
+                            st_bb.nodes = new_nodes
+                            for _, ld_node in loads:
+                                fn.replace_all_uses(ld_node.uid, cur_vec)
+                                dead_uids.add(ld_node.uid)
+                            for _b in fn.blocks:
+                                _b.nodes = [_n for _n in _b.nodes if _n.uid not in dead_uids]
+                            changed = True
+                continue
             if len(stores) == 1 and len(loads) >= 1:
                 st_bb, st_node = stores[0]
                 val_uid = st_node.args[1]
-                entry = fn.entry_block()
-                pm = fn.preds_map()
-                dom = fn.compute_dominators()
+                entry, pm, dom, _, _, _ = _get_cfg_dom()
                 for ld_bb, ld_node in loads:
                     if st_bb.bb_id in dom.get(ld_bb.bb_id, set()):
                         fn.replace_all_uses(ld_node.uid, val_uid)
@@ -238,39 +318,9 @@ def p_mem2reg(mod: LIRModule, cfg: CompilerConfig) -> bool:
                 fn.remove_node(slot_uid)
                 changed = True
             elif len(stores) >= 2:
-                # Full Cytron et al. multi-store SSA promotion (iterated dominance frontiers + dom-tree renaming)
-                entry = fn.entry_block()
+                # Full Cytron et al. multi-store SSA promotion (cached CFG dominators & DF)
+                entry, pm, dom, idom, dom_children, df = _get_cfg_dom()
                 if entry is not None:
-                    pm = fn.preds_map()
-                    dom = fn.compute_dominators()
-                    # Immediate dominators & dominator tree children
-                    idom: dict[int, int] = {}
-                    dom_children: dict[int, list[int]] = {b.bb_id: [] for b in fn.blocks}
-                    for b in fn.blocks:
-                        bid = b.bb_id
-                        if bid == entry.bb_id:
-                            continue
-                        strict = dom.get(bid, set()) - {bid}
-                        if not strict:
-                            continue
-                        # idom is the unique strict dominator dominated by all other strict dominators
-                        cand = next((d for d in strict if strict.issubset(dom.get(d, set()) | {d}) and all(d in dom.get(o, set()) for o in strict if o != d)), None)
-                        if cand is None:
-                            cand = max(strict, key=lambda d: len(dom.get(d, set())))
-                        idom[bid] = cand
-                        dom_children.setdefault(cand, []).append(bid)
-
-                    # Dominance frontiers DF[b]
-                    df: dict[int, set[int]] = {b.bb_id: set() for b in fn.blocks}
-                    for b in fn.blocks:
-                        preds = pm.get(b.bb_id, [])
-                        if len(preds) >= 2:
-                            for p in preds:
-                                runner = p
-                                while runner is not None and runner != idom.get(b.bb_id):
-                                    df[runner].add(b.bb_id)
-                                    runner = idom.get(runner)
-
                     # Iterated dominance frontier worklist for PHI placement
                     slot_ty = stores[0][1].ty
                     def_blocks = {sb.bb_id for sb, _ in stores}

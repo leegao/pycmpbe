@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 from mali_r54p3_cmpbe.config import CompilerConfig
-from mali_r54p3_cmpbe.ir import LIRBlock, LIRModule, LIRNode, PURE_OPS
+from mali_r54p3_cmpbe.ir import DCE_PURE_OPS, LIRBlock, LIRModule, LIRNode, PURE_OPS
 
 
 def p_legalize_cfg(mod: LIRModule, cfg: CompilerConfig) -> bool:
@@ -37,6 +37,25 @@ def p_legalize_cfg(mod: LIRModule, cfg: CompilerConfig) -> bool:
 def p_split_blocks(mod: LIRModule, cfg: CompilerConfig) -> bool:
     changed = False
     for fn in mod.functions:
+        # Mirror r54p3 split_blocks (0x1d88cb0): sweep [st=2] tombstones and dead pure/LD_BUF nodes
+        if fn.sweep_st2():
+            changed = True
+        while True:
+            uc = fn.use_counts()
+            dead = [
+                n.uid
+                for b in fn.blocks
+                for idx, n in enumerate(b.nodes)
+                if (n.op in DCE_PURE_OPS or n.op in ("LD_BUF", "LD_VAR", "op_214"))
+                and uc.get(n.uid, 0) == 0
+                and not (len(b.succs) == 2 and idx == len(b.nodes) - 1)
+            ]
+            if not dead:
+                break
+            dead_set = set(dead)
+            for _b in fn.blocks:
+                _b.nodes = [_n for _n in _b.nodes if _n.uid not in dead_set]
+            changed = True
         i = 0
         while i < len(fn.blocks):
             b = fn.blocks[i]

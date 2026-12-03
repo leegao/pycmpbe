@@ -139,7 +139,7 @@ class TestLirPassFixes(unittest.TestCase):
         cfg = CompilerConfig(language="spirv", stage="compute")
         self.assertTrue(p_tls2alloca(mod, cfg))
         out = mod.entry.canonical_dump()
-        self.assertNotIn("SYMBOL.p5.ptr64", out)
+        self.assertIn("SYMBOL.p5.ptr64 [st=2]", out)
         self.assertIn("op_196.p5.ptr64", out)
 
     def test_mem2reg_sweeps_dead_pure_nodes(self):

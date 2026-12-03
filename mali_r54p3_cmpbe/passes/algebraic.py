@@ -17,6 +17,21 @@ def p_simplify_nodes(mod: LIRModule, cfg: CompilerConfig) -> bool:
     for fn in mod.functions:
         if fn.sweep_st2():
             changed = True
+            while True:
+                uc = fn.use_counts()
+                dead = [
+                    dn.uid
+                    for db in fn.blocks
+                    for di, dn in enumerate(db.nodes)
+                    if dn.op in ("CONST", "SYMBOL")
+                    and uc.get(dn.uid, 0) == 0
+                    and not (len(db.succs) == 2 and di == len(db.nodes) - 1)
+                ]
+                if not dead:
+                    break
+                dead_set = set(dead)
+                for _b in fn.blocks:
+                    _b.nodes = [_n for _n in _b.nodes if _n.uid not in dead_set]
         for b in fn.blocks:
             # Rule 1: FDIV (op_4) -> FRCP (op_9) + FMUL (op_5) [gated by unsafe math]
             if cfg.enable_unsafe_math_optimizations:
@@ -289,8 +304,9 @@ def p_constant_fold_blocks(mod: LIRModule, cfg: CompilerConfig) -> bool:
             ]
             if not dead:
                 break
-            for uid in dead:
-                fn.remove_node(uid)
+            dead_set = set(dead)
+            for _b in fn.blocks:
+                _b.nodes = [_n for _n in _b.nodes if _n.uid not in dead_set]
             changed = True
     return changed
 

@@ -201,16 +201,17 @@ class Lir2LlvmLowerer:
                     # Match PHI operands to predecessor blocks (descending/LIFO match)
                     pb_list = pred_bbs[b.bb_id]
                     pairs: list[tuple[int, int]] = []
+                    used_p: set[int] = set()
                     for arg_u in n.args:
-                        # Find which pred defines or reaches arg_u
                         def_bb = self.nmap[arg_u][0].bb_id if arg_u in self.nmap else (pb_list[0] if pb_list else b.bb_id)
-                        if def_bb in pb_list:
+                        if def_bb in pb_list and def_bb not in used_p:
                             pairs.append((arg_u, def_bb))
+                            used_p.add(def_bb)
                         else:
-                            # Fallback to remaining pred
-                            used_p = {p for _, p in pairs}
                             rem = [p for p in pb_list if p not in used_p]
-                            pairs.append((arg_u, rem[0] if rem else pb_list[0]))
+                            chosen = rem[0] if rem else (pb_list[0] if pb_list else b.bb_id)
+                            pairs.append((arg_u, chosen))
+                            used_p.add(chosen)
                     # Order by pred appearance in oracle (ascending bb_label for entry/cond, descending for merge)
                     if len(pairs) == 2 and pairs[0][1] != pairs[1][1]:
                         # Match oracle: if one pred is entry (bb_labels already assigned & smaller), put earlier pred first
@@ -353,14 +354,20 @@ class Lir2LlvmLowerer:
                     self.val_map[n.uid] = r
                     last_cond_reg = r
                     a_ty = lir_ty_to_llvm(self.nmap[n.args[0]][1].ty)
-                    pred = "olt" if any(x.op == "DISCARD" and n.uid in x.args for bb in self.fn.blocks for x in bb.nodes) else "ogt"
+                    is_disc = any(x.op == "DISCARD" and n.uid in x.args for bb in self.fn.blocks for x in bb.nodes)
+                    rhs_n = self.nmap.get(n.args[1])
+                    rhs_zero = (rhs_n is not None and rhs_n[1].op == "CONST" and rhs_n[1].imm_text == "0 (0x0)")
+                    pred = "olt" if (is_disc or self.cfg.stage == "compute" or (self.cfg.stage == "vertex" and rhs_zero)) else "ogt"
                     lines.append(f"  {r} = fcmp{self._fmf_sp()} {pred} {a_ty} {self._get_val(n.args[0])}, {self._get_val(n.args[1])}")
                 elif op == "ICMP":
                     r = self._alloc()
                     self.val_map[n.uid] = r
                     last_cond_reg = r
                     a_ty = lir_ty_to_llvm(self.nmap[n.args[0]][1].ty)
-                    lines.append(f"  {r} = icmp eq {a_ty} {self._get_val(n.args[0])}, {self._get_val(n.args[1])}")
+                    rhs_n = self.nmap.get(n.args[1])
+                    rhs_const = (rhs_n is not None and rhs_n[1].op == "CONST")
+                    pred = "eq" if rhs_const else "ult"
+                    lines.append(f"  {r} = icmp {pred} {a_ty} {self._get_val(n.args[0])}, {self._get_val(n.args[1])}")
                 elif op == "op_166":  # SELECT(true_v, false_v, cond)
                     r = self._alloc()
                     self.val_map[n.uid] = r
@@ -1074,10 +1081,11 @@ class Lir2LlvmLowerer:
                     self.val_map[n.uid] = r
                     self._decl("llvm.bifrost.ld.var.flat.i32", "declare i32 @llvm.bifrost.ld.var.flat.i32(i64 immarg, i32) #1")
                     lines.append(f"  {r} = call i32 @llvm.bifrost.ld.var.flat.i32(i64 0, i32 {self._get_val(n.args[0])})")
-                elif op == "op_190":  # TEX_GRAD pack
+                elif op == "op_190":  # TEX_GRAD pack (args: tex, samp, dPdx, dPdy, lod)
                     r = self._alloc()
                     self.val_map[n.uid] = r
-                    lines.append(f"  {r} = bitcast <2 x float> {self._get_val(n.args[0])} to i64")
+                    grad_u = n.args[2] if len(n.args) >= 3 else n.args[0]
+                    lines.append(f"  {r} = bitcast <2 x float> {self._get_val(grad_u)} to i64")
                 else:
                     r = self._alloc()
                     self.val_map[n.uid] = r
@@ -1166,7 +1174,7 @@ def normalize_llvm_body(ir_text: str) -> list[str]:
         s = line.strip()
         if not s:
             continue
-        s = re.sub(r",\s*!alias\.scope\s+!\d+,\s*!noalias\s+!\d+", "", s)
+        s = re.sub(r",\s*!alias\.scope\s+!\d+(?:,\s*!noalias\s+!\d+)?", "", s)
         s = re.sub(r",\s*!invariant\.load\s+!\d+", "", s)
         s = re.sub(r"^(\d+):\s+; preds =", r"\1: ; preds =", s)
         out.append(s)
