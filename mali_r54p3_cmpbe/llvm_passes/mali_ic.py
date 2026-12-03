@@ -118,6 +118,9 @@ def _compute_leading_zeros(lines: list[str]) -> dict[str, int]:
                 lhs_bits = w - lz[lhs]
                 res_bits = max(lhs_bits, imm_bits) + 1
                 lz[dst] = max(0, w - res_bits)
+            elif op == "xor" and imm >= 0 and lhs in lz:
+                w = int(ty[1:])
+                lz[dst] = min(lz[lhs], max(0, w - imm.bit_length()))
             continue
         ma = re.match(r"^(%[a-zA-Z0-9_.]+)\s*=\s*and\s+i(\d+)\s+\S+,\s*(\d+)$", s)
         if ma:
@@ -217,6 +220,8 @@ def run_mali_ic(ir_text: str) -> tuple[str, bool]:
     defs_by_reg: dict[str, int] = {}
     orig_shl_i32: dict[str, tuple[str, int]] = {}
     orig_add_i32: dict[str, tuple[str, int]] = {}
+    orig_xor_i32: dict[str, tuple[str, int]] = {}
+    orig_and_i32: dict[str, tuple[str, int]] = {}
     for idx, l in enumerate(work):
         s = l.strip()
         md = re.match(r"^(%[a-zA-Z0-9_.]+)\s*=", s)
@@ -228,6 +233,11 @@ def run_mali_ic(ir_text: str) -> tuple[str, bool]:
                 orig_shl_i32[mb.group(1)] = (mb.group(5), int(mb.group(6)))
             elif mb.group(2) == "add":
                 orig_add_i32[mb.group(1)] = (mb.group(5), int(mb.group(6)))
+            elif mb.group(2) == "xor":
+                orig_xor_i32[mb.group(1)] = (mb.group(5), int(mb.group(6)))
+        m_and32 = re.match(r"^(%[a-zA-Z0-9_.]+)\s*=\s*and\s+i32\s+(%[a-zA-Z0-9_.]+),\s*(\d+)$", s)
+        if m_and32:
+            orig_and_i32[m_and32.group(1)] = (m_and32.group(2), int(m_and32.group(3)))
 
     # Mirror LLVM InstCombine's hasOneUse() placement for shl (zext (shl|add)), k2:
     # while base shift S still has >1 remaining uses, emit a fresh scaled shift right
@@ -301,6 +311,40 @@ def run_mali_ic(ir_text: str) -> tuple[str, bool]:
                     )
                     work[i] = f"  {dst} = zext i32 {add_reg} to i64"
                     changed = True
+        elif inner_r in orig_and_i32:
+            and_src, and_mask = orig_and_i32[inner_r]
+            src_is_load = (and_src in defs_by_reg and "= load i32," in work[defs_by_reg[and_src]])
+            in_lz = lz.get(inner_r, 0)
+            if in_lz >= k2 and not (src_is_load and 0 < and_mask <= 0xFFFF):
+                nuw = " nuw" if in_lz >= k2 else ""
+                nsw = " nsw" if in_lz > k2 else ""
+                tmp_idx += 1
+                s_reg = f"%_ic{tmp_idx}"
+                work[z_idx] = ""
+                insert_before_idx.setdefault(i, []).append(
+                    f"  {s_reg} = shl{nuw}{nsw} i32 {inner_r}, {k2}"
+                )
+                work[i] = f"  {dst} = zext i32 {s_reg} to i64"
+                changed = True
+        elif inner_r in orig_xor_i32:
+            xor_lhs, xor_c = orig_xor_i32[inner_r]
+            lhs_lz = lz.get(xor_lhs, 0)
+            if lhs_lz >= k2:
+                nuw = " nuw" if lhs_lz >= k2 else ""
+                nsw = " nsw" if lhs_lz > k2 else ""
+                tmp_idx += 1
+                s_reg = f"%_ic{tmp_idx}"
+                tmp_idx += 1
+                x_reg = f"%_ic{tmp_idx}"
+                work[z_idx] = ""
+                insert_before_idx.setdefault(i, []).append(
+                    f"  {s_reg} = shl{nuw}{nsw} i32 {xor_lhs}, {k2}"
+                )
+                insert_before_idx.setdefault(i, []).append(
+                    f"  {x_reg} = xor i32 {s_reg}, {xor_c << k2}"
+                )
+                work[i] = f"  {dst} = zext i32 {x_reg} to i64"
+                changed = True
 
     if insert_before_idx:
         rebuilt: list[str] = []
@@ -535,9 +579,258 @@ def run_mali_ic(ir_text: str) -> tuple[str, bool]:
                 new_work[idx_r] = f"  {odst} = call i32 @llvm.fshl.i32(i32 {xreg}, i32 {xreg}, i32 {sh_amt})"
                 changed = True
 
-    # Sweep dead bitcasts even if no other MaliIC rule fired
+    # Pass 7: Additional general InstCombine rules:
+    # (a) Fold <1 x T> insertelement + <2 x i32> shufflevector pair -> 2x insertelement <2 x T>
+    ins1_map: dict[str, tuple[str, str]] = {}  # reg -> (elem_ty, scalar_val)
+    shuf1to2_map: dict[str, tuple[str, str, int]] = {}  # reg -> (elem_ty, scalar_val, target_lane)
+    p7_out: list[str] = []
+    for line in new_work:
+        s = line.strip()
+        m_i1 = re.match(
+            r"^(%[a-zA-Z0-9_.]+)\s*=\s*insertelement\s+<1\s+x\s+([a-z0-9]+)>\s+undef,\s*[a-z0-9]+\s+(\S+),\s*i(?:32|64)\s+0$",
+            s,
+        )
+        if m_i1:
+            ins1_map[m_i1.group(1)] = (m_i1.group(2), m_i1.group(3))
+            p7_out.append(line)
+            continue
+        m_s12 = re.match(
+            r"^(%[a-zA-Z0-9_.]+)\s*=\s*shufflevector\s+<1\s+x\s+([a-z0-9]+)>\s+(%[a-zA-Z0-9_.]+),\s*<1\s+x\s+[a-z0-9]+>\s+undef,\s*<2\s+x\s+i32>\s+<(i32\s+0,\s*i32\s+undef|i32\s+undef,\s*i32\s+0)>$",
+            s,
+        )
+        if m_s12 and m_s12.group(3) in ins1_map:
+            ety, sval = ins1_map[m_s12.group(3)]
+            lane = 0 if m_s12.group(4).startswith("i32 0") else 1
+            shuf1to2_map[m_s12.group(1)] = (ety, sval, lane)
+            p7_out.append(line)
+            continue
+        m_s22 = re.match(
+            r"^(%[a-zA-Z0-9_.]+)\s*=\s*shufflevector\s+<2\s+x\s+([a-z0-9]+)>\s+(%[a-zA-Z0-9_.]+),\s*<2\s+x\s+[a-z0-9]+>\s+(%[a-zA-Z0-9_.]+),\s*<2\s+x\s+i32>\s+<i32\s+0,\s*i32\s+3>$",
+            s,
+        )
+        if m_s22 and m_s22.group(3) in shuf1to2_map and m_s22.group(4) in shuf1to2_map:
+            ety, v0, l0 = shuf1to2_map[m_s22.group(3)]
+            _, v1, l1 = shuf1to2_map[m_s22.group(4)]
+            if l0 == 0 and l1 == 1:
+                t_ins = f"%_p7i_{len(p7_out)}"
+                p7_out.append(f"  {t_ins} = insertelement <2 x {ety}> undef, {ety} {v0}, i64 0")
+                p7_out.append(f"  {m_s22.group(1)} = insertelement <2 x {ety}> {t_ins}, {ety} {v1}, i64 1")
+                changed = True
+                continue
+        p7_out.append(line)
+    new_work = p7_out
+
+    # (b) Fold and (xor %x, -1), C -> xor (and %x, C), C (scalar or splat vector)
+    xor_not_map: dict[str, tuple[str, str]] = {}  # reg -> (ty, src_reg)
+    p7b_out: list[str] = []
+    for line in new_work:
+        s = line.strip()
+        m_xn = re.match(
+            r"^(%[a-zA-Z0-9_.]+)\s*=\s*xor\s+(<4\s+x\s+i8>|i\d+)\s+(%[a-zA-Z0-9_.]+),\s*(<i8\s+-1,\s*i8\s+-1,\s*i8\s+-1,\s*i8\s+-1>|-1)$",
+            s,
+        )
+        if m_xn:
+            xor_not_map[m_xn.group(1)] = (m_xn.group(2), m_xn.group(3))
+            p7b_out.append(line)
+            continue
+        m_an = re.match(
+            r"^(%[a-zA-Z0-9_.]+)\s*=\s*and\s+(<4\s+x\s+i8>|i\d+)\s+(%[a-zA-Z0-9_.]+),\s*(.+)$",
+            s,
+        )
+        if m_an and m_an.group(3) in xor_not_map and xor_not_map[m_an.group(3)][0] == m_an.group(2):
+            ty, orig_x = xor_not_map[m_an.group(3)]
+            mask_c = m_an.group(4).strip()
+            t_and = f"%_p7a_{len(p7b_out)}"
+            p7b_out.append(f"  {t_and} = and {ty} {orig_x}, {mask_c}")
+            p7b_out.append(f"  {m_an.group(1)} = xor {ty} {t_and}, {mask_c}")
+            changed = True
+            continue
+        p7b_out.append(line)
+    new_work = p7b_out
+
+    # (b2) Fold single-use `shl (and i32 %x, C1), k -> and (shl [nuw] [nsw] i32 %x, k), C1<<k`
+    u_b2 = _count_uses(new_work)
+    lz_b2 = _compute_leading_zeros(new_work)
+    and_b2: dict[str, tuple[str, int]] = {}
+    p7b2_out: list[str] = []
+    for line in new_work:
+        s = line.strip()
+        m_a = re.match(r"^(%[a-zA-Z0-9_.]+)\s*=\s*and\s+i32\s+(%[a-zA-Z0-9_.]+),\s*(\d+)$", s)
+        if m_a:
+            and_b2[m_a.group(1)] = (m_a.group(2), int(m_a.group(3)))
+            p7b2_out.append(line)
+            continue
+        m_s = re.match(r"^(%[a-zA-Z0-9_.]+)\s*=\s*shl(?:\s+(?:nuw|nsw))*\s+i32\s+(%[a-zA-Z0-9_.]+),\s*(\d+)$", s)
+        if m_s and m_s.group(2) in and_b2 and u_b2.get(m_s.group(2), 0) == 1:
+            base_x, mask_c = and_b2[m_s.group(2)]
+            k_sh = int(m_s.group(3))
+            if 0 < k_sh < 32 and lz_b2.get(base_x, 0) >= k_sh:
+                nuw = " nuw" if lz_b2.get(base_x, 0) >= k_sh else ""
+                nsw = " nsw" if lz_b2.get(base_x, 0) > k_sh else ""
+                t_sh = f"%_p7sh_{len(p7b2_out)}"
+                p7b2_out.append(f"  {t_sh} = shl{nuw}{nsw} i32 {base_x}, {k_sh}")
+                p7b2_out.append(f"  {m_s.group(1)} = and i32 {t_sh}, {(mask_c << k_sh) & 0xFFFFFFFF}")
+                changed = True
+                continue
+        p7b2_out.append(line)
+    new_work = p7b2_out
+
+    # (c) Hoist constant addition out of @llvm.bifrost.subgroup.broadcast.any.i32
+    add_const_map: dict[str, tuple[str, int]] = {}
+    p7c_out: list[str] = []
+    for line in new_work:
+        s = line.strip()
+        m_ac1 = re.match(r"^(%[a-zA-Z0-9_.]+)\s*=\s*add(?:\s+(?:nuw|nsw))*\s+i32\s+(\d+),\s*(%[a-zA-Z0-9_.]+)$", s)
+        m_ac2 = re.match(r"^(%[a-zA-Z0-9_.]+)\s*=\s*add(?:\s+(?:nuw|nsw))*\s+i32\s+(%[a-zA-Z0-9_.]+),\s*(\d+)$", s)
+        if m_ac1:
+            add_const_map[m_ac1.group(1)] = (m_ac1.group(3), int(m_ac1.group(2)))
+            p7c_out.append(line)
+            continue
+        if m_ac2:
+            add_const_map[m_ac2.group(1)] = (m_ac2.group(2), int(m_ac2.group(3)))
+            p7c_out.append(line)
+            continue
+        m_bcst = re.match(
+            r"^(%[a-zA-Z0-9_.]+)\s*=\s*call\s+i32\s+@llvm\.bifrost\.subgroup\.broadcast\.any\.i32\(i32\s+(%[a-zA-Z0-9_.]+)\)$",
+            s,
+        )
+        if m_bcst and m_bcst.group(2) in add_const_map:
+            base_x, c_val = add_const_map[m_bcst.group(2)]
+            t_b = f"%_p7b_{len(p7c_out)}"
+            p7c_out.append(f"  {t_b} = call i32 @llvm.bifrost.subgroup.broadcast.any.i32(i32 {base_x})")
+            p7c_out.append(f"  {m_bcst.group(1)} = add i32 {t_b}, {c_val}")
+            changed = True
+            continue
+        p7c_out.append(line)
+    new_work = p7c_out
+
+    # (d) Fold GEP-of-constant-array-GEP and widen i32 GEP indices to i64
+    p7d_out: list[str] = []
+    for line in new_work:
+        s = line.strip()
+        m_gep_arr = re.match(
+            r"^(%[a-zA-Z0-9_.]+)\s*=\s*getelementptr\s+inbounds\s+i8,\s*i8\s+addrspace\((\d+)\)\*\s+getelementptr\s+inbounds\s+\((\[\d+\s+x\s+i8\]),\s*\[\d+\s+x\s+i8\]\s+addrspace\(\d+\)\*\s+(@[^,]+),\s*i32\s+0,\s*i32\s+0\),\s*i64\s+(\S+)$",
+            s,
+        )
+        if m_gep_arr:
+            dst, asp, arr_ty, gname, idx_v = m_gep_arr.groups()
+            p7d_out.append(f"  {dst} = getelementptr inbounds {arr_ty}, {arr_ty} addrspace({asp})* {gname}, i64 0, i64 {idx_v}")
+            changed = True
+            continue
+        m_gep32 = re.match(
+            r"^(%[a-zA-Z0-9_.]+)\s*=\s*getelementptr\s+inbounds\s+([^,]+),\s*([^,]+)\s+(%[a-zA-Z0-9_.]+),\s*i32\s+(%[a-zA-Z0-9_.]+)$",
+            s,
+        )
+        if m_gep32:
+            dst, ety, pty, ptr_r, idx32 = m_gep32.groups()
+            t_z = f"%_p7g_{len(p7d_out)}"
+            p7d_out.append(f"  {t_z} = zext i32 {idx32} to i64")
+            p7d_out.append(f"  {dst} = getelementptr inbounds {ety}, {pty} {ptr_r}, i64 {t_z}")
+            changed = True
+            continue
+        p7d_out.append(line)
+    new_work = p7d_out
+
+    # (e) Narrow single-use `load i32` + `and i32 %ld, C` (0 < C <= 0xffff) -> `load i16` + `and i16` + `zext`
+    u_p7e = _count_uses(new_work)
+    d_p7e: dict[str, int] = {}
+    for idx_e, le in enumerate(new_work):
+        md = re.match(r"^\s*(%[a-zA-Z0-9_.]+)\s*=", le)
+        if md:
+            d_p7e[md.group(1)] = idx_e
+    for idx_e in range(len(new_work)):
+        s = new_work[idx_e].strip()
+        m_and = re.match(r"^(%[a-zA-Z0-9_.]+)\s*=\s*and\s+i32\s+(%[a-zA-Z0-9_.]+),\s*(\d+)$", s)
+        if not m_and:
+            continue
+        and_dst, ld_r, mask_s = m_and.groups()
+        mask_v = int(mask_s)
+        if not (0 < mask_v <= 0xFFFF) or ld_r not in d_p7e or u_p7e.get(ld_r, 0) != 1:
+            continue
+        ld_i = d_p7e[ld_r]
+        m_ld = re.match(
+            r"^(%[a-zA-Z0-9_.]+)\s*=\s*load\s+i32,\s*i32\s+addrspace\((\d+)\)\*\s+(%[a-zA-Z0-9_.]+),\s*align\s+4(.*)$",
+            new_work[ld_i].strip(),
+        )
+        if not m_ld:
+            continue
+        _, asp, ptr_r, tail = m_ld.groups()
+        if ptr_r not in d_p7e or u_p7e.get(ptr_r, 0) != 1:
+            continue
+        pbc_i = d_p7e[ptr_r]
+        m_pbc = re.match(
+            r"^(%[a-zA-Z0-9_.]+)\s*=\s*bitcast\s+i8\s+addrspace\((\d+)\)\*\s+(%[a-zA-Z0-9_.]+)\s+to\s+i32\s+addrspace\((\d+)\)\*$",
+            new_work[pbc_i].strip(),
+        )
+        if not m_pbc:
+            continue
+        new_work[pbc_i] = f"  {ptr_r} = bitcast i8 addrspace({m_pbc.group(2)})* {m_pbc.group(3)} to i16 addrspace({asp})*"
+        new_work[ld_i] = f"  {ld_r} = load i16, i16 addrspace({asp})* {ptr_r}, align 2{tail}"
+        t_a16 = f"%_p7n_{idx_e}"
+        new_work[idx_e] = f"  {t_a16} = and i16 {ld_r}, {mask_v}\n  {and_dst} = zext i16 {t_a16} to i32"
+        changed = True
+    if any("\n" in x for x in new_work):
+        flat_e: list[str] = []
+        for x in new_work:
+            flat_e.extend(x.splitlines())
+        new_work = flat_e
+        # Re-fold zext(zext i16 -> i32 -> i64) exposed by narrow load
+        z_map: dict[str, tuple[int, str]] = {}
+        for idx_z, lz_l in enumerate(new_work):
+            mz = _ZEXT_RE.match(lz_l.strip())
+            if mz:
+                zd, sw, sr, dw = mz.group(1), int(mz.group(2)), mz.group(3), int(mz.group(4))
+                if sr in z_map:
+                    ow, or_r = z_map[sr]
+                    new_work[idx_z] = f"  {zd} = zext i{ow} {or_r} to i{dw}"
+                    z_map[zd] = (ow, or_r)
+                else:
+                    z_map[zd] = (sw, sr)
+
+    # (f) Canonicalize `fcmp olt %bitcast, %load` -> `fcmp ogt %load, %bitcast`
+    # and `fadd %uitofp, %fmul` -> `fadd %fmul, %uitofp` (InstCombine operand complexity ordering)
+    op_kind: dict[str, str] = {}
+    for idx_f, lf in enumerate(new_work):
+        sf = lf.strip()
+        md = re.match(r"^(%[a-zA-Z0-9_.]+)\s*=\s*([a-z]+)\b", sf)
+        if md:
+            op_kind[md.group(1)] = md.group(2)
+        m_fc = re.match(
+            r"^(%[a-zA-Z0-9_.]+)\s*=\s*fcmp((?:\s+(?:nsz|contract|malinnan|nnan|ninf|arcp|afn|reassoc|fast))*)\s+(olt|ogt|ole|oge)\s+(float|half|double)\s+(%[a-zA-Z0-9_.]+),\s*(%[a-zA-Z0-9_.]+)$",
+            sf,
+        )
+        if m_fc:
+            fdst, fmf, pred, fty, fa, fb = m_fc.groups()
+            if op_kind.get(fa) == "bitcast" and op_kind.get(fb) == "load":
+                swap = {"olt": "ogt", "ogt": "olt", "ole": "oge", "oge": "ole"}[pred]
+                new_work[idx_f] = f"  {fdst} = fcmp{fmf} {swap} {fty} {fb}, {fa}"
+                changed = True
+                continue
+        m_fa2 = _FADD_RE.match(sf)
+        if m_fa2:
+            fdst, fmf, fty, fa, fb = m_fa2.groups()
+            fa, fb = fa.strip(), fb.strip()
+            if op_kind.get(fa) == "uitofp" and op_kind.get(fb) == "fmul":
+                new_work[idx_f] = f"  {fdst} = fadd{fmf} {fty} {fb}, {fa}"
+                changed = True
+
+    # Sweep dead instructions including shufflevector/insertelement/xor/bitcast left behind
+    _dead_p7 = ("shl ", "lshr ", "add ", "sub ", "mul ", "or ", "xor ", "and ", "zext ", "fneg ", "bitcast ", "shufflevector ")
+    _dead_ins1_only = set(ins1_map.keys())
     _pre_len = len(new_work)
-    new_work = _sweep_dead_arith(new_work)
+    while True:
+        _u = _count_uses(new_work)
+        _kept: list[str] = []
+        _dropped = False
+        for _l in new_work:
+            _md = re.match(r"^\s*(%[a-zA-Z0-9_.]+)\s*=\s*(.+)$", _l)
+            if _md and _u.get(_md.group(1), 0) == 0 and (_md.group(2).startswith(_dead_p7) or _md.group(1) in _dead_ins1_only):
+                _dropped = True
+                continue
+            _kept.append(_l)
+        new_work = _kept
+        if not _dropped:
+            break
     if len(new_work) != _pre_len:
         changed = True
 

@@ -215,6 +215,19 @@ class OracleNewPMDump:
 
 
 @dataclass
+class OracleMIRDump:
+    pass_name: str
+    occurrence: int
+    changed: bool
+    body: str
+
+
+_MIR_HDR_RE = re.compile(
+    r"^=== \[PASS: ([^\]]+)\] Valhall MachineFunction MIR \(\d+ bytes, changed=([01])\) ===$"
+)
+
+
+@dataclass
 class OracleRunResult:
     stdout: str
     stderr: str
@@ -347,6 +360,43 @@ def extract_all_oracle_newpm_dumps(stdout: str) -> list[OracleNewPMDump]:
             cur_buf.append(line)
     flush()
     return newpm_dumps
+
+
+def extract_all_oracle_mir_dumps(stdout: str) -> list[OracleMIRDump]:
+    """Parse every === [PASS: <name>] Valhall MachineFunction MIR === block from oracle stdout."""
+    mir_dumps: list[OracleMIRDump] = []
+    occ_counts: dict[str, int] = {}
+    cur_mir: Optional[tuple[str, int, bool]] = None
+    cur_buf: list[str] = []
+
+    def flush() -> None:
+        nonlocal cur_mir, cur_buf
+        if cur_mir is not None:
+            pname, occ, chg = cur_mir
+            mir_dumps.append(
+                OracleMIRDump(pass_name=pname, occurrence=occ, changed=chg, body="\n".join(cur_buf).strip())
+            )
+            cur_mir = None
+            cur_buf = []
+
+    for line in stdout.splitlines():
+        mm = _MIR_HDR_RE.match(line)
+        if mm:
+            flush()
+            pname = mm.group(1).strip()
+            chg = mm.group(2) == "1"
+            occ = occ_counts.get(pname, 0) + 1
+            occ_counts[pname] = occ
+            cur_mir = (pname, occ, chg)
+            cur_buf = []
+            continue
+        if line.startswith("=== ["):
+            flush()
+            continue
+        if cur_mir is not None:
+            cur_buf.append(line)
+    flush()
+    return mir_dumps
 
 
 def extract_all_oracle_pass_dumps(

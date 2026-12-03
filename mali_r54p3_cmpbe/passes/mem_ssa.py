@@ -12,7 +12,7 @@ def p_optimize_memcpy(mod: LIRModule, cfg: CompilerConfig) -> bool:
         for b in fn.blocks:
             out = []
             for n in b.nodes:
-                if n.op in ("MEMCPY", "op_223") and len(n.args) >= 2:
+                if n.op == "MEMCPY" and len(n.args) >= 2:
                     ld = LIRNode(uid=fn.alloc_uid(), op="LD_BUF", ty=n.ty, args=[n.args[1]])
                     st = LIRNode(uid=fn.alloc_uid(), op="ST_BUF", ty=n.ty, args=[n.args[0], ld.uid])
                     out.extend([ld, st])

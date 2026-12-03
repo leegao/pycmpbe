@@ -14,7 +14,7 @@ from mali_r54p3_cmpbe.llvm_passes.dce_gvn import _renumber_function_lines
 
 _HDR_RE = re.compile(r"^(\d+):\s*(?:;\s*preds\s*=\s*(.*))?$")
 _UNCOND_BR_RE = re.compile(r"^br\s+label\s+%(\d+)$")
-_COND_BR_RE = re.compile(r"^br\s+i1\s+\S+,\s*label\s+%(\d+),\s*label\s+%(\d+)$")
+_COND_BR_RE = re.compile(r"^br\s+i1\s+[^,\s]+,\s*label\s+%(\d+),\s*label\s+%(\d+)$")
 
 
 def _parse_blocks(raw_lines: list[str]) -> tuple[list[tuple[str, list[str]]], dict[str, list[str]]]:
@@ -102,7 +102,68 @@ def run_mali_simplifycfg(ir_text: str) -> tuple[str, bool]:
             changed = True
             merged = True
             break
-        if not merged:
+        if merged:
+            continue
+        # Fold PHI-only conditional-branch trampoline blocks (SimplifyCFG::FoldBranchToCommonDest):
+        # A block containing only `%p = phi i1 [ v0, %P0 ], [ v1, %P1 ]` + `br i1 %p, label %T, label %F`
+        # threads each predecessor directly to %T / %F when its incoming value is a constant or SSA i1.
+        threaded = False
+        for t_idx, (t_lbl, t_insns) in enumerate(blocks):
+            if t_idx == 0 or len(t_insns) != 2:
+                continue
+            m_phi = re.match(r"^(%\d+)\s*=\s*phi\s+i1\s+(.+)$", t_insns[0])
+            m_cbr = re.match(r"^br\s+i1\s+(%\d+),\s*label\s+%(\d+),\s*label\s+%(\d+)$", t_insns[1])
+            if not (m_phi and m_cbr and m_phi.group(1) == m_cbr.group(1)):
+                continue
+            true_tgt, false_tgt = m_cbr.group(2), m_cbr.group(3)
+            # Parse incoming [ val, %pred ] pairs
+            incoming = re.findall(r"\[\s*([^,\]]+?)\s*,\s*%(\d+)\s*\]", m_phi.group(2))
+            if not incoming:
+                continue
+            inc_map = {p_lbl: val.strip() for val, p_lbl in incoming}
+            if not any(v in ("true", "false") for v in inc_map.values()):
+                continue
+            # Rewrite every predecessor branching to t_lbl
+            can_thread = True
+            for b_i, (b_lbl, b_insns) in enumerate(blocks):
+                if b_i == t_idx or not b_insns:
+                    continue
+                term = b_insns[-1]
+                if f"label %{t_lbl}" in term and b_lbl not in inc_map:
+                    can_thread = False
+                    break
+            if not can_thread:
+                continue
+            for b_i, (b_lbl, b_insns) in enumerate(blocks):
+                if b_i == t_idx or not b_insns:
+                    continue
+                term = b_insns[-1]
+                if f"label %{t_lbl}" not in term:
+                    continue
+                val = inc_map[b_lbl]
+                mu_p = _UNCOND_BR_RE.match(term)
+                mc_p = _COND_BR_RE.match(term)
+                if mu_p and mu_p.group(1) == t_lbl:
+                    if val == "true":
+                        new_term = f"br label %{true_tgt}"
+                    elif val == "false":
+                        new_term = f"br label %{false_tgt}"
+                    else:
+                        new_term = f"br i1 {val}, label %{true_tgt}, label %{false_tgt}"
+                    blocks[b_i] = (b_lbl, b_insns[:-1] + [new_term])
+                elif mc_p and val in ("true", "false"):
+                    repl_tgt = true_tgt if val == "true" else false_tgt
+                    new_term = re.sub(rf"label\s+%{re.escape(t_lbl)}\b", f"label %{repl_tgt}", term)
+                    blocks[b_i] = (b_lbl, b_insns[:-1] + [new_term])
+            blocks.pop(t_idx)
+            orig_preds.pop(t_lbl, None)
+            # Remove t_lbl from any remaining orig_preds
+            for k in list(orig_preds.keys()):
+                orig_preds[k] = [x for x in orig_preds[k] if x != f"%{t_lbl}"]
+            changed = True
+            threaded = True
+            break
+        if not threaded:
             break
 
     if not changed:
