@@ -234,3 +234,4 @@ traces/
 aot_seeds.txt
 unhandled_jit.txt
 *_notes/*.md
+.obsidian/
