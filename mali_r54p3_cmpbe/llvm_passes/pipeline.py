@@ -5,12 +5,45 @@ from dataclasses import dataclass
 from typing import Callable, Optional
 
 from mali_r54p3_cmpbe.llvm_passes.dce_gvn import run_dce_pass, run_gvn_pass
+from mali_r54p3_cmpbe.llvm_passes.index_alloc import run_mali_index_allocation
 from mali_r54p3_cmpbe.llvm_passes.mali_ic import run_mali_ic
 from mali_r54p3_cmpbe.llvm_passes.optimize_node import run_mali_optimize_node
+from mali_r54p3_cmpbe.llvm_passes.pilot_shader import run_mali_pilot_shader
 from mali_r54p3_cmpbe.llvm_passes.scalarizer import run_mali_scalarizer
 from mali_r54p3_cmpbe.llvm_passes.simplifycfg import run_mali_simplifycfg
 
 NewPMPassFn = Callable[[str], tuple[str, bool]]
+
+
+def _run_mali_sink_eos_intrinsics(ir_text: str) -> tuple[str, bool]:
+    """Sink end-of-shader `@llvm.bifrost.blend.*` calls adjacent to `ret void`."""
+    import re
+    from mali_r54p3_cmpbe.llvm_passes.dce_gvn import _renumber_function_lines
+
+    m = re.search(r"(define void @__start\(\)[^{]*\{\n)(.*?)(\n\})", ir_text, re.S)
+    if not m:
+        return ir_text, False
+    prefix, body, suffix = m.group(1), m.group(2), m.group(3)
+    lines = [l.rstrip() for l in body.splitlines() if l.strip()]
+    # Only sink within the final block before ret void when a blend call precedes a non-blend insn
+    if not lines or lines[-1].strip() != "ret void":
+        return ir_text, False
+    # Find start of final basic block
+    bb_start = 0
+    for idx in range(len(lines) - 1, -1, -1):
+        if re.match(r"^\d+:", lines[idx].strip()):
+            bb_start = idx + 1
+            break
+    bb_insns = lines[bb_start:-1]
+    blends = [l for l in bb_insns if "call void @llvm.bifrost.blend." in l]
+    if not blends:
+        return ir_text, False
+    non_blends = [l for l in bb_insns if "call void @llvm.bifrost.blend." not in l]
+    reordered = non_blends + blends
+    if reordered == bb_insns:
+        return ir_text, False
+    new_lines = _renumber_function_lines(lines[:bb_start] + reordered + [lines[-1]])
+    return ir_text[: m.start()] + prefix + "\n".join(new_lines) + suffix + ir_text[m.end() :], True
 
 
 def _noop_pass(ir_text: str) -> tuple[str, bool]:
@@ -63,11 +96,11 @@ NEWPM_PASS_REGISTRY: dict[str, NewPMPassFn] = {
     "MaliIC": run_mali_ic,
     "mali-loop-schedule": _noop_pass,
     "LoopUnrollPass": _noop_pass,
-    "MaliPilotShader": _noop_pass,
+    "MaliPilotShader": run_mali_pilot_shader,
     "MaliIDVSVariants": _noop_pass,
     "MaliDeadVectorElementRemoval": _noop_pass,
-    "MaliIndexAllocation": _noop_pass,
-    "mali-sink-eos-intrinsics": _noop_pass,
+    "MaliIndexAllocation": run_mali_index_allocation,
+    "mali-sink-eos-intrinsics": _run_mali_sink_eos_intrinsics,
     "mali-expand-lib-calls": _noop_pass,
     "MaliUniformAllocation": _noop_pass,
     "MaliLoadStoreVectorizer": _noop_pass,

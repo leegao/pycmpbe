@@ -415,8 +415,11 @@ class Lir2LlvmLowerer:
             u2 = _sym_users(attr_syms[2].uid)
             if (u1 & {"op_233", "op_234"}) and (u2 & {"op_55", "op_214"}):
                 md_ids[1], md_ids[2] = md_ids[2], md_ids[1]
+        attr_slot_counts: dict[int, int] = {}
         for _sym, _mid in zip(attr_syms, md_ids):
             attr_md_map[_sym.uid] = _mid
+            _uops = {_u.op for _b in ordered_bbs for _u in _b.nodes if _u.st != 2 and _sym.uid in _u.args}
+            attr_slot_counts[_mid] = 4 if (_uops & {"op_55", "IADD"}) else 1
         sysval_md = self.sinp_next + len(attr_syms)
         bb_labels: dict[int, str] = {}
         # Track line indices needing label / forward-value backpatching
@@ -1481,7 +1484,14 @@ class Lir2LlvmLowerer:
             header.append("")
         fn_block = ["define void @__start() #0 {", *lines, "}", ""]
         decl_block = [sig for _, sig in sorted(self.decls.items())]
-        ir_text = "\n".join(header + fn_block + decl_block)
+        md_block: list[str] = []
+        if attr_slot_counts:
+            sinp_refs = ", ".join(f"!{mid}" for mid in sorted(attr_slot_counts))
+            md_block.append("")
+            md_block.append(f"!symb.sinp = !{{{sinp_refs}}}")
+            for ord_i, mid in enumerate(sorted(attr_slot_counts)):
+                md_block.append(f'!{mid} = !{{!"sinp", i32 {attr_slot_counts[mid]}, i32 {ord_i}}}')
+        ir_text = "\n".join(header + fn_block + decl_block + md_block)
         llvm_mod = build_module_from_ir_lines(
             fn_name="__start",
             body_lines=lines,
@@ -1515,6 +1525,7 @@ def normalize_llvm_body(ir_text: str) -> list[str]:
         s = re.sub(r",\s*!alias\.scope\s+!\d+(?:,\s*!noalias\s+!\d+)?", "", s)
         s = re.sub(r",\s*!invariant\.load\s+!\d+", "", s)
         s = re.sub(r",\s*!tbaa\s+!\d+", "", s)
+        s = re.sub(r",\s*!range\s+!\d+", "", s)
         s = re.sub(r"^(\d+):\s+; preds =", r"\1: ; preds =", s)
         out.append(s)
     return out
