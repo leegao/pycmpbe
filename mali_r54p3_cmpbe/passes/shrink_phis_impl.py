@@ -174,18 +174,20 @@ def _can_shrink_phi(
             if c_base == "f":
                 if any(_f32_bits_to_f16_exact(w) is None for w in words):
                     state.has_non_16bit_input = True
-                    continue
-            elif c_base == "i":
-                if any(_i32_bits_to_i16_exact(w) is None for w in words):
-                    state.has_non_16bit_input = True
-                    continue
-            else:
-                state.has_non_16bit_input = True
                 continue
-            if in_base is None:
-                in_base = c_base
-            elif in_base != c_base:
-                return None
+            if c_base == "i":
+                all_u16 = all((w & 0xFFFF0000) == 0 for w in words)
+                all_s16 = all(-32768 <= struct.unpack("<i", struct.pack("<I", w & 0xFFFFFFFF))[0] <= 32767 for w in words)
+                if not all_u16 and not all_s16:
+                    state.has_non_16bit_input = True
+                elif not all_u16 and all_s16:
+                    state.seen_sext = True
+                elif all_u16 and not all_s16:
+                    state.seen_zext = True
+                if state.mixed_zext_sext:
+                    return None
+                continue
+            state.has_non_16bit_input = True
             continue
         if n.op in ("op_32", "op_47", "op_50", "ZEXT", "SEXT") and n.args:
             arg_rec = nmap.get(n.args[0])
@@ -341,6 +343,8 @@ def _get_truncated_node(
             if src_rec:
                 sp = _parse_scalar_or_vec_ty(src_rec[1].ty)
                 if sp and sp[2] == 16 and sp[1] == out_base:
+                    folded_old_consts.append(cur_n)
+                    folded_old_consts.append(inner_rec[1])
                     return src_rec[1].uid
 
     if cur_n.op in ("op_32", "op_47", "op_50", "ZEXT", "SEXT") and cur_n.args:
@@ -348,6 +352,7 @@ def _get_truncated_node(
         if src_rec:
             sp = _parse_scalar_or_vec_ty(src_rec[1].ty)
             if sp and sp[2] == 16 and sp[1] == out_base:
+                folded_old_consts.append(cur_n)
                 return src_rec[1].uid
 
     if cur_n.op in ("UNDEF", "op_220", "op_60"):
@@ -411,10 +416,10 @@ def p_shrink_phis_upstream(mod: LIRModule, cfg: CompilerConfig) -> bool:
         fail_streak = 0
         rpo = fn.rpo_blocks()
         for b in rpo:
-            if False:
+            if fail_streak >= 50:
                 break
             for n in list(b.nodes):
-                if False:
+                if fail_streak >= 50:
                     break
                 if n.op != "PHI" or n.st == 2:
                     continue
@@ -441,8 +446,7 @@ def p_shrink_phis_upstream(mod: LIRModule, cfg: CompilerConfig) -> bool:
                 ty16 = _make_ty(vec_len, out_base, 16)
 
                 new_phi = LIRNode(uid=fn.alloc_uid(), op="PHI", ty=ty16, args=[])
-                phi_idx = b.nodes.index(n)
-                b.nodes.insert(phi_idx + 1, new_phi)
+                b.nodes.insert(0, new_phi)
                 nmap[new_phi.uid] = (b, new_phi)
 
                 folded_old_consts: list[LIRNode] = []
@@ -472,10 +476,11 @@ def p_shrink_phis_upstream(mod: LIRModule, cfg: CompilerConfig) -> bool:
 
                 fn.replace_all_uses(n.uid, res_uid)
                 n.st = 2
-                uc_after = fn.use_counts()
-                for oc in folded_old_consts:
-                    if uc_after.get(oc.uid, 0) == 0:
-                        oc.st = 2
+                for _ in range(2):
+                    uc_after = fn.use_counts()
+                    for oc in folded_old_consts:
+                        if oc.st != 2 and uc_after.get(oc.uid, 0) == 0:
+                            oc.st = 2
                 fn.sweep_st2()
                 changed = True
 

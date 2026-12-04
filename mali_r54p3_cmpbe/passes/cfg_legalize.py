@@ -110,6 +110,18 @@ def compute_dominance_information(fn: LIRFunction) -> DominanceInfo:
     )
 
 
+def common_dominator(dinfo: DominanceInfo, b1: int, b2: int) -> Optional[int]:
+    """Find the lowest common dominator of two basic blocks (cmpbep_common_dominator 0x1d97090)."""
+    dom1 = dinfo.dom.get(b1)
+    dom2 = dinfo.dom.get(b2)
+    if not dom1 or not dom2:
+        return None
+    shared = dom1 & dom2
+    if not shared:
+        return None
+    return max(shared, key=lambda bid: len(dinfo.dom.get(bid, set())))
+
+
 def cfg_fixup_backedge(fn: LIRFunction) -> bool:
     """Validate and normalize CFG backedges (cmpbep_cfg_fixup_backedge 0x1d979b0).
 

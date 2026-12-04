@@ -692,7 +692,7 @@ def format_side_by_side_diff(
 
 
 _CONST_SCALAR_INT_RE = re.compile(
-    r"(CONST\.(?:i|b)(8|16|32)\s+)(\d+)\s+\(0x([0-9a-fA-F]+)\)"
+    r"(CONST\.(?:(?:i|b)(8|16|32)|f(16))\s+)(\d+)\s+\(0x([0-9a-fA-F]+)\)"
 )
 
 
@@ -705,7 +705,7 @@ def mask_oracle_const_padding(lir_text: str) -> str:
     normalizes e.g. CONST.b16 0x8000a0000 -> 0 (0x0) and CONST.i32 0x100000010 -> 16 (0x10).
     """
     def _repl(m: re.Match[str]) -> str:
-        prefix, bits_s, _, hex_s = m.group(1), m.group(2), m.group(3), m.group(4)
+        prefix, bits_s, hex_s = m.group(1), (m.group(2) or m.group(3)), m.group(5)
         mask = (1 << int(bits_s)) - 1
         val = int(hex_s, 16) & mask
         return f"{prefix}{val} ({hex(val)})"
