@@ -118,13 +118,22 @@ def _scalar_bits(ty: str) -> Optional[int]:
 
 
 def _sink_before_first_use(b: LIRBlock, nodes_to_move: list[LIRNode], target_uid: int) -> None:
-    """Move newly created/rewritten nodes right before target_uid's earliest same-BB consumer."""
-    use_i = next((j for j, x in enumerate(b.nodes) if x.st != 2 and target_uid in x.args), None)
-    if use_i is None:
-        return
+    """Place newly built nodes per cmpbep_build_node + cmpbep_node_replace (0x1da58e0).
+
+    In libGLES_mali.so, newly created nodes are appended to the end of the BB;
+    cmpbep_node_replace then calls list_move_up_before(earliest_same_bb_non_phi_user, new).
+    If there is no same-BB non-PHI user, the new nodes remain at the end of the BB.
+    """
     move_set = {m.uid for m in nodes_to_move}
     indices = [b.nodes.index(m) for m in nodes_to_move if m in b.nodes]
-    if not indices or max(indices) >= use_i:
+    if not indices:
+        return
+    use_i = next((j for j, x in enumerate(b.nodes) if x.st != 2 and x.op != "PHI" and target_uid in x.args), None)
+    if use_i is None:
+        kept = [x for x in b.nodes if x.uid not in move_set]
+        b.nodes = kept + nodes_to_move
+        return
+    if max(indices) >= use_i:
         return
     kept = [x for x in b.nodes[:use_i] if x.uid not in move_set]
     b.nodes = kept + nodes_to_move + b.nodes[use_i:]
@@ -179,12 +188,79 @@ def cmpbep_expand_node(fn: LIRFunction, b: LIRBlock, i: int, cfg: CompilerConfig
         b.nodes.insert(i, zero)
         return True
 
+    # 3. FSUB (op_10) -> FADD(a, simplify(FNEG(b))) (0x1d87920)
+    if n.op == "op_10" and len(n.args) == 2 and n.ty == "f32":
+        a_u, b_u = n.args
+        nmap = fn.node_map()
+        b_rec = nmap.get(b_u)
+        if b_rec is not None:
+            bn = b_rec[1]
+            if bn.op == "CONST":
+                bits = _parse_f32_bits(bn.imm_text)
+                if bits is not None:
+                    neg_val = struct.unpack("<f", struct.pack("<I", bits ^ 0x80000000))[0]
+                    neg_c = LIRNode(uid=fn.alloc_uid(), op="CONST", ty="f32", imm_text=format_f32_const(neg_val))
+                    b.nodes.insert(i, neg_c)
+                    n.op, n.args = "FADD", [a_u, neg_c.uid]
+                    _remove_if_dead(fn, [b_u])
+                    _sink_before_first_use(b, [neg_c, n], n.uid)
+                    return True
+            elif bn.op == "op_8" and len(bn.args) == 1:
+                n.op, n.args = "FADD", [a_u, bn.args[0]]
+                _remove_if_dead(fn, [b_u])
+                _sink_before_first_use(b, [n], n.uid)
+                return True
+            else:
+                neg_n = LIRNode(uid=fn.alloc_uid(), op="op_8", ty=n.ty, args=[b_u])
+                b.nodes.insert(i, neg_n)
+                n.op, n.args = "FADD", [a_u, neg_n.uid]
+                _sink_before_first_use(b, [neg_n, n], n.uid)
+                return True
+
+    return False
+
+
+_SWAP_CMP_PRED = {
+    "OpFOrdLessThan": "OpFOrdGreaterThan",
+    "OpFOrdGreaterThan": "OpFOrdLessThan",
+    "OpFOrdLessThanEqual": "OpFOrdGreaterThanEqual",
+    "OpFOrdGreaterThanEqual": "OpFOrdLessThanEqual",
+    "OpFUnordLessThan": "OpFUnordGreaterThan",
+    "OpFUnordGreaterThan": "OpFUnordLessThan",
+    "OpFUnordLessThanEqual": "OpFUnordGreaterThanEqual",
+    "OpFUnordGreaterThanEqual": "OpFUnordLessThanEqual",
+    "OpSLessThan": "OpSGreaterThan",
+    "OpSGreaterThan": "OpSLessThan",
+    "OpSLessThanEqual": "OpSGreaterThanEqual",
+    "OpSGreaterThanEqual": "OpSLessThanEqual",
+    "OpULessThan": "OpUGreaterThan",
+    "OpUGreaterThan": "OpULessThan",
+    "OpULessThanEqual": "OpUGreaterThanEqual",
+    "OpUGreaterThanEqual": "OpULessThanEqual",
+}
+
+
+def canonicalize_compare_const_lhs(n: LIRNode, nmap: dict) -> bool:
+    """Canonicalize FCMP/ICMP(CONST, non_const) -> CMP(non_const, CONST) with swapped pred (0x1d6eb20)."""
+    if n.op in ("FCMP", "ICMP") and len(n.args) == 2:
+        li, ri = nmap.get(n.args[0]), nmap.get(n.args[1])
+        if li and ri and li[1].op == "CONST" and ri[1].op != "CONST":
+            n.args = [n.args[1], n.args[0]]
+            new_tags = set()
+            for t in n.tags:
+                if t.startswith("pred:"):
+                    p = t[5:]
+                    new_tags.add(f"pred:{_SWAP_CMP_PRED.get(p, p)}")
+                else:
+                    new_tags.add(t)
+            n.tags = new_tags
+            return True
     return False
 
 
 def move_constant_param_commutative_binop(n: LIRNode, nmap: dict) -> bool:
     """Canonicalize commutative binary ops so CONST sits on RHS (0x1d7d2a0)."""
-    if n.op in ("IADD", "IMUL", "FADD", "FMUL", "op_5", "AND", "OR", "XOR") and len(n.args) == 2:
+    if n.op in ("IADD", "IMUL", "FADD", "FMUL", "op_5", "AND", "OR", "XOR", "op_145", "op_147") and len(n.args) == 2:
         li, ri = nmap.get(n.args[0]), nmap.get(n.args[1])
         if li and ri and li[1].op == "CONST" and ri[1].op != "CONST":
             n.args = [n.args[1], n.args[0]]
@@ -535,20 +611,41 @@ def transform_bitwise_cast(fn: LIRFunction, b: LIRBlock, n: LIRNode, nmap: dict)
         return True
     if sn.op == "BITCAST" and len(sn.args) == 1:
         inner = nmap.get(sn.args[0])
-        if inner and inner[1].ty == n.ty:
-            fn.replace_all_uses(n.uid, inner[1].uid)
-            fn.remove_node(n.uid)
+        if inner:
+            if inner[1].ty == n.ty:
+                fn.replace_all_uses(n.uid, inner[1].uid)
+                fn.remove_node(n.uid)
+                _remove_if_dead(fn, [sn.uid])
+                return True
+            n.args = [inner[1].uid]
             _remove_if_dead(fn, [sn.uid])
+            _sink_before_first_use(b, [n], n.uid)
             return True
-    if n.ty == "i32" and sn.op == "CONST" and sn.ty in ("b32", "v4i8"):
-        n.op, n.args, n.imm_text = "CONST", [], sn.imm_text
-        _remove_if_dead(fn, [sn.uid])
-        if sn.ty == "v4i8":
-            use_i = next((j for j, x in enumerate(b.nodes) if n.uid in x.args), None)
-            cur_i = next((j for j, x in enumerate(b.nodes) if x.uid == n.uid), None)
-            if use_i is not None and cur_i is not None and cur_i < use_i - 1:
-                b.nodes.insert(use_i - 1, b.nodes.pop(cur_i))
-        return True
+    if sn.op == "CONST" and sn.imm_text and "," not in sn.imm_text:
+        if n.ty == "i32" and sn.ty in ("b32", "v4i8"):
+            n.op, n.args, n.imm_text = "CONST", [], sn.imm_text
+            _remove_if_dead(fn, [sn.uid])
+            if sn.ty == "v4i8":
+                use_i = next((j for j, x in enumerate(b.nodes) if n.uid in x.args), None)
+                cur_i = next((j for j, x in enumerate(b.nodes) if x.uid == n.uid), None)
+                if use_i is not None and cur_i is not None and cur_i < use_i - 1:
+                    b.nodes.insert(use_i - 1, b.nodes.pop(cur_i))
+            return True
+        if n.ty == "f32" and sn.ty in ("i32", "b32"):
+            bits = _parse_int_const(sn.imm_text)
+            if bits is not None:
+                fv = struct.unpack("<f", struct.pack("<I", bits & 0xFFFFFFFF))[0]
+                n.op, n.args, n.imm_text = "CONST", [], format_f32_const(fv)
+                _remove_if_dead(fn, [sn.uid])
+                _sink_before_first_use(b, [n], n.uid)
+                return True
+        if n.ty in ("i32", "b32") and sn.ty == "f32":
+            bits = _parse_f32_bits(sn.imm_text)
+            if bits is not None:
+                n.op, n.args, n.imm_text = "CONST", [], _format_int_const(bits, 32)
+                _remove_if_dead(fn, [sn.uid])
+                _sink_before_first_use(b, [n], n.uid)
+                return True
     return False
 
 
@@ -565,8 +662,41 @@ def transform_mux(fn: LIRFunction, n: LIRNode, nmap: dict) -> bool:
     return False
 
 
-def transform_phi(fn: LIRFunction, n: LIRNode) -> bool:
-    """Simplify trivial PHIs with identical non-self incoming values (transform_phi 0x1d7cdc0)."""
+def transform_shift(fn: LIRFunction, b: LIRBlock, n: LIRNode, nmap: dict) -> bool:
+    """Fold consecutive same-direction shifts by constants: SH(SH(x, c1), c2) -> SH(x, c1+c2) (0x1d70070)."""
+    if n.op not in ("SHL", "op_164", "op_150", "LSHR", "ASHR") or len(n.args) != 2:
+        return False
+    li, ri = nmap.get(n.args[0]), nmap.get(n.args[1])
+    if not (li and ri):
+        return False
+    ln, rn = li[1], ri[1]
+    if ln.op != n.op or rn.op != "CONST" or len(ln.args) != 2:
+        return False
+    c1_rec = nmap.get(ln.args[1])
+    if not (c1_rec and c1_rec[1].op == "CONST"):
+        return False
+    bits = _scalar_bits(ln.ty)
+    if not bits:
+        return False
+    v1 = _parse_int_const(c1_rec[1].imm_text)
+    v2 = _parse_int_const(rn.imm_text)
+    if v1 is None or v2 is None:
+        return False
+    s = (v1 % bits) + (v2 % bits)
+    if s >= bits:
+        return False
+    old_c1_uid, old_c2_uid, old_ln_uid = c1_rec[1].uid, rn.uid, ln.uid
+    new_c = LIRNode(uid=fn.alloc_uid(), op="CONST", ty=rn.ty, imm_text=_format_int_const(s, bits))
+    pos = b.nodes.index(n)
+    b.nodes.insert(pos, new_c)
+    n.args = [ln.args[0], new_c.uid]
+    _remove_if_dead(fn, [old_c2_uid, old_ln_uid, old_c1_uid])
+    _sink_before_first_use(b, [new_c, n], n.uid)
+    return True
+
+
+def transform_phi(fn: LIRFunction, b: LIRBlock, n: LIRNode, nmap: dict) -> bool:
+    """Simplify trivial and all-equal CONST/SWIZZLE PHIs (transform_phi 0x1d7cdc0)."""
     if n.op != "PHI" or not n.args:
         return False
     unique = [a for a in dict.fromkeys(n.args) if a != n.uid]
@@ -574,6 +704,39 @@ def transform_phi(fn: LIRFunction, n: LIRNode) -> bool:
         fn.replace_all_uses(n.uid, unique[0])
         fn.remove_node(n.uid)
         return True
+    if len(unique) > 1:
+        recs = [nmap.get(a) for a in unique]
+        if all(r is not None for r in recs):
+            nodes = [r[1] for r in recs]  # type: ignore[index]
+            first = nodes[0]
+            # All incoming values are identical CONSTs (0x1d7ce64..0x1d7cebc)
+            if first.op == "CONST" and all(
+                x.op == "CONST" and x.ty == first.ty and x.imm_text == first.imm_text and x.const_lanes == first.const_lanes
+                for x in nodes[1:]
+            ):
+                n.op = "CONST"
+                n.args = []
+                n.imm_text = first.imm_text
+                n.const_lanes = list(first.const_lanes) if first.const_lanes is not None else None
+                _remove_if_dead(fn, unique)
+                _sink_before_first_use(b, [n], n.uid)
+                return True
+            # All incoming values are identical EXTRACT_0s with matching child & swizzle (0x1d7ce24..0x1d7ce5c)
+            if (
+                first.op == "EXTRACT_0"
+                and first.swizzle is not None
+                and len(first.args) == 1
+                and all(
+                    x.op == "EXTRACT_0" and x.ty == first.ty and x.args == first.args and x.swizzle == first.swizzle
+                    for x in nodes[1:]
+                )
+            ):
+                n.op = "EXTRACT_0"
+                n.args = list(first.args)
+                n.swizzle = list(first.swizzle)
+                _remove_if_dead(fn, unique)
+                _sink_before_first_use(b, [n], n.uid)
+                return True
     return False
 
 
@@ -655,38 +818,42 @@ def p_simplify_nodes_upstream(mod: LIRModule, cfg: CompilerConfig) -> bool:
             changed = True
         seed_vector_payloads(fn)
 
-        # Phase 1: cmpbep_expand_node (0x1d87010) & transform_fadd (0x1d752f0)
-        for b in fn.blocks:
-            expanded_uids: set[int] = set()
-            i = 0
-            while i < len(b.nodes):
-                cur_uid = b.nodes[i].uid
-                if cur_uid not in expanded_uids and cmpbep_expand_node(fn, b, i, cfg):
-                    expanded_uids.add(cur_uid)
-                    changed = True
-                    if i < len(b.nodes) and b.nodes[i].uid == cur_uid:
-                        i += 1
-                    continue
-                i += 1
-
-            nmap = fn.node_map()
-            i = 0
-            while i < len(b.nodes):
-                if transform_fadd(fn, b, i, nmap, cfg):
-                    changed = True
-                    nmap = fn.node_map()
-                    continue
-                i += 1
-
-        # Phase 2: cmpbe_optimize_node (0x1d6e8d0) per-opcode transforms
-        for b in fn.blocks:
+        # Single-pass per-BB RPO loop matching simplify_nodes (0x1d86e40 + 0x1d97f00):
+        # snapshot initial nodes, then expand -> constant_fold -> optimize_node -> node_replace
+        for b in reversed(fn.blocks):
             nmap = fn.node_map()
             for n in list(b.nodes):
                 if n not in b.nodes:
                     continue
+                i = b.nodes.index(n)
+                if cmpbep_expand_node(fn, b, i, cfg):
+                    changed = True
+                    nmap = fn.node_map()
+                    continue
                 if cmpbep_constant_fold_node(fn, b, n, nmap):
                     if n in b.nodes and n.op == "CONST" and not n.ty.startswith("v"):
                         _sink_before_first_use(b, [n], n.uid)
+                    changed = True
+                    nmap = fn.node_map()
+                elif canonicalize_compare_const_lhs(n, nmap):
+                    _sink_before_first_use(b, [n], n.uid)
+                    changed = True
+                    nmap = fn.node_map()
+                    if n in b.nodes and transform_fcmp(fn, b, n, nmap, cfg):
+                        nmap = fn.node_map()
+                elif move_constant_param_commutative_binop(n, nmap):
+                    _sink_before_first_use(b, [n], n.uid)
+                    changed = True
+                    nmap = fn.node_map()
+                    # Re-run per-opcode optimization on the canonicalized node (matches 0x1d6eb04 loop)
+                    if n in b.nodes:
+                        if transform_fadd(fn, b, b.nodes.index(n), nmap, cfg):
+                            nmap = fn.node_map()
+                        elif transform_fmul(fn, b, n, nmap, cfg):
+                            nmap = fn.node_map()
+                        elif transform_add_and_sub(fn, b, n, nmap):
+                            nmap = fn.node_map()
+                elif transform_fadd(fn, b, b.nodes.index(n), nmap, cfg):
                     changed = True
                     nmap = fn.node_map()
                 elif transform_bitwise_cast(fn, b, n, nmap):
@@ -713,7 +880,10 @@ def p_simplify_nodes_upstream(mod: LIRModule, cfg: CompilerConfig) -> bool:
                 elif transform_mux(fn, n, nmap):
                     changed = True
                     nmap = fn.node_map()
-                elif transform_phi(fn, n):
+                elif transform_phi(fn, b, n, nmap):
+                    changed = True
+                    nmap = fn.node_map()
+                elif transform_shift(fn, b, n, nmap):
                     changed = True
                     nmap = fn.node_map()
                 elif n.op == "SHL" and n.ty in ("i16", "i32") and len(n.args) == 2:

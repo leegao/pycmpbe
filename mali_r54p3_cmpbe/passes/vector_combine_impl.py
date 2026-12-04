@@ -19,7 +19,7 @@ _VEC_TY_RE = re.compile(r"^v(\d+)([fib])(\d+)$")
 _SCALAR_TY_RE = re.compile(r"^([fib])(\d+)$")
 _HEX_IMM_RE = re.compile(r"\(0x([0-9a-fA-F]+)\)")
 
-_REMOVABLE_PURE_OPS = PURE_OPS | {"EXTRACT_0", "op_66", "UNDEF"}
+_REMOVABLE_PURE_OPS = PURE_OPS | {"EXTRACT_0", "op_66", "UNDEF", "op_189", "op_48", "op_32", "op_33", "op_152", "op_164", "op_166", "ICMP", "LD_BUF_BASE"}
 
 
 def _vec_len(ty: str) -> int:
@@ -101,6 +101,9 @@ def remove_dead_pure_tree(fn: LIRFunction, uids: list[int]) -> bool:
     return removed
 
 
+_TEX_SAMPLE_OPS = frozenset({"op_191", "op_192", "op_193", "op_194", "op_195", "op_196"})
+
+
 def seed_vector_payloads(fn: LIRFunction) -> None:
     """Idempotently infer `[node+0x90]` combine_mask/swizzle for unannotated SPIR2LIR nodes.
 
@@ -109,6 +112,19 @@ def seed_vector_payloads(fn: LIRFunction) -> None:
     nmap = fn.node_map()
     for b in fn.blocks:
         for n in b.nodes:
+            # Texture sample ops (op_191..op_196) return v4* and SPIRV->LIR immediately wraps
+            # them in an ordered prefix EXTRACT_0 ([0..out_lanes-1]) matching the SPIR-V result type.
+            if n.op == "EXTRACT_0" and n.swizzle is None and len(n.args) == 1:
+                srec = nmap.get(n.args[0])
+                if srec is not None and srec[1].op in _TEX_SAMPLE_OPS:
+                    out_l, in_l = _vec_len(n.ty), _vec_len(srec[1].ty)
+                    if 1 <= out_l < in_l:
+                        n.swizzle = list(range(out_l))
+                    elif out_l == in_l and out_l > 1:
+                        # Only treat same-width texture wrapper as identity if all consumers are scalar extracts
+                        users = [u for blk in fn.blocks for u in blk.nodes if u.st != 2 and n.uid in u.args]
+                        if users and all(u.op == "EXTRACT_0" and _vec_len(u.ty) == 1 for u in users):
+                            n.swizzle = list(range(out_l))
             if n.op != "op_66" or n.combine_mask is not None or not n.args:
                 continue
             n_lanes = _vec_len(n.ty)
@@ -334,8 +350,10 @@ def simplify_swizzle_node(
                     changed = True
                     nmap = fn.node_map()
                     continue
-            else:
-                # Legacy fallback when unannotated: single-arg or first-lane exact match
+            elif len(src.args) == 1 or (
+                len(src.args) == 2 and nmap.get(src.args[1]) is not None and nmap[src.args[1]][1].op == "UNDEF"
+            ):
+                # Legacy fallback when unannotated: only safe for single-arg or (val, UNDEF) op_66
                 first_lane = nmap.get(src.args[0])
                 if first_lane and first_lane[1].op == "EXTRACT_0" and len(first_lane[1].args) == 1:
                     src_info = nmap.get(first_lane[1].args[0])
@@ -537,17 +555,36 @@ def transform_vector_combine_upstream(
         if cnode.uid not in nmap:
             created_nodes.append(cnode)
 
-        if _swizzle_matches_combine_lanes(cnode, cswz, new_mask, eidx, n_lanes):
-            new_children.append(cnode.uid)
+        # Mirror aggregate_child_and_swizzle (0x1d7d534..0x1d7d710):
+        # transform_vector_combine peels scalar BITCAST (0x1f) and aggregate_child_and_swizzle
+        # rebuilds it immediately before building its EXTRACT_0 swizzle.
+        emit_src = cnode
+        if (
+            cnode.op == "BITCAST"
+            and len(cnode.args) == 1
+            and not cnode.ty.startswith("v")
+            and cnode.uid in nmap
+            and nmap[cnode.uid][0] is b
+        ):
+            rebuilt_bc = LIRNode(
+                uid=fn.alloc_uid(),
+                op="BITCAST",
+                ty=cnode.ty,
+                args=[cnode.args[0]],
+            )
+            created_nodes.append(rebuilt_bc)
+            emit_src = rebuilt_bc
+            old_args.append(cnode.uid)
+
+        if _swizzle_matches_combine_lanes(emit_src, cswz, new_mask, eidx, n_lanes):
+            new_children.append(emit_src.uid)
             continue
-
-
 
         swz_node = LIRNode(
             uid=fn.alloc_uid(),
             op="EXTRACT_0",
             ty=n.ty,
-            args=[cnode.uid],
+            args=[emit_src.uid],
             swizzle=list(cswz),
         )
         created_nodes.append(swz_node)

@@ -260,6 +260,33 @@ def annotate_lir_from_spirv(mod: LIRModule, spv_mod: object) -> None:
             mod.metadata["_spv_input_locs"] = (arr_in, int_in, vec_in, all_in)
 
 
+    # Annotate OpImageQueryLod -> OpCompositeExtract scalar lane swizzles onto matching
+    # EXTRACT_0.f32(op_66.v2f32(EXTRACT_0.v2f32(op_166), EXTRACT_0.v2f32(...))) nodes.
+    qlod_ids = {ins.result_id for ins in insns if ins.opname == "OpImageQueryLod" and ins.result_id is not None}
+    if qlod_ids:
+        qlod_lanes: list[int] = []
+        for ins in insns:
+            if ins.opname == "OpCompositeExtract" and len(ins.operands) >= 4:
+                if ins.operands[2].value in qlod_ids and isinstance(ins.operands[3].value, int):
+                    qlod_lanes.append(int(ins.operands[3].value))
+        if qlod_lanes:
+            lane_it = iter(qlod_lanes)
+            for fn in mod.functions:
+                nmap = fn.node_map()
+                for bb in fn.blocks:
+                    for nd in bb.nodes:
+                        if nd.op == "EXTRACT_0" and nd.ty == "f32" and nd.swizzle is None and len(nd.args) == 1:
+                            srec = nmap.get(nd.args[0])
+                            if srec is not None and srec[1].op == "op_66" and srec[1].ty == "v2f32" and len(srec[1].args) == 2:
+                                c0 = nmap.get(srec[1].args[0])
+                                if c0 is not None and c0[1].op == "EXTRACT_0" and len(c0[1].args) == 1:
+                                    g0 = nmap.get(c0[1].args[0])
+                                    if g0 is not None and g0[1].op == "op_166":
+                                        lane = next(lane_it, None)
+                                        if lane is not None:
+                                            nd.swizzle = [lane]
+
+
 class Lir2LlvmLowerer:
     """Deterministic Python model of Mali r54p3 `lir2llvm` (0x1c84280)."""
 

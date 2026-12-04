@@ -479,7 +479,15 @@ def p_optimize_basic_block_joins(mod: LIRModule, cfg: CompilerConfig) -> bool:
                 if len(preds) == 1:
                     p = fn.block_by_id(preds[0])
                     if p and b.succs[0] != b.bb_id:
-                        p.succs = [b.succs[0] if s == b.bb_id else s for s in p.succs]
+                        target_id = b.succs[0]
+                        target_bb = fn.block_by_id(target_id)
+                        has_phi = target_bb is not None and any(nd.op == "PHI" for nd in target_bb.nodes)
+                        if target_id in p.succs and has_phi:
+                            continue
+                        new_succs = [target_id if s == b.bb_id else s for s in p.succs]
+                        if len(new_succs) == 2 and new_succs[0] == new_succs[1]:
+                            new_succs = [new_succs[0]]
+                        p.succs = new_succs
                         fn.blocks = [blk for blk in fn.blocks if blk.bb_id != b.bb_id]
                         changed = True
         # Speculate pure single-predecessor diamond arm into branch block (0x1d6a960)

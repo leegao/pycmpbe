@@ -312,6 +312,16 @@ def _cse_function(fn: LIRFunction) -> bool:
                         if rhs.swizzle is None:
                             vlen = int(n.ty[1]) if len(n.ty) >= 2 and n.ty[1].isdigit() else 4
                             rhs.swizzle = [0] * vlen
+            # Identify texture coordinate padding: op_189..op_196(..., EXTRACT_0.v4f32(v2f32/v3f32), ...)
+            if n.op in ("op_189", "op_191", "op_192", "op_193", "op_194", "op_195", "op_196") and len(n.args) >= 3:
+                coord = uid_to_node.get(n.args[2])
+                if coord is not None and coord.op == "EXTRACT_0" and coord.swizzle is None and len(coord.args) == 1:
+                    csrc = uid_to_node.get(coord.args[0])
+                    if csrc is not None and coord.ty.startswith("v") and coord.ty[1].isdigit():
+                        out_l = int(coord.ty[1])
+                        in_l = int(csrc.ty[1]) if csrc.ty.startswith("v") and csrc.ty[1].isdigit() else 1
+                        if 1 <= in_l < out_l:
+                            coord.swizzle = list(range(in_l)) + [-1] * (out_l - in_l)
 
     # Phase 1 (0x1d605e0..0x1d60cd0): collect builtin IDs (0xf8..0xfa),
     # constant-indexed LD_VAR (0xd3, p1) and LD_ATTR (0xd6 / op_214, p0).
