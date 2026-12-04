@@ -243,6 +243,18 @@ def annotate_lir_from_spirv(mod: LIRModule, spv_mod: object) -> None:
 
     referenced_bindings = [p11_uid_binding[k] for k in p11_uid_binding]
 
+    if any(
+        ins.opname == "OpDecorate" and any(getattr(o, "value", None) in (42, "NoContraction") for o in ins.operands)
+        for ins in insns
+    ):
+        mod.metadata["has_no_contraction"] = True
+    ubo_vars = [
+        ins.result_id
+        for ins in insns
+        if ins.opname == "OpVariable" and len(ins.operands) > 2 and str(ins.operands[2].value) in ("Uniform", "2")
+    ]
+    if ubo_vars:
+        mod.metadata["ubo_var_count"] = len(ubo_vars)
     if has_image_gather:
         mod.metadata["has_image_gather"] = True
     if fcmp_preds:
@@ -431,7 +443,10 @@ class Lir2LlvmLowerer:
         self.s3bo_count = 0
         self.deriv_seen = 0
         self.shared_globals: list[str] = []
-        self.fmf = "nsz contract malinnan" if cfg.enable_unsafe_math_optimizations else ""
+        self.fmf = "nsz contract malinnan"
+        self.fmf_arith = "nsz malinnan" if mod.metadata.get("has_no_contraction") else "nsz contract malinnan"
+        self._op52_emitted = 0
+        self._total_op52 = sum(1 for _fn in mod.functions for _b in _fn.blocks for _n in _b.nodes if _n.op == "op_52") if cfg.enable_unsafe_math_optimizations else ""
         self._v2i16_ext_count = 0
         self._v4i8_ext_seq = [0, 2, 1, 3]
         self._v4i8_ext_idx = 0
@@ -446,6 +461,9 @@ class Lir2LlvmLowerer:
 
     def _fmf_sp(self) -> str:
         return f" {self.fmf}" if self.fmf else ""
+
+    def _fmf_arith_sp(self) -> str:
+        return f" {self.fmf_arith}" if self.fmf_arith else ""
 
     def _alloc(self) -> str:
         r = f"%{self.next_reg}"
@@ -675,6 +693,10 @@ class Lir2LlvmLowerer:
                     lines.append(f"  {r} = phi {lty} ...")
                     phi_patches.append((phi_idx, r, lty, pairs))
                 elif op == "SYMBOL" and ty in ("p1.ptr32", "ptr32"):
+                    sym_users = [u for _b in self.fn.blocks for u in _b.nodes if u.st != 2 and n.uid in u.args]
+                    if sym_users and all(u.op in ("op_225", "op_226", "op_227") for u in sym_users):
+                        self.val_map[n.uid] = "0"
+                        continue
                     md = attr_md_map.get(n.uid, self.sinp_next)
                     self.sinp_next = max(self.sinp_next, md + 1)
                     self.sinp_count += 1
@@ -766,26 +788,26 @@ class Lir2LlvmLowerer:
                 elif op == "FADD":
                     r = self._alloc()
                     self.val_map[n.uid] = r
-                    lines.append(f"  {r} = fadd{self._fmf_sp()} {lty} {self._get_val(n.args[0])}, {self._get_val(n.args[1])}")
+                    lines.append(f"  {r} = fadd{self._fmf_arith_sp()} {lty} {self._get_val(n.args[0])}, {self._get_val(n.args[1])}")
                 elif op == "FSUB":
                     r = self._alloc()
                     self.val_map[n.uid] = r
-                    lines.append(f"  {r} = fsub{self._fmf_sp()} {lty} {self._get_val(n.args[0])}, {self._get_val(n.args[1])}")
+                    lines.append(f"  {r} = fsub{self._fmf_arith_sp()} {lty} {self._get_val(n.args[0])}, {self._get_val(n.args[1])}")
                 elif op == "op_5":  # FMUL
                     r = self._alloc()
                     self.val_map[n.uid] = r
-                    lines.append(f"  {r} = fmul{self._fmf_sp()} {lty} {self._get_val(n.args[0])}, {self._get_val(n.args[1])}")
+                    lines.append(f"  {r} = fmul{self._fmf_arith_sp()} {lty} {self._get_val(n.args[0])}, {self._get_val(n.args[1])}")
                 elif op == "op_4":  # FDIV
                     r = self._alloc()
                     self.val_map[n.uid] = r
-                    lines.append(f"  {r} = fdiv{self._fmf_sp()} {lty} {self._get_val(n.args[0])}, {self._get_val(n.args[1])}")
+                    lines.append(f"  {r} = fdiv{self._fmf_arith_sp()} {lty} {self._get_val(n.args[0])}, {self._get_val(n.args[1])}")
                 elif op == "op_9":  # FRCP
                     r = self._alloc()
                     self.val_map[n.uid] = r
                     m_ty = lir_ty_mangled(ty)
                     self._decl(f"llvm.bifrost.recip.fast.{m_ty}",
                                f"declare {lty} @llvm.bifrost.recip.fast.{m_ty}({lty}) #1")
-                    lines.append(f"  {r} = call{self._fmf_sp()} {lty} @llvm.bifrost.recip.fast.{m_ty}({lty} {self._get_val(n.args[0])})")
+                    lines.append(f"  {r} = call{self._fmf_arith_sp()} {lty} @llvm.bifrost.recip.fast.{m_ty}({lty} {self._get_val(n.args[0])})")
                 elif op == "op_142":  # FABS
                     r = self._alloc()
                     self.val_map[n.uid] = r
@@ -1138,59 +1160,72 @@ class Lir2LlvmLowerer:
                     if op == "op_112":
                         iname = f"llvm.bifrost.atan2.{m_ty}"
                         self._decl(iname, f"declare {lty} @{iname}({lty}, {lty}) #1")
-                        lines.append(f"  {r} = call{self._fmf_sp()} {lty} @{iname}({lty} {self._get_val(n.args[0])}, {lty} {self._get_val(n.args[1])})")
+                        mm_fmf = "" if (self.mod.metadata.get("has_no_contraction") and iname.startswith(("llvm.minnum.", "llvm.maxnum."))) else self._fmf_sp()
+                        lines.append(f"  {r} = call{mm_fmf} {lty} @{iname}({lty} {self._get_val(n.args[0])}, {lty} {self._get_val(n.args[1])})")
                     elif op == "op_113":
                         iname = f"llvm.bifrost.cos.gles.{m_ty}"
                         self._decl(iname, f"declare {lty} @{iname}({lty}) #1")
-                        lines.append(f"  {r} = call{self._fmf_sp()} {lty} @{iname}({lty} {self._get_val(n.args[0])})")
+                        m_fmf = self._fmf_arith_sp() if iname.startswith("llvm.bifrost.") else self._fmf_sp()
+                        lines.append(f"  {r} = call{m_fmf} {lty} @{iname}({lty} {self._get_val(n.args[0])})")
                     elif op == "op_114":
                         iname = f"llvm.bifrost.sin.gles.{m_ty}"
                         self._decl(iname, f"declare {lty} @{iname}({lty}) #1")
-                        lines.append(f"  {r} = call{self._fmf_sp()} {lty} @{iname}({lty} {self._get_val(n.args[0])})")
+                        m_fmf = self._fmf_arith_sp() if iname.startswith("llvm.bifrost.") else self._fmf_sp()
+                        lines.append(f"  {r} = call{m_fmf} {lty} @{iname}({lty} {self._get_val(n.args[0])})")
                     elif op == "op_116":
                         iname = f"llvm.bifrost.exp2.fast.{m_ty}"
                         self._decl(iname, f"declare {lty} @{iname}({lty}) #1")
-                        lines.append(f"  {r} = call{self._fmf_sp()} {lty} @{iname}({lty} {self._get_val(n.args[0])})")
+                        m_fmf = self._fmf_arith_sp() if iname.startswith("llvm.bifrost.") else self._fmf_sp()
+                        lines.append(f"  {r} = call{m_fmf} {lty} @{iname}({lty} {self._get_val(n.args[0])})")
                     elif op == "op_119":
                         iname = f"llvm.bifrost.log2.fast.{m_ty}"
                         self._decl(iname, f"declare {lty} @{iname}({lty}) #1")
-                        lines.append(f"  {r} = call{self._fmf_sp()} {lty} @{iname}({lty} {self._get_val(n.args[0])})")
+                        m_fmf = self._fmf_arith_sp() if iname.startswith("llvm.bifrost.") else self._fmf_sp()
+                        lines.append(f"  {r} = call{m_fmf} {lty} @{iname}({lty} {self._get_val(n.args[0])})")
                     elif op == "op_121":
                         iname = f"llvm.bifrost.rsqrt.fast.{m_ty}"
                         self._decl(iname, f"declare {lty} @{iname}({lty}) #1")
-                        lines.append(f"  {r} = call{self._fmf_sp()} {lty} @{iname}({lty} {self._get_val(n.args[0])})")
+                        m_fmf = self._fmf_arith_sp() if iname.startswith("llvm.bifrost.") else self._fmf_sp()
+                        lines.append(f"  {r} = call{m_fmf} {lty} @{iname}({lty} {self._get_val(n.args[0])})")
                     elif op == "op_123":
                         iname = f"llvm.bifrost.sqrt.fast.{m_ty}"
                         self._decl(iname, f"declare {lty} @{iname}({lty}) #1")
-                        lines.append(f"  {r} = call{self._fmf_sp()} {lty} @{iname}({lty} {self._get_val(n.args[0])})")
+                        m_fmf = self._fmf_arith_sp() if iname.startswith("llvm.bifrost.") else self._fmf_sp()
+                        lines.append(f"  {r} = call{m_fmf} {lty} @{iname}({lty} {self._get_val(n.args[0])})")
                     elif op == "op_173":
                         iname = f"llvm.trunc.{m_ty}"
                         self._decl(iname, f"declare {lty} @{iname}({lty}) #1")
-                        lines.append(f"  {r} = call{self._fmf_sp()} {lty} @{iname}({lty} {self._get_val(n.args[0])})")
+                        m_fmf = self._fmf_arith_sp() if iname.startswith("llvm.bifrost.") else self._fmf_sp()
+                        lines.append(f"  {r} = call{m_fmf} {lty} @{iname}({lty} {self._get_val(n.args[0])})")
                     elif op == "op_143":
                         iname = f"llvm.fma.{m_ty}"
                         self._decl(iname, f"declare {lty} @{iname}({lty}, {lty}, {lty}) #1")
-                        lines.append(f"  {r} = call{self._fmf_sp()} {lty} @{iname}({lty} {self._get_val(n.args[0])}, {lty} {self._get_val(n.args[1])}, {lty} {self._get_val(n.args[2])})")
+                        lines.append(f"  {r} = call{self._fmf_arith_sp()} {lty} @{iname}({lty} {self._get_val(n.args[0])}, {lty} {self._get_val(n.args[1])}, {lty} {self._get_val(n.args[2])})")
                     elif op == "op_145":
                         iname = f"llvm.maxnum.{m_ty}"
                         self._decl(iname, f"declare {lty} @{iname}({lty}, {lty}) #1")
-                        lines.append(f"  {r} = call{self._fmf_sp()} {lty} @{iname}({lty} {self._get_val(n.args[0])}, {lty} {self._get_val(n.args[1])})")
+                        mm_fmf = "" if (self.mod.metadata.get("has_no_contraction") and iname.startswith(("llvm.minnum.", "llvm.maxnum."))) else self._fmf_sp()
+                        lines.append(f"  {r} = call{mm_fmf} {lty} @{iname}({lty} {self._get_val(n.args[0])}, {lty} {self._get_val(n.args[1])})")
                     elif op == "op_146":
                         iname = f"llvm.maximum.{m_ty}"
                         self._decl(iname, f"declare {lty} @{iname}({lty}, {lty}) #1")
-                        lines.append(f"  {r} = call{self._fmf_sp()} {lty} @{iname}({lty} {self._get_val(n.args[0])}, {lty} {self._get_val(n.args[1])})")
+                        mm_fmf = "" if (self.mod.metadata.get("has_no_contraction") and iname.startswith(("llvm.minnum.", "llvm.maxnum."))) else self._fmf_sp()
+                        lines.append(f"  {r} = call{mm_fmf} {lty} @{iname}({lty} {self._get_val(n.args[0])}, {lty} {self._get_val(n.args[1])})")
                     elif op == "op_147":
                         iname = f"llvm.minnum.{m_ty}"
                         self._decl(iname, f"declare {lty} @{iname}({lty}, {lty}) #1")
-                        lines.append(f"  {r} = call{self._fmf_sp()} {lty} @{iname}({lty} {self._get_val(n.args[0])}, {lty} {self._get_val(n.args[1])})")
+                        mm_fmf = "" if (self.mod.metadata.get("has_no_contraction") and iname.startswith(("llvm.minnum.", "llvm.maxnum."))) else self._fmf_sp()
+                        lines.append(f"  {r} = call{mm_fmf} {lty} @{iname}({lty} {self._get_val(n.args[0])}, {lty} {self._get_val(n.args[1])})")
                     elif op == "op_157":
                         iname = f"llvm.bifrost.frexpm.{m_ty}"
                         self._decl(iname, f"declare {lty} @{iname}({lty}) #1")
-                        lines.append(f"  {r} = call{self._fmf_sp()} {lty} @{iname}({lty} {self._get_val(n.args[0])})")
+                        m_fmf = self._fmf_arith_sp() if iname.startswith("llvm.bifrost.") else self._fmf_sp()
+                        lines.append(f"  {r} = call{m_fmf} {lty} @{iname}({lty} {self._get_val(n.args[0])})")
                     elif op == "op_158":
                         iname = f"llvm.floor.{m_ty}"
                         self._decl(iname, f"declare {lty} @{iname}({lty}) #1")
-                        lines.append(f"  {r} = call{self._fmf_sp()} {lty} @{iname}({lty} {self._get_val(n.args[0])})")
+                        m_fmf = self._fmf_arith_sp() if iname.startswith("llvm.bifrost.") else self._fmf_sp()
+                        lines.append(f"  {r} = call{m_fmf} {lty} @{iname}({lty} {self._get_val(n.args[0])})")
                     elif op == "op_162":
                         iname = f"llvm.bifrost.ldexp.{m_ty}.i32"
                         self._decl(iname, f"declare {lty} @{iname}({lty}, i32) #1")
@@ -1204,7 +1239,7 @@ class Lir2LlvmLowerer:
                     lg = self._alloc()
                     lines.append(f"  {lg} = call{self._fmf_sp()} {lty} @{l_name}({lty} {self._get_val(n.args[0])})")
                     ml = self._alloc()
-                    lines.append(f"  {ml} = fmul{self._fmf_sp()} {lty} {lg}, {self._get_val(n.args[1])}")
+                    lines.append(f"  {ml} = fmul{self._fmf_arith_sp()} {lty} {lg}, {self._get_val(n.args[1])}")
                     r = self._alloc()
                     self.val_map[n.uid] = r
                     lines.append(f"  {r} = call{self._fmf_sp()} {lty} @{e_name}({lty} {ml})")
@@ -1415,7 +1450,7 @@ class Lir2LlvmLowerer:
                 elif op == "op_61":  # SAMPLE_POS_SCALE -> fmul <2 x float> %a, 1/256
                     r = self._alloc()
                     self.val_map[n.uid] = r
-                    lines.append(f"  {r} = fmul{self._fmf_sp()} <2 x float> {self._get_val(n.args[1])}, <float 3.906250e-03, float 3.906250e-03>")
+                    lines.append(f"  {r} = fmul{self._fmf_arith_sp()} <2 x float> {self._get_val(n.args[1])}, <float 3.906250e-03, float 3.906250e-03>")
                 elif op == "op_85":  # LD_VAR_SYS (frag_coord.z / 1/w)
                     cid = self._alloc()
                     self._decl("llvm.bifrost.get.sample.centroid.id", "declare i32 @llvm.bifrost.get.sample.centroid.id() #1")
@@ -1572,7 +1607,8 @@ class Lir2LlvmLowerer:
                     self.val_map[n.uid] = r
                     m_ty = lir_ty_mangled(ty)
                     self._decl(f"llvm.bifrost.ld.attr.{m_ty}", f"declare {lty} @llvm.bifrost.ld.attr.{m_ty}(i32, i32, i32, i32) #1")
-                    lines.append(f"  {r} = call{self._fmf_sp()} {lty} @llvm.bifrost.ld.attr.{m_ty}(i32 {vid}, i32 {iadd}, i32 {self._get_val(n.args[0])}, i32 1)")
+                    ld_fmf = "" if self.mod.metadata.get("has_no_contraction") else self._fmf_sp()
+                    lines.append(f"  {r} = call{ld_fmf} {lty} @llvm.bifrost.ld.attr.{m_ty}(i32 {vid}, i32 {iadd}, i32 {self._get_val(n.args[0])}, i32 1)")
                 elif op == "op_234":  # Vertex integer LD_ATTR
                     vid = self._alloc()
                     self._decl("llvm.bifrost.get.vertex.index", "declare i32 @llvm.bifrost.get.vertex.index() #1")
@@ -1633,11 +1669,23 @@ class Lir2LlvmLowerer:
                     self.val_map[n.uid] = r
                     self._decl("llvm.bifrost.get.uniform.buffer.offset.i32", "declare i32 @llvm.bifrost.get.uniform.buffer.offset.i32(metadata) #1")
                     lines.append(f"  {r} = call i32 @llvm.bifrost.get.uniform.buffer.offset.i32(metadata !{sysval_md})")
-                elif op == "op_52":  # default.uniform.buffer
+                elif op == "op_52":  # UBO get.buffer.of vs default.uniform.buffer
                     r = self._alloc()
                     self.val_map[n.uid] = r
-                    self._decl("llvm.bifrost.default.uniform.buffer", "declare i32 @llvm.bifrost.default.uniform.buffer(metadata) #1")
-                    lines.append(f"  {r} = call i32 @llvm.bifrost.default.uniform.buffer(metadata !{sysval_md})")
+                    ubo_cnt = int(self.mod.metadata.get("ubo_var_count", 0))
+                    is_viewport_sysval = (
+                        self.cfg.stage == "vertex"
+                        and ubo_cnt >= 2
+                        and self._op52_emitted >= min(ubo_cnt, self._total_op52 - 2)
+                        and self._total_op52 > 2
+                    )
+                    self._op52_emitted += 1
+                    if ubo_cnt >= 2 and not is_viewport_sysval:
+                        self._decl("llvm.bifrost.get.buffer.of", "declare i32 @llvm.bifrost.get.buffer.of(metadata, i32) #1")
+                        lines.append(f"  {r} = call i32 @llvm.bifrost.get.buffer.of(metadata !{sysval_md}, i32 1)")
+                    else:
+                        self._decl("llvm.bifrost.default.uniform.buffer", "declare i32 @llvm.bifrost.default.uniform.buffer(metadata) #1")
+                        lines.append(f"  {r} = call i32 @llvm.bifrost.default.uniform.buffer(metadata !{sysval_md})")
                 elif op == "op_55" and ty in ("p1.ptr32", "ptr32"):
                     idx_v = self._get_val(n.args[1])
                     if idx_v.lstrip("-").isdigit():

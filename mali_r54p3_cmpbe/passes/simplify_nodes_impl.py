@@ -1407,6 +1407,22 @@ def cmpbep_constant_fold_node(fn: LIRFunction, b: LIRBlock, n: LIRNode, nmap: di
                         _remove_if_dead(fn, [r0[1].uid, r1[1].uid])
                         _sink_before_first_use(b, [n], n.uid)
                         return True
+    # Constant-fold unary transcendental op_119 (FLOG2) and op_116 (FEXP2) on f32 CONST
+    if n.op in ("op_119", "op_116") and n.ty == "f32" and len(n.args) == 1:
+        r0 = nmap.get(n.args[0])
+        if r0 and r0[1].op == "CONST" and r0[1].ty == "f32":
+            fv = parse_f32_const(r0[1].imm_text)
+            if fv is not None:
+                if n.op == "op_119":
+                    res_f = float("-inf") if fv == 0.0 else (math.log2(fv) if fv > 0.0 else float("nan"))
+                else:
+                    try:
+                        res_f = math.pow(2.0, fv)
+                    except OverflowError:
+                        res_f = float("inf")
+                n.op, n.args, n.imm_text = "CONST", [], format_f32_const(res_f)
+                _remove_if_dead(fn, [r0[1].uid])
+                return True
     # cmpbep_constant_fold_FPTRUNC (0x1d48850): f32 -> f16 round-to-nearest-even
     if n.op == "op_40" and n.ty == "f16" and len(n.args) == 1:
         r0 = nmap.get(n.args[0])
@@ -1941,6 +1957,21 @@ def p_simplify_nodes_upstream(mod: LIRModule, cfg: CompilerConfig) -> bool:
                             _sink_before_first_use(b, [n], n.uid)
                         changed = True
                         nmap = fn.node_map()
+                elif n.op == "op_39" and n.ty in ("i8", "i16", "i32") and len(n.args) == 1:
+                    # FPTOUI(FFLOOR(x)) -> FPTOUI(x) when x is proven >= 0 (e.g. op_145(y, >=0))
+                    fl_rec = nmap.get(n.args[0])
+                    if fl_rec and fl_rec[1].op == "op_158" and len(fl_rec[1].args) == 1:
+                        in_rec = nmap.get(fl_rec[1].args[0])
+                        if in_rec and in_rec[1].op == "op_145" and len(in_rec[1].args) == 2:
+                            c_rec = nmap.get(in_rec[1].args[1])
+                            cv = parse_f32_const(c_rec[1].imm_text) if (c_rec and c_rec[1].op == "CONST") else None
+                            if cv is not None and cv >= 0.0:
+                                old_fl = fl_rec[1].uid
+                                n.args = [in_rec[1].uid]
+                                _remove_if_dead(fn, [old_fl])
+                                _sink_before_first_use(b, [n], n.uid)
+                                changed = True
+                                nmap = fn.node_map()
                 elif n.op == "TRUNC" and len(n.args) == 1:
                     si = nmap.get(n.args[0])
                     if si and si[1].op in ("ZEXT", "SEXT") and len(si[1].args) == 1:
@@ -1998,21 +2029,6 @@ def p_simplify_nodes_upstream(mod: LIRModule, cfg: CompilerConfig) -> bool:
                     if vc_changed:
                         changed = True
                         nmap = fn.node_map()
-                    if len(n.args) == 2:
-                        # Unwrap identity same-type single-use EXTRACT_0(src) on base operand args[0]
-                        arec = nmap.get(n.args[0])
-                        if arec is not None and arec[1].op == "EXTRACT_0" and len(arec[1].args) == 1:
-                            ex = arec[1]
-                            srec = nmap.get(ex.args[0])
-                            if (
-                                srec is not None and srec[1].ty == ex.ty and ex.ty == n.ty
-                                and (ex.swizzle is None or all(v in (idx, -1) for idx, v in enumerate(ex.swizzle)))
-                                and fn.use_counts().get(ex.uid, 0) == 1
-                            ):
-                                n.args[0] = srec[1].uid
-                                _remove_if_dead(fn, [ex.uid])
-                                changed = True
-                                nmap = fn.node_map()
                 elif n.op == "ST_BUF" and len(n.args) == 2:
                     vi = nmap.get(n.args[1])
                     if vi and vi[1].op == "BITCAST" and len(vi[1].args) == 1:

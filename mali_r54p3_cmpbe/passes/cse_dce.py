@@ -767,9 +767,16 @@ def mark_all_liveness(fn: LIRFunction, live: set[int]) -> list[LIRNode]:
     """Seed liveness worklist with side-effecting roots and branch conditions (mark_all_liveness 0x1d833a0)."""
     uid_to_node = {n.uid: n for b in fn.blocks for n in b.nodes}
     worklist: list[LIRNode] = []
+    uc = fn.use_counts()
     for b in fn.blocks:
+        bcond_uid = None
+        if len(b.succs) == 2:
+            for nd in reversed(b.nodes):
+                if nd.st != 2 and nd.op != "CONST" and nd.ty in ("b8", "b16", "b32", "i1") and uc.get(nd.uid, 0) == 0:
+                    bcond_uid = nd.uid
+                    break
         for idx, n in enumerate(b.nodes):
-            is_branch_cond = (len(b.succs) == 2 and idx == len(b.nodes) - 1)
+            is_branch_cond = (len(b.succs) == 2 and (idx == len(b.nodes) - 1 or n.uid == bcond_uid))
             if n.op not in DCE_PURE_OPS or is_branch_cond:
                 process_node(n, live, worklist, uid_to_node)
     return worklist
@@ -841,18 +848,31 @@ def p_remove_dead_code(mod: LIRModule, cfg: CompilerConfig) -> bool:
                 ]
                 if not users:
                     continue
-                if all(
-                    u.op == "EXTRACT_0" and u.ty in ("v2f32", "f32")
-                    and (u.swizzle is None or all(0 <= lane < 2 for lane in u.swizzle))
-                    for u in users
-                ):
+                if all(u.op == "EXTRACT_0" and u.ty in ("v2f32", "v3f32", "f32") for u in users):
+                    # Determine narrow width: v2f32 if any v2f32 user (or <=2 scalar extracts with no lane>=2),
+                    # v3f32 if any v3f32 user or exactly 3 scalar f32 extracts (e.g. RGB without A).
+                    has_v3 = any(u.ty == "v3f32" for u in users)
+                    has_v2 = any(u.ty == "v2f32" for u in users)
+                    f32_cnt = sum(1 for u in users if u.ty == "f32")
+                    max_swz = max(
+                        (max(u.swizzle) for u in users if u.swizzle is not None and u.swizzle),
+                        default=-1,
+                    )
+                    if has_v3 or (not has_v2 and f32_cnt == 3) or max_swz == 2:
+                        nt = "v3f32"
+                        n_lanes = 3
+                    elif has_v2 or (f32_cnt <= 2 and max_swz < 2):
+                        nt = "v2f32"
+                        n_lanes = 2
+                    else:
+                        continue
                     uid_to_bb = {nd.uid: blk for blk in fn.blocks for nd in blk.nodes}
                     uid_to_node = {nd.uid: nd for blk in fn.blocks for nd in blk.nodes}
-                    tmp_rhs = LIRNode(uid=fn.alloc_uid(), op="EXTRACT_0", ty="v2f32", args=[vec_op.args[1]], st=2, swizzle=[0, 1])
-                    ex_rhs = LIRNode(uid=fn.alloc_uid(), op="EXTRACT_0", ty="v2f32", args=[rhs_inner[1].uid], swizzle=[0, 0])
-                    ex_lhs = LIRNode(uid=fn.alloc_uid(), op="EXTRACT_0", ty="v2f32", args=[vec_op.args[0]], swizzle=[0, 1])
-                    narrow = LIRNode(uid=fn.alloc_uid(), op="op_5", ty="v2f32", args=[ex_lhs.uid, ex_rhs.uid])
-                    widen = LIRNode(uid=fn.alloc_uid(), op="EXTRACT_0", ty="v4f32", args=[narrow.uid], swizzle=[0, 1, -1, -1])
+                    tmp_rhs = LIRNode(uid=fn.alloc_uid(), op="EXTRACT_0", ty=nt, args=[vec_op.args[1]], st=2, swizzle=list(range(n_lanes)))
+                    ex_rhs = LIRNode(uid=fn.alloc_uid(), op="EXTRACT_0", ty=nt, args=[rhs_inner[1].uid], swizzle=[0] * n_lanes)
+                    ex_lhs = LIRNode(uid=fn.alloc_uid(), op="EXTRACT_0", ty=nt, args=[vec_op.args[0]], swizzle=list(range(n_lanes)))
+                    narrow = LIRNode(uid=fn.alloc_uid(), op="op_5", ty=nt, args=[ex_lhs.uid, ex_rhs.uid])
+                    widen = LIRNode(uid=fn.alloc_uid(), op="EXTRACT_0", ty="v4f32", args=[narrow.uid], swizzle=list(range(n_lanes)) + [-1] * (4 - n_lanes))
                     for new_nd in (tmp_rhs, ex_rhs, ex_lhs, narrow, widen):
                         b.nodes.append(new_nd)
                         uid_to_bb[new_nd.uid] = b

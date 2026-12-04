@@ -640,7 +640,14 @@ def _sweep_dead_pure_nodes(fn: LIRFunction, protected_uids: Optional[set[int]] =
     changed = False
     if fn.sweep_st2():
         changed = True
-    prot = protected_uids or set()
+    prot = set(protected_uids or ())
+    uc0 = fn.use_counts()
+    for b in fn.blocks:
+        if len(b.succs) == 2:
+            for n in reversed(b.nodes):
+                if n.st != 2 and n.op != "CONST" and n.ty in ("b8", "b16", "b32", "i1") and uc0.get(n.uid, 0) == 0:
+                    prot.add(n.uid)
+                    break
     while True:
         uc = fn.use_counts()
         dead = [
