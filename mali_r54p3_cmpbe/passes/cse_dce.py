@@ -27,6 +27,7 @@ _CSE_SIDE_EFFECT_OPS: frozenset[str] = frozenset(SIDE_EFFECT_OPS) | frozenset({
 # Ops whose hidden payload (not printed in text LIR dumps) prevents text-level CSE.
 _OPAQUE_PAYLOAD_OPS: frozenset[str] = frozenset({
     "EXTRACT_0",
+    "op_52",
     "op_85",
     "op_188",
     "FCMP",
@@ -292,6 +293,25 @@ def _cse_function(fn: LIRFunction) -> bool:
             uid_to_node[n.uid] = n
             if n.op == "SYMBOL":
                 sym_identity[n.uid] = n.uid
+    # Identify perspective-interpolation 1/w broadcasts: op_5.vNf32(LD_VAR, EXTRACT_0.vNf32(op_85.f32))
+    for b in fn.blocks:
+        for n in b.nodes:
+            if n.op == "op_5" and n.ty.startswith("v") and len(n.args) == 2:
+                lhs = uid_to_node.get(n.args[0])
+                rhs = uid_to_node.get(n.args[1])
+                if (
+                    lhs is not None
+                    and rhs is not None
+                    and lhs.op == "LD_VAR"
+                    and rhs.op == "EXTRACT_0"
+                    and len(rhs.args) == 1
+                ):
+                    src_n = uid_to_node.get(rhs.args[0])
+                    if src_n is not None and src_n.op == "op_85" and src_n.ty == "f32":
+                        src_n.tags.add("builtin:frag_w")
+                        if rhs.swizzle is None:
+                            vlen = int(n.ty[1]) if len(n.ty) >= 2 and n.ty[1].isdigit() else 4
+                            rhs.swizzle = [0] * vlen
 
     # Phase 1 (0x1d605e0..0x1d60cd0): collect builtin IDs (0xf8..0xfa),
     # constant-indexed LD_VAR (0xd3, p1) and LD_ATTR (0xd6 / op_214, p0).
@@ -439,7 +459,10 @@ def _cse_function(fn: LIRFunction) -> bool:
             return False
         if n1.op != n2.op or n1.ty != n2.ty:
             return False
-        if n1.op in _OPAQUE_PAYLOAD_OPS:
+        if n1.op == "EXTRACT_0" and n1.swizzle is not None and n2.swizzle is not None:
+            if n1.swizzle != n2.swizzle:
+                return False
+        elif n1.op in _OPAQUE_PAYLOAD_OPS:
             p1 = {t for t in n1.tags if t.startswith(("pred:", "deriv:", "swizzle:", "builtin:", "lane:"))}
             p2 = {t for t in n2.tags if t.startswith(("pred:", "deriv:", "swizzle:", "builtin:", "lane:"))}
             if not p1 or not p2 or p1 != p2:

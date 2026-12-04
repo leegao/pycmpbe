@@ -1,0 +1,577 @@
+"""Upstream-faithful vector swizzle & combine simplification (libGLES_mali.so).
+
+Implements the exact `[node+0x90]` lane-tracked vector optimization subsystem:
+  - `cmpbep_get_concrete_node_at_index` (0x1d9e030)
+  - `optimize_swizzle_of_combine` (0x1d6e290)
+  - `aggregate_child_and_swizzle` (0x1d7d500)
+  - `transform_vector_combine` (0x1d71710)
+"""
+from __future__ import annotations
+
+import re
+import struct
+from typing import Optional
+
+from mali_r54p3_cmpbe.codec import format_f32_const, parse_f32_const
+from mali_r54p3_cmpbe.ir import LIRBlock, LIRFunction, LIRNode, PURE_OPS
+
+_VEC_TY_RE = re.compile(r"^v(\d+)([fib])(\d+)$")
+_SCALAR_TY_RE = re.compile(r"^([fib])(\d+)$")
+_HEX_IMM_RE = re.compile(r"\(0x([0-9a-fA-F]+)\)")
+
+_REMOVABLE_PURE_OPS = PURE_OPS | {"EXTRACT_0", "op_66", "UNDEF"}
+
+
+def _vec_len(ty: str) -> int:
+    m = _VEC_TY_RE.match(ty)
+    return int(m.group(1)) if m else 1
+
+
+def _parse_ty(ty: str) -> Optional[tuple[int, str, int]]:
+    mv = _VEC_TY_RE.match(ty)
+    if mv:
+        return int(mv.group(1)), mv.group(2), int(mv.group(3))
+    ms = _SCALAR_TY_RE.match(ty)
+    if ms:
+        return 1, ms.group(1), int(ms.group(2))
+    return None
+
+
+def _parse_single_const_bits(imm_text: Optional[str], ty: str) -> Optional[int]:
+    if not imm_text or "," in imm_text:
+        return None
+    m = _HEX_IMM_RE.search(imm_text)
+    if m:
+        p = _parse_ty(ty)
+        bits = p[2] if p else 32
+        return int(m.group(1), 16) & ((1 << bits) - 1)
+    p = _parse_ty(ty)
+    if p and p[1] == "f" and p[2] == 32:
+        fv = parse_f32_const(imm_text)
+        if fv is not None:
+            return struct.unpack("<I", struct.pack("<f", fv))[0]
+    return None
+
+
+def get_const_lane_bits(node: LIRNode, lane: int) -> Optional[int]:
+    """Return the raw unsigned bit pattern of `lane` in a CONST node."""
+    if node.op != "CONST":
+        return None
+    if node.const_lanes is not None:
+        if 0 <= lane < len(node.const_lanes):
+            return node.const_lanes[lane]
+        return 0
+    return _parse_single_const_bits(node.imm_text, node.ty)
+
+
+def format_const_for_type(bits: int, ty: str) -> str:
+    """Format a lane-0 unsigned bit pattern matching libGLES_mali.so's CONST dumper."""
+    p = _parse_ty(ty)
+    if p is None:
+        return f"{bits} ({hex(bits)})"
+    _, kind, width = p
+    mask = (1 << width) - 1
+    u = bits & mask
+    if kind == "f" and width == 32:
+        fv = struct.unpack("<f", struct.pack("<I", u))[0]
+        return format_f32_const(fv)
+    return f"{u} ({hex(u)})"
+
+
+def remove_dead_pure_tree(fn: LIRFunction, uids: list[int]) -> bool:
+    """Recursively delete dead pure/swizzle/combine/undef nodes (0x1da5b40 + 0x1da6c60)."""
+    removed = False
+    work = list(uids)
+    while work:
+        uid = work.pop()
+        nmap = fn.node_map()
+        rec = nmap.get(uid)
+        if rec is None:
+            continue
+        bb, node = rec
+        if len(bb.succs) == 2 and bb.nodes and bb.nodes[-1].uid == uid:
+            continue
+        if node.op not in _REMOVABLE_PURE_OPS:
+            continue
+        if fn.use_counts().get(uid, 0) == 0:
+            children = list(node.args)
+            fn.remove_node(uid)
+            removed = True
+            work.extend(children)
+    return removed
+
+
+def seed_vector_payloads(fn: LIRFunction) -> None:
+    """Idempotently infer `[node+0x90]` combine_mask/swizzle for unannotated SPIR2LIR nodes.
+
+    Never overwrites payloads already attached by `mem2reg` or earlier passes.
+    """
+    nmap = fn.node_map()
+    for b in fn.blocks:
+        for n in b.nodes:
+            if n.op != "op_66" or n.combine_mask is not None or not n.args:
+                continue
+            n_lanes = _vec_len(n.ty)
+            if n_lanes <= 1:
+                continue
+            # Check if children partition [0..n_lanes-1] sequentially by source vector width
+            widths: list[int] = []
+            valid = True
+            for arg_u in n.args:
+                rec = nmap.get(arg_u)
+                if rec is None:
+                    valid = False
+                    break
+                cn = rec[1]
+                if cn.op == "EXTRACT_0" and len(cn.args) == 1:
+                    srec = nmap.get(cn.args[0])
+                    if srec is None:
+                        valid = False
+                        break
+                    sw = _vec_len(srec[1].ty)
+                    if cn.swizzle is not None:
+                        # Count active lanes if already annotated
+                        active = sum(1 for x in cn.swizzle if x >= 0)
+                        sw = active if active > 0 else sw
+                    widths.append(sw)
+                elif cn.op == "CONST" and len(n.args) == n_lanes:
+                    widths.append(1)
+                else:
+                    valid = False
+                    break
+            if valid and sum(widths) == n_lanes:
+                mask: list[int] = []
+                off = 0
+                for child_idx, (arg_u, w) in enumerate(zip(n.args, widths)):
+                    cn = nmap[arg_u][1]
+                    if cn.op == "EXTRACT_0" and cn.swizzle is None:
+                        swz = [-1] * n_lanes
+                        for k in range(w):
+                            swz[off + k] = k
+                        cn.swizzle = swz
+                    mask.extend([child_idx] * w)
+                    off += w
+                n.combine_mask = mask
+
+
+def cmpbep_get_concrete_node_at_index(
+    node: LIRNode,
+    lane_idx: int,
+    nmap: dict[int, tuple[LIRBlock, LIRNode]],
+    *,
+    stop_at_non_combine: bool = False,
+) -> tuple[Optional[LIRNode], int, bool]:
+    """Mirror `cmpbep_get_concrete_node_at_index` (0x1d9e030).
+
+    Returns `(concrete_node, concrete_lane, exact)` where `exact=False` indicates
+    an unannotated `op_66` or `EXTRACT_0` was encountered so callers must bail
+    rather than guess. `concrete_node=None` with `exact=True` means `UNDEF`.
+    """
+    cur = node
+    lane = lane_idx
+    seen: set[int] = set()
+    while True:
+        if cur.uid in seen:
+            return cur, lane, False
+        seen.add(cur.uid)
+        if cur.op == "op_66":
+            if cur.combine_mask is None or not (0 <= lane < len(cur.combine_mask)):
+                return cur, lane, False
+            cidx = cur.combine_mask[lane]
+            if cidx == 0x7F:
+                return None, 0, True
+            if not (0 <= cidx < len(cur.args)):
+                return cur, lane, False
+            crec = nmap.get(cur.args[cidx])
+            if crec is None:
+                return cur, lane, False
+            cur = crec[1]
+            continue
+        if stop_at_non_combine:
+            return cur, lane, True
+        if cur.op == "EXTRACT_0":
+            if cur.swizzle is None or not (0 <= lane < len(cur.swizzle)):
+                return cur, lane, False
+            in_lane = cur.swizzle[lane]
+            if in_lane < 0:
+                return None, 0, True
+            if not cur.args:
+                return cur, lane, False
+            srec = nmap.get(cur.args[0])
+            if srec is None:
+                return cur, lane, False
+            lane = in_lane
+            cur = srec[1]
+            continue
+        return cur, lane, True
+
+
+def _fold_swizzle_of_const(fn: LIRFunction, n: LIRNode, cn: LIRNode) -> bool:
+    """Fold `EXTRACT_0(CONST)` using exact lane bits when `swizzle` is known."""
+    out_lanes = _vec_len(n.ty)
+    if n.swizzle is not None and len(n.swizzle) == out_lanes:
+        lanes: list[int] = []
+        first_valid_bits: Optional[int] = None
+        for in_l in n.swizzle:
+            if in_l < 0:
+                lanes.append(0)
+            else:
+                b = get_const_lane_bits(cn, in_l)
+                if b is None:
+                    return False
+                lanes.append(b)
+                if first_valid_bits is None:
+                    first_valid_bits = b
+        disp_bits = lanes[0] if (n.swizzle[0] >= 0 or first_valid_bits is None) else first_valid_bits
+        n.op = "CONST"
+        n.args = []
+        n.swizzle = None
+        n.combine_mask = None
+        n.const_lanes = lanes if out_lanes > 1 else None
+        n.imm_text = format_const_for_type(disp_bits, n.ty)
+        remove_dead_pure_tree(fn, [cn.uid])
+        return True
+    # Legacy fallback for unannotated vector splat `EXTRACT_0.vN(CONST)`
+    if n.ty.startswith("v") and cn.imm_text:
+        n.op, n.args, n.imm_text = "CONST", [], cn.imm_text
+        n.swizzle = None
+        remove_dead_pure_tree(fn, [cn.uid])
+        return True
+    return False
+
+
+def _is_identity_swizzle(n: LIRNode, src: LIRNode) -> bool:
+    if src.ty != n.ty:
+        return False
+    out_lanes = _vec_len(n.ty)
+    if out_lanes == 1:
+        return n.swizzle is None or n.swizzle == [0]
+    if n.swizzle is None or len(n.swizzle) != out_lanes:
+        return False
+    return all(n.swizzle[i] == i for i in range(out_lanes))
+
+
+def optimize_swizzle_of_combine(
+    fn: LIRFunction,
+    b: LIRBlock,
+    n: LIRNode,
+    vc: LIRNode,
+    nmap: dict[int, tuple[LIRBlock, LIRNode]],
+) -> bool:
+    """Mirror `optimize_swizzle_of_combine` (0x1d6e290)."""
+    if n.swizzle is None or vc.combine_mask is None:
+        return False
+    valid_in = [l for l in n.swizzle if l >= 0]
+    if not valid_in:
+        return False
+    if any(l >= len(vc.combine_mask) for l in valid_in):
+        return False
+    first_cidx = vc.combine_mask[valid_in[0]]
+    if any(vc.combine_mask[l] != first_cidx for l in valid_in):
+        return False
+    if first_cidx == 0x7F:
+        old_vc_uid = vc.uid
+        n.op, n.args, n.swizzle, n.imm_text = "UNDEF", [], None, None
+        remove_dead_pure_tree(fn, [old_vc_uid])
+        return True
+    if not (0 <= first_cidx < len(vc.args)):
+        return False
+    target_uid = vc.args[first_cidx]
+    old_vc_uid = vc.uid
+    n.args = [target_uid]
+    # Recursively simplify the redirected swizzle (mirrors cmpbe_simplify_node at 0x1d6e498)
+    nmap2 = fn.node_map()
+    simplify_swizzle_node(fn, b, n, nmap2)
+    remove_dead_pure_tree(fn, [old_vc_uid])
+    return True
+
+
+def simplify_swizzle_node(
+    fn: LIRFunction,
+    b: LIRBlock,
+    n: LIRNode,
+    nmap: dict[int, tuple[LIRBlock, LIRNode]],
+) -> bool:
+    """Simplify an `EXTRACT_0` node: CONST fold, identity elision, swizzle composition, combine bypass."""
+    if n.op != "EXTRACT_0" or len(n.args) != 1 or n not in b.nodes:
+        return False
+    changed = False
+    while n.op == "EXTRACT_0" and len(n.args) == 1 and n in b.nodes:
+        si = nmap.get(n.args[0])
+        if si is None:
+            break
+        src = si[1]
+        if src.op == "CONST":
+            if _fold_swizzle_of_const(fn, n, src):
+                changed = True
+            break
+        if _is_identity_swizzle(n, src):
+            fn.replace_all_uses(n.uid, src.uid)
+            fn.remove_node(n.uid)
+            changed = True
+            break
+        if src.op == "EXTRACT_0" and len(src.args) == 1:
+            inner = src
+            src_uid = inner.args[0]
+            if n.swizzle is not None and inner.swizzle is not None:
+                composed = [
+                    inner.swizzle[l] if 0 <= l < len(inner.swizzle) else -1
+                    for l in n.swizzle
+                ]
+                n.swizzle = composed
+            elif n.swizzle is None:
+                # Preserve inner swizzle only if output width matches
+                if inner.swizzle is not None and len(inner.swizzle) == _vec_len(n.ty):
+                    n.swizzle = list(inner.swizzle)
+            n.args = [src_uid]
+            remove_dead_pure_tree(fn, [inner.uid])
+            changed = True
+            nmap = fn.node_map()
+            continue
+        if src.op == "op_66" and len(src.args) >= 1:
+            if n.swizzle is not None and src.combine_mask is not None:
+                if optimize_swizzle_of_combine(fn, b, n, src, nmap):
+                    changed = True
+                    nmap = fn.node_map()
+                    continue
+            else:
+                # Legacy fallback when unannotated: single-arg or first-lane exact match
+                first_lane = nmap.get(src.args[0])
+                if first_lane and first_lane[1].op == "EXTRACT_0" and len(first_lane[1].args) == 1:
+                    src_info = nmap.get(first_lane[1].args[0])
+                    if src_info and src_info[1].ty == n.ty:
+                        fn.replace_all_uses(n.uid, src_info[1].uid)
+                        fn.remove_node(n.uid)
+                        remove_dead_pure_tree(fn, [src.uid, first_lane[1].uid, *src.args[1:]])
+                        changed = True
+            break
+        break
+    return changed
+
+
+def _swizzle_matches_combine_lanes(
+    cnode: LIRNode,
+    cswz: list[int],
+    new_mask: list[int],
+    entry_idx: int,
+    n_lanes: int,
+) -> bool:
+    """Mirror `cmpbep_create_swizzle_from_combiner` + `cmpbep_swizzles_are_equal` (0x1d7d648)."""
+    if _vec_len(cnode.ty) != n_lanes:
+        return False
+    for i in range(n_lanes):
+        if new_mask[i] == entry_idx and cswz[i] != i:
+            return False
+    return True
+
+
+def transform_vector_combine_upstream(
+    fn: LIRFunction,
+    b: LIRBlock,
+    n: LIRNode,
+    nmap: dict[int, tuple[LIRBlock, LIRNode]],
+) -> bool:
+    """Mirror `transform_vector_combine` (0x1d71710) + `aggregate_child_and_swizzle` (0x1d7d500)."""
+    if n.op != "op_66" or n.combine_mask is None:
+        return False
+    n_lanes = _vec_len(n.ty)
+    if n_lanes <= 1 or len(n.combine_mask) != n_lanes:
+        return False
+
+    # Step 1 (0x1d71744..0x1d71848): if all active lanes come from a single identical child, return it
+    active_children = [n.args[cidx] for cidx in n.combine_mask if cidx != 0x7F and 0 <= cidx < len(n.args)]
+    if active_children and all(u == active_children[0] for u in active_children) and len(active_children) == n_lanes:
+        single_uid = active_children[0]
+        old_args = [u for u in n.args if u != single_uid]
+        fn.replace_all_uses(n.uid, single_uid)
+        fn.remove_node(n.uid)
+        remove_dead_pure_tree(fn, old_args)
+        return True
+
+    # Step 2 (0x1d7184c..0x1d71b1c): resolve concrete node & source lane for each output lane
+    entries: list[list] = []  # [concrete_node (or None for UNDEF), swizzle_list]
+    new_mask: list[int] = [0x7F] * n_lanes
+    const_entry_indices: list[int] = []
+    undef_node: Optional[LIRNode] = None
+
+    for lane in range(n_lanes):
+        cnode, clane, exact = cmpbep_get_concrete_node_at_index(n, lane, nmap)
+        if not exact:
+            return False
+        if cnode is None:
+            # Find or create a single UNDEF entry
+            found = next((idx for idx, e in enumerate(entries) if e[0] is None), None)
+            if found is None:
+                found = len(entries)
+                entries.append([None, [-1] * n_lanes])
+            new_mask[lane] = found
+            entries[found][1][lane] = 0
+            continue
+        found = next((idx for idx, e in enumerate(entries) if e[0] is not None and e[0].uid == cnode.uid), None)
+        if found is None:
+            found = len(entries)
+            entries.append([cnode, [-1] * n_lanes])
+            if cnode.op == "CONST":
+                const_entry_indices.append(found)
+        new_mask[lane] = found
+        entries[found][1][lane] = clane
+
+    # Step 3 (0x1d71b1c..0x1d7215c): merge CONST entries when >= 2 CONSTs or all lanes are CONST
+    all_const = bool(entries) and all(e[0] is not None and e[0].op == "CONST" for e in entries)
+    if len(const_entry_indices) >= 2 or (all_const and len(const_entry_indices) == 1):
+        merged_bits = [0] * n_lanes
+        first_c_lane_val: Optional[int] = None
+        ok_merge = True
+        for lane in range(n_lanes):
+            eidx = new_mask[lane]
+            if eidx != 0x7F and entries[eidx][0] is not None and entries[eidx][0].op == "CONST":
+                src_l = entries[eidx][1][lane]
+                bits = get_const_lane_bits(entries[eidx][0], src_l)
+                if bits is None:
+                    ok_merge = False
+                    break
+                merged_bits[lane] = bits
+                if first_c_lane_val is None:
+                    first_c_lane_val = bits
+        if ok_merge:
+            disp_bits = merged_bits[0]
+            if all_const:
+                old_args = list(n.args)
+                n.op = "CONST"
+                n.args = []
+                n.combine_mask = None
+                n.swizzle = None
+                n.const_lanes = merged_bits
+                n.imm_text = format_const_for_type(disp_bits, n.ty)
+                remove_dead_pure_tree(fn, old_args)
+                return True
+            # Collapse all CONST entries into the first CONST entry index
+            keep_idx = const_entry_indices[0]
+            merged_const = LIRNode(
+                uid=fn.alloc_uid(),
+                op="CONST",
+                ty=n.ty,
+                imm_text=format_const_for_type(disp_bits, n.ty),
+                const_lanes=merged_bits,
+            )
+            drop_set = set(const_entry_indices[1:])
+            new_entries: list[list] = []
+            idx_remap: dict[int, int] = {}
+            for old_idx, ent in enumerate(entries):
+                if old_idx in drop_set:
+                    idx_remap[old_idx] = idx_remap[keep_idx]
+                    continue
+                new_i = len(new_entries)
+                idx_remap[old_idx] = new_i
+                if old_idx == keep_idx:
+                    new_entries.append([merged_const, [-1] * n_lanes])
+                else:
+                    new_entries.append(ent)
+            for lane in range(n_lanes):
+                old_e = new_mask[lane]
+                if old_e != 0x7F:
+                    mapped = idx_remap[old_e]
+                    new_mask[lane] = mapped
+                    if mapped == idx_remap[keep_idx]:
+                        new_entries[mapped][1][lane] = lane
+            entries = new_entries
+
+    # Check if the combine is already minimal and unchanged
+    old_args = list(n.args)
+    old_mask = list(n.combine_mask)
+
+
+
+    # Skip rebuilding if `n` already has exact 1:1 canonical children (avoids infinite re-emission)
+    already_canonical = (
+        len(entries) == len(old_args)
+        and new_mask == old_mask
+        and all(
+            (e[0] is not None and e[0].uid in nmap)
+            for e in entries
+        )
+    )
+    if already_canonical:
+        for eidx, (cnode, cswz) in enumerate(entries):
+            cur_u = old_args[eidx]
+            cur_n = nmap[cur_u][1] if cur_u in nmap else None
+            if cur_n is None:
+                already_canonical = False
+                break
+            if _swizzle_matches_combine_lanes(cnode, cswz, new_mask, eidx, n_lanes):
+                if cur_u != cnode.uid:
+                    already_canonical = False
+                    break
+            else:
+                if not (
+                    cur_n.op == "EXTRACT_0"
+                    and len(cur_n.args) == 1
+                    and cur_n.args[0] == cnode.uid
+                    and cur_n.swizzle == cswz
+                ):
+                    already_canonical = False
+                    break
+    if already_canonical:
+        return False
+
+    # Build aggregated children via `aggregate_child_and_swizzle` (0x1d7d500)
+    new_children: list[int] = []
+    created_nodes: list[LIRNode] = []
+    for eidx, (cnode, cswz) in enumerate(entries):
+        if cnode is None:
+            # Reuse existing UNDEF child if present, else create one
+            existing_undef = next(
+                (nmap[u][1] for u in old_args if u in nmap and nmap[u][1].op == "UNDEF"),
+                None,
+            )
+            if existing_undef is not None:
+                new_children.append(existing_undef.uid)
+            else:
+                if undef_node is None:
+                    undef_node = LIRNode(uid=fn.alloc_uid(), op="UNDEF", ty=n.ty)
+                    created_nodes.append(undef_node)
+                new_children.append(undef_node.uid)
+            continue
+
+        # If cnode was freshly created (merged CONST), insert it into block
+        if cnode.uid not in nmap:
+            created_nodes.append(cnode)
+
+        if _swizzle_matches_combine_lanes(cnode, cswz, new_mask, eidx, n_lanes):
+            new_children.append(cnode.uid)
+            continue
+
+
+
+        swz_node = LIRNode(
+            uid=fn.alloc_uid(),
+            op="EXTRACT_0",
+            ty=n.ty,
+            args=[cnode.uid],
+            swizzle=list(cswz),
+        )
+        created_nodes.append(swz_node)
+        new_children.append(swz_node.uid)
+
+    if new_children == old_args and new_mask == old_mask and not created_nodes:
+        return False
+
+    # Insert newly created nodes right before `n`
+    if created_nodes:
+        pos = b.nodes.index(n)
+        for off, cn in enumerate(created_nodes):
+            b.nodes.insert(pos + off, cn)
+
+    if len(new_children) == 1:
+        single_uid = new_children[0]
+        fn.replace_all_uses(n.uid, single_uid)
+        fn.remove_node(n.uid)
+        remove_dead_pure_tree(fn, [u for u in old_args if u != single_uid])
+        return True
+
+    n.args = new_children
+    n.combine_mask = new_mask
+    removed_old = [u for u in old_args if u not in new_children]
+    if removed_old:
+        remove_dead_pure_tree(fn, removed_old)
+    return True

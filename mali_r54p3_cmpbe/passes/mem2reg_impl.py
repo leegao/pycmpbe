@@ -688,10 +688,29 @@ def _emit_store_rewrite(
 
     # Emit EXTRACT_0 (swizzle) + op_66 (vector combine) when writing a sub-vector
     if n_lanes != ai_vec:
-        swz = LIRNode(uid=fn.alloc_uid(), op="EXTRACT_0", ty=ai_ty, args=[cur_uid])
+        lane_off = (rec.off - ai.lo) // elem_bytes
+        swz_lanes = [-1] * ai_vec
+        cmask = [1] * ai_vec
+        for k in range(n_lanes):
+            if 0 <= lane_off + k < ai_vec:
+                swz_lanes[lane_off + k] = k
+                cmask[lane_off + k] = 0
+        swz = LIRNode(
+            uid=fn.alloc_uid(),
+            op="EXTRACT_0",
+            ty=ai_ty,
+            args=[cur_uid],
+            swizzle=swz_lanes,
+        )
         out_nodes.append(swz)
         prev_uid = ai.val_stack[-1]
-        comb = LIRNode(uid=fn.alloc_uid(), op="op_66", ty=ai_ty, args=[swz.uid, prev_uid])
+        comb = LIRNode(
+            uid=fn.alloc_uid(),
+            op="op_66",
+            ty=ai_ty,
+            args=[swz.uid, prev_uid],
+            combine_mask=cmask,
+        )
         out_nodes.append(comb)
         return comb.uid
 
@@ -722,8 +741,16 @@ def _emit_load_rewrite(
     res_ty = ai_ty
 
     if n_lanes != ai_vec:
+        lane_off = (rec.off - ai.lo) // elem_bytes
         res_ty = _format_lir_type(n_lanes, ai_base, ai_bits)
-        swz = LIRNode(uid=fn.alloc_uid(), op="EXTRACT_0", ty=res_ty, args=[cur_uid])
+        swz_lanes = [lane_off + k for k in range(n_lanes)]
+        swz = LIRNode(
+            uid=fn.alloc_uid(),
+            op="EXTRACT_0",
+            ty=res_ty,
+            args=[cur_uid],
+            swizzle=swz_lanes,
+        )
         out_nodes.append(swz)
         cur_uid = swz.uid
 

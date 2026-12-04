@@ -16,6 +16,9 @@ class LIRNode:
     imm_text: Optional[str] = None
     st: int = 0
     tags: set[str] = field(default_factory=set)
+    swizzle: Optional[list[int]] = None
+    combine_mask: Optional[list[int]] = None
+    const_lanes: Optional[list[int]] = None
 
 
 @dataclass
