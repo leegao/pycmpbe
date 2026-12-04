@@ -1,6 +1,6 @@
 # LIR Early-Exit Divergence Triage (`sweep-200`)
 
-**Total:** 100 | **Runnable:** 100 | **LIR Exact:** 39/100 (39.0%) | **Diffs:** 61 | **Errors:** 0 | **Elapsed:** 128.58s
+**Total:** 100 | **Runnable:** 100 | **LIR Exact:** 23/100 (23.0%) | **Diffs:** 77 | **Errors:** 0 | **Elapsed:** 168.07s
 
 ## First-Divergence Clusters
 
@@ -18,6 +18,9 @@
 | 2 | `simplify_nodes` (occ=1) | `ssa-id-shift(op_143.f32)` | `ddd2441fa924d0a8ad3f`, `df0bf5428ea35ca9ce18` |
 | 2 | `simplify_nodes` (occ=1) | `ssa-id-shift(op_214.v4f32)` | `d7b05c5b0805a28195a4`, `ddafd9908ef8282e5b2e` |
 | 2 | `simplify_nodes` (occ=1) | `ssa-id-shift(op_48.f32)` | `d425b9ec2df4bf20a682`, `de6a8f1558a3b353b2ab` |
+| 2 | `simplify_nodes` (occ=2) | `op-mismatch(CONST.v2f32 vs op_149.v2b32)` | `d792bf27016bc0fd2506`, `d845dfb338d55d352c06` |
+| 2 | `simplify_nodes` (occ=2) | `op-mismatch(op_85.f32 vs EXTRACT_0.f32)` | `d1a9e5ba9485c233d733`, `d99fb7cce6a94aba6531` |
+| 2 | `simplify_nodes` (occ=2) | `ssa-id-shift(PHI.f32)` | `d1295a471a5f54c6fd48`, `d81ecf3e1786a799c4e4` |
 | 1 | `constant_fold_blocks` (occ=1) | `operand-diff(90)` | `d8e271e1c6ec042afb76` |
 | 1 | `constant_fold_blocks` (occ=1) | `ssa-id-shift(LD_BUF_BASE.f32)` | `d7cb057049e3c236bef3` |
 | 1 | `mem2reg` (occ=1) | `op-mismatch(BITCAST.f32 vs CONST.i32)` | `d2557752eca9c972cf5e` |
@@ -32,12 +35,23 @@
 | 1 | `simplify_nodes` (occ=1) | `ssa-id-shift(op_164.i32)` | `dc598756df88c4ad60fd` |
 | 1 | `simplify_nodes` (occ=1) | `ssa-id-shift(op_5.f32)` | `d9ad37f4c4ea41c025bd` |
 | 1 | `simplify_nodes` (occ=1) | `ssa-id-shift(op_8.f32)` | `d3b66d87e23643b24c3c` |
+| 1 | `simplify_nodes` (occ=2) | `op-mismatch(op_48.f32 vs CONST.i32)` | `d38d2dc2f91acf4a2ad3` |
+| 1 | `simplify_nodes` (occ=2) | `op-mismatch(op_66.v4f32 vs EXTRACT_0.v4f32)` | `d977c205ebb3d7ba7de3` |
+| 1 | `simplify_nodes` (occ=2) | `op-mismatch(op_66.v4f32 vs SYMBOL.ptr32)` | `d73d17118a8b5fa5a831` |
+| 1 | `simplify_nodes` (occ=2) | `op-mismatch(op_66.v4f32 vs op_143.f32)` | `d37b0c0c80e966568ed9` |
+| 1 | `simplify_nodes` (occ=2) | `op-mismatch(op_66.v4f32 vs op_147.f32)` | `d297e6ddcc8a1bb722b6` |
+| 1 | `simplify_nodes` (occ=2) | `op-mismatch(op_85.f32 vs EXTRACT_0.v2f32)` | `d356355266a545d06f86` |
+| 1 | `simplify_nodes` (occ=2) | `ssa-id-shift(EXTRACT_0.v3f32)` | `dc4477db3d07d092bcc7` |
+| 1 | `simplify_nodes` (occ=2) | `ssa-id-shift(EXTRACT_0.v4f32)` | `d272acbc0b34f78373cd` |
+| 1 | `simplify_nodes` (occ=2) | `ssa-id-shift(PHI.i32)` | `dcd9a2202cca3e5381f4` |
+| 1 | `simplify_nodes` (occ=2) | `ssa-id-shift(op_144.f32)` | `d0625ed6e74d74160a40` |
 
 ## Per-Pass First-Divergence Totals
 
 | Pass (occ) | First-Divergence Count |
 | :--- | ---: |
 | `simplify_nodes` (occ=1) | 45 |
+| `simplify_nodes` (occ=2) | 16 |
 | `mem2reg` (occ=1) | 9 |
 | `optimize_basic_block_joins` (occ=1) | 5 |
 | `constant_fold_blocks` (occ=1) | 2 |
