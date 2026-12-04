@@ -430,8 +430,13 @@ def p_shrink_phis_upstream(mod: LIRModule, cfg: CompilerConfig) -> bool:
     """Narrow 32-bit PHIs to 16-bit when all inputs/uses are 16-bit representable (0x1d86240)."""
     changed = False
     for fn in mod.functions:
+        st2_args = [a for _b in fn.blocks for _n in _b.nodes if _n.st == 2 for a in _n.args]
         if fn.sweep_st2():
             changed = True
+            if st2_args:
+                from mali_r54p3_cmpbe.passes.simplify_nodes_impl import remove_dead_pure_tree
+                if remove_dead_pure_tree(fn, st2_args):
+                    changed = True
 
         # 1. Trivial single-operand PHI elimination
         for b in fn.blocks:

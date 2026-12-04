@@ -1,5 +1,6 @@
 """Stage 1 & Stage 4 CFG passes: legalize_cfg, split_blocks, bb_sequences, bb_joins."""
 from __future__ import annotations
+import copy
 
 from dataclasses import dataclass, field
 from typing import Optional
@@ -481,34 +482,86 @@ def p_optimize_basic_block_sequences(mod: LIRModule, cfg: CompilerConfig) -> boo
     return changed
 
 
+_JOIN_CONV_OPS = {
+    "BITCAST", "ZEXT", "SEXT", "TRUNC",
+    "op_32", "op_33", "op_34", "op_35", "op_36", "op_37", "op_38", "op_39",
+    "op_40", "op_41", "op_42", "op_43", "op_44", "op_45", "op_46", "op_47",
+    "op_48", "op_49", "op_50",
+}
+
+_JOIN_CDEP_OPS = SIDE_EFFECT_OPS | {
+    "LD_BUF", "op_9", "op_223", "ALLOCA", "op_200", "op_201", "op_202",
+    "op_203", "op_204", "op_205", "op_206", "op_207", "op_208",
+}
+
+
+def _calc_op_weight(
+    node: LIRNode,
+    bb_id: int,
+    node_map: dict[int, LIRNode],
+    def_bb: dict[int, int],
+    visited: set[int],
+) -> int:
+    """Compute cmpbep_calc_op_weight (0x1da8630) for a node rooted in bb_id."""
+    if node.uid in visited or def_bb.get(node.uid) != bb_id:
+        return 0
+    visited.add(node.uid)
+    if node.op == "PHI":
+        return 1
+    n_args = len(node.args)
+    if n_args == 1:
+        w = 3
+    elif n_args == 2:
+        w = 2
+    else:
+        w = 1
+    if node.op in _JOIN_CONV_OPS and n_args >= 1:
+        c0 = node_map.get(node.args[0])
+        if c0 is not None and c0.op in (
+            "CONST", "op_8", "op_12", "op_13", "op_19", "op_20", "op_21",
+            "op_22", "op_23", "op_24", "op_25", "op_26", "op_27",
+            "op_124", "op_125", "op_127", "op_128", "op_131", "op_132",
+            "op_134", "op_135", "op_142", "op_145", "op_147", "op_166",
+            "LD_BUF_BASE", "LD_BUF", "LD_GLOBAL_ID", "EXTRACT_0",
+        ):
+            w = 0
+    for a in node.args:
+        child = node_map.get(a)
+        if child is not None:
+            w += _calc_op_weight(child, bb_id, node_map, def_bb, visited)
+    return w
+
+
+def _mark_dead_branch_cond(fn: LIRFunction, p_blk: LIRBlock) -> None:
+    """Mark a collapsed 2-succ -> 1-succ block's unused branch condition [st=2] (0x1da7940)."""
+    if not p_blk.nodes:
+        return
+    used_uids: set[int] = set()
+    for blk in fn.blocks:
+        for nd in blk.nodes:
+            if nd.st != 2:
+                used_uids.update(nd.args)
+    for nd in reversed(p_blk.nodes):
+        if nd.st == 2:
+            continue
+        if nd.ty in ("b32", "b16", "b8", "i1") or nd.op in ("FCMP", "ICMP", "op_126"):
+            if nd.uid not in used_uids:
+                nd.st = 2
+            break
+
+
 def p_optimize_basic_block_joins(mod: LIRModule, cfg: CompilerConfig) -> bool:
-    """Eliminate empty trampoline blocks (A -> Empty -> C) as seen on probe_07."""
+    """Join single-successor pure blocks into multi-pred successors (0x1d6a960)."""
     changed = False
     for fn in mod.functions:
         if len(fn.blocks) <= 1:
             continue
-        for b in list(fn.blocks):
-            if len(b.nodes) == 0 and len(b.succs) == 1:
-                pm = fn.preds_map()
-                preds = pm.get(b.bb_id, [])
-                if len(preds) == 1:
-                    p = fn.block_by_id(preds[0])
-                    if p and b.succs[0] != b.bb_id:
-                        target_id = b.succs[0]
-                        target_bb = fn.block_by_id(target_id)
-                        has_phi = target_bb is not None and any(nd.op == "PHI" for nd in target_bb.nodes)
-                        if target_id in p.succs and has_phi:
-                            continue
-                        new_succs = [target_id if s == b.bb_id else s for s in p.succs]
-                        if len(new_succs) == 2 and new_succs[0] == new_succs[1]:
-                            new_succs = [new_succs[0]]
-                        p.succs = new_succs
-                        fn.blocks = [blk for blk in fn.blocks if blk.bb_id != b.bb_id]
-                        changed = True
-        # Join pure single-successor block into its multi-pred successor (0x1d6a960)
         dom = compute_dominance_information(fn)
         rpo_ids = list(dom.rpo_order) if dom.rpo_order else [blk.bb_id for blk in reversed(fn.blocks)]
+        rpo_pos = {bid: idx for idx, bid in enumerate(rpo_ids)}
         entry_id = rpo_ids[0] if rpo_ids else None
+        fn_changed = False
+
         for bid in rpo_ids:
             b = fn.block_by_id(bid)
             if b is None or b.bb_id == entry_id or len(b.succs) != 1:
@@ -519,35 +572,35 @@ def p_optimize_basic_block_joins(mod: LIRModule, cfg: CompilerConfig) -> bool:
             pm = fn.preds_map()
             preds_b = pm.get(b.bb_id, [])
             preds_succ = pm.get(succ.bb_id, [])
-            if len(preds_b) < 2 or len(preds_succ) < 2:
+            if len(preds_b) == 0 or len(preds_succ) < 2:
                 continue
-            if set(preds_b) & set(preds_succ):
+            if any(n.op in _JOIN_CDEP_OPS for n in b.nodes if n.st != 2):
                 continue
-            if not all((n.op in ("PHI", "UNDEF") or n.st == 2 or n.op in PURE_OPS) and n.op != "op_9" for n in b.nodes):
-                continue
-            if len(b.nodes) + len(succ.nodes) > DEFAULT_MAX_NODES_IN_BB:
-                continue
-            b_uids = {n.uid for n in b.nodes}
-            succ_phi_uids = {n.uid for n in succ.nodes if n.op == "PHI"}
-            # Every external user of nodes in b must be a PHI in succ (0x1d6aacc..0x1d6ab00)
-            ok = True
-            for blk in fn.blocks:
-                if blk.bb_id == b.bb_id:
-                    continue
-                for u in blk.nodes:
-                    if u.st == 2:
-                        continue
-                    if any(a in b_uids for a in u.args):
-                        if not (blk.bb_id == succ.bb_id and u.op == "PHI"):
-                            ok = False
-                            break
-                if not ok:
-                    break
-            if not ok:
-                continue
+
             b_phi_map = {n.uid: n for n in b.nodes if n.op == "PHI"}
+            node_map = {nd.uid: nd for blk in fn.blocks for nd in blk.nodes}
             def_bb = {nd.uid: blk.bb_id for blk in fn.blocks for nd in blk.nodes}
-            # Compute blocks that can reach b without passing through succ
+
+            # Every use of a PHI in b must be a PHI in succ (0x1d6aacc..0x1d6ab04)
+            if b_phi_map:
+                ok = True
+                for blk in fn.blocks:
+                    for u in blk.nodes:
+                        if u.st == 2:
+                            continue
+                        if any(a in b_phi_map for a in u.args):
+                            if not (blk.bb_id == succ.bb_id and u.op == "PHI"):
+                                ok = False
+                                break
+                    if not ok:
+                        break
+                if not ok:
+                    continue
+
+            shared_pred = bool(set(preds_b) & set(preds_succ))
+            succ_phis = [n for n in succ.nodes if n.op == "PHI" and n.args]
+
+            # Identify which PHI input index in succ corresponds to b
             b_reach = set(preds_b)
             stack = list(preds_b)
             while stack:
@@ -566,62 +619,181 @@ def p_optimize_basic_block_joins(mod: LIRModule, cfg: CompilerConfig) -> bool:
                         other_reach.add(pr)
                         stack.append(pr)
             b_only = (b_reach - other_reach) | {b.bb_id}
-
             default_b_idx = preds_succ.index(b.bb_id)
-            for phi_s in succ.nodes:
-                if phi_s.op != "PHI" or not phi_s.args:
-                    continue
+
+            phi_b_indices: dict[int, int] = {}
+            succ_phi_vals_in_b: set[int] = set()
+            hoist_bb: LIRBlock | None = None
+            legal = True
+
+            for phi_s in succ_phis:
+                if shared_pred:
+                    legal = False
+                    break
+                # Reject loop headers where another pred has RPO >= succ (0x1d6ab60)
+                succ_rpo = rpo_pos.get(succ.bb_id, -1)
+                if any(rpo_pos.get(pr, -1) >= succ_rpo for pr in other_preds):
+                    legal = False
+                    break
                 b_idx = next((idx for idx, a in enumerate(phi_s.args) if a in b_phi_map), None)
+                if b_idx is None:
+                    b_idx = next((idx for idx, a in enumerate(phi_s.args) if def_bb.get(a) == b.bb_id), None)
                 if b_idx is None:
                     b_idx = next((idx for idx, a in enumerate(phi_s.args) if def_bb.get(a) in b_only), default_b_idx)
                 if b_idx >= len(phi_s.args):
                     continue
+                phi_b_indices[phi_s.uid] = b_idx
+                val_uid = phi_s.args[b_idx]
+                if def_bb.get(val_uid) == b.bb_id:
+                    succ_phi_vals_in_b.add(val_uid)
+                    val_node = node_map.get(val_uid)
+                    if val_node is not None and any(def_bb.get(a) == b.bb_id for a in val_node.args):
+                        if len(preds_b) != 1:
+                            legal = False
+                            break
+                        hoist_bb = fn.block_by_id(preds_b[0])
+                        if hoist_bb is None:
+                            legal = False
+                            break
+            if not legal:
+                continue
+
+            # Dominance & conflict check on non-PHI nodes in b (0x1d6ac8c..0x1d6ad40)
+            dom_succ = dom.dom.get(succ.bb_id, set())
+            for n in b.nodes:
+                if n.op == "PHI" or n.st == 2:
+                    continue
+                for a in n.args:
+                    if a in succ_phi_vals_in_b:
+                        legal = False
+                        break
+                    a_bb = def_bb.get(a)
+                    if a_bb is not None and a_bb != b.bb_id and a_bb not in dom_succ:
+                        legal = False
+                        break
+                if not legal:
+                    break
+            if not legal:
+                continue
+
+            # Also ensure non-PHI nodes in b that stay in succ are not used outside succ
+            # unless hoisted to preds_b[0] (which dominates b).
+            if hoist_bb is None and b.nodes:
+                b_non_phi_uids = {n.uid for n in b.nodes if n.op != "PHI" and n.st != 2 and n.uid not in succ_phi_vals_in_b}
+                if b_non_phi_uids:
+                    for blk in fn.blocks:
+                        if blk.bb_id in (b.bb_id, succ.bb_id):
+                            continue
+                        for u in blk.nodes:
+                            if u.st != 2 and any(a in b_non_phi_uids for a in u.args):
+                                if succ.bb_id not in dom.dom.get(blk.bb_id, set()):
+                                    legal = False
+                                    break
+                        if not legal:
+                            break
+                    if not legal:
+                        continue
+
+            # Weight budget < 4 (0x1d6ad60..0x1d6adfc)
+            visited_w: set[int] = set()
+            total_weight = 0
+            for phi_s in succ_phis:
+                b_idx = phi_b_indices.get(phi_s.uid)
+                if b_idx is None:
+                    continue
+                val_node = node_map.get(phi_s.args[b_idx])
+                if val_node is not None:
+                    total_weight += _calc_op_weight(val_node, b.bb_id, node_map, def_bb, visited_w)
+            if total_weight >= 4:
+                continue
+            if len(b.nodes) + len(succ.nodes) > DEFAULT_MAX_NODES_IN_BB:
+                continue
+
+            # Step A: Speculative hoist to preds_b[0] when hoist_bb is set (0x1d6ae58)
+            if hoist_bb is not None:
+                moved = [n for n in b.nodes if n.op != "PHI"]
+                b.nodes = [n for n in b.nodes if n.op == "PHI"]
+                for n in moved:
+                    hoist_bb.nodes.append(n)
+                    def_bb[n.uid] = hoist_bb.bb_id
+
+            # Step B: Rewrite PHIs in succ (0x1d6aea0..0x1d6b06c)
+            move_to_p0: list[LIRNode] = []
+            move_to_p0_uids: set[int] = set()
+            p0_blk = fn.block_by_id(preds_b[0])
+
+            for phi_s in succ_phis:
+                b_idx = phi_b_indices.get(phi_s.uid)
+                if b_idx is None:
+                    continue
                 in_uid = phi_s.args[b_idx]
+                in_node = node_map.get(in_uid)
                 if in_uid in b_phi_map:
                     phi_b = b_phi_map[in_uid]
                     new_args = phi_s.args[:b_idx] + phi_s.args[b_idx + 1:]
                     new_args.extend(reversed(phi_b.args))
                     phi_s.args = new_args
+                elif in_node is not None and def_bb.get(in_uid) == b.bb_id:
+                    if in_uid not in move_to_p0_uids:
+                        move_to_p0_uids.add(in_uid)
+                        move_to_p0.append(in_node)
+                    extra_uids: list[int] = []
+                    for p_id in preds_b[1:]:
+                        p_blk = fn.block_by_id(p_id)
+                        if p_blk is None:
+                            continue
+                        cloned = copy.deepcopy(in_node)
+                        cloned.uid = fn.alloc_uid()
+                        p_blk.nodes.append(cloned)
+                        node_map[cloned.uid] = cloned
+                        def_bb[cloned.uid] = p_blk.bb_id
+                        extra_uids.append(cloned.uid)
+                    if extra_uids:
+                        phi_s.args = phi_s.args[:b_idx + 1] + extra_uids + phi_s.args[b_idx + 1:]
                 else:
-                    new_args = phi_s.args[:b_idx] + phi_s.args[b_idx + 1:]
-                    new_args.extend([in_uid] * len(preds_b))
-                    phi_s.args = new_args
-            # Move b's nodes into succ (PHIs turned into UNDEF [st=2] at tail, pure ops prepended after PHIs)
-            non_phis = [n for n in b.nodes if n.op != "PHI"]
-            dead_phis = []
+                    if len(preds_b) > 1:
+                        phi_s.args = list(phi_s.args) + [in_uid] * (len(preds_b) - 1)
+
+            if move_to_p0 and p0_blk is not None:
+                b.nodes = [n for n in b.nodes if n.uid not in move_to_p0_uids]
+                for n in move_to_p0:
+                    p0_blk.nodes.append(n)
+                    def_bb[n.uid] = p0_blk.bb_id
+
+            # Turn dead PHIs in b into UNDEF [st=2] (0x1d6b058..0x1d6b064)
+            live_uses: set[int] = set()
+            for blk in fn.blocks:
+                for nd in blk.nodes:
+                    if nd.st != 2:
+                        live_uses.update(nd.args)
             for n in b.nodes:
-                if n.op == "PHI":
+                if n.op == "PHI" and n.uid not in live_uses:
                     n.op = "UNDEF"
                     n.args = []
                     n.st = 2
-                    dead_phis.append(n)
-            first_non_phi = next((idx for idx, nd in enumerate(succ.nodes) if nd.op != "PHI"), len(succ.nodes))
-            succ.nodes = succ.nodes[:first_non_phi] + non_phis + succ.nodes[first_non_phi:] + dead_phis
+
+            # Step C: Append remaining non-PHI nodes in b to succ (0x1d6b06c / sub_01d6b1c0)
+            for n in b.nodes:
+                if n.op != "PHI":
+                    succ.nodes.append(n)
+                    def_bb[n.uid] = succ.bb_id
+            b.nodes = []
+
+            # Step D: Rewire CFG edges and collapse duplicate 2-succ -> 1-succ (0x1d6b08c..0x1d6b16c)
             for p_id in preds_b:
                 p_blk = fn.block_by_id(p_id)
                 if p_blk is not None:
                     new_succs = [succ.bb_id if s == b.bb_id else s for s in p_blk.succs]
                     if len(new_succs) == 2 and new_succs[0] == new_succs[1]:
                         new_succs = [new_succs[0]]
-                    p_blk.succs = new_succs
+                        p_blk.succs = new_succs
+                        _mark_dead_branch_cond(fn, p_blk)
+                    else:
+                        p_blk.succs = new_succs
             fn.blocks = [blk for blk in fn.blocks if blk.bb_id != b.bb_id]
+            fn_changed = True
             changed = True
 
-        # Speculate pure single-predecessor diamond arm into branch block (0x1d6a960)
-        pm = fn.preds_map()
-        for b in list(fn.blocks):
-            if len(b.succs) != 2:
-                continue
-            s0, s1 = b.succs[0], b.succs[1]
-            b0, b1 = fn.block_by_id(s0), fn.block_by_id(s1)
-            if not b0 or not b1:
-                continue
-            if (len(pm.get(s0, [])) == 1 and len(b0.succs) == 1 and len(b1.succs) == 1
-                    and b0.succs[0] == b1.succs[0] and b0.nodes
-                    and all(n.op in PURE_OPS and n.op != "op_9" for n in b0.nodes)):
-                join_id = b0.succs[0]
-                b.nodes.extend(b0.nodes)
-                b.succs = [join_id, s1]
-                fn.blocks = [blk for blk in fn.blocks if blk.bb_id != s0]
-                changed = True
+        if fn_changed:
+            compute_dominance_information(fn)
     return changed

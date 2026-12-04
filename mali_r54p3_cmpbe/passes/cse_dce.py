@@ -477,7 +477,7 @@ def _cse_function(fn: LIRFunction) -> bool:
             p2 = {t for t in n2.tags if t.startswith(("pred:", "cse_pred:", "deriv:", "swizzle:", "builtin:", "lane:"))}
             if not p1 or not p2 or p1 != p2:
                 return False
-        if n1.op == "PHI" and uid_to_bb.get(u1) is not uid_to_bb.get(u2):
+        if n1.op == "PHI":
             return False
         if n1.op == "SYMBOL":
             return sym_identity.get(u1, u1) == sym_identity.get(u2, u2)
@@ -677,6 +677,31 @@ def _cse_function(fn: LIRFunction) -> bool:
                         uid_to_node[neg_node.uid] = neg_node
                         alive[j] = False
                         replace_dict[n2.uid] = neg_node.uid
+                    elif (
+                        uid_to_bb[n1.uid] is uid_to_bb[n2.uid]
+                        and n1.op == "FADD" and n2.op == "FADD"
+                        and n1.ty == n2.ty and len(n1.args) == 2 and len(n2.args) == 2
+                    ):
+                        def _split_fadd_neg(nd: LIRNode):
+                            a0, a1 = uid_to_node.get(nd.args[0]), uid_to_node.get(nd.args[1])
+                            if a1 is not None and a1.op == "op_8" and len(a1.args) == 1:
+                                return (nd.args[0], a1.args[0])
+                            if a0 is not None and a0.op == "op_8" and len(a0.args) == 1:
+                                return (nd.args[1], a0.args[0])
+                            return None
+                        s1 = _split_fadd_neg(n1)
+                        s2 = _split_fadd_neg(n2)
+                        if (
+                            s1 is not None and s2 is not None
+                            and node_cse_equal(resolve(s1[0]), resolve(s2[1]), 0)
+                            and node_cse_equal(resolve(s1[1]), resolve(s2[0]), 0)
+                        ):
+                            neg_node = LIRNode(uid=fn.alloc_uid(), op="op_8", ty=n1.ty, args=[n1.uid])
+                            b.nodes.append(neg_node)
+                            uid_to_bb[neg_node.uid] = b
+                            uid_to_node[neg_node.uid] = neg_node
+                            alive[j] = False
+                            replace_dict[n2.uid] = neg_node.uid
 
     if replace_dict:
         for b in fn.blocks:
@@ -703,7 +728,7 @@ def _cse_function(fn: LIRFunction) -> bool:
                     and len(p1.args) == len(p2.args)
                     and all(node_cse_equal(a1, a2, 10) for a1, a2 in zip(p1.args, p2.args))
                 ):
-                    _cmpbep_node_replace(fn, p1, p2, uid_to_bb, uid_to_node)
+                    _cmpbep_node_replace(fn, p2, p1, uid_to_bb, uid_to_node)
                     changed = True
 
     return changed
@@ -797,6 +822,44 @@ def p_remove_dead_code(mod: LIRModule, cfg: CompilerConfig) -> bool:
             if len(kept) != len(b.nodes):
                 b.nodes = kept
                 changed = True
+        nmap = fn.node_map()
+        for b in fn.blocks:
+            # Demanded-lane vector narrowing (0x1d86dc0): op_5.v4f32(lhs, EXTRACT_0.v4f32(op_85.f32))
+            # when all live users only demand lanes 0..1 (EXTRACT_0.v2f32 / EXTRACT_0.f32).
+            for vec_op in list(b.nodes):
+                if vec_op.st == 2 or vec_op.op != "op_5" or vec_op.ty != "v4f32" or len(vec_op.args) != 2:
+                    continue
+                rhs_rec = nmap.get(vec_op.args[1])
+                if rhs_rec is None or rhs_rec[1].op != "EXTRACT_0" or len(rhs_rec[1].args) != 1:
+                    continue
+                rhs_inner = nmap.get(rhs_rec[1].args[0])
+                if rhs_inner is None or rhs_inner[1].op != "op_85" or rhs_inner[1].ty != "f32":
+                    continue
+                users = [
+                    u for blk in fn.blocks for u in blk.nodes
+                    if u.st != 2 and vec_op.uid in u.args
+                ]
+                if not users:
+                    continue
+                if all(
+                    u.op == "EXTRACT_0" and u.ty in ("v2f32", "f32")
+                    and (u.swizzle is None or all(0 <= lane < 2 for lane in u.swizzle))
+                    for u in users
+                ):
+                    uid_to_bb = {nd.uid: blk for blk in fn.blocks for nd in blk.nodes}
+                    uid_to_node = {nd.uid: nd for blk in fn.blocks for nd in blk.nodes}
+                    tmp_rhs = LIRNode(uid=fn.alloc_uid(), op="EXTRACT_0", ty="v2f32", args=[vec_op.args[1]], st=2, swizzle=[0, 1])
+                    ex_rhs = LIRNode(uid=fn.alloc_uid(), op="EXTRACT_0", ty="v2f32", args=[rhs_inner[1].uid], swizzle=[0, 0])
+                    ex_lhs = LIRNode(uid=fn.alloc_uid(), op="EXTRACT_0", ty="v2f32", args=[vec_op.args[0]], swizzle=[0, 1])
+                    narrow = LIRNode(uid=fn.alloc_uid(), op="op_5", ty="v2f32", args=[ex_lhs.uid, ex_rhs.uid])
+                    widen = LIRNode(uid=fn.alloc_uid(), op="EXTRACT_0", ty="v4f32", args=[narrow.uid], swizzle=[0, 1, -1, -1])
+                    for new_nd in (tmp_rhs, ex_rhs, ex_lhs, narrow, widen):
+                        b.nodes.append(new_nd)
+                        uid_to_bb[new_nd.uid] = b
+                        uid_to_node[new_nd.uid] = new_nd
+                    _cmpbep_node_replace(fn, vec_op, widen, uid_to_bb, uid_to_node)
+                    changed = True
+
     return changed
 
 

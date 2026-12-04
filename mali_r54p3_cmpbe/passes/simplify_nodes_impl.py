@@ -13,6 +13,7 @@ from typing import Optional
 
 from mali_r54p3_cmpbe.codec import format_f32_const, parse_f32_const
 from mali_r54p3_cmpbe.config import CompilerConfig
+from mali_r54p3_cmpbe.passes.cfg_legalize import compute_dominance_information
 from mali_r54p3_cmpbe.ir import LIRBlock, LIRFunction, LIRModule, LIRNode
 from mali_r54p3_cmpbe.passes.vector_combine_impl import (
     _parse_const_lane_bits,
@@ -1351,14 +1352,16 @@ def cmpbep_constant_fold_node(fn: LIRFunction, b: LIRBlock, n: LIRNode, nmap: di
                 _remove_if_dead(fn, [r0[1].uid])
                 return True
     # Integer binary constant folding (IMUL, AND, OR, XOR, SHL, op_164/LSHR, op_150/ASHR)
-    if n.op in ("IMUL", "AND", "OR", "XOR", "SHL", "op_164", "op_150") and n.ty in ("i8", "i16", "i32") and len(n.args) == 2:
+    if n.op in ("IADD", "IMUL", "AND", "OR", "XOR", "SHL", "op_164", "op_150") and n.ty in ("i8", "i16", "i32") and len(n.args) == 2:
         r0, r1 = nmap.get(n.args[0]), nmap.get(n.args[1])
         if r0 and r1 and r0[1].op == "CONST" and r1[1].op == "CONST":
             v0, v1 = _parse_int_const(r0[1].imm_text), _parse_int_const(r1[1].imm_text)
             bits = _scalar_bits(n.ty) or 32
             if v0 is not None and v1 is not None:
                 mask = (1 << bits) - 1
-                if n.op == "IMUL":
+                if n.op == "IADD":
+                    res = (v0 + v1) & mask
+                elif n.op == "IMUL":
                     res = (v0 * v1) & mask
                 elif n.op == "AND":
                     res = (v0 & v1) & mask
@@ -1523,6 +1526,32 @@ def transform_mux(fn: LIRFunction, n: LIRNode, nmap: dict) -> bool:
         fn.remove_node(n.uid)
         _remove_if_dead(fn, [cond_uid])
         return True
+    ci = nmap.get(n.args[2])
+    if ci is not None:
+        cn = ci[1]
+        if cn.op == "CONST" and not cn.ty.startswith("v"):
+            cv = _parse_int_const(cn.imm_text)
+            if cv is not None:
+                chosen = n.args[0] if cv != 0 else n.args[1]
+                other = n.args[1] if cv != 0 else n.args[0]
+                fn.replace_all_uses(n.uid, chosen)
+                fn.remove_node(n.uid)
+                _remove_if_dead(fn, [cn.uid, other])
+                return True
+        # OpBitFieldUExtract guard: op_166(zero, val, ICMP(CONST c, zero)) where 1 <= c <= 32 -> val
+        if cn.op == "ICMP" and len(cn.args) == 2 and cn.args[1] == n.args[0]:
+            z_rec = nmap.get(n.args[0])
+            c_rec = nmap.get(cn.args[0])
+            if (
+                z_rec is not None and z_rec[1].op == "CONST" and _parse_int_const(z_rec[1].imm_text) == 0
+                and c_rec is not None and c_rec[1].op == "CONST"
+            ):
+                cv = _parse_int_const(c_rec[1].imm_text)
+                if cv is not None and 1 <= cv <= 32:
+                    fn.replace_all_uses(n.uid, n.args[1])
+                    fn.remove_node(n.uid)
+                    _remove_if_dead(fn, [cn.uid, c_rec[1].uid, z_rec[1].uid])
+                    return True
     return False
 
 
@@ -1699,7 +1728,7 @@ def _sweep_dead_consts_and_symbols(fn: LIRFunction) -> bool:
             dn.uid
             for db in fn.blocks
             for di, dn in enumerate(db.nodes)
-            if dn.op in ("CONST", "SYMBOL", "BITCAST", "op_32", "op_40", "op_66", "EXTRACT_0")
+            if dn.op in ("CONST", "SYMBOL", "BITCAST", "op_32", "op_40", "op_66", "EXTRACT_0", "op_214", "op_149")
             and uc.get(dn.uid, 0) == 0
             and not (len(db.succs) == 2 and di == len(db.nodes) - 1 and dn.ty in ("b8", "b16", "b32"))
         ]
@@ -1728,7 +1757,13 @@ def p_simplify_nodes_upstream(mod: LIRModule, cfg: CompilerConfig) -> bool:
         # Single-pass per-BB RPO loop matching simplify_nodes (0x1d86e40 + 0x1d97f00):
         # First unwrap SEXT/ZEXT (op_33 / op_36) on conditional branch source (0x1d86e9c..0x1d86efc),
         # then snapshot initial nodes: expand -> constant_fold -> optimize_node -> node_replace
-        for b in reversed(fn.blocks):
+        dom = compute_dominance_information(fn)
+        rpo_blocks = [fn.block_by_id(bid) for bid in dom.rpo_order] if dom.rpo_order else list(reversed(fn.blocks))
+        seen_bids = {blk.bb_id for blk in rpo_blocks if blk is not None}
+        ordered_blocks = [blk for blk in rpo_blocks if blk is not None] + [
+            blk for blk in reversed(fn.blocks) if blk.bb_id not in seen_bids
+        ]
+        for b in ordered_blocks:
             if len(b.succs) == 2 and b.nodes and b.nodes[-1].op in ("op_33", "op_36") and b.nodes[-1].args:
                 bsrc = b.nodes[-1]
                 if fn.use_counts().get(bsrc.uid, 0) == 0:
@@ -1906,6 +1941,17 @@ def p_simplify_nodes_upstream(mod: LIRModule, cfg: CompilerConfig) -> bool:
                             _sink_before_first_use(b, [n], n.uid)
                         changed = True
                         nmap = fn.node_map()
+                elif n.op == "TRUNC" and len(n.args) == 1:
+                    si = nmap.get(n.args[0])
+                    if si and si[1].op in ("ZEXT", "SEXT") and len(si[1].args) == 1:
+                        inner = nmap.get(si[1].args[0])
+                        if inner and inner[1].ty == n.ty:
+                            old_w = si[1].uid
+                            fn.replace_all_uses(n.uid, inner[1].uid)
+                            fn.remove_node(n.uid)
+                            _remove_if_dead(fn, [old_w])
+                            changed = True
+                            nmap = fn.node_map()
                 elif n.op == "op_40" and n.ty == "f16" and len(n.args) == 1:
                     si = nmap.get(n.args[0])
                     if si and si[1].op == "op_32" and si[1].ty == "f32" and len(si[1].args) == 1:
@@ -1944,13 +1990,29 @@ def p_simplify_nodes_upstream(mod: LIRModule, cfg: CompilerConfig) -> bool:
                             changed = True
                             nmap = fn.node_map()
                 elif n.op == "op_66" and len(n.args) >= 1:
+                    vc_changed = False
                     if n.combine_mask is not None:
-                        if transform_vector_combine_upstream(fn, b, n, nmap):
-                            changed = True
-                            nmap = fn.node_map()
-                    elif len(n.args) == 2 and transform_vector_combine(fn, n, nmap):
+                        vc_changed = transform_vector_combine_upstream(fn, b, n, nmap)
+                    elif len(n.args) == 2:
+                        vc_changed = transform_vector_combine(fn, n, nmap)
+                    if vc_changed:
                         changed = True
                         nmap = fn.node_map()
+                    if len(n.args) == 2:
+                        # Unwrap identity same-type single-use EXTRACT_0(src) on base operand args[0]
+                        arec = nmap.get(n.args[0])
+                        if arec is not None and arec[1].op == "EXTRACT_0" and len(arec[1].args) == 1:
+                            ex = arec[1]
+                            srec = nmap.get(ex.args[0])
+                            if (
+                                srec is not None and srec[1].ty == ex.ty and ex.ty == n.ty
+                                and (ex.swizzle is None or all(v in (idx, -1) for idx, v in enumerate(ex.swizzle)))
+                                and fn.use_counts().get(ex.uid, 0) == 1
+                            ):
+                                n.args[0] = srec[1].uid
+                                _remove_if_dead(fn, [ex.uid])
+                                changed = True
+                                nmap = fn.node_map()
                 elif n.op == "ST_BUF" and len(n.args) == 2:
                     vi = nmap.get(n.args[1])
                     if vi and vi[1].op == "BITCAST" and len(vi[1].args) == 1:

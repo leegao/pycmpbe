@@ -80,9 +80,10 @@ class TestV21Fixes(unittest.TestCase):
         fn = LIRFunction(name="f", blocks=[b_join, b_alt, b_arm, b_entry])
         mod = LIRModule(functions=[fn])
 
-        changed = p_optimize_basic_block_joins(mod, self._cfg())
-        self.assertFalse(changed)
-        self.assertIsNotNone(fn.block_by_id(2))
+        p_optimize_basic_block_joins(mod, self._cfg())
+        b_arm_after = fn.block_by_id(2)
+        self.assertIsNotNone(b_arm_after)
+        self.assertTrue(any(n.op == "op_9" for n in b_arm_after.nodes))
 
     def test_transform_frcp_fsqrt_and_fpow_half(self) -> None:
         """Verify FRCP(FSQRT(x)) -> FRSQ(x) and FRCP(FPOW(x, 0.5)) -> FRSQ(x)."""

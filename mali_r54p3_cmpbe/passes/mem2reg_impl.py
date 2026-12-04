@@ -123,46 +123,64 @@ def _lower_memcpy_edges(
     infos: list[_AllocaInfo],
     memcpy_edges: dict[int, _MemcpyEdge],
 ) -> bool:
-    """Mirror 0x1d667a0..0x1d66a0c: lower promotable op_223 MEMCPYs to LD_BUF + ST_BUF.
+    """Mirror `find_components` (0x1d68ce0) + sequential `MEMCPY` lowering (0x1d666dc..0x1d66a0c).
 
-    Each lowered LD_BUF + ST_BUF pair inherits `op_223`'s outgoing cdep edge,
-    which places it immediately before the next memory/cdep-barrier instruction
-    in `edge.bb` (or at the end of `edge.bb` if none follows).
+    Upstream groups promotable allocas connected by `op_223` (`MEMCPY`) into
+    components via DFS (`in_edges` then `out_edges`) in alloca discovery order,
+    then lowers each component's edges sequentially in FIFO `cutils_uintdict`
+    order: emitting `LD_BUF`/`ST_BUF` before the edge's next live cdep barrier
+    (`0x1da00f0`/`0x1da0000`) and immediately removing the `op_223` node
+    (`cmpbep_node_remove`, `0x1d66a08`).
     """
-    if not memcpy_edges:
-        return False
     info_by_slot = {inf.slot_uid: inf for inf in infos if inf.promotable}
-    lowered_any = False
-
-    # Group edges by basic block to preserve original block order
-    edges_by_bb: dict[int, list[_MemcpyEdge]] = {}
+    in_edges: dict[int, list[_MemcpyEdge]] = {}
+    out_edges: dict[int, list[_MemcpyEdge]] = {}
     for edge in memcpy_edges.values():
-        edges_by_bb.setdefault(edge.bb.bb_id, []).append(edge)
+        if edge.dst_slot in info_by_slot and edge.src_slot in info_by_slot:
+            in_edges.setdefault(edge.dst_slot, []).append(edge)
+            out_edges.setdefault(edge.src_slot, []).append(edge)
 
-    for bb in fn.blocks:
-        bb_edges = edges_by_bb.get(bb.bb_id)
-        if not bb_edges:
+    visited: set[int] = set()
+    components: list[list[_MemcpyEdge]] = []
+
+    def _find_component(slot: int, comp_edges: list[_MemcpyEdge], seen_edges: set[int]) -> None:
+        visited.add(slot)
+        for e in in_edges.get(slot, []):
+            if e.node.uid not in seen_edges:
+                seen_edges.add(e.node.uid)
+                comp_edges.append(e)
+            if e.src_slot is not None and e.src_slot not in visited:
+                _find_component(e.src_slot, comp_edges, seen_edges)
+        for e in out_edges.get(slot, []):
+            if e.node.uid not in seen_edges:
+                seen_edges.add(e.node.uid)
+                comp_edges.append(e)
+            if e.dst_slot is not None and e.dst_slot not in visited:
+                _find_component(e.dst_slot, comp_edges, seen_edges)
+
+    for inf in infos:
+        if not inf.promotable or inf.slot_uid in visited:
             continue
-        edge_by_uid = {e.node.uid: e for e in bb_edges}
-        nodes = bb.nodes
-        n_len = len(nodes)
-        # Map each target index (or n_len for end-of-block) -> nodes to insert before it
-        inserts_before: dict[int, list[LIRNode]] = {}
-        removed_uids: set[int] = set()
+        if inf.slot_uid in in_edges or inf.slot_uid in out_edges:
+            ce: list[_MemcpyEdge] = []
+            _find_component(inf.slot_uid, ce, set())
+            if ce:
+                components.append(ce)
 
-        for idx, n in enumerate(nodes):
-            edge = edge_by_uid.get(n.uid)
-            if edge is None:
-                continue
+    lowered_any = False
+    for comp_edges in components:
+        for edge in comp_edges:
             src_inf = info_by_slot.get(edge.src_slot)
             dst_inf = info_by_slot.get(edge.dst_slot)
             if not src_inf or not dst_inf:
                 continue
-
-            # Find first subsequent memory/cdep-barrier op in bb (not another removed op_223?
-            # Wait: another op_223 IS a memory op, so cdep chain links consecutive op_223s too!)
-            target_idx = n_len
-            for j in range(idx + 1, n_len):
+            bb = edge.bb
+            nodes = bb.nodes
+            idx = next((i for i, n in enumerate(nodes) if n.uid == edge.node.uid), None)
+            if idx is None:
+                continue
+            target_idx = len(nodes)
+            for j in range(idx + 1, len(nodes)):
                 if _is_memory_cdep_op(nodes[j].op):
                     target_idx = j
                     break
@@ -183,7 +201,6 @@ def _lower_memcpy_edges(
                     continue
                 xfer_ty = _transfer_type_for_interval(div, sz)
 
-                # Build src GEP (or use slot directly when offset == 0) + LD_BUF
                 if ov_lo == 0:
                     src_ptr = src_inf.slot_uid
                 else:
@@ -195,7 +212,6 @@ def _lower_memcpy_edges(
                 ld = LIRNode(uid=fn.alloc_uid(), op="LD_BUF", ty=xfer_ty, args=[src_ptr])
                 emitted.append(ld)
 
-                # Build dst GEP (or use slot directly when offset == 0) + ST_BUF
                 if d_off == 0:
                     dst_ptr = dst_inf.slot_uid
                 else:
@@ -207,23 +223,10 @@ def _lower_memcpy_edges(
                 st = LIRNode(uid=fn.alloc_uid(), op="ST_BUF", ty=xfer_ty, args=[dst_ptr, ld.uid])
                 emitted.append(st)
 
-            inserts_before.setdefault(target_idx, []).extend(emitted)
-            removed_uids.add(n.uid)
+            bb.nodes = nodes[:idx] + nodes[idx + 1:target_idx] + emitted + nodes[target_idx:]
             lowered_any = True
 
-        if removed_uids:
-            new_bb_nodes: list[LIRNode] = []
-            for idx, n in enumerate(nodes):
-                if idx in inserts_before:
-                    new_bb_nodes.extend(inserts_before[idx])
-                if n.uid not in removed_uids:
-                    new_bb_nodes.append(n)
-            if n_len in inserts_before:
-                new_bb_nodes.extend(inserts_before[n_len])
-            bb.nodes = new_bb_nodes
-
     return lowered_any
-
 
 def _parse_const_int(imm_text: str) -> Optional[int]:
     m = _CONST_INT_RE.match(imm_text.strip())
