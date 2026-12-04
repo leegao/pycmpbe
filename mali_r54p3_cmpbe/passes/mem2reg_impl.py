@@ -924,7 +924,10 @@ def run_mem2reg_function(fn: LIRFunction) -> bool:
                         slice_ty = src_ty
                     val_u = _emit_load_rewrite(fn, siv, ld_rec, slice_ty, new_nodes)
                     st_rec = _AccessRecord(ai=div, off=d_off, size=sz, is_store=True)
-                    new_val_u = _emit_store_rewrite(fn, div, st_rec, val_u, slice_ty, new_nodes)
+                    before_len = len(appended_nodes)
+                    new_val_u = _emit_store_rewrite(fn, div, st_rec, val_u, slice_ty, appended_nodes)
+                    for an in appended_nodes[before_len:]:
+                        appended_by_uid[an.uid] = an
                     div.val_stack.append(new_val_u)
                     pushed.append(div)
                 continue

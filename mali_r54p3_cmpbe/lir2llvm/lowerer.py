@@ -797,8 +797,16 @@ class Lir2LlvmLowerer:
                 elif op == "op_166":  # SELECT(true_v, false_v, cond)
                     r = self._alloc()
                     self.val_map[n.uid] = r
-                    sel_fmf = self._fmf_sp() if ("f" in ty) else ""
-                    lines.append(f"  {r} = select{sel_fmf} i1 {self._get_val(n.args[2])}, {lty} {self._get_val(n.args[0])}, {lty} {self._get_val(n.args[1])}")
+                    cond_uid = n.args[2]
+                    cond_rec = self.nmap.get(cond_uid)
+                    if (cond_rec is not None and cond_rec[1].op == "EXTRACT_0"
+                            and cond_rec[1].ty.startswith("v") and "b" in cond_rec[1].ty
+                            and cond_rec[1].args):
+                        inner_rec = self.nmap.get(cond_rec[1].args[0])
+                        if inner_rec is not None and not inner_rec[1].ty.startswith("v"):
+                            cond_uid = inner_rec[1].uid
+                    sel_fmf = self._fmf_sp() if ("f" in ty and "no_fmf" not in n.tags) else ""
+                    lines.append(f"  {r} = select{sel_fmf} i1 {self._get_val(cond_uid)}, {lty} {self._get_val(n.args[0])}, {lty} {self._get_val(n.args[1])}")
                 elif op == "op_188":  # DPDX / DPDY coarse
                     r = self._alloc()
                     self.val_map[n.uid] = r
@@ -1064,7 +1072,28 @@ class Lir2LlvmLowerer:
                     self.val_map[n.uid] = r
                     self._decl(iname, f"declare {lty} @{iname}({sty}) #1")
                     lines.append(f"  {r} = call {lty} @{iname}({sty} {self._get_val(n.args[0])})")
-                elif op in ("op_112", "op_113", "op_114", "op_116", "op_119", "op_121", "op_143", "op_145", "op_146", "op_147", "op_157", "op_158", "op_162"):
+                elif op in ("op_33", "op_36") and ("b" in ty):
+                    src_i = self.nmap.get(n.args[0])
+                    if src_i is not None and "b" in src_i[1].ty:
+                        self.val_map[n.uid] = self._get_val(n.args[0])
+                    else:
+                        r = self._alloc()
+                        self.val_map[n.uid] = r
+                        sty = lir_ty_to_llvm(src_i[1].ty) if src_i else "i32"
+                        cast_op = "sext" if op == "op_33" else "trunc"
+                        lines.append(f"  {r} = {cast_op} {sty} {self._get_val(n.args[0])} to {lty}")
+                elif op == "op_149":  # ISNAN
+                    src_i = self.nmap.get(n.args[0])
+                    src_lir_ty = src_i[1].ty if src_i else "f32"
+                    s_lty = lir_ty_to_llvm(src_lir_ty)
+                    sm = lir_ty_mangled(src_lir_ty)
+                    dm = f"v{ty[1]}i1" if ty.startswith("v") else "i1"
+                    iname = f"llvm.bifrost.isnan.{dm}.{sm}"
+                    r = self._alloc()
+                    self.val_map[n.uid] = r
+                    self._decl(iname, f"declare {lty} @{iname}({s_lty}) #1")
+                    lines.append(f"  {r} = call {lty} @{iname}({s_lty} {self._get_val(n.args[0])})")
+                elif op in ("op_112", "op_113", "op_114", "op_116", "op_119", "op_121", "op_123", "op_143", "op_145", "op_146", "op_147", "op_157", "op_158", "op_162", "op_173"):
                     m_ty = lir_ty_mangled(ty)
                     r = self._alloc()
                     self.val_map[n.uid] = r
@@ -1090,6 +1119,14 @@ class Lir2LlvmLowerer:
                         lines.append(f"  {r} = call{self._fmf_sp()} {lty} @{iname}({lty} {self._get_val(n.args[0])})")
                     elif op == "op_121":
                         iname = f"llvm.bifrost.rsqrt.fast.{m_ty}"
+                        self._decl(iname, f"declare {lty} @{iname}({lty}) #1")
+                        lines.append(f"  {r} = call{self._fmf_sp()} {lty} @{iname}({lty} {self._get_val(n.args[0])})")
+                    elif op == "op_123":
+                        iname = f"llvm.bifrost.sqrt.fast.{m_ty}"
+                        self._decl(iname, f"declare {lty} @{iname}({lty}) #1")
+                        lines.append(f"  {r} = call{self._fmf_sp()} {lty} @{iname}({lty} {self._get_val(n.args[0])})")
+                    elif op == "op_173":
+                        iname = f"llvm.trunc.{m_ty}"
                         self._decl(iname, f"declare {lty} @{iname}({lty}) #1")
                         lines.append(f"  {r} = call{self._fmf_sp()} {lty} @{iname}({lty} {self._get_val(n.args[0])})")
                     elif op == "op_143":
@@ -1169,10 +1206,16 @@ class Lir2LlvmLowerer:
                     self.val_map[n.uid] = r
                     self._decl("llvm.bifrost.z.emit", "declare i16 @llvm.bifrost.z.emit(float, i16) #3")
                     lines.append(f"  {r} = call i16 @llvm.bifrost.z.emit(float {self._get_val(n.args[0])}, i16 {self._get_val(n.args[2])})")
-                elif op == "op_126":  # NOT -> xor -1
+                elif op == "op_126":  # NOT -> xor -1 / true
                     r = self._alloc()
                     self.val_map[n.uid] = r
-                    neg1 = "<i8 -1, i8 -1, i8 -1, i8 -1>" if ty == "v4i8" else "-1"
+                    if lty == "i1":
+                        neg1 = "true"
+                        last_cond_reg = r
+                    elif ty == "v4i8":
+                        neg1 = "<i8 -1, i8 -1, i8 -1, i8 -1>"
+                    else:
+                        neg1 = "-1"
                     lines.append(f"  {r} = xor {lty} {self._get_val(n.args[0])}, {neg1}")
                 elif op == "LD_BUF_BASE" and ty == "v4f32":
                     r = self._alloc()
@@ -1184,7 +1227,6 @@ class Lir2LlvmLowerer:
                         f"i32 {self._get_val(n.args[0])}, i32 {self._get_val(n.args[1])}, i32 {self._get_val(n.args[2])}, metadata !{sysval_md})"
                     )
                 elif op == "LD_BUF_BASE":
-                    self.s3bo_count += 1
                     r = self._alloc()
                     self.val_map[n.uid] = r
                     a0 = self._eval_const_i32(n.args[0])
@@ -1193,9 +1235,16 @@ class Lir2LlvmLowerer:
                     a0_s = str(a0) if a0 is not None else self._get_val(n.args[0])
                     a1_s = str(a1) if a1 is not None else self._get_val(n.args[1])
                     a2_s = str(a2) if a2 is not None else self._get_val(n.args[2])
-                    self._decl("llvm.bifrost.ld.uniform.p1i8",
-                               "declare i8 addrspace(1)* @llvm.bifrost.ld.uniform.p1i8(i32, i32, i32) #1")
-                    lines.append(f"  {r} = call i8 addrspace(1)* @llvm.bifrost.ld.uniform.p1i8(i32 {a0_s}, i32 {a1_s}, i32 {a2_s})")
+                    if "ptr" in ty:
+                        self.s3bo_count += 1
+                        self._decl("llvm.bifrost.ld.uniform.p1i8",
+                                   "declare i8 addrspace(1)* @llvm.bifrost.ld.uniform.p1i8(i32, i32, i32) #1")
+                        lines.append(f"  {r} = call i8 addrspace(1)* @llvm.bifrost.ld.uniform.p1i8(i32 {a0_s}, i32 {a1_s}, i32 {a2_s})")
+                    else:
+                        m_ty = lir_ty_mangled(ty)
+                        iname = f"llvm.bifrost.ld.uniform.{m_ty}"
+                        self._decl(iname, f"declare {lty} @{iname}(i32, i32, i32) #1")
+                        lines.append(f"  {r} = call {lty} @{iname}(i32 {a0_s}, i32 {a1_s}, i32 {a2_s})")
                 elif op == "LD_BUF":
                     ptr_n = self.nmap[n.args[0]][1]
                     if ptr_n.op == "SYMBOL" and ptr_n.ty == "p6.ptr64":
@@ -1507,8 +1556,9 @@ class Lir2LlvmLowerer:
                     self._decl("llvm.bifrost.get.internal.vertex.id", "declare i32 @llvm.bifrost.get.internal.vertex.id() #1")
                     lines.append(f"  {ivid} = call i32 @llvm.bifrost.get.internal.vertex.id()")
                     lea = self._alloc()
-                    self._decl("llvm.bifrost.lea.attr.f32", "declare <3 x i32> @llvm.bifrost.lea.attr.f32(i32, i32, i32, i32) #1")
-                    lines.append(f"  {lea} = call <3 x i32> @llvm.bifrost.lea.attr.f32(i32 {ivid}, i32 0, i32 {self._get_val(n.args[0])}, i32 3)")
+                    lea_sfx = "f16" if ty in ("f16", "v2f16", "v3f16", "v4f16") else "f32"
+                    self._decl(f"llvm.bifrost.lea.attr.{lea_sfx}", f"declare <3 x i32> @llvm.bifrost.lea.attr.{lea_sfx}(i32, i32, i32, i32) #1")
+                    lines.append(f"  {lea} = call <3 x i32> @llvm.bifrost.lea.attr.{lea_sfx}(i32 {ivid}, i32 0, i32 {self._get_val(n.args[0])}, i32 3)")
                     e0 = self._alloc(); lines.append(f"  {e0} = extractelement <3 x i32> {lea}, i64 0")
                     e1 = self._alloc(); lines.append(f"  {e1} = extractelement <3 x i32> {lea}, i64 1")
                     i0 = self._alloc(); lines.append(f"  {i0} = insertelement <2 x i32> undef, i32 {e0}, i64 0")
@@ -1522,6 +1572,24 @@ class Lir2LlvmLowerer:
                     iname = f"llvm.bifrost.st.cvt.{m_ty}.p{as_num}{m_ty}"
                     self._decl(iname, f"declare void @{iname}({lty}, {lty} addrspace({as_num})*, i32) #3")
                     lines.append(f"  call void @{iname}({lty} {self._get_val(n.args[1])}, {lty} addrspace({as_num})* {ptr}, i32 {e2})")
+                elif op == "op_236":  # Coalesced FIFO vertex store -> lea.attr.u32 + st.ucvt
+                    ivid = self._alloc()
+                    self._decl("llvm.bifrost.get.internal.vertex.id", "declare i32 @llvm.bifrost.get.internal.vertex.id() #1")
+                    lines.append(f"  {ivid} = call i32 @llvm.bifrost.get.internal.vertex.id()")
+                    lea = self._alloc()
+                    self._decl("llvm.bifrost.lea.attr.u32", "declare <3 x i32> @llvm.bifrost.lea.attr.u32(i32, i32, i32, i32) #1")
+                    lines.append(f"  {lea} = call <3 x i32> @llvm.bifrost.lea.attr.u32(i32 {ivid}, i32 0, i32 {self._get_val(n.args[0])}, i32 3)")
+                    e0 = self._alloc(); lines.append(f"  {e0} = extractelement <3 x i32> {lea}, i64 0")
+                    e1 = self._alloc(); lines.append(f"  {e1} = extractelement <3 x i32> {lea}, i64 1")
+                    i0 = self._alloc(); lines.append(f"  {i0} = insertelement <2 x i32> undef, i32 {e0}, i64 0")
+                    i1 = self._alloc(); lines.append(f"  {i1} = insertelement <2 x i32> {i0}, i32 {e1}, i64 1")
+                    p64 = self._alloc(); lines.append(f"  {p64} = bitcast <2 x i32> {i1} to i64")
+                    ptr = self._alloc(); lines.append(f"  {ptr} = inttoptr i64 {p64} to {lty} addrspace(11)*")
+                    e2 = self._alloc(); lines.append(f"  {e2} = extractelement <3 x i32> {lea}, i64 2")
+                    m_ty = lir_ty_mangled(ty)
+                    iname = f"llvm.bifrost.st.ucvt.{m_ty}.p11{m_ty}"
+                    self._decl(iname, f"declare void @{iname}({lty}, {lty} addrspace(11)*, i32) #3")
+                    lines.append(f"  call void @{iname}({lty} {self._get_val(n.args[1])}, {lty} addrspace(11)* {ptr}, i32 {e2})")
                 elif op == "op_58":  # get.uniform.buffer.offset.i32
                     r = self._alloc()
                     self.val_map[n.uid] = r
@@ -1553,6 +1621,16 @@ class Lir2LlvmLowerer:
                         r = self._alloc()
                         self.val_map[n.uid] = r
                         lines.append(f"  {r} = bitcast [64 x i8]* {a} to i8*")
+                elif op == "op_226":  # Vertex gl_VertexIndex (get.vertex.index + baseVertex @ offset 76)
+                    vid = self._alloc()
+                    self._decl("llvm.bifrost.get.vertex.index", "declare i32 @llvm.bifrost.get.vertex.index() #1")
+                    lines.append(f"  {vid} = call i32 @llvm.bifrost.get.vertex.index()")
+                    bv = self._alloc()
+                    self._decl("llvm.bifrost.ld.uniform.i32", "declare i32 @llvm.bifrost.ld.uniform.i32(i32, i32, i32) #1")
+                    lines.append(f"  {bv} = call i32 @llvm.bifrost.ld.uniform.i32(i32 2, i32 76, i32 0)")
+                    r = self._alloc()
+                    self.val_map[n.uid] = r
+                    lines.append(f"  {r} = add i32 {vid}, {bv}")
                 elif op == "op_233":  # Fragment LD_VAR_INT (unsigned flat i32 varying)
                     r = self._alloc()
                     self.val_map[n.uid] = r

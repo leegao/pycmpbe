@@ -483,7 +483,7 @@ def run_conditional_select(mod: LIRModule, cfg: CompilerConfig) -> bool:
                     v_true = a0 if join_preds[0] == true_pred_id else a1
                     v_false = a1 if join_preds[0] == true_pred_id else a0
                 sel = _transform_selector(fn, head, cond, phi.ty)
-                mux = LIRNode(uid=fn.alloc_uid(), op="op_166", ty=phi.ty, args=[v_true, v_false, sel.uid])
+                mux = LIRNode(uid=fn.alloc_uid(), op="op_166", ty=phi.ty, args=[v_true, v_false, sel.uid], tags={"no_fmf"})
                 # cmpbep_build_node3 appends mux to tail of join; cmpbep_node_replace hoists before earliest same-BB user
                 join.nodes.append(mux)
                 first_use = next(

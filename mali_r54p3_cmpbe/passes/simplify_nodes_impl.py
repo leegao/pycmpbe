@@ -1376,6 +1376,34 @@ def cmpbep_constant_fold_node(fn: LIRFunction, b: LIRBlock, n: LIRNode, nmap: di
                 n.op, n.args, n.imm_text = "CONST", [], _format_int_const(res, bits)
                 _remove_if_dead(fn, [r0[1].uid, r1[1].uid])
                 return True
+    # cmpbep_constant_fold_ICMP (0x1d3fdc0): fold ICMP(CONST, CONST) using pred:* tag
+    if n.op == "ICMP" and len(n.args) == 2 and not n.ty.startswith("v"):
+        r0, r1 = nmap.get(n.args[0]), nmap.get(n.args[1])
+        if r0 and r1 and r0[1].op == "CONST" and r1[1].op == "CONST":
+            pred = next((t[5:] for t in n.tags if t.startswith("pred:")), None)
+            in_bits = _scalar_bits(r0[1].ty)
+            out_bits = _scalar_bits(n.ty)
+            if pred and in_bits in (8, 16, 32, 64) and out_bits in (8, 16, 32):
+                v0 = _parse_int_const(r0[1].imm_text)
+                v1 = _parse_int_const(r1[1].imm_text)
+                if v0 is not None and v1 is not None:
+                    mask = (1 << in_bits) - 1
+                    u0, u1 = v0 & mask, v1 & mask
+                    sign = 1 << (in_bits - 1)
+                    s0 = u0 - (1 << in_bits) if (u0 & sign) else u0
+                    s1 = u1 - (1 << in_bits) if (u1 & sign) else u1
+                    cmp_map = {
+                        "eq": u0 == u1, "ne": u0 != u1,
+                        "ult": u0 < u1, "ule": u0 <= u1, "ugt": u0 > u1, "uge": u0 >= u1,
+                        "slt": s0 < s1, "sle": s0 <= s1, "sgt": s0 > s1, "sge": s0 >= s1,
+                    }
+                    if pred in cmp_map:
+                        res_bits = ((1 << out_bits) - 1) if cmp_map[pred] else 0
+                        n.op, n.args, n.imm_text = "CONST", [], _format_int_const(res_bits, out_bits)
+                        n.tags = set()
+                        _remove_if_dead(fn, [r0[1].uid, r1[1].uid])
+                        _sink_before_first_use(b, [n], n.uid)
+                        return True
     # cmpbep_constant_fold_FPTRUNC (0x1d48850): f32 -> f16 round-to-nearest-even
     if n.op == "op_40" and n.ty == "f16" and len(n.args) == 1:
         r0 = nmap.get(n.args[0])
@@ -1499,13 +1527,53 @@ def transform_mux(fn: LIRFunction, n: LIRNode, nmap: dict) -> bool:
 
 
 def transform_shift(fn: LIRFunction, b: LIRBlock, n: LIRNode, nmap: dict) -> bool:
-    """Fold consecutive same-direction shifts by constants: SH(SH(x, c1), c2) -> SH(x, c1+c2) (0x1d70070)."""
+    """Simplify shifts (cmpbe_optimize_node 0x1d6f728..0x1d70198):
+    - LSHR/ASHR by bits//2 -> op_44.<half_ty>(x) + ZEXT/SEXT (0x1d6f728)
+    - LSHR(SHL(x, c), c) -> AND(x, (1 << (bits - c)) - 1)
+    - Consecutive same-direction shifts: SH(SH(x, c1), c2) -> SH(x, c1+c2) (0x1d70070).
+    """
     if n.op not in ("SHL", "op_164", "op_150", "LSHR", "ASHR") or len(n.args) != 2:
         return False
     li, ri = nmap.get(n.args[0]), nmap.get(n.args[1])
     if not (li and ri):
         return False
     ln, rn = li[1], ri[1]
+    bits = _scalar_bits(n.ty)
+    # 0x1d6f728..0x1d6f7d8: LSHR/ASHR by bits//2 -> op_44.<half_ty> + ZEXT/op_47
+    if n.op in ("op_164", "op_150") and rn.op == "CONST" and bits in (16, 32) and not n.ty.startswith("v"):
+        rv = _parse_int_const(rn.imm_text)
+        if rv is not None and (rv % bits) == (bits // 2):
+            half_ty = f"{n.ty[0]}{bits // 2}"
+            old_rn_uid = rn.uid
+            hi = LIRNode(uid=fn.alloc_uid(), op="op_44", ty=half_ty, args=[ln.uid])
+            pos = b.nodes.index(n)
+            b.nodes.insert(pos, hi)
+            n.op = "ZEXT" if n.op == "op_164" else "op_47"
+            n.args = [hi.uid]
+            _remove_if_dead(fn, [old_rn_uid])
+            _sink_before_first_use(b, [hi, n], n.uid)
+            return True
+    # LSHR(SHL(x, c), c) or LSHR(IMUL(x, 1<<c), c) -> AND(x, (1 << (bits - c)) - 1)
+    if n.op == "op_164" and rn.op == "CONST" and ln.op in ("SHL", "IMUL") and len(ln.args) == 2 and bits in (16, 32) and not n.ty.startswith("v"):
+        c1_rec = nmap.get(ln.args[1])
+        if c1_rec and c1_rec[1].op == "CONST":
+            v1 = _parse_int_const(c1_rec[1].imm_text)
+            v2 = _parse_int_const(rn.imm_text)
+            matched_c = (
+                v1 is not None and v2 is not None and 0 < v2 < bits
+                and ((ln.op == "SHL" and v1 == v2) or (ln.op == "IMUL" and v1 == (1 << v2)))
+            )
+            if matched_c:
+                mask_val = (1 << (bits - v2)) - 1
+                old_uids = [rn.uid, ln.uid, c1_rec[1].uid]
+                mc = LIRNode(uid=fn.alloc_uid(), op="CONST", ty=n.ty, imm_text=_format_int_const(mask_val, bits))
+                pos = b.nodes.index(n)
+                b.nodes.insert(pos, mc)
+                n.op = "AND"
+                n.args = [ln.args[0], mc.uid]
+                _remove_if_dead(fn, old_uids)
+                _sink_before_first_use(b, [mc, n], n.uid)
+                return True
     if ln.op != n.op or rn.op != "CONST" or len(ln.args) != 2:
         return False
     c1_rec = nmap.get(ln.args[1])
@@ -1782,7 +1850,8 @@ def p_simplify_nodes_upstream(mod: LIRModule, cfg: CompilerConfig) -> bool:
                         m_sh = re.match(r"(\d+)\s*\(0x([0-9a-fA-F]+)\)", si[1].imm_text)
                         if m_sh:
                             k = int(m_sh.group(1))
-                            if 1 <= k <= 15:
+                            max_k = 30 if n.ty == "i32" else 14
+                            if 1 <= k <= max_k:
                                 mul_val = 1 << k
                                 mul_imm = f"{mul_val} ({hex(mul_val)})"
                                 if fn.use_counts().get(si[1].uid, 0) == 1:
@@ -1828,16 +1897,7 @@ def p_simplify_nodes_upstream(mod: LIRModule, cfg: CompilerConfig) -> bool:
                         n.args = [tr.uid]
                         b.nodes.insert(idx, tr)
                         _remove_if_dead(fn, [cn.uid])
-                        cur_i = b.nodes.index(n)
-                        tr_i = b.nodes.index(tr)
-                        use_i = next((j for j in range(cur_i + 1, len(b.nodes)) if n.uid in b.nodes[j].args), None)
-                        if use_i is not None and tr_i == cur_i - 1 and use_i > cur_i + 1:
-                            if all(b.nodes[kk].op == "CONST" for kk in range(cur_i + 1, use_i)):
-                                b.nodes.pop(cur_i)
-                                b.nodes.pop(tr_i)
-                                ins = use_i - 2
-                                b.nodes.insert(ins, tr)
-                                b.nodes.insert(ins + 1, n)
+                        _sink_before_first_use(b, [tr, n], n.uid)
                         changed = True
                         nmap = fn.node_map()
                 elif n.op == "EXTRACT_0" and len(n.args) == 1:

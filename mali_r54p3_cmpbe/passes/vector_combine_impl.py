@@ -89,7 +89,7 @@ def remove_dead_pure_tree(fn: LIRFunction, uids: list[int]) -> bool:
         if rec is None:
             continue
         bb, node = rec
-        if len(bb.succs) == 2 and bb.nodes and bb.nodes[-1].uid == uid:
+        if len(bb.succs) == 2 and bb.nodes and bb.nodes[-1].uid == uid and node.ty in ("b8", "b16", "b32"):
             continue
         if node.op not in _REMOVABLE_PURE_OPS:
             continue

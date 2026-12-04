@@ -175,16 +175,21 @@ def run_pass_table(
     table: list[tuple[str, int, Pred]],
     *,
     stop_at: Optional[str] = None,
+    start_after: Optional[str] = None,
+    start_state: Optional[list[bool]] = None,
     enable_passes: Optional[set[str]] = None,
     disable_passes: Optional[set[str]] = None,
     trace: Optional[list[PassSnapshot]] = None,
     occurrence_counts: Optional[dict[str, int]] = None,
 ) -> tuple[LIRModule, bool]:
-    """Run a pass schedule table with optional stop-at, pass filtering, and snapshot tracing.
+    """Run a pass schedule table with optional start-after, stop-at, pass filtering, and snapshot tracing.
 
     Returns (mod, stopped_early).
     """
     stop_name, stop_occ = _parse_stop_spec(stop_at)
+    start_name, start_occ = _parse_stop_spec(start_after)
+    if start_state is None:
+        start_state = [start_name is None]
     en = enable_passes or set()
     dis = disable_passes or set()
     occ_map = occurrence_counts if occurrence_counts is not None else {}
@@ -197,11 +202,15 @@ def run_pass_table(
                 continue
             if pred is not None and not pred(cfg):
                 continue
+        occ = occ_map.get(pass_name, 0) + 1
+        occ_map[pass_name] = occ
+        if not start_state[0]:
+            if pass_name == start_name and occ == start_occ:
+                start_state[0] = True
+            continue
         desc = PASS_REGISTRY[pass_name]
         changed = bool(desc.impl(mod, cfg))
         mod.passes_executed.append(pass_name)
-        occ = occ_map.get(pass_name, 0) + 1
-        occ_map[pass_name] = occ
 
         if trace is not None:
             entry_fn = mod.entry
@@ -230,6 +239,7 @@ def run_full_lir_pipeline(
     cfg: CompilerConfig,
     *,
     stop_at: Optional[str] = None,
+    start_after: Optional[str] = None,
     enable_passes: Optional[set[str]] = None,
     disable_passes: Optional[set[str]] = None,
     only_passes: Optional[list[str]] = None,
@@ -237,11 +247,14 @@ def run_full_lir_pipeline(
 ) -> LIRModule:
     """Execute the complete early+late LIR pass pipeline (or a filtered subset)."""
     occ_map: dict[str, int] = {}
+    start_state = [start_after is None]
     if only_passes is not None:
         custom_table: list[tuple[str, int, Pred]] = [(p, 0, None) for p in only_passes]
         run_pass_table(
             mod, cfg, custom_table,
             stop_at=stop_at,
+            start_after=start_after,
+            start_state=start_state,
             enable_passes=enable_passes,
             disable_passes=disable_passes,
             trace=trace,
@@ -253,6 +266,8 @@ def run_full_lir_pipeline(
     _, stopped = run_pass_table(
         mod, cfg, early,
         stop_at=stop_at,
+        start_after=start_after,
+        start_state=start_state,
         enable_passes=enable_passes,
         disable_passes=disable_passes,
         trace=trace,
@@ -262,6 +277,8 @@ def run_full_lir_pipeline(
         run_pass_table(
             mod, cfg, late,
             stop_at=stop_at,
+            start_after=start_after,
+            start_state=start_state,
             enable_passes=enable_passes,
             disable_passes=disable_passes,
             trace=trace,

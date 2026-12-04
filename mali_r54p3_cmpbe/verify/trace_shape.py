@@ -252,6 +252,8 @@ KNOWN_PASS_SHAPES: dict[str, PassShapeSpec] = {
             "cmpbep_constant_fold_BITCAST": "simplify_nodes_impl.cmpbep_constant_fold_node (0x1d42550)",
             "cmpbep_constant_fold_SWIZZLE": "simplify_nodes_impl.cmpbep_constant_fold_node (0x1d517d0)",
             "cmpbep_constant_fold_VECTOR_COMBINE": "vector_combine_impl.cmpbep_constant_fold_vector_combine (0x1d52340)",
+            "cmpbep_constant_fold_ICMP": "simplify_nodes_impl.cmpbep_constant_fold_node (0x1d3fdc0)",
+            "create_constant_helper": "simplify_nodes_impl._format_int_const (0x1d7fc10)",
             "cmpbep_constant_fold_FPTRUNC": "simplify_nodes_impl.cmpbep_constant_fold_node (0x1d48850)",
         },
     ),
@@ -483,6 +485,7 @@ KNOWN_PASS_SHAPES: dict[str, PassShapeSpec] = {
         expected_helpers={
             "program_metadata_pass": "p_program_metadata_pass",
             "find_ssbo_stores_recurse": "find_ssbo_stores_recurse",
+            "cmpbe_is_store_to_any_pos_fifo_attr": "annotate_lir_from_spirv pos_fifo tag (0x1d9d280)",
         },
     ),
     "spirv_addr_alloc": PassShapeSpec(
@@ -505,6 +508,10 @@ KNOWN_PASS_SHAPES: dict[str, PassShapeSpec] = {
         expected_helpers={
             "rewrite_fifo_attributes": "p_coalesce_fifo_attributes (0x1dccd10)",
             "cmpbe_is_store_to_any_pos_fifo_attr": "annotate_lir_from_spirv pos_fifo tag (0x1d9d280)",
+            "cmpbep_attribs_new": "p_coalesce_fifo_attributes (coalesced SYMBOL)",
+            "is_possible_to_remove_unused": "p_coalesce_fifo_attributes (tombstone check)",
+            "cmpbep_node_bypass_cdep_edge_set": "p_coalesce_fifo_attributes (store bypass)",
+            "cmpbep_node_remove": "p_coalesce_fifo_attributes (fn.sweep_st2)",
         },
     ),
     "cmpbep_noperspective_interpolation": PassShapeSpec(

@@ -566,6 +566,7 @@ def compile_spirv_to_lir_and_llvm(
     gpu_id: Optional[int] = None,
     emit: str = "lir-full",
     stop_at: Optional[str] = None,
+    start_after: Optional[str] = None,
     enable_passes: Optional[set[str]] = None,
     disable_passes: Optional[set[str]] = None,
     only_passes: Optional[list[str]] = None,
@@ -615,6 +616,7 @@ def compile_spirv_to_lir_and_llvm(
         mod,
         cfg,
         stop_at=lir_stop,
+        start_after=start_after,
         enable_passes=enable_passes,
         disable_passes=disable_passes,
         only_passes=only_passes,
@@ -720,6 +722,7 @@ def compare_waterfall(
     entry: Optional[str] = None,
     core: str = "Mali-G615",
     stop_at: Optional[str] = None,
+    start_from: Optional[str] = None,
     include_llvm: bool = True,
     include_newpm: bool = True,
     oracle_bin: str = DEFAULT_ORACLE,
@@ -764,6 +767,66 @@ def compare_waterfall(
     if not legalize_dumps:
         raise RuntimeError(f"Oracle emitted no legalize_cfg dump for {spirv_path}")
 
+    # Optional oracle-stage seeding (--start-from <stage[:occ]>):
+    # Allows isolating downstream LIR or NewPM passes by seeding from the
+    # oracle's reference IR at the requested stage.
+    start_base = strip_stop_occurrence(start_from) if start_from else None
+    start_occ = 1
+    if start_from and ":" in start_from:
+        _, _occ_s = start_from.rsplit(":", 1)
+        if _occ_s.isdigit():
+            start_occ = int(_occ_s)
+
+    if start_base == "DummyModulePass":
+        report = WaterfallReport(shader=os.path.basename(spirv_path), stage=resolved_stage)
+        if ores.llvm_ir is not None and want_newpm and ores.newpm_dumps:
+            newpm_seq = [d.pass_name for d in ores.newpm_dumps]
+            newpm_stop = stop_at if stop_base in IMPLEMENTED_NEWPM_PASSES else None
+            _, py_newpm_snaps = run_newpm_pipeline(
+                ores.llvm_ir,
+                pass_sequence=newpm_seq,
+                stop_at=newpm_stop,
+            )
+            py_npm_by_key = {(sn.pass_name, sn.occurrence): sn for sn in py_newpm_snaps}
+            npm_occ: dict[str, int] = {}
+            for idx_npm, od_npm in enumerate(ores.newpm_dumps, 1):
+                nocc = npm_occ.get(od_npm.pass_name, 0) + 1
+                npm_occ[od_npm.pass_name] = nocc
+                snap_npm = py_npm_by_key.get((od_npm.pass_name, nocc))
+                if snap_npm is None:
+                    continue
+                py_body = "\n".join(normalize_llvm_body(snap_npm.ir_text))
+                or_body = "\n".join(normalize_llvm_body(od_npm.body))
+                comp_npm = StageComparison(
+                    stage_label=f"NewPM #{idx_npm:02d}: {od_npm.pass_name} (occ={nocc})",
+                    pass_name=od_npm.pass_name,
+                    occurrence=nocc,
+                    layer="NewPM",
+                    matched=(py_body == or_body),
+                    py_text=py_body,
+                    oracle_text=or_body,
+                )
+                report.comparisons.append(comp_npm)
+                if not comp_npm.matched and report.first_divergence is None:
+                    report.first_divergence = comp_npm
+        return report
+
+    seed_dumps = legalize_dumps
+    lir_start_after: Optional[str] = None
+    if start_base in IMPLEMENTED_LIR_PASSES:
+        seen_s = 0
+        matched_od = None
+        for od_s in ores.pass_dumps:
+            if od_s.body.strip() and od_s.pass_name == start_base:
+                seen_s += 1
+                if seen_s == start_occ:
+                    matched_od = od_s
+                    break
+        if matched_od is None:
+            raise RuntimeError(f"Oracle emitted no dump for --start-from {start_from}")
+        seed_dumps = [matched_od.body]
+        lir_start_after = f"{start_base}:{start_occ}"
+
     py_res = compile_spirv_to_lir_and_llvm(
         spirv_path,
         stage=resolved_stage,
@@ -771,7 +834,8 @@ def compare_waterfall(
         core=core,
         emit="llvm-ir" if (include_llvm and stop_base not in IMPLEMENTED_LIR_PASSES) else "lir-full",
         stop_at=stop_at if stop_base in (IMPLEMENTED_LIR_PASSES | IMPLEMENTED_LIR2LLVM_PASSES) else None,
-        initial_lir_dumps=legalize_dumps,
+        start_after=lir_start_after,
+        initial_lir_dumps=seed_dumps,
         oracle_bin=oracle_bin,
         ddk_so=ddk_so,
         libcpp_so=libcpp_so,
@@ -934,6 +998,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     )
     p.add_argument("--pass", dest="pass_filter", default=None, help="Filter emitted IR to a single pass name")
     p.add_argument("--stop-at", dest="stop_at", default=None, help="Stop compilation after pass <name> and emit its IR")
+    p.add_argument("--start-from", dest="start_from", default=None, help="Seed waterfall from oracle IR at <stage[:occ]> (e.g. simplify_nodes:1 or DummyModulePass)")
     p.add_argument("--enable-pass", dest="enable_pass", default=None, help="Enable specific pass(es), comma-separated")
     p.add_argument("--disable-pass", dest="disable_pass", default=None, help="Disable specific pass(es), comma-separated")
     p.add_argument("--passes", dest="only_passes", default=None, help="Run only the specified pass(es), comma-separated")
@@ -994,6 +1059,7 @@ def main(argv: Optional[list[str]] = None) -> int:
                 entry=args.entry,
                 core=args.core,
                 stop_at=args.stop_at,
+                start_from=args.start_from,
                 include_llvm=not args.no_llvm,
                 oracle_bin=args.oracle,
                 ddk_so=args.ddk,
