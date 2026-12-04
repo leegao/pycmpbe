@@ -15,7 +15,10 @@ from mali_r54p3_cmpbe.codec import format_f32_const, parse_f32_const
 from mali_r54p3_cmpbe.config import CompilerConfig
 from mali_r54p3_cmpbe.ir import LIRBlock, LIRFunction, LIRModule, LIRNode
 from mali_r54p3_cmpbe.passes.vector_combine_impl import (
+    _parse_const_lane_bits,
+    _parse_ty,
     cmpbep_constant_fold_vector_combine,
+    format_const_for_type,
     optimize_swizzle_of_phi,
     remove_dead_pure_tree,
     seed_vector_payloads,
@@ -1373,6 +1376,60 @@ def cmpbep_constant_fold_node(fn: LIRFunction, b: LIRBlock, n: LIRNode, nmap: di
                 n.op, n.args, n.imm_text = "CONST", [], _format_int_const(res, bits)
                 _remove_if_dead(fn, [r0[1].uid, r1[1].uid])
                 return True
+    # cmpbep_constant_fold_FPTRUNC (0x1d48850): f32 -> f16 round-to-nearest-even
+    if n.op == "op_40" and n.ty == "f16" and len(n.args) == 1:
+        r0 = nmap.get(n.args[0])
+        if r0 and r0[1].op == "CONST" and r0[1].ty == "f32":
+            fv = parse_f32_const(r0[1].imm_text)
+            if fv is not None:
+                try:
+                    h_bits = struct.unpack("<H", struct.pack("<e", fv))[0]
+                except OverflowError:
+                    h_bits = 0xFC00 if math.copysign(1.0, fv) < 0 else 0x7C00
+                n.op, n.args = "CONST", []
+                n.const_lanes = [h_bits]
+                n.imm_text = f"{h_bits} ({hex(h_bits)})"
+                _remove_if_dead(fn, [r0[1].uid])
+                return True
+    # cmpbep_constant_fold_SWIZZLE (0x1d517d0): EXTRACT_0(CONST) with explicit swizzle
+    if n.op == "EXTRACT_0" and len(n.args) == 1 and n.swizzle is not None:
+        r0 = nmap.get(n.args[0])
+        if r0 and r0[1].op == "CONST":
+            sn = r0[1]
+            src_lanes = list(sn.const_lanes) if sn.const_lanes is not None else _parse_const_lane_bits(sn.imm_text, sn.ty)
+            if src_lanes:
+                out_lanes = [src_lanes[idx] if 0 <= idx < len(src_lanes) else 0 for idx in n.swizzle]
+                n.op, n.args, n.swizzle = "CONST", [], None
+                n.const_lanes = out_lanes
+                n.imm_text = format_const_for_type(out_lanes[0], n.ty)
+                remove_dead_pure_tree(fn, [sn.uid])
+                return True
+    # cmpbep_constant_fold_BITCAST (0x1d42550): raw little-endian byte reinterpretation
+    if n.op == "BITCAST" and len(n.args) == 1:
+        r0 = nmap.get(n.args[0])
+        if r0 and r0[1].op == "CONST":
+            sn = r0[1]
+            sp, dp = _parse_ty(sn.ty), _parse_ty(n.ty)
+            if sp and dp and sp[0] * sp[2] == dp[0] * dp[2] and sp[2] % 8 == 0 and dp[2] % 8 == 0:
+                src_vlen, _, src_bits = sp
+                dst_vlen, _, dst_bits = dp
+                if sn.const_lanes is not None:
+                    src_lanes = list(sn.const_lanes)
+                elif src_vlen == 1 or (sn.imm_text and "," in sn.imm_text):
+                    src_lanes = _parse_const_lane_bits(sn.imm_text, sn.ty)
+                else:
+                    src_lanes = None
+                if src_lanes:
+                    if len(src_lanes) == src_vlen:
+                        sb = src_bits // 8
+                        db = dst_bits // 8
+                        raw = b"".join(int(v & ((1 << src_bits) - 1)).to_bytes(sb, "little") for v in src_lanes)
+                        dst_lanes = [int.from_bytes(raw[i * db:(i + 1) * db], "little") for i in range(dst_vlen)]
+                        n.op, n.args = "CONST", []
+                        n.const_lanes = dst_lanes
+                        n.imm_text = format_const_for_type(dst_lanes[0], n.ty)
+                        remove_dead_pure_tree(fn, [sn.uid])
+                        return True
     return False
 
 

@@ -1,0 +1,534 @@
+"""Upstream-faithful conditional_select (if-conversion) pass (0x1d38e30).
+
+Implements:
+  - Conditional DISCARD triangle hoisting (`try_rewrite_discard`)
+  - Postorder diamond & triangle if-conversion (`cmpbep_do_optimize_conditional_selects` 0x1d38e30)
+  - Op-weight cost model (`cmpbep_calc_op_weight` 0x1da8630)
+  - Selector bit-width/vector adaptation (`cmpbe_transform_selector` 0x1da9410)
+  - Consumer-hoisting block merge (`cmpbep_move_node_to_bb` 0x1da7480 + `list_move_up_before` 0x1d9dae0)
+"""
+from __future__ import annotations
+
+import re
+from typing import Optional
+
+from mali_r54p3_cmpbe.config import CompilerConfig
+from mali_r54p3_cmpbe.ir import LIRBlock, LIRFunction, LIRModule, LIRNode
+
+# Texture / derivative / barrier ops forbidden from speculative if-conversion (0xbc..0xc1)
+_FORBIDDEN_IFCONV_OPS = frozenset({
+    "op_188", "op_189", "op_190", "op_191", "op_192", "op_193",
+    "op_99", "op_100", "op_196", "op_214", "op_216", "op_217", "op_226", "op_236",
+    "op_252", "LD_BUF", "ST_BUF", "DISCARD", "CALL", "BARRIER",
+})
+
+_TY_RE = re.compile(r"^(?:v(\d+))?([fib])(\d+)$")
+_MAX_NODES_IN_BB = 1024
+
+
+def _parse_ty(ty: str) -> Optional[tuple[int, str, int]]:
+    m = _TY_RE.match(ty)
+    if not m:
+        return None
+    vlen = int(m.group(1)) if m.group(1) else 1
+    return vlen, m.group(2), int(m.group(3))
+
+
+def _calc_op_weight(
+    uid: int,
+    bb: LIRBlock,
+    bb_nodes: dict[int, LIRNode],
+    visited: set[int],
+) -> int:
+    """Compute speculative execution weight inside `bb` (cmpbep_calc_op_weight 0x1da8630)."""
+    if uid in visited or uid not in bb_nodes:
+        return 0
+    visited.add(uid)
+    n = bb_nodes[uid]
+    if n.op == "PHI":
+        return 1
+    n_args = len(n.args)
+    if n_args == 1:
+        w = 3
+    elif n_args == 2:
+        w = 2
+    else:
+        w = 1
+    for a in n.args:
+        w += _calc_op_weight(a, bb, bb_nodes, visited)
+    return w
+
+
+def _list_move_up_before(b: LIRBlock, target_idx: int, node: LIRNode) -> None:
+    """Move `node` and its transitive same-BB dependencies above `target_idx` (0x1d9dae0)."""
+    idx_map = {x.uid: idx for idx, x in enumerate(b.nodes)}
+    cur_idx = idx_map.get(node.uid)
+    if cur_idx is None or cur_idx < target_idx:
+        return
+    # Collect `node` and any same-BB operand sitting at or after `target_idx`
+    to_move: list[LIRNode] = []
+    seen: set[int] = set()
+
+    def collect(nd: LIRNode) -> None:
+        if nd.uid in seen:
+            return
+        pos = idx_map.get(nd.uid)
+        if pos is None or pos < target_idx:
+            return
+        seen.add(nd.uid)
+        for a in reversed(nd.args):
+            apos = idx_map.get(a)
+            if apos is not None and apos >= target_idx:
+                collect(b.nodes[apos])
+        to_move.append(nd)
+
+    collect(node)
+    move_ids = {x.uid for x in to_move}
+    # Preserve relative order of remaining nodes; insert `to_move` right before `target_idx`
+    target_uid = b.nodes[target_idx].uid
+    rest = [x for x in b.nodes if x.uid not in move_ids]
+    ins_at = next((i for i, x in enumerate(rest) if x.uid == target_uid), len(rest))
+    b.nodes = rest[:ins_at] + to_move + rest[ins_at:]
+
+
+def _move_node_to_bb(node: LIRNode, src_bb: LIRBlock, dst_bb: LIRBlock) -> None:
+    """Move `node` from `src_bb` to `dst_bb`, hoisting before earliest same-BB user (0x1da7480)."""
+    src_bb.nodes = [x for x in src_bb.nodes if x.uid != node.uid]
+    dst_bb.nodes.append(node)
+    first_use_idx = next(
+        (idx for idx, x in enumerate(dst_bb.nodes[:-1]) if x.st != 2 and x.op != "PHI" and node.uid in x.args),
+        None,
+    )
+    if first_use_idx is not None:
+        _list_move_up_before(dst_bb, first_use_idx, node)
+
+
+def _transform_selector(fn: LIRFunction, head: LIRBlock, cond: LIRNode, phi_ty: str) -> LIRNode:
+    """Adapt branch selector to match PHI width and vector length (cmpbe_transform_selector 0x1da9410)."""
+    cp = _parse_ty(cond.ty)
+    pp = _parse_ty(phi_ty)
+    if cp is None or pp is None:
+        return cond
+    c_vlen, _c_kind, c_bits = cp
+    p_vlen, _p_kind, p_bits = pp
+    sel = cond
+    if c_bits != p_bits:
+        op = "op_33" if c_bits < p_bits else "op_36"
+        new_ty = f"v{c_vlen}b{p_bits}" if c_vlen > 1 else f"b{p_bits}"
+        sel = LIRNode(uid=fn.alloc_uid(), op=op, ty=new_ty, args=[sel.uid])
+        head.nodes.append(sel)
+    if p_vlen != c_vlen:
+        vec_ty = f"v{p_vlen}b{p_bits}" if p_vlen > 1 else f"b{p_bits}"
+        sel = LIRNode(
+            uid=fn.alloc_uid(),
+            op="EXTRACT_0",
+            ty=vec_ty,
+            args=[sel.uid],
+            swizzle=[0] * p_vlen,
+        )
+        head.nodes.append(sel)
+    return sel
+
+
+def _compute_idom(fn: LIRFunction) -> dict[int, Optional[int]]:
+    dom = fn.compute_dominators()
+    entry = fn.entry_block()
+    entry_id = entry.bb_id if entry else -1
+    idom: dict[int, Optional[int]] = {}
+    for bid, dset in dom.items():
+        if bid == entry_id:
+            idom[bid] = None
+            continue
+        strict = dset - {bid}
+        best = None
+        best_sz = -1
+        for c in strict:
+            sz = len(dom.get(c, set()))
+            if sz > best_sz:
+                best_sz = sz
+                best = c
+        idom[bid] = best
+    return idom
+
+
+def _branch_source(
+    b: LIRBlock,
+    fn: LIRFunction,
+    idom: dict[int, Optional[int]],
+    cached_src: dict[int, Optional[LIRNode]],
+) -> Optional[LIRNode]:
+    """Return the branch condition node for a 2-successor conditional block."""
+    if b.bb_id in cached_src:
+        return cached_src[b.bb_id]
+    if len(b.succs) != 2:
+        return None
+    nmap = fn.node_map()
+
+    def _find_local_cond(blk: LIRBlock) -> Optional[LIRNode]:
+        used_in_blk = {a for x in blk.nodes if x.st != 2 for a in x.args}
+        # Prefer a bool node with no same-BB consumer (true branch source, not MUX selector)
+        other_bb_nots = {
+            x.args[0]
+            for ob in fn.blocks
+            if ob.bb_id != blk.bb_id
+            for x in ob.nodes
+            if x.op == "op_126" and len(x.args) == 1
+        }
+        for n in reversed(blk.nodes):
+            if n.st != 2 and n.ty in ("b8", "b16", "b32") and n.uid not in used_in_blk:
+                cur = n
+                if cur.op == "op_126" and len(cur.args) == 1 and cur.uid in other_bb_nots and cur.args[0] in nmap:
+                    cur = nmap[cur.args[0]][1]
+                while cur.op in ("op_33", "op_36") and cur.args and cur.args[0] in nmap:
+                    cur = nmap[cur.args[0]][1]
+                return cur
+        # Fallback: last bool node not directly feeding a same-BB op_166
+        mux_sels = {x.args[2] for x in blk.nodes if x.op == "op_166" and len(x.args) == 3}
+        for n in reversed(blk.nodes):
+            if n.st != 2 and n.ty in ("b8", "b16", "b32") and n.uid not in mux_sels:
+                cur = n
+                while cur.op in ("op_33", "op_36") and cur.args and cur.args[0] in nmap:
+                    cur = nmap[cur.args[0]][1]
+                return cur
+        return None
+
+    loc = _find_local_cond(b)
+    if loc is not None:
+        cached_src[b.bb_id] = loc
+        return loc
+    # Walk up immediate dominator chain for shared-condition consecutive if-chains
+    cur = idom.get(b.bb_id)
+    seen = {b.bb_id}
+    while cur is not None and cur not in seen:
+        seen.add(cur)
+        if cur in cached_src and cached_src[cur] is not None:
+            cached_src[b.bb_id] = cached_src[cur]
+            return cached_src[cur]
+        cb = fn.block_by_id(cur)
+        if cb is not None:
+            loc = _find_local_cond(cb)
+            if loc is not None:
+                cached_src[b.bb_id] = loc
+                return loc
+        cur = idom.get(cur)
+    return None
+
+
+def _can_speculate_arm(arm: LIRBlock, head_id: int, preds_map: dict[int, list[int]]) -> bool:
+    """Check whether a triangle/diamond arm can be speculatively if-converted (0x1d39ec4..0x1d3a0c8)."""
+    if len(arm.succs) != 1:
+        return False
+    if any(p != head_id for p in preds_map.get(arm.bb_id, [])):
+        return False
+    for n in arm.nodes:
+        if n.op == "PHI":
+            return False
+        if n.op in _FORBIDDEN_IFCONV_OPS:
+            return False
+        if n.op.startswith("op_"):
+            try:
+                if int(n.op[3:]) >= 195:
+                    return False
+            except ValueError:
+                pass
+    return True
+
+
+def _try_ifconv_discard(fn: LIRFunction) -> set[int]:
+    """If-convert conditional DISCARD triangle (try_rewrite_discard, probe_07)."""
+    rewritten: set[int] = set()
+    for b in fn.blocks:
+        if len(b.succs) == 2 and b.nodes:
+            cond_node = next((n for n in reversed(b.nodes) if n.op in ("FCMP", "ICMP")), None)
+            if cond_node is None:
+                continue
+            t_bb = fn.block_by_id(b.succs[1])
+            if t_bb and len(t_bb.nodes) == 2 and t_bb.nodes[0].op == "CONST" and t_bb.nodes[1].op == "DISCARD":
+                disc = LIRNode(uid=fn.alloc_uid(), op="DISCARD", ty=t_bb.nodes[1].ty, args=[cond_node.uid])
+                c0 = LIRNode(uid=fn.alloc_uid(), op="CONST", ty="b16", imm_text="0 (0x0)")
+                b.nodes.extend([disc, c0])
+                t_bb.nodes[0].st = 2
+                t_bb.nodes = [t_bb.nodes[0]]
+                rewritten.add(b.bb_id)
+    return rewritten
+
+
+def _postorder_blocks(fn: LIRFunction) -> list[LIRBlock]:
+    """Return reachable blocks in DFS postorder (matching cmpbep_bb_iter_postorder 0x1d97fc0)."""
+    entry = fn.entry_block()
+    if entry is None:
+        return list(fn.blocks)
+    by_id = {b.bb_id: b for b in fn.blocks}
+    visited: set[int] = set()
+    order: list[LIRBlock] = []
+
+    def dfs(bid: int) -> None:
+        if bid in visited or bid not in by_id:
+            return
+        visited.add(bid)
+        bb = by_id[bid]
+        for s in bb.succs:
+            dfs(s)
+        order.append(bb)
+
+    dfs(entry.bb_id)
+    return order
+
+
+def run_conditional_select(mod: LIRModule, cfg: CompilerConfig) -> bool:
+    """Upstream-structured conditional_select pass (0x1d38e30)."""
+    changed = False
+    max_weight = 8 if cfg.stage == "fragment" else 20
+    for fn in mod.functions:
+        discard_heads = _try_ifconv_discard(fn)
+        if discard_heads:
+            changed = True
+        # Phase 2: Postorder diamond / triangle if-conversion (0x1d39d68..0x1d3a87c)
+        idom = _compute_idom(fn)
+        cached_src: dict[int, Optional[LIRNode]] = {}
+        nmap_all = fn.node_map()
+        global_uses = fn.use_counts()
+
+        # Pre-seed local branch sources for 2-succ blocks with a single unambiguous local bool node
+        local_unused_bools: dict[int, list[LIRNode]] = {}
+        for _b in fn.blocks:
+            used_in_b = {a for x in _b.nodes if x.st != 2 for a in x.args}
+            unused_b = [
+                n for n in _b.nodes
+                if n.st != 2 and n.ty in ("b8", "b16", "b32") and n.uid not in used_in_b
+            ]
+            local_unused_bools[_b.bb_id] = unused_b
+
+        # Resolve paired op_126(c) chains: if a 2-succ block `h` has join PHI flowing into a
+        # downstream 2-succ block whose local condition is op_126(c), then `h` branches on `c`.
+        # First collect blocks whose sole local unused bool is op_126(c)
+        not_cond_by_phi: dict[int, LIRNode] = {}
+        for _b in fn.blocks:
+            if len(_b.succs) != 2:
+                continue
+            ub = local_unused_bools.get(_b.bb_id, [])
+            if len(ub) == 1 and ub[0].op == "op_126" and len(ub[0].args) == 1:
+                inner_r = nmap_all.get(ub[0].args[0])
+                if inner_r is not None:
+                    # Find PHIs in _b's immediate join (succs[0] or succs[1])
+                    for sid in _b.succs:
+                        sb = fn.block_by_id(sid)
+                        if sb:
+                            for pn in sb.nodes:
+                                if pn.op == "PHI":
+                                    for pa in pn.args:
+                                        not_cond_by_phi[pa] = inner_r[1]
+        for _b in fn.blocks:
+            if len(_b.succs) != 2 or len(local_unused_bools.get(_b.bb_id, [])) == 1:
+                continue
+            for sid in _b.succs:
+                sb = fn.block_by_id(sid)
+                if sb:
+                    for pn in sb.nodes:
+                        if pn.op == "PHI" and pn.uid in not_cond_by_phi:
+                            cand = not_cond_by_phi[pn.uid]
+                            if cand.uid in nmap_all:
+                                # Only bind if cand is in _b or dominates _b
+                                cbb = nmap_all[cand.uid][0].bb_id
+                                if cand.op not in ("op_33", "op_36") and len(local_unused_bools.get(cbb, [])) >= 2:
+                                    cur = _b.bb_id
+                                    while cur is not None:
+                                        if cur == cbb:
+                                            cached_src[_b.bb_id] = cand
+                                            break
+                                        cur = idom.get(cur)
+
+        # Resolve ordered multi-ICMP dispatch chains (e.g. switch/if-else ladder on same value):
+        # if a dominating block has k >= 2 unused ICMPs [c0..ck-1] comparing the same LHS against
+        # distinct constants, assign c0..ck-1 in order to consecutive 2-succ triangle heads.
+        for dom_b in fn.blocks:
+            icmps = [
+                n for n in local_unused_bools.get(dom_b.bb_id, [])
+                if n.op == "ICMP" and len(n.args) == 2 and global_uses.get(n.uid, 0) == 0
+            ]
+            if len(icmps) < 2:
+                continue
+            # Group by shared LHS arg[0]
+            by_lhs: dict[int, list[LIRNode]] = {}
+            for ic in icmps:
+                by_lhs.setdefault(ic.args[0], []).append(ic)
+            for lhs_u, group in by_lhs.items():
+                if len(group) < 2:
+                    continue
+                k = len(group)
+                # Find chains of length k starting at any 2-succ block dominated by dom_b
+                # where each step goes head -> join (succs[0]) and succs[1] -> join
+                dom_map = fn.compute_dominators()
+                visited_starts: set[int] = set()
+                for cand_b in reversed(fn.blocks):
+                    if cand_b.bb_id in visited_starts or dom_b.bb_id not in dom_map.get(cand_b.bb_id, set()):
+                        continue
+                    chain: list[LIRBlock] = []
+                    cur_b: Optional[LIRBlock] = cand_b
+                    while cur_b is not None and len(chain) < k:
+                        if len(cur_b.succs) != 2 or cur_b.bb_id in cached_src:
+                            break
+                        if len(chain) > 0 and local_unused_bools.get(cur_b.bb_id):
+                            break
+                        s0 = fn.block_by_id(cur_b.succs[0])
+                        s1 = fn.block_by_id(cur_b.succs[1])
+                        if s0 is None or s1 is None:
+                            break
+                        if len(s1.succs) == 1 and s1.succs[0] == s0.bb_id:
+                            chain.append(cur_b)
+                            cur_b = s0
+                        else:
+                            break
+                    if len(chain) == k:
+                        for cb, ic_node in zip(chain, group):
+                            cached_src[cb.bb_id] = ic_node
+                            visited_starts.add(cb.bb_id)
+
+        # Pre-seed remaining 2-succ blocks
+        for _b in fn.blocks:
+            if len(_b.succs) == 2 and _b.bb_id not in cached_src:
+                _branch_source(_b, fn, idom, cached_src)
+        deleted_ids: set[int] = set()
+        for head in _postorder_blocks(fn):
+            if head.bb_id in deleted_ids or head.bb_id in discard_heads or len(head.succs) != 2:
+                continue
+            cond = _branch_source(head, fn, idom, cached_src)
+            if cond is None:
+                continue
+            s0_id, s1_id = head.succs[0], head.succs[1]
+            if s0_id == head.bb_id or s1_id == head.bb_id:
+                continue
+            if s0_id in deleted_ids or s1_id in deleted_ids:
+                continue
+            s0 = fn.block_by_id(s0_id)
+            s1 = fn.block_by_id(s1_id)
+            if s0 is None or s1 is None:
+                continue
+
+            preds_map = fn.preds_map()
+            true_bb: Optional[LIRBlock] = None
+            false_bb: Optional[LIRBlock] = None
+            join: Optional[LIRBlock] = None
+
+            if s0_id == s1_id:
+                join = s0
+            elif len(s1.succs) == 1 and s1.succs[0] == s0_id:
+                join = s0
+                true_bb = s1
+            elif len(s0.succs) == 1 and s0.succs[0] == s1_id:
+                join = s1
+                false_bb = s0
+            elif len(s0.succs) == 1 and len(s1.succs) == 1 and s0.succs[0] == s1.succs[0]:
+                join = fn.block_by_id(s0.succs[0])
+                true_bb = s1
+                false_bb = s0
+            else:
+                continue
+
+            if join is None or join.bb_id in deleted_ids:
+                continue
+            join_preds = preds_map.get(join.bb_id, [])
+            if len(join_preds) != 2:
+                continue
+            if true_bb is not None and not _can_speculate_arm(true_bb, head.bb_id, preds_map):
+                continue
+            if false_bb is not None and not _can_speculate_arm(false_bb, head.bb_id, preds_map):
+                continue
+
+            total_nodes = (
+                len(head.nodes)
+                + len(join.nodes)
+                + (len(true_bb.nodes) if true_bb else 0)
+                + (len(false_bb.nodes) if false_bb else 0)
+            )
+            if total_nodes > _MAX_NODES_IN_BB:
+                continue
+
+            # Compute speculative weights for join PHIs (0x1d3a0dc..0x1d3a2c8)
+            phis = [n for n in join.nodes if n.op == "PHI"]
+            true_nodes = {n.uid: n for n in true_bb.nodes} if true_bb else {}
+            false_nodes = {n.uid: n for n in false_bb.nodes} if false_bb else {}
+            true_pred_id = true_bb.bb_id if true_bb is not None else head.bb_id
+            false_pred_id = false_bb.bb_id if false_bb is not None else head.bb_id
+
+            w_true = 0
+            w_false = 0
+            vis_t: set[int] = set()
+            vis_f: set[int] = set()
+            for phi in phis:
+                if len(phi.args) != 2:
+                    continue
+                for a_uid in phi.args:
+                    if true_bb is not None and a_uid in true_nodes:
+                        w_true += _calc_op_weight(a_uid, true_bb, true_nodes, vis_t)
+                    elif false_bb is not None and a_uid in false_nodes:
+                        w_false += _calc_op_weight(a_uid, false_bb, false_nodes, vis_f)
+            if w_true >= max_weight or w_false >= max_weight:
+                continue
+
+            # Replace each PHI in join with op_166 (MUX) (0x1d3a320..0x1d3a470)
+            for phi in phis:
+                if len(phi.args) != 2:
+                    continue
+                a0, a1 = phi.args[0], phi.args[1]
+                if true_bb is not None and a0 in true_nodes:
+                    v_true, v_false = a0, a1
+                elif true_bb is not None and a1 in true_nodes:
+                    v_true, v_false = a1, a0
+                elif false_bb is not None and a0 in false_nodes:
+                    v_true, v_false = a1, a0
+                elif false_bb is not None and a1 in false_nodes:
+                    v_true, v_false = a0, a1
+                else:
+                    v_true = a0 if join_preds[0] == true_pred_id else a1
+                    v_false = a1 if join_preds[0] == true_pred_id else a0
+                sel = _transform_selector(fn, head, cond, phi.ty)
+                mux = LIRNode(uid=fn.alloc_uid(), op="op_166", ty=phi.ty, args=[v_true, v_false, sel.uid])
+                # cmpbep_build_node3 appends mux to tail of join; cmpbep_node_replace hoists before earliest same-BB user
+                join.nodes.append(mux)
+                first_use = next(
+                    (idx for idx, x in enumerate(join.nodes[:-1]) if x.st != 2 and x.op != "PHI" and phi.uid in x.args),
+                    None,
+                )
+                fn.replace_all_uses(phi.uid, mux.uid)
+                if first_use is not None:
+                    _list_move_up_before(join, first_use, mux)
+                # cmpbep_node_remove turns dead phi into UNDEF [st=2] at tail of join
+                join.nodes.remove(phi)
+                phi.op = "UNDEF"
+                phi.args = []
+                phi.st = 2
+                join.nodes.append(phi)
+
+            # Redirect predecessors of head -> join
+            for b in fn.blocks:
+                if b.bb_id in deleted_ids or b.bb_id in (head.bb_id, true_bb.bb_id if true_bb else -1, false_bb.bb_id if false_bb else -1):
+                    continue
+                if head.bb_id in b.succs:
+                    b.succs = [join.bb_id if s == head.bb_id else s for s in b.succs]
+
+            # Move nodes from head, true_bb, false_bb into join (0x1d3a5ac..0x1d3a778)
+            head_phis = [n for n in head.nodes if n.op == "PHI"]
+            head_rest = [n for n in head.nodes if n.op != "PHI"]
+            for p in head_phis:
+                head.nodes.remove(p)
+                p.args.reverse()
+                join.nodes.insert(0, p)
+            for nd in list(head_rest):
+                _move_node_to_bb(nd, head, join)
+            if true_bb is not None:
+                for nd in list(true_bb.nodes):
+                    _move_node_to_bb(nd, true_bb, join)
+            if false_bb is not None:
+                for nd in list(false_bb.nodes):
+                    _move_node_to_bb(nd, false_bb, join)
+
+            step_del = {head.bb_id}
+            if true_bb is not None:
+                step_del.add(true_bb.bb_id)
+            if false_bb is not None:
+                step_del.add(false_bb.bb_id)
+            deleted_ids.update(step_del)
+            fn.blocks = [b for b in fn.blocks if b.bb_id not in step_del]
+            changed = True
+    return changed

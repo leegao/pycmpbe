@@ -1,6 +1,6 @@
 # LIR Early-Exit Divergence Triage (`sweep-200`)
 
-**Total:** 100 | **Runnable:** 100 | **LIR Exact:** 31/100 (31.0%) | **Diffs:** 69 | **Errors:** 0 | **Elapsed:** 168.68s
+**Total:** 100 | **Runnable:** 100 | **LIR Exact:** 31/100 (31.0%) | **Diffs:** 69 | **Errors:** 0 | **Elapsed:** 175.48s
 
 ## First-Divergence Clusters
 

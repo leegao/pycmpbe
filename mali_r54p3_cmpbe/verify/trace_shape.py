@@ -249,6 +249,10 @@ KNOWN_PASS_SHAPES: dict[str, PassShapeSpec] = {
             "is_free_to_truncate": "shrink_phis_impl._get_truncated_node",
             "transform_mux": "shrink_phis_impl._get_truncated_node (MUX pushdown)",
             "node_cse_equal": "cse_dce.node_cse_equal",
+            "cmpbep_constant_fold_BITCAST": "simplify_nodes_impl.cmpbep_constant_fold_node (0x1d42550)",
+            "cmpbep_constant_fold_SWIZZLE": "simplify_nodes_impl.cmpbep_constant_fold_node (0x1d517d0)",
+            "cmpbep_constant_fold_VECTOR_COMBINE": "vector_combine_impl.cmpbep_constant_fold_vector_combine (0x1d52340)",
+            "cmpbep_constant_fold_FPTRUNC": "simplify_nodes_impl.cmpbep_constant_fold_node (0x1d48850)",
         },
     ),
     "simplify_nodes": PassShapeSpec(
@@ -342,6 +346,11 @@ KNOWN_PASS_SHAPES: dict[str, PassShapeSpec] = {
             "cmpbep_node_change_arg": "DISCARD condition rewiring",
             "is_possible_to_remove_unused": "dead branch CONST [st=2] marking",
             "cmpbep_bb_set_source": "branch condition CONST.b16 0 update",
+            "cmpbep_calc_op_weight": "conditional_select_impl._calc_op_weight (0x1da8630)",
+            "cmpbe_transform_selector": "conditional_select_impl._transform_selector (0x1da9410)",
+            "cmpbep_move_node_to_bb": "conditional_select_impl._move_node_to_bb (0x1da7480)",
+            "list_move_up_before": "conditional_select_impl._list_move_up_before (0x1d9dae0)",
+            "cmpbep_compute_dominance_information": "conditional_select_impl._compute_idom",
         },
     ),
     "constant_fold_blocks": PassShapeSpec(
@@ -494,7 +503,8 @@ KNOWN_PASS_SHAPES: dict[str, PassShapeSpec] = {
         py_symbol="mali_r54p3_cmpbe.passes.variants_meta:p_coalesce_fifo_attributes",
         oracle_entry_rva="0x1dccd10",
         expected_helpers={
-            "rewrite_fifo_attributes": "p_coalesce_fifo_attributes",
+            "rewrite_fifo_attributes": "p_coalesce_fifo_attributes (0x1dccd10)",
+            "cmpbe_is_store_to_any_pos_fifo_attr": "annotate_lir_from_spirv pos_fifo tag (0x1d9d280)",
         },
     ),
     "cmpbep_noperspective_interpolation": PassShapeSpec(
@@ -537,6 +547,7 @@ KNOWN_PASS_SHAPES: dict[str, PassShapeSpec] = {
             "cmpbep_node_remove": "dead node cleanup",
             "cmpbep_node_unsafe_delete": "dead node cleanup",
             "cmpbep_constant_fold_node": "cmpbep_constant_fold_node",
+            "cmpbep_constant_fold_VECTOR_COMBINE": "vector_combine_impl.cmpbep_constant_fold_vector_combine (0x1d52340)",
         },
     ),
     "optimize_precision": PassShapeSpec(
@@ -551,6 +562,12 @@ KNOWN_PASS_SHAPES: dict[str, PassShapeSpec] = {
             "cmpbe_optimize_node": "p_simplify_nodes",
             "cmpbep_optimize_swizzle": "p_simplify_nodes",
             "cmpbep_node_free_unused": "fn.sweep_st2",
+            "remove_truncation_extension": "variants_meta.remove_truncation_extension (0x1d6d5e0)",
+            "cmpbep_constant_fold_FPTRUNC": "simplify_nodes_impl.cmpbep_constant_fold_node (0x1d48850)",
+            "cmpbep_constant_fold_FPEXT": "variants_meta._f32_const_to_exact_f16_bits (0x1d47cf0)",
+            "transform_vector_combine": "vector_combine_impl.transform_vector_combine_upstream (0x1d71710)",
+            "cmpbep_node_replace": "p_optimize_precision store narrowing",
+            "cmpbep_node_remove": "p_optimize_precision dead node cleanup",
         },
     ),
     "DummyModulePass": PassShapeSpec(

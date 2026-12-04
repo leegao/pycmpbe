@@ -71,6 +71,7 @@ def annotate_lir_from_spirv(mod: LIRModule, spv_mod: object) -> None:
         return
     fcmp_preds: list[str] = []
     has_image_gather = False
+    has_point_size_builtin = False
     icmp_preds: list[str] = []
     bindings: dict[int, int] = {}
     type_size_bytes: dict[int, int] = {}
@@ -86,6 +87,11 @@ def annotate_lir_from_spirv(mod: LIRModule, spv_mod: object) -> None:
         op = ins.opname
         if op == "OpImageGather":
             has_image_gather = True
+        if op in ("OpDecorate", "OpMemberDecorate"):
+            for _o in ins.operands:
+                if _o.value in ("BuiltIn", 11) and _o.extra_operands:
+                    if _o.extra_operands[0].value in ("PointSize", 1):
+                        has_point_size_builtin = True
         if op in _SPV_FCMP_PRED:
             fcmp_preds.append(_SPV_FCMP_PRED[op])
         elif op in _SPV_ICMP_PRED:
@@ -331,6 +337,32 @@ def annotate_lir_from_spirv(mod: LIRModule, spv_mod: object) -> None:
                                         lane = next(lane_it, None)
                                         if lane is not None:
                                             nd.swizzle = [lane]
+
+
+    # Tag gl_PointSize output SYMBOL.p1.ptr32 (SPIR2LIR clamps PointSize to [16.0, 1024.0])
+    if has_point_size_builtin:
+        for fn in mod.functions:
+            nmap = fn.node_map()
+            for bb in fn.blocks:
+                for nd in bb.nodes:
+                    if nd.op == "op_216" and nd.ty == "f32" and len(nd.args) == 2:
+                        srec = nmap.get(nd.args[0])
+                        vrec = nmap.get(nd.args[1])
+                        if (
+                            srec is not None
+                            and srec[1].op == "SYMBOL"
+                            and srec[1].ty == "p1.ptr32"
+                            and vrec is not None
+                            and vrec[1].op == "op_144"
+                            and len(vrec[1].args) == 3
+                        ):
+                            lo_r = nmap.get(vrec[1].args[1])
+                            hi_r = nmap.get(vrec[1].args[2])
+                            if (
+                                lo_r is not None and lo_r[1].op == "CONST" and "0x41800000" in (lo_r[1].imm_text or "")
+                                and hi_r is not None and hi_r[1].op == "CONST" and "0x44800000" in (hi_r[1].imm_text or "")
+                            ):
+                                srec[1].tags.add("pos_fifo:PointSize")
 
 
 class Lir2LlvmLowerer:

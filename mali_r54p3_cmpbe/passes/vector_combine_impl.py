@@ -641,10 +641,13 @@ def _parse_const_lane_bits(imm_text: Optional[str], ty: str) -> Optional[list[in
     return out
 
 
-def _format_const_lanes(kind: str, bits: int, vals: list[int]) -> str:
-    if len(set(vals)) == 1 and kind == "f" and bits == 32:
-        fv = struct.unpack("<f", struct.pack("<I", vals[0] & 0xFFFFFFFF))[0]
-        return format_f32_const(fv)
+def _format_const_lanes(kind: str, bits: int, vals: list[int], *, multi_lane: bool = False) -> str:
+    if not multi_lane or (len(set(vals)) == 1 and kind == "f" and bits == 32):
+        v0 = vals[0] if vals else 0
+        if kind == "f" and bits == 32:
+            fv = struct.unpack("<f", struct.pack("<I", v0 & 0xFFFFFFFF))[0]
+            return format_f32_const(fv)
+        return f"{v0} ({hex(v0)})"
     parts: list[str] = []
     for v in vals:
         if kind == "f" and bits == 32:
@@ -666,6 +669,7 @@ def cmpbep_constant_fold_vector_combine(fn: LIRFunction, b: LIRBlock, n: LIRNode
     if len(n.combine_mask) < vlen:
         return False
     lane_vals: list[int] = []
+    any_multi = False
     for lane in range(vlen):
         cidx = n.combine_mask[lane]
         if cidx < 0 or cidx >= len(n.args):
@@ -673,7 +677,9 @@ def cmpbep_constant_fold_vector_combine(fn: LIRFunction, b: LIRBlock, n: LIRNode
         rec = nmap.get(n.args[cidx])
         if rec is None or rec[1].op != "CONST":
             return False
-        words = _parse_const_lane_bits(rec[1].imm_text, rec[1].ty)
+        if rec[1].imm_text and "," in rec[1].imm_text:
+            any_multi = True
+        words = list(rec[1].const_lanes) if rec[1].const_lanes is not None else _parse_const_lane_bits(rec[1].imm_text, rec[1].ty)
         if not words:
             return False
         lane_vals.append(words[lane] if lane < len(words) else words[0])
@@ -681,7 +687,8 @@ def cmpbep_constant_fold_vector_combine(fn: LIRFunction, b: LIRBlock, n: LIRNode
     n.op = "CONST"
     n.args = []
     n.combine_mask = None
-    n.imm_text = _format_const_lanes(kind, bits, lane_vals)
+    n.const_lanes = lane_vals
+    n.imm_text = _format_const_lanes(kind, bits, lane_vals, multi_lane=any_multi)
     remove_dead_pure_tree(fn, old_args)
     return True
 

@@ -7,12 +7,108 @@ from mali_r54p3_cmpbe.config import CompilerConfig
 from mali_r54p3_cmpbe.ir import LIRModule, LIRNode
 
 
+def _f32_const_to_exact_f16_bits(imm_text: str | None) -> int | None:
+    """Return IEEE-754 f16 bit pattern if f32 constant round-trips identically through f16."""
+    import math
+    import struct
+    from mali_r54p3_cmpbe.codec import parse_f32_const
+
+    fv = parse_f32_const(imm_text)
+    if fv is None or not math.isfinite(fv):
+        return None
+    try:
+        raw_h = struct.pack("<e", fv)
+    except OverflowError:
+        return None
+    rt = struct.unpack("<e", raw_h)[0]
+    if struct.pack("<f", rt) != struct.pack("<f", fv):
+        return None
+    return struct.unpack("<H", raw_h)[0]
+
+
+def remove_truncation_extension(fn, node: LIRNode, nmap: dict) -> LIRNode | None:
+    """Strip widening casts or narrow f16-exact f32 constants (remove_truncation_extension 0x1d6d5e0)."""
+    # Strip FPEXT (op_32) or round-to-nearest FPTRUNC (op_40) chains (0x1d6db78..0x1d6dbc4)
+    if node.op == "op_32" and len(node.args) == 1:
+        cur = node
+        while cur.op == "op_32" and len(cur.args) == 1:
+            rec = nmap.get(cur.args[0])
+            if rec is None:
+                break
+            cur = rec[1]
+        return cur if cur is not node else None
+    # Narrow f32 CONST if f32 -> f16 -> f32 round-trip is exact (0x1d6dab4..0x1d6db74)
+    if node.op == "CONST" and node.ty == "f32" and node.imm_text and "," not in node.imm_text:
+        h_bits = _f32_const_to_exact_f16_bits(node.imm_text)
+        if h_bits is not None:
+            rec = nmap.get(node.uid)
+            if rec is not None:
+                prod_bb = rec[0]
+                narrow = LIRNode(
+                    uid=fn.alloc_uid(),
+                    op="CONST",
+                    ty="f16",
+                    imm_text=f"{h_bits} ({hex(h_bits)})",
+                    const_lanes=[h_bits],
+                )
+                prod_bb.nodes.append(narrow)
+                return narrow
+    return None
+
+
 def p_optimize_precision(mod: LIRModule, cfg: CompilerConfig) -> bool:
+    """Narrow eligible output stores and simplify precision-adjacent ops (optimize_precision 0x1d6c374)."""
     if not cfg.allow_fp16():
         mod.metadata["precision_narrowing"] = "disabled_by_config"
         return False
     mod.metadata["precision_narrowing"] = "enabled"
-    return False
+    from mali_r54p3_cmpbe.passes.simplify_nodes_impl import cmpbep_constant_fold_node
+    from mali_r54p3_cmpbe.passes.vector_combine_impl import (
+        remove_dead_pure_tree,
+        seed_vector_payloads,
+        transform_vector_combine_upstream,
+    )
+
+    changed = False
+    for fn in mod.functions:
+        seed_vector_payloads(fn)
+        for b in fn.blocks:
+            for n in list(b.nodes):
+                if n not in b.nodes or n.st == 2:
+                    continue
+                nmap = fn.node_map()
+                # 0x1d6c4a0 -> 0x1d6c600: simplify FPTRUNC (op_40), SWIZZLE (EXTRACT_0), VECTOR_COMBINE (op_66)
+                if n.op == "op_40":
+                    if cmpbep_constant_fold_node(fn, b, n, nmap):
+                        changed = True
+                elif n.op == "op_66":
+                    if transform_vector_combine_upstream(fn, b, n, nmap):
+                        changed = True
+                # 0x1d6c57c..0x1d6c5fc: narrow op_216/op_217/op_219 output store value via remove_truncation_extension
+                elif n.op in ("op_216", "op_217", "op_219") and len(n.args) >= 2:
+                    val_idx = 1 if n.op == "op_216" else 2
+                    if val_idx < len(n.args):
+                        vrec = nmap.get(n.args[val_idx])
+                        if vrec is not None:
+                            narrowed = remove_truncation_extension(fn, vrec[1], nmap)
+                            if narrowed is not None and narrowed.ty != n.ty:
+                                old_val_uid = n.args[val_idx]
+                                new_args = list(n.args)
+                                new_args[val_idx] = narrowed.uid
+                                new_store = LIRNode(
+                                    uid=fn.alloc_uid(),
+                                    op=n.op,
+                                    ty=narrowed.ty,
+                                    args=new_args,
+                                    tags=set(n.tags),
+                                )
+                                b.nodes.append(new_store)
+                                fn.remove_node(n.uid)
+                                remove_dead_pure_tree(fn, [old_val_uid])
+                                changed = True
+        if fn.sweep_st2():
+            changed = True
+    return changed
 
 
 def p_varying_precision(mod: LIRModule, cfg: CompilerConfig) -> bool:
@@ -49,6 +145,8 @@ def find_ssbo_stores_recurse(
 
 def p_program_metadata_pass(mod: LIRModule, cfg: CompilerConfig) -> bool:
     """Collect shader-wide metadata including SSBO store analysis (0x1d81440, 0x1d81760)."""
+    for fn in mod.functions:
+        fn.sweep_st2()
     ops = {n.op for fn in mod.functions for b in fn.blocks for n in b.nodes}
     has_ssbo_store = False
     for fn in mod.functions:
@@ -115,13 +213,74 @@ def p_spirv_addr_alloc(mod: LIRModule, cfg: CompilerConfig) -> bool:
 
 
 def p_coalesce_fifo_attributes(mod: LIRModule, cfg: CompilerConfig) -> bool:
-    """Rewrite FIFO attribute accesses when multiview is inactive (rewrite_fifo_attributes 0x1dccd10)."""
-    return False
+    """Coalesce position-FIFO attribute stores into gl_mali_PositionFifoAttributes (0x1dccd10)."""
+    if cfg.stage == "fragment":
+        return False
+    changed = False
+    for fn in mod.functions:
+        entry = fn.entry_block()
+        if entry is None:
+            continue
+        nmap = fn.node_map()
+        fifo_stores: list[tuple[LIRBlock, LIRNode, LIRNode, str]] = []
+        for b in fn.blocks:
+            for n in b.nodes:
+                if n.op == "op_216" and len(n.args) == 2:
+                    srec = nmap.get(n.args[0])
+                    if srec is not None and srec[1].op == "SYMBOL":
+                        tag = next((t for t in srec[1].tags if t.startswith("pos_fifo:")), None)
+                        if tag is not None:
+                            fifo_stores.append((b, n, srec[1], tag[9:]))
+        if not fifo_stores:
+            continue
+        # Allocate gl_mali_PositionFifoAttributes SYMBOL.p1.ptr32 in entry block (0x1dcce54)
+        fifo_sym = LIRNode(uid=fn.alloc_uid(), op="SYMBOL", ty="p1.ptr32", tags={"pos_fifo:coalesced"})
+        entry.nodes.append(fifo_sym)
+        for b, st_node, old_sym, kind in fifo_stores:
+            val_uid = st_node.args[1]
+            # Mark old SYMBOL as [st=2] if this store was its only use
+            if fn.use_counts().get(old_sym.uid, 0) <= 1:
+                old_sym.st = 2
+            pos = b.nodes.index(st_node)
+            # Replace store with UNDEF [st=2] tombstone + 16-byte FIFO pack + op_236.v4i32 store
+            st_node.op = "UNDEF"
+            st_node.args = []
+            st_node.st = 2
+            zero_buf = LIRNode(uid=fn.alloc_uid(), op="CONST", ty="v16i8", imm_text="0 (0x0)")
+            ins_nodes: list[LIRNode] = [zero_buf]
+            if kind == "PointSize":
+                f16_val = LIRNode(uid=fn.alloc_uid(), op="op_40", ty="f16", args=[val_uid])
+                bc_v2i8 = LIRNode(uid=fn.alloc_uid(), op="BITCAST", ty="v2i8", args=[f16_val.uid])
+                ext_v16 = LIRNode(
+                    uid=fn.alloc_uid(),
+                    op="EXTRACT_0",
+                    ty="v16i8",
+                    args=[bc_v2i8.uid],
+                    swizzle=[0, 1] + [-1] * 14,
+                )
+                comb = LIRNode(
+                    uid=fn.alloc_uid(),
+                    op="op_66",
+                    ty="v16i8",
+                    args=[zero_buf.uid, ext_v16.uid],
+                    combine_mask=[1, 1] + [0] * 14,
+                )
+                bc_v4i32 = LIRNode(uid=fn.alloc_uid(), op="BITCAST", ty="v4i32", args=[comb.uid])
+                st_fifo = LIRNode(uid=fn.alloc_uid(), op="op_236", ty="v4i32", args=[fifo_sym.uid, bc_v4i32.uid])
+                ins_nodes.extend([f16_val, bc_v2i8, ext_v16, comb, bc_v4i32, st_fifo])
+            for off, nd in enumerate(ins_nodes, start=1):
+                b.nodes.insert(pos + off, nd)
+            changed = True
+    return changed
 
 
 def p_noperspective_interpolation(mod: LIRModule, cfg: CompilerConfig) -> bool:
     """Apply noperspective interpolation fixups (cmpbep_apply_noperspective_interpolation 0x1d93010)."""
-    return False
+    changed = False
+    for fn in mod.functions:
+        if fn.sweep_st2():
+            changed = True
+    return changed
 
 
 def p_vectorizer(mod: LIRModule, cfg: CompilerConfig) -> bool:
@@ -152,8 +311,34 @@ def p_normalize_before_llvm(mod: LIRModule, cfg: CompilerConfig) -> bool:
     Expands op_252.v4f32 (gl_mali_ViewportTransform) into the exact 67-node
     perspective-divide + guard-band clamp + viewport scale/offset sequence.
     """
+    from mali_r54p3_cmpbe.passes.vector_combine_impl import (
+        cmpbep_constant_fold_vector_combine,
+        seed_vector_payloads,
+    )
+
     changed = False
     for fn in mod.functions:
+        seed_vector_payloads(fn)
+        # Replace remaining UNDEF nodes with zero CONSTs (normalize_before_llvm)
+        for b in fn.blocks:
+            undefs = [n for n in b.nodes if n.op == "UNDEF" and n.st != 2 and not n.ty.startswith("t") and "ptr" not in n.ty]
+            for un in undefs:
+                zero = LIRNode(uid=fn.alloc_uid(), op="CONST", ty=un.ty, imm_text="0 (0x0)")
+                b.nodes.append(zero)
+                fn.replace_all_uses(un.uid, zero.uid)
+                fn.remove_node(un.uid)
+                # Mirror list_move_up_before when the zero CONST is consumed within the same block
+                first_use = next((idx for idx, nd in enumerate(b.nodes) if zero.uid in nd.args), None)
+                if first_use is not None:
+                    b.nodes.remove(zero)
+                    b.nodes.insert(first_use, zero)
+                changed = True
+        # Constant-fold VECTOR_COMBINE (op_66) nodes whose inputs are now all CONST (0x1d52340)
+        for b in fn.blocks:
+            for n in list(b.nodes):
+                if n in b.nodes and n.op == "op_66" and n.st != 2:
+                    if cmpbep_constant_fold_vector_combine(fn, b, n, fn.node_map()):
+                        changed = True
         for b in fn.blocks:
             i = 0
             while i < len(b.nodes):
