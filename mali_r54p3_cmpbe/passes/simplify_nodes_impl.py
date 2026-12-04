@@ -15,6 +15,8 @@ from mali_r54p3_cmpbe.codec import format_f32_const, parse_f32_const
 from mali_r54p3_cmpbe.config import CompilerConfig
 from mali_r54p3_cmpbe.ir import LIRBlock, LIRFunction, LIRModule, LIRNode
 from mali_r54p3_cmpbe.passes.vector_combine_impl import (
+    cmpbep_constant_fold_vector_combine,
+    optimize_swizzle_of_phi,
     remove_dead_pure_tree,
     seed_vector_payloads,
     simplify_swizzle_node,
@@ -865,8 +867,92 @@ def transform_int_to_float_roundtrip(fn: LIRFunction, b: LIRBlock, n: LIRNode, n
     return False
 
 
+def is_free_to_truncate(nmap: dict, uid: int) -> bool:
+    """Check whether truncating a node is free (is_free_to_truncate 0x1d7d0c0)."""
+    r = nmap.get(uid)
+    seen: set[int] = set()
+    while r is not None and r[1].uid not in seen:
+        seen.add(r[1].uid)
+        nd = r[1]
+        if nd.op in ("BITCAST", "op_63", "EXTRACT_0") and nd.args:
+            r = nmap.get(nd.args[0])
+            continue
+        return nd.op in ("op_32", "CONST", "UNDEF", "op_60", "op_220")
+    return False
+
+
+def transform_unary_op_of_splat_swizzle(fn: LIRFunction, b: LIRBlock, n: LIRNode, nmap: dict) -> bool:
+    """Hoist unary vector op over splat swizzle (transform_unary_op_of_splat_swizzle 0x1d7f2a0)."""
+    if len(n.args) != 1 or not n.ty.startswith("v"):
+        return False
+    if n.op not in ("op_8", "op_9", "op_142", "FROUND", "op_171", "op_172", "op_173", "op_174", "op_175"):
+        return False
+    c_r = nmap.get(n.args[0])
+    if not c_r or c_r[1].op != "EXTRACT_0" or len(c_r[1].args) != 1:
+        return False
+    sw = c_r[1]
+    lanes = list(sw.swizzle) if sw.swizzle else []
+    if not lanes:
+        sw_tag = next((t[8:] for t in sw.tags if t.startswith("swizzle:")), None)
+        if sw_tag:
+            lanes = [int(x) for x in sw_tag.split(",") if x]
+    if len(lanes) < 2 or len(set(lanes)) != 1:
+        return False
+    splat_lane = lanes[0]
+    m_v = re.match(r"^v(\d+)([fib]\d+)$", n.ty)
+    if not m_v:
+        return False
+    vlen, elem_ty = int(m_v.group(1)), m_v.group(2)
+    src_uid = sw.args[0]
+    src_r = nmap.get(src_uid)
+    if not src_r:
+        return False
+    pos = b.nodes.index(n)
+    if src_r[1].ty == elem_ty and splat_lane == 0:
+        scalar_in_uid = src_uid
+        inserted = []
+    else:
+        ext = LIRNode(uid=fn.alloc_uid(), op="EXTRACT_0", ty=elem_ty, args=[src_uid], swizzle=[splat_lane])
+        b.nodes.insert(pos, ext)
+        pos += 1
+        scalar_in_uid = ext.uid
+        inserted = [ext]
+    u_node = LIRNode(uid=fn.alloc_uid(), op=n.op, ty=elem_ty, args=[scalar_in_uid])
+    b.nodes.insert(pos, u_node)
+    inserted.append(u_node)
+    old_sw = sw.uid
+    n.op = "EXTRACT_0"
+    n.args = [u_node.uid]
+    n.swizzle = [0] * vlen
+    _remove_if_dead(fn, [old_sw])
+    return True
+
+
+def transform_tex_tex_grd(fn: LIRFunction, b: LIRBlock, n: LIRNode, nmap: dict) -> bool:
+    """Simplify TEX_GRD with zero derivative gradients (transform_tex_tex_grd 0x1d7cc00)."""
+    if n.op != "op_192" or len(n.args) < 6:
+        return False
+    a0, a1, _a2, a3 = n.args[0], n.args[1], n.args[2], n.args[3]
+    g_r = nmap.get(a3)
+    if not g_r or g_r[1].op != "op_190" or len(g_r[1].args) < 4:
+        return False
+    g = g_r[1]
+    if g.args[0] != a0 or g.args[1] != a1:
+        return False
+    g2_r, g3_r = nmap.get(g.args[2]), nmap.get(g.args[3])
+    if not (g2_r and g3_r and _is_any_zero_float_const(g2_r[1]) and _is_any_zero_float_const(g3_r[1])):
+        return False
+    c_lod = LIRNode(uid=fn.alloc_uid(), op="CONST", ty="f32", imm_text=format_f32_const(-128.0))
+    pos = b.nodes.index(n)
+    b.nodes.insert(pos, c_lod)
+    n.args[3] = c_lod.uid
+    _remove_if_dead(fn, [a3])
+    return True
+
+
 def transform_fminmax_and_clamp(fn: LIRFunction, b: LIRBlock, n: LIRNode, nmap: dict, cfg: CompilerConfig) -> bool:
     """Simplify FMAX/FMIN/FCLAMP combinations (0x1d78350, 0x1d78620, 0x1d7c380)."""
+    # transform_fmin (0x1d78620)
     if n.op == "op_147" and n.ty == "f32" and len(n.args) == 2:
         li, ri = nmap.get(n.args[0]), nmap.get(n.args[1])
         if li and ri and ri[1].op == "CONST" and li[1].op == "op_145" and len(li[1].args) == 2:
@@ -879,18 +965,79 @@ def transform_fminmax_and_clamp(fn: LIRFunction, b: LIRBlock, n: LIRNode, nmap: 
                 _remove_if_dead(fn, [old_fmax])
                 _sink_before_first_use(b, [n], n.uid)
                 return True
-    if n.op == "op_145" and n.ty == "f32" and len(n.args) == 2 and cfg.enable_unsafe_math_optimizations:
-        li, ri = nmap.get(n.args[0]), nmap.get(n.args[1])
-        if li and ri and ri[1].op == "CONST" and li[1].op == "op_147" and len(li[1].args) == 2:
-            # FMAX(FMIN(x, hi_c), lo_c) -> FCLAMP(x, lo_c, hi_c)
-            hi_r = nmap.get(li[1].args[1])
+        if li and ri and ri[1].op == "CONST" and li[1].op == "op_144" and len(li[1].args) == 3:
+            # FMIN(FCLAMP3(x, lo, hi), b) -> FCLAMP3(x, lo, min(b, hi))
+            hi_r = nmap.get(li[1].args[2])
             if hi_r and hi_r[1].op == "CONST":
-                old_fmin = li[1].uid
-                n.op = "op_144"
-                n.args = [li[1].args[0], ri[1].uid, hi_r[1].uid]
-                _remove_if_dead(fn, [old_fmin])
-                _sink_before_first_use(b, [n], n.uid)
-                return True
+                bv, hv = parse_f32_const(ri[1].imm_text), parse_f32_const(hi_r[1].imm_text)
+                if bv is not None and hv is not None and math.isfinite(bv) and math.isfinite(hv):
+                    new_hi_v = min(bv, hv)
+                    new_hi = LIRNode(uid=fn.alloc_uid(), op="CONST", ty="f32", imm_text=format_f32_const(new_hi_v))
+                    b.nodes.insert(b.nodes.index(n), new_hi)
+                    old_uids = [li[1].uid, hi_r[1].uid, ri[1].uid]
+                    n.op = "op_144"
+                    n.args = [li[1].args[0], li[1].args[1], new_hi.uid]
+                    _remove_if_dead(fn, old_uids)
+                    _sink_before_first_use(b, [new_hi, n], n.uid)
+                    return True
+
+    # transform_fmax (0x1d78350)
+    if n.op == "op_145" and n.ty == "f32" and len(n.args) == 2:
+        li, ri = nmap.get(n.args[0]), nmap.get(n.args[1])
+        if li and ri and ri[1].op == "CONST":
+            rv = parse_f32_const(ri[1].imm_text)
+            if rv is not None and rv == 0.0:
+                if ("fmf:nnan_ninf" in n.tags) and li[1].op == "op_147" and len(li[1].args) == 2:
+                    hi_r = nmap.get(li[1].args[1])
+                    if hi_r and hi_r[1].op == "CONST" and parse_f32_const(hi_r[1].imm_text) == 1.0:
+                        old_fmin = li[1].uid
+                        n.op = "op_144"
+                        n.args = [li[1].args[0], ri[1].uid, hi_r[1].uid]
+                        _remove_if_dead(fn, [old_fmin])
+                        _sink_before_first_use(b, [n], n.uid)
+                        return True
+                if li[1].op == "op_144" and len(li[1].args) == 3:
+                    lo_r, hi_r = nmap.get(li[1].args[1]), nmap.get(li[1].args[2])
+                    if (
+                        lo_r and hi_r and lo_r[1].op == "CONST" and hi_r[1].op == "CONST"
+                        and parse_f32_const(lo_r[1].imm_text) == 0.0
+                        and parse_f32_const(hi_r[1].imm_text) == 1.0
+                    ):
+                        fn.replace_all_uses(n.uid, li[1].uid)
+                        fn.remove_node(n.uid)
+                        _remove_if_dead(fn, [ri[1].uid])
+                        return True
+            else:
+                if ("fmf:nnan_ninf" in n.tags) and li[1].op == "op_147" and len(li[1].args) == 2:
+                    hi_r = nmap.get(li[1].args[1])
+                    if hi_r and hi_r[1].op == "CONST":
+                        old_fmin = li[1].uid
+                        n.op = "op_144"
+                        n.args = [li[1].args[0], ri[1].uid, hi_r[1].uid]
+                        _remove_if_dead(fn, [old_fmin])
+                        _sink_before_first_use(b, [n], n.uid)
+                        return True
+                if li[1].op == "op_142" and rv is not None and math.isfinite(rv) and rv <= 0.0:
+                    fn.replace_all_uses(n.uid, li[1].uid)
+                    fn.remove_node(n.uid)
+                    _remove_if_dead(fn, [ri[1].uid])
+                    return True
+                if li[1].op == "op_144" and len(li[1].args) == 3:
+                    lo_r = nmap.get(li[1].args[1])
+                    if lo_r and lo_r[1].op == "CONST" and rv is not None and math.isfinite(rv):
+                        lv = parse_f32_const(lo_r[1].imm_text)
+                        if lv is not None and math.isfinite(lv):
+                            new_lo_v = max(rv, lv)
+                            new_lo = LIRNode(uid=fn.alloc_uid(), op="CONST", ty="f32", imm_text=format_f32_const(new_lo_v))
+                            b.nodes.insert(b.nodes.index(n), new_lo)
+                            old_uids = [li[1].uid, lo_r[1].uid, ri[1].uid]
+                            n.op = "op_144"
+                            n.args = [li[1].args[0], new_lo.uid, li[1].args[2]]
+                            _remove_if_dead(fn, old_uids)
+                            _sink_before_first_use(b, [new_lo, n], n.uid)
+                            return True
+
+    # transform_fclamp3 (0x1d7c380)
     if n.op == "op_144" and n.ty == "f32" and len(n.args) == 3:
         x_r, lo_r, hi_r = nmap.get(n.args[0]), nmap.get(n.args[1]), nmap.get(n.args[2])
         if not (x_r and lo_r and hi_r):
@@ -898,12 +1045,59 @@ def transform_fminmax_and_clamp(fn: LIRFunction, b: LIRBlock, n: LIRNode, nmap: 
         lo_n, hi_n = lo_r[1], hi_r[1]
         if lo_n.op == "CONST" and hi_n.op == "CONST":
             lv, hv = parse_f32_const(lo_n.imm_text), parse_f32_const(hi_n.imm_text)
-            if lv is not None and hv is not None and math.isfinite(lv) and math.isfinite(hv) and lv == hv:
-                n.op, n.args, n.imm_text = "CONST", [], lo_n.imm_text
+            if lv is not None and hv is not None and not math.isnan(lv) and not math.isnan(hv) and lv >= hv:
+                n.op, n.args, n.imm_text = "CONST", [], hi_n.imm_text
                 _remove_if_dead(fn, [x_r[1].uid, lo_n.uid, hi_n.uid])
                 _sink_before_first_use(b, [n], n.uid)
                 return True
         xn = x_r[1]
+        # FCLAMP3(FNEG(FCLAMP3(y, a, b)), lo, hi) (0x1d7c424..0x1d7c598)
+        if xn.op == "op_8" and len(xn.args) == 1 and lo_n.op == "CONST" and hi_n.op == "CONST":
+            inner_r = nmap.get(xn.args[0])
+            if inner_r and inner_r[1].op == "op_144" and len(inner_r[1].args) == 3:
+                a_r, b_r = nmap.get(inner_r[1].args[1]), nmap.get(inner_r[1].args[2])
+                if a_r and b_r and a_r[1].op == "CONST" and b_r[1].op == "CONST":
+                    av = parse_f32_const(a_r[1].imm_text)
+                    bv = parse_f32_const(b_r[1].imm_text)
+                    lv = parse_f32_const(lo_n.imm_text)
+                    hv = parse_f32_const(hi_n.imm_text)
+                    if (
+                        av is not None and bv is not None and lv is not None and hv is not None
+                        and not any(math.isnan(v) for v in (av, bv, lv, hv))
+                    ):
+                        if lv >= -av:
+                            fn.replace_all_uses(n.uid, lo_n.uid)
+                            fn.remove_node(n.uid)
+                            _remove_if_dead(fn, [xn.uid, hi_n.uid])
+                            return True
+                        if hv <= -bv:
+                            fn.replace_all_uses(n.uid, hi_n.uid)
+                            fn.remove_node(n.uid)
+                            _remove_if_dead(fn, [xn.uid, lo_n.uid])
+                            return True
+        # FCLAMP3(FABS(y), lo, hi) (0x1d7c688..0x1d7c708)
+        if xn.op == "op_142":
+            lo_le0 = (lo_n.op == "CONST" and (lv := parse_f32_const(lo_n.imm_text)) is not None and not math.isnan(lv) and lv <= 0.0)
+            hi_inf = (hi_n.op == "CONST" and (hv := parse_f32_const(hi_n.imm_text)) is not None and math.isinf(hv) and hv > 0.0)
+            if lo_le0 and hi_inf:
+                fn.replace_all_uses(n.uid, xn.uid)
+                fn.remove_node(n.uid)
+                _remove_if_dead(fn, [lo_n.uid, hi_n.uid])
+                return True
+            if lo_le0:
+                old_lo = lo_n.uid
+                n.op = "op_147"
+                n.args = [xn.uid, hi_n.uid]
+                _remove_if_dead(fn, [old_lo])
+                _sink_before_first_use(b, [n], n.uid)
+                return True
+            if hi_inf:
+                old_hi = hi_n.uid
+                n.op = "op_145"
+                n.args = [xn.uid, lo_n.uid]
+                _remove_if_dead(fn, [old_hi])
+                _sink_before_first_use(b, [n], n.uid)
+                return True
         if xn.op == "op_147" and len(xn.args) == 2 and hi_n.op == "CONST":
             c_r = nmap.get(xn.args[1])
             if c_r and c_r[1].op == "CONST":
@@ -912,9 +1106,9 @@ def transform_fminmax_and_clamp(fn: LIRFunction, b: LIRBlock, n: LIRNode, nmap: 
                     new_hi_v = min(hv, cv)
                     if lo_n.op == "CONST":
                         lv = parse_f32_const(lo_n.imm_text)
-                        if lv is not None and lv == new_hi_v:
+                        if lv is not None and lv >= new_hi_v:
                             old_uids = [xn.uid, c_r[1].uid, hi_n.uid, lo_n.uid]
-                            n.op, n.args, n.imm_text = "CONST", [], lo_n.imm_text
+                            n.op, n.args, n.imm_text = "CONST", [], format_f32_const(new_hi_v)
                             _remove_if_dead(fn, old_uids)
                             _sink_before_first_use(b, [n], n.uid)
                             return True
@@ -933,7 +1127,7 @@ def transform_fminmax_and_clamp(fn: LIRFunction, b: LIRBlock, n: LIRNode, nmap: 
                     new_lo_v = max(lv, cv)
                     if hi_n.op == "CONST":
                         hv = parse_f32_const(hi_n.imm_text)
-                        if hv is not None and hv == new_lo_v:
+                        if hv is not None and new_lo_v >= hv:
                             old_uids = [xn.uid, c_r[1].uid, lo_n.uid, hi_n.uid]
                             n.op, n.args, n.imm_text = "CONST", [], hi_n.imm_text
                             _remove_if_dead(fn, old_uids)
@@ -975,7 +1169,6 @@ def transform_fminmax_and_clamp(fn: LIRFunction, b: LIRBlock, n: LIRNode, nmap: 
                         _sink_before_first_use(b, [new_lo, new_hi, n], n.uid)
                         return True
     return False
-
 
 def transform_fcmp(fn: LIRFunction, b: LIRBlock, n: LIRNode, nmap: dict, cfg: CompilerConfig) -> bool:
     """Simplify FCMP: remove_negate_before_cmp (0x1d7b490) and FCMP(FADD(x, c1), c2) (0x1d7aa70)."""
@@ -1398,15 +1591,37 @@ def p_simplify_nodes_upstream(mod: LIRModule, cfg: CompilerConfig) -> bool:
     """Upstream-structured simplify_nodes pass driver (0x1d86e40)."""
     changed = False
     for fn in mod.functions:
+        st2_args = [a for _b in fn.blocks for _n in _b.nodes if _n.st == 2 for a in _n.args]
         if fn.sweep_st2():
             changed = True
+            if st2_args and remove_dead_pure_tree(fn, st2_args):
+                changed = True
         if _sweep_dead_consts_and_symbols(fn):
             changed = True
         seed_vector_payloads(fn)
 
         # Single-pass per-BB RPO loop matching simplify_nodes (0x1d86e40 + 0x1d97f00):
-        # snapshot initial nodes, then expand -> constant_fold -> optimize_node -> node_replace
+        # First unwrap SEXT/ZEXT (op_33 / op_36) on conditional branch source (0x1d86e9c..0x1d86efc),
+        # then snapshot initial nodes: expand -> constant_fold -> optimize_node -> node_replace
         for b in reversed(fn.blocks):
+            if len(b.succs) == 2 and b.nodes and b.nodes[-1].op in ("op_33", "op_36") and b.nodes[-1].args:
+                bsrc = b.nodes[-1]
+                if fn.use_counts().get(bsrc.uid, 0) == 0:
+                    cur = bsrc
+                    nmap_bc = fn.node_map()
+                    dropped: list[int] = []
+                    while cur.op in ("op_33", "op_36") and cur.args:
+                        dropped.append(cur.uid)
+                        nxt = nmap_bc.get(cur.args[0])
+                        if nxt is None:
+                            break
+                        cur = nxt[1]
+                    if dropped:
+                        # Unlink the old branch source(s) (cmpbep_bb_set_source 0x1da7940 -> 0x1da7700)
+                        for du in dropped:
+                            if fn.use_counts().get(du, 0) == 0:
+                                fn.remove_node(du)
+                                changed = True
             nmap = fn.node_map()
             for n in list(b.nodes):
                 if n not in b.nodes:
@@ -1493,6 +1708,12 @@ def p_simplify_nodes_upstream(mod: LIRModule, cfg: CompilerConfig) -> bool:
                     changed = True
                     nmap = fn.node_map()
                 elif transform_phi(fn, b, n, nmap):
+                    changed = True
+                    nmap = fn.node_map()
+                elif transform_unary_op_of_splat_swizzle(fn, b, n, nmap):
+                    changed = True
+                    nmap = fn.node_map()
+                elif transform_tex_tex_grd(fn, b, n, nmap):
                     changed = True
                     nmap = fn.node_map()
                 elif transform_shift(fn, b, n, nmap):

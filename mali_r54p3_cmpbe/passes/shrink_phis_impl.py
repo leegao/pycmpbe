@@ -380,6 +380,38 @@ def _get_truncated_node(
                 folded_old_consts.append(cur_n)
                 return c16.uid
 
+    # Push FPTRUNC/ITRUNC into MUX (op_166) when both data arms satisfy is_free_to_truncate (0x1d7d0c0)
+    if cur_n.op == "op_166" and len(cur_n.args) == 3:
+        def _is_free_to_trunc(uid: int) -> bool:
+            r = nmap.get(uid)
+            seen: set[int] = set()
+            while r is not None and r[1].uid not in seen:
+                seen.add(r[1].uid)
+                nd = r[1]
+                if nd.op in ("BITCAST", "op_63", "EXTRACT_0") and nd.args:
+                    r = nmap.get(nd.args[0])
+                    continue
+                return nd.op in ("op_32", "CONST", "UNDEF", "op_60", "op_220")
+            return False
+
+        if _is_free_to_trunc(cur_n.args[0]) and _is_free_to_trunc(cur_n.args[1]):
+            t0 = _get_truncated_node(fn, nmap, cur_n.args[0], out_base, ty16, ty32, folded_old_consts)
+            t1 = _get_truncated_node(fn, nmap, cur_n.args[1], out_base, ty16, ty32, folded_old_consts)
+            cond_uid = cur_n.args[2]
+            cond_rec = nmap.get(cond_uid)
+            if cond_rec is not None:
+                cp = _parse_scalar_or_vec_ty(cond_rec[1].ty)
+                if cp is not None and cp[2] == 32:
+                    cond_ty16 = f"v{cp[0]}b16" if cp[0] > 1 else "b16"
+                    cond_trunc = LIRNode(uid=fn.alloc_uid(), op="op_36", ty=cond_ty16, args=[cond_uid])
+                    def_bb.nodes.append(cond_trunc)
+                    nmap[cond_trunc.uid] = (def_bb, cond_trunc)
+                    cond_uid = cond_trunc.uid
+            mux16 = LIRNode(uid=fn.alloc_uid(), op="op_166", ty=ty16, args=[t0, t1, cond_uid])
+            def_bb.nodes.append(mux16)
+            nmap[mux16.uid] = (def_bb, mux16)
+            return mux16.uid
+
     val_uid = arg_uid
     if cur_n.ty != ty32:
         bc = LIRNode(uid=fn.alloc_uid(), op="BITCAST", ty=ty32, args=[arg_uid])

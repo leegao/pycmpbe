@@ -19,7 +19,7 @@ _VEC_TY_RE = re.compile(r"^v(\d+)([fib])(\d+)$")
 _SCALAR_TY_RE = re.compile(r"^([fib])(\d+)$")
 _HEX_IMM_RE = re.compile(r"\(0x([0-9a-fA-F]+)\)")
 
-_REMOVABLE_PURE_OPS = PURE_OPS | {"EXTRACT_0", "op_66", "UNDEF", "op_8", "op_15", "op_189", "op_48", "op_49", "op_32", "op_40", "op_33", "op_38", "op_39", "op_144", "op_145", "op_147", "op_150", "op_152", "op_158", "op_164", "op_166", "op_169", "op_173", "ICMP", "LD_BUF_BASE"}
+_REMOVABLE_PURE_OPS = PURE_OPS | {"EXTRACT_0", "op_66", "UNDEF", "op_8", "op_15", "op_189", "op_48", "op_49", "op_32", "op_40", "op_33", "op_36", "op_38", "op_39", "op_144", "op_145", "op_147", "op_150", "op_152", "op_158", "op_164", "op_166", "op_169", "op_173", "ICMP", "LD_BUF_BASE"}
 
 
 def _vec_len(ty: str) -> int:
@@ -612,10 +612,111 @@ def transform_vector_combine_upstream(
     if removed_old:
         remove_dead_pure_tree(fn, removed_old)
     # Place [created_nodes..., n] per cmpbep_node_replace (0x1da58e0):
-    # if `n` has no same-BB non-PHI user, newly built combine + its extracts sit at BB tail.
-    has_same_bb_user = any(x.st != 2 and x.op != "PHI" and n.uid in x.args for x in b.nodes)
-    if not has_same_bb_user:
-        group = [cn for cn in created_nodes if cn in b.nodes] + ([n] if n in b.nodes else [])
-        gset = {g.uid for g in group}
-        b.nodes = [x for x in b.nodes if x.uid not in gset] + group
+    # sink newly built combine + its extracts immediately before `n`'s first same-BB non-PHI user
+    # (or to BB tail if `n` has no same-BB non-PHI user).
+    group = [cn for cn in created_nodes if cn in b.nodes] + ([n] if n in b.nodes else [])
+    gset = {g.uid for g in group}
+    rest = [x for x in b.nodes if x.uid not in gset]
+    first_use_idx = next(
+        (idx for idx, x in enumerate(rest) if x.st != 2 and x.op != "PHI" and n.uid in x.args),
+        None,
+    )
+    if first_use_idx is None:
+        b.nodes = rest + group
+    else:
+        b.nodes = rest[:first_use_idx] + group + rest[first_use_idx:]
+    return True
+
+
+def _parse_const_lane_bits(imm_text: Optional[str], ty: str) -> Optional[list[int]]:
+    if not imm_text:
+        return None
+    parts = [s.strip() for s in imm_text.split(",")]
+    out: list[int] = []
+    for part in parts:
+        v = _parse_single_const_bits(part, ty)
+        if v is None:
+            return None
+        out.append(v)
+    return out
+
+
+def _format_const_lanes(kind: str, bits: int, vals: list[int]) -> str:
+    if len(set(vals)) == 1 and kind == "f" and bits == 32:
+        fv = struct.unpack("<f", struct.pack("<I", vals[0] & 0xFFFFFFFF))[0]
+        return format_f32_const(fv)
+    parts: list[str] = []
+    for v in vals:
+        if kind == "f" and bits == 32:
+            fv = struct.unpack("<f", struct.pack("<I", v & 0xFFFFFFFF))[0]
+            parts.append(format_f32_const(fv))
+        else:
+            parts.append(f"{v} ({hex(v)})")
+    return ", ".join(parts)
+
+
+def cmpbep_constant_fold_vector_combine(fn: LIRFunction, b: LIRBlock, n: LIRNode, nmap: dict) -> bool:
+    """Fold VECTOR_COMBINE (op_66) when all inputs are CONST (0x1d52340)."""
+    if n.op != "op_66" or not n.args or not n.combine_mask:
+        return False
+    p = _parse_ty(n.ty)
+    if not p or p[0] <= 1:
+        return False
+    vlen, kind, bits = p
+    if len(n.combine_mask) < vlen:
+        return False
+    lane_vals: list[int] = []
+    for lane in range(vlen):
+        cidx = n.combine_mask[lane]
+        if cidx < 0 or cidx >= len(n.args):
+            return False
+        rec = nmap.get(n.args[cidx])
+        if rec is None or rec[1].op != "CONST":
+            return False
+        words = _parse_const_lane_bits(rec[1].imm_text, rec[1].ty)
+        if not words:
+            return False
+        lane_vals.append(words[lane] if lane < len(words) else words[0])
+    old_args = list(n.args)
+    n.op = "CONST"
+    n.args = []
+    n.combine_mask = None
+    n.imm_text = _format_const_lanes(kind, bits, lane_vals)
+    remove_dead_pure_tree(fn, old_args)
+    return True
+
+
+def optimize_swizzle_of_phi(fn: LIRFunction, b: LIRBlock, n: LIRNode, nmap: dict) -> bool:
+    """Push 8/16-bit non-splat, non-identity swizzle into a single-use PHI (0x1d6e600)."""
+    if n.op != "EXTRACT_0" or len(n.args) != 1 or not n.swizzle:
+        return False
+    p = _parse_ty(n.ty)
+    if not p or p[0] <= 1 or p[2] == 32:
+        return False
+    if len(set(n.swizzle)) == 1:
+        return False
+    if n.swizzle == list(range(len(n.swizzle))):
+        return False
+    phi_r = nmap.get(n.args[0])
+    if not phi_r or phi_r[1].op != "PHI" or phi_r[1].ty != n.ty:
+        return False
+    phi_bb, phi_n = phi_r
+    uc = fn.use_counts()
+    if uc.get(phi_n.uid, 0) != 1:
+        return False
+    for a in phi_n.args:
+        ar = nmap.get(a)
+        if not ar or ar[1].op not in ("CONST", "EXTRACT_0", "op_66") or uc.get(a, 0) != 1:
+            return False
+    new_phi_args: list[int] = []
+    for a in phi_n.args:
+        abb, an = nmap[a]
+        sw = LIRNode(uid=fn.alloc_uid(), op="EXTRACT_0", ty=n.ty, args=[an.uid], swizzle=list(n.swizzle))
+        abb.nodes.append(sw)
+        new_phi_args.append(sw.uid)
+    new_phi = LIRNode(uid=fn.alloc_uid(), op="PHI", ty=n.ty, args=new_phi_args)
+    phi_bb.nodes.insert(phi_bb.nodes.index(phi_n), new_phi)
+    fn.replace_all_uses(n.uid, new_phi.uid)
+    fn.remove_node(n.uid)
+    fn.remove_node(phi_n.uid)
     return True
