@@ -7,6 +7,7 @@ from typing import Callable, Optional
 from mali_r54p3_cmpbe.llvm_passes.dce_gvn import run_dce_pass, run_gvn_pass
 from mali_r54p3_cmpbe.llvm_passes.index_alloc import run_mali_index_allocation
 from mali_r54p3_cmpbe.llvm_passes.invariant_contract import run_mali_invariant_contract
+from mali_r54p3_cmpbe.llvm_passes.lsv import run_mali_load_store_vectorizer
 from mali_r54p3_cmpbe.llvm_passes.mali_ic import run_mali_ic
 from mali_r54p3_cmpbe.llvm_passes.optimize_node import run_mali_optimize_node
 from mali_r54p3_cmpbe.llvm_passes.pilot_shader import run_mali_pilot_shader
@@ -106,7 +107,7 @@ NEWPM_PASS_REGISTRY: dict[str, NewPMPassFn] = {
     "mali-sink-eos-intrinsics": _run_mali_sink_eos_intrinsics,
     "mali-expand-lib-calls": _noop_pass,
     "MaliUniformAllocation": _noop_pass,
-    "MaliLoadStoreVectorizer": _noop_pass,
+    "MaliLoadStoreVectorizer": run_mali_load_store_vectorizer,
     "MaliSplitSelects": _noop_pass,
 }
 

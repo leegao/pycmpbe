@@ -1145,7 +1145,7 @@ def run_mali_ic(ir_text: str) -> tuple[str, bool]:
         new_work = _kept
         if not _dropped:
             break
-    if len(new_work) != _pre_len:
+    if len(new_work) != _pre_len or len(new_work) != len(work):
         changed = True
 
     if not changed:

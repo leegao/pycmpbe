@@ -187,16 +187,16 @@ def _can_shrink_phi(
             elif in_base != c_base:
                 return None
             continue
-        if n.op in ("op_32", "op_47", "op_50") and n.args:
+        if n.op in ("op_32", "op_47", "op_50", "ZEXT", "SEXT") and n.args:
             arg_rec = nmap.get(n.args[0])
             if not arg_rec:
                 return None
             ap = _parse_scalar_or_vec_ty(arg_rec[1].ty)
             if not ap or ap[2] != 16:
                 return None
-            if n.op == "op_47":
+            if n.op in ("op_47", "ZEXT"):
                 state.seen_zext = True
-            elif n.op == "op_50":
+            elif n.op in ("op_50", "SEXT"):
                 state.seen_sext = True
             if state.mixed_zext_sext:
                 return None
@@ -258,7 +258,7 @@ def _can_shrink_phi(
             for _, nu, nidx in uses.get(un.uid, []):
                 use_work.append((nu, nidx))
             continue
-        if un.op in ("op_40", "op_43"):
+        if un.op in ("op_40", "op_43", "TRUNC"):
             up = _parse_scalar_or_vec_ty(un.ty)
             if not up or up[2] != 16:
                 return None
@@ -278,10 +278,10 @@ def _can_shrink_phi(
             elif use_base != sub_base:
                 return None
             continue
-        if un.op in ("op_47", "op_50"):
+        if un.op in ("op_47", "op_50", "ZEXT", "SEXT"):
             up = _parse_scalar_or_vec_ty(un.ty)
             if up and up[2] == 64:
-                if un.op == "op_47":
+                if un.op in ("op_47", "ZEXT"):
                     state.seen_zext = True
                 else:
                     state.seen_sext = True
@@ -293,6 +293,13 @@ def _can_shrink_phi(
             if use_base is None:
                 use_base = "f"
             elif use_base != "f":
+                return None
+            continue
+        if un.op in ("ICMP", "op_0", "op_12", "op_25"):
+            state.has_16bit_consumer = True
+            if use_base is None:
+                use_base = "i"
+            elif use_base != "i":
                 return None
             continue
         return None
@@ -319,6 +326,7 @@ def _get_truncated_node(
     out_base: str,
     ty16: str,
     ty32: str,
+    folded_old_consts: list[LIRNode],
 ) -> int:
     rec = nmap.get(arg_uid)
     if not rec:
@@ -328,14 +336,14 @@ def _get_truncated_node(
     cur_n = def_n
     if cur_n.op == "BITCAST" and cur_n.args:
         inner_rec = nmap.get(cur_n.args[0])
-        if inner_rec and inner_rec[1].op in ("op_32", "op_47", "op_50") and inner_rec[1].args:
+        if inner_rec and inner_rec[1].op in ("op_32", "op_47", "op_50", "ZEXT", "SEXT") and inner_rec[1].args:
             src_rec = nmap.get(inner_rec[1].args[0])
             if src_rec:
                 sp = _parse_scalar_or_vec_ty(src_rec[1].ty)
                 if sp and sp[2] == 16 and sp[1] == out_base:
                     return src_rec[1].uid
 
-    if cur_n.op in ("op_32", "op_47", "op_50") and cur_n.args:
+    if cur_n.op in ("op_32", "op_47", "op_50", "ZEXT", "SEXT") and cur_n.args:
         src_rec = nmap.get(cur_n.args[0])
         if src_rec:
             sp = _parse_scalar_or_vec_ty(src_rec[1].ty)
@@ -364,6 +372,7 @@ def _get_truncated_node(
                 )
                 def_bb.nodes.append(c16)
                 nmap[c16.uid] = (def_bb, c16)
+                folded_old_consts.append(cur_n)
                 return c16.uid
 
     val_uid = arg_uid
@@ -373,7 +382,7 @@ def _get_truncated_node(
         nmap[bc.uid] = (def_bb, bc)
         val_uid = bc.uid
 
-    trunc_op = "op_40" if out_base == "f" else "op_43"
+    trunc_op = "op_40" if out_base == "f" else "TRUNC"
     trunc = LIRNode(uid=fn.alloc_uid(), op=trunc_op, ty=ty16, args=[val_uid])
     def_bb.nodes.append(trunc)
     nmap[trunc.uid] = (def_bb, trunc)
@@ -436,20 +445,21 @@ def p_shrink_phis_upstream(mod: LIRModule, cfg: CompilerConfig) -> bool:
                 b.nodes.insert(phi_idx + 1, new_phi)
                 nmap[new_phi.uid] = (b, new_phi)
 
+                folded_old_consts: list[LIRNode] = []
                 new_args: list[int] = []
                 for a in n.args:
                     if a == n.uid:
                         new_args.append(new_phi.uid)
                     else:
-                        new_args.append(_get_truncated_node(fn, nmap, a, out_base, ty16, ty32))
+                        new_args.append(_get_truncated_node(fn, nmap, a, out_base, ty16, ty32, folded_old_consts))
                 new_phi.args = list(reversed(new_args))
 
                 if out_base == "f":
                     widen_op = "op_32"
-                elif state.seen_zext:
-                    widen_op = "op_47"
+                elif state.seen_sext and not state.seen_zext:
+                    widen_op = "SEXT"
                 else:
-                    widen_op = "op_50"
+                    widen_op = "ZEXT"
 
                 widen = LIRNode(uid=fn.alloc_uid(), op=widen_op, ty=ty32, args=[new_phi.uid])
                 _insert_widen_in_block(b, n.uid, widen)
@@ -462,12 +472,12 @@ def p_shrink_phis_upstream(mod: LIRModule, cfg: CompilerConfig) -> bool:
 
                 fn.replace_all_uses(n.uid, res_uid)
                 n.st = 2
+                uc_after = fn.use_counts()
+                for oc in folded_old_consts:
+                    if uc_after.get(oc.uid, 0) == 0:
+                        oc.st = 2
                 fn.sweep_st2()
                 changed = True
 
-        # 3. Clean up dead pure nodes left behind by shrinking
-        from mali_r54p3_cmpbe.passes.mem_ssa import _sweep_dead_pure_nodes
 
-        if _sweep_dead_pure_nodes(fn):
-            changed = True
     return changed

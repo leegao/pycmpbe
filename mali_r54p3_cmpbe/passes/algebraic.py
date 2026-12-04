@@ -9,6 +9,20 @@ from mali_r54p3_cmpbe.ir import DCE_PURE_OPS, LIRFunction, LIRModule, LIRNode
 from mali_r54p3_cmpbe.passes.cfg_legalize import compute_dominance_information
 
 
+
+def _sink_before_first_use(b, nodes_to_move: list[LIRNode], target_uid: int) -> None:
+    """Move newly created/rewritten nodes right before target_uid's earliest same-BB consumer."""
+    use_i = next((j for j, x in enumerate(b.nodes) if x.st != 2 and target_uid in x.args), None)
+    if use_i is None:
+        return
+    move_set = {m.uid for m in nodes_to_move}
+    # Only move if all moved nodes currently precede use_i
+    indices = [b.nodes.index(m) for m in nodes_to_move if m in b.nodes]
+    if not indices or max(indices) >= use_i:
+        return
+    kept = [x for x in b.nodes[:use_i] if x.uid not in move_set]
+    b.nodes = kept + nodes_to_move + b.nodes[use_i:]
+
 def cmpbep_expand_node(fn: LIRFunction, b, i: int, cfg: CompilerConfig) -> bool:
     """Expand high-level ops prior to algebraic simplification (cmpbep_expand_node 0x1d87010)."""
     if not cfg.enable_unsafe_math_optimizations:
@@ -23,6 +37,7 @@ def cmpbep_expand_node(fn: LIRFunction, b, i: int, cfg: CompilerConfig) -> bool:
         else:
             n.op, n.args = "op_5", [a_u, rcp.uid]
         b.nodes.insert(i, rcp)
+        _sink_before_first_use(b, [rcp, n], n.uid)
         return True
     return False
 
@@ -147,31 +162,37 @@ def p_simplify_nodes(mod: LIRModule, cfg: CompilerConfig) -> bool:
     for fn in mod.functions:
         if fn.sweep_st2():
             changed = True
-            while True:
-                uc = fn.use_counts()
-                dead = [
-                    dn.uid
-                    for db in fn.blocks
-                    for di, dn in enumerate(db.nodes)
-                    if dn.op in ("CONST", "SYMBOL")
-                    and uc.get(dn.uid, 0) == 0
-                    and not (len(db.succs) == 2 and di == len(db.nodes) - 1)
-                ]
-                if not dead:
-                    break
-                dead_set = set(dead)
-                for _b in fn.blocks:
-                    _b.nodes = [_n for _n in _b.nodes if _n.uid not in dead_set]
+        while True:
+            uc = fn.use_counts()
+            dead = [
+                dn.uid
+                for db in fn.blocks
+                for di, dn in enumerate(db.nodes)
+                if dn.op in ("CONST", "SYMBOL")
+                and uc.get(dn.uid, 0) == 0
+                and not (len(db.succs) == 2 and di == len(db.nodes) - 1)
+            ]
+            if not dead:
+                break
+            dead_set = set(dead)
+            for _b in fn.blocks:
+                _b.nodes = [_n for _n in _b.nodes if _n.uid not in dead_set]
+            changed = True
         for b in fn.blocks:
             # Rule 1: cmpbep_expand_node (0x1d87010): FDIV (op_4) -> FRCP (op_9) + FMUL (op_5)
             if cfg.enable_unsafe_math_optimizations:
+                expanded_uids: set[int] = set()
                 i = 0
                 while i < len(b.nodes):
-                    if cmpbep_expand_node(fn, b, i, cfg):
+                    cur_uid = b.nodes[i].uid
+                    if cur_uid not in expanded_uids and cmpbep_expand_node(fn, b, i, cfg):
+                        expanded_uids.add(cur_uid)
                         changed = True
-                        i += 2
-                    else:
-                        i += 1
+                        # Do not increment i by 2 if _sink_before_first_use moved nodes forward
+                        if i < len(b.nodes) and b.nodes[i].uid == cur_uid:
+                            i += 1
+                        continue
+                    i += 1
             # Rule 2: transform_fadd / distributive_patterns (0x1d752f0 / 0x1d7da10)
             if cfg.enable_unsafe_math_optimizations:
                 nmap = fn.node_map()
@@ -251,12 +272,7 @@ def p_simplify_nodes(mod: LIRModule, cfg: CompilerConfig) -> bool:
                         n.args = [n.args[0]]
                         if fn.use_counts().get(cn.uid, 0) == 0:
                             fn.remove_node(cn.uid)
-                        cur_i = b.nodes.index(n)
-                        use_i = next((j for j in range(cur_i + 1, len(b.nodes)) if n.uid in b.nodes[j].args), None)
-                        if use_i is not None and use_i > cur_i + 1:
-                            if all(b.nodes[k].op == "CONST" for k in range(cur_i + 1, use_i)):
-                                b.nodes.pop(cur_i)
-                                b.nodes.insert(use_i - 1, n)
+                        _sink_before_first_use(b, [n], n.uid)
                         changed = True
                         nmap = fn.node_map()
                 elif n.op == "AND" and n.ty == "i32" and len(n.args) == 2:
@@ -287,7 +303,14 @@ def p_simplify_nodes(mod: LIRModule, cfg: CompilerConfig) -> bool:
                         nmap = fn.node_map()
                 elif n.op == "EXTRACT_0" and len(n.args) == 1:
                     si = nmap.get(n.args[0])
-                    if si and si[1].ty == n.ty and not n.ty.startswith("v"):
+                    if si and si[1].op == "CONST" and n.ty.startswith("v") and si[1].imm_text:
+                        cn = si[1]
+                        n.op, n.args, n.imm_text = "CONST", [], cn.imm_text
+                        if fn.use_counts().get(cn.uid, 0) == 0:
+                            fn.remove_node(cn.uid)
+                        changed = True
+                        nmap = fn.node_map()
+                    elif si and si[1].ty == n.ty and not n.ty.startswith("v"):
                         fn.replace_all_uses(n.uid, si[1].uid)
                         fn.remove_node(n.uid)
                         changed = True
@@ -307,13 +330,7 @@ def p_simplify_nodes(mod: LIRModule, cfg: CompilerConfig) -> bool:
                             changed = True
                             nmap = fn.node_map()
                             continue
-                        # Match r54p3: sink newly-rewritten EXTRACT_0 past intervening CONSTs to first consumer
-                        cur_i = b.nodes.index(n)
-                        use_i = next((j for j in range(cur_i + 1, len(b.nodes)) if n.uid in b.nodes[j].args), None)
-                        if use_i is not None and use_i > cur_i + 1:
-                            if all(b.nodes[k].op == "CONST" for k in range(cur_i + 1, use_i)):
-                                b.nodes.pop(cur_i)
-                                b.nodes.insert(use_i - 1, n)
+                        _sink_before_first_use(b, [n], n.uid)
                         changed = True
                         nmap = fn.node_map()
                     elif si and si[1].op == "op_66" and len(si[1].args) >= 1:
@@ -349,6 +366,31 @@ def p_simplify_nodes(mod: LIRModule, cfg: CompilerConfig) -> bool:
                             for du in (vc.uid, e0[1].uid, e1[1].uid):
                                 if fn.use_counts().get(du, 0) == 0:
                                     fn.remove_node(du)
+                            changed = True
+                            nmap = fn.node_map()
+                elif n.op == "op_66" and len(n.args) == 2:
+                    # Flatten 2-arg op_66 chains (lane_k, prev_op_66) terminating in UNDEF (0x1d71710)
+                    lanes_rev: list[int] = [n.args[0]]
+                    cur_prev = nmap.get(n.args[1])
+                    chain_nodes: list[LIRNode] = []
+                    undef_node: LIRNode | None = None
+                    uc = fn.use_counts()
+                    if cur_prev and cur_prev[1].op == "op_66" and uc.get(cur_prev[1].uid, 0) == 1:
+                        pn = cur_prev[1]
+                        if len(pn.args) == 2 and nmap.get(pn.args[1]) and nmap[pn.args[1]][1].op == "UNDEF":
+                            undef_node = nmap[pn.args[1]][1]
+                            chain_nodes.append(pn)
+                            lanes_rev.append(pn.args[0])
+                        elif not (len(pn.args) == 2 and nmap.get(pn.args[1]) and nmap[pn.args[1]][1].op == "UNDEF"):
+                            # prev_op_66 was already flattened to [lane_0, ..., lane_{k-1}]
+                            chain_nodes.append(pn)
+                            lanes_rev.extend(reversed(pn.args))
+                        if chain_nodes:
+                            n.args = list(reversed(lanes_rev))
+                            for cn_node in chain_nodes:
+                                fn.remove_node(cn_node.uid)
+                            if undef_node is not None and fn.use_counts().get(undef_node.uid, 0) == 0:
+                                fn.remove_node(undef_node.uid)
                             changed = True
                             nmap = fn.node_map()
                 elif n.op == "ST_BUF" and len(n.args) == 2:
