@@ -116,7 +116,8 @@ class TestV20Fixes(unittest.TestCase):
         c0 = LIRNode(uid=6, op="op_66", ty="v2f32", args=[4, 5], combine_mask=[0, 1])
         e1 = LIRNode(uid=7, op="EXTRACT_0", ty="v2f32", args=[2], swizzle=[-1, 0])
         c1 = LIRNode(uid=8, op="op_66", ty="v2f32", args=[7, 6], combine_mask=[1, 0])
-        b0.nodes = [i_val, bc, a, e0, u, c0, e1, c1]
+        st = LIRNode(uid=9, op="ST_BUF", ty="void", args=[8])
+        b0.nodes = [i_val, bc, a, e0, u, c0, e1, c1, st]
         mod = LIRModule(functions=[LIRFunction(name="f", blocks=[b0])])
 
         p_simplify_nodes(mod, self._cfg())
