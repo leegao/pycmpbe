@@ -359,7 +359,7 @@ def _create_access_intervals(
     """Mirror `create_access_intervals_recurse` (0x1d68880) + `find_components` (0x1d68ce0)."""
     infos: list[_AllocaInfo] = []
     memcpy_edges: dict[int, _MemcpyEdge] = {}
-    for b in fn.blocks:
+    for b in reversed(fn.blocks):
         for n in b.nodes:
             if n.op in ("SYMBOL", "op_196") and n.ty.startswith("p5."):
                 info = _AllocaInfo(slot_uid=n.uid)
@@ -910,7 +910,7 @@ def run_mem2reg_function(fn: LIRFunction) -> bool:
             if rec.is_store:
                 val_u = n.args[1]
                 val_info = nmap.get(val_u)
-                val_ty = val_info[1].ty if val_info else (rec.ai.ty or n.ty)
+                val_ty = val_info[1].ty if val_info else (n.ty or rec.ai.ty)
                 before_len = len(appended_nodes)
                 new_val_u = _emit_store_rewrite(fn, rec.ai, rec, val_u, val_ty, appended_nodes)
                 for an in appended_nodes[before_len:]:

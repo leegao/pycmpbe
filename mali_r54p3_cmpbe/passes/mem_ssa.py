@@ -106,10 +106,17 @@ def do_inline_functions(mod: LIRModule, cfg: CompilerConfig) -> bool:
         return False
     caller = mod.functions[-1]
     callee = mod.functions[0]
-    for b in list(caller.blocks):
-        call_idx = next((k for k, n in enumerate(b.nodes) if n.op == "op_53"), None)
-        if call_idx is None:
-            continue
+    changed = False
+    while True:
+        found_call = None
+        for b in list(caller.blocks):
+            call_idx = next((k for k, n in enumerate(b.nodes) if n.op == "op_53"), None)
+            if call_idx is not None:
+                found_call = (b, call_idx)
+                break
+        if found_call is None:
+            break
+        b, call_idx = found_call
         call_node = b.nodes[call_idx]
         res_node = None
         if call_idx + 1 < len(b.nodes) and b.nodes[call_idx + 1].op == "op_57":
@@ -179,6 +186,7 @@ def do_inline_functions(mod: LIRModule, cfg: CompilerConfig) -> bool:
         id_map: dict[int, int] = {}
         uid_map: dict[int, int] = {}
         cloned_blocks: list[LIRBlock] = []
+        param_idx = 0
         for sb in src_order:
             nb_id = caller.next_bb_id
             caller.next_bb_id += 1
@@ -186,8 +194,9 @@ def do_inline_functions(mod: LIRModule, cfg: CompilerConfig) -> bool:
             nb = LIRBlock(bb_id=nb_id)
             for sn in sb.nodes:
                 if sn.op == "op_56":
-                    if call_node.args:
-                        uid_map[sn.uid] = call_node.args[0]
+                    if param_idx < len(call_node.args):
+                        uid_map[sn.uid] = call_node.args[param_idx]
+                    param_idx += 1
                     continue
                 if sn.op == "op_30":
                     continue
@@ -215,9 +224,10 @@ def do_inline_functions(mod: LIRModule, cfg: CompilerConfig) -> bool:
             for sn in sb.nodes:
                 if sn.op == "op_30" and res_node and sn.args:
                     caller.replace_all_uses(res_node.uid, uid_map.get(sn.args[0], sn.args[0]))
+        changed = True
+    if changed:
         mod.functions = [caller]
-        return True
-    return False
+    return changed
 
 
 def p_inline_functions(mod: LIRModule, cfg: CompilerConfig) -> bool:
@@ -299,20 +309,10 @@ def p_mem2reg(mod: LIRModule, cfg: CompilerConfig) -> bool:
     return p_mem2reg_upstream(mod, cfg)
 
 def p_shrink_phis(mod: LIRModule, cfg: CompilerConfig) -> bool:
-    changed = False
-    for fn in mod.functions:
-        if fn.sweep_st2():
-            changed = True
-        for b in fn.blocks:
-            for n in list(b.nodes):
-                if n.op != "PHI":
-                    continue
-                unique = [a for a in set(n.args) if a != n.uid]
-                if len(unique) == 1:
-                    fn.replace_all_uses(n.uid, unique[0])
-                    fn.remove_node(n.uid)
-                    changed = True
-    return changed
+    """Narrow 32-bit PHIs to 16-bit when all inputs/uses fit losslessly (0x1d86240)."""
+    from mali_r54p3_cmpbe.passes.shrink_phis_impl import p_shrink_phis_upstream
+
+    return p_shrink_phis_upstream(mod, cfg)
 
 
 # ---- Stage 3 ----
