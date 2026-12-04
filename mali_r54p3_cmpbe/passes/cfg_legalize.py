@@ -400,9 +400,11 @@ def cdep_tracker_add(
 def p_optimize_basic_block_sequences(mod: LIRModule, cfg: CompilerConfig) -> bool:
     """Merge maximal linear single-predecessor BB chains (0x1d6a530)."""
     changed = False
+    max_nodes = int(mod.metadata.get("max_nodes_in_bb", DEFAULT_MAX_NODES_IN_BB))
     for fn in mod.functions:
         if len(fn.blocks) <= 1:
             continue
+        skipped_heads: set[int] = set()
         while True:
             pm = fn.preds_map()
             entry = fn.entry_block()
@@ -422,32 +424,45 @@ def p_optimize_basic_block_sequences(mod: LIRModule, cfg: CompilerConfig) -> boo
             # Find a maximal linear chain a -> b1 -> b2 ... starting at chain head a
             chain_head = None
             for a in order:
+                if a.bb_id in skipped_heads:
+                    continue
                 if len(a.succs) == 1 and a.succs[0] != a.bb_id and len(pm.get(a.succs[0], [])) == 1:
-                    # Prefer starting at the earliest node of this chain
                     preds_a = pm.get(a.bb_id, [])
-                    if len(preds_a) == 1 and len(fn.block_by_id(preds_a[0]).succs) == 1:
+                    if len(preds_a) == 1 and len(fn.block_by_id(preds_a[0]).succs) == 1 and preds_a[0] not in skipped_heads:
                         continue
                     chain_head = a
                     break
             if chain_head is None:
                 break
             chain = [chain_head]
+            total_nodes = len(chain_head.nodes)
             cur = chain_head
             while len(cur.succs) == 1 and cur.succs[0] != cur.bb_id and len(pm.get(cur.succs[0], [])) == 1:
                 nxt = fn.block_by_id(cur.succs[0])
                 if nxt is None or nxt in chain:
                     break
+                if total_nodes + len(nxt.nodes) > max_nodes:
+                    break
+                total_nodes += len(nxt.nodes)
                 chain.append(nxt)
                 cur = nxt
+            if len(chain) < 2:
+                skipped_heads.add(chain_head.bb_id)
+                continue
             new_id = fn.next_bb_id
             fn.next_bb_id += 1
             tracker = CdepTracker()
             uid_to_node = {n.uid: n for blk in fn.blocks for n in blk.nodes}
             merged_nodes: list[LIRNode] = []
+            phi_nodes: list[LIRNode] = []
             for blk in chain:
                 for n in blk.nodes:
                     cdep_tracker_add(tracker, n, uid_to_node)
-                    merged_nodes.append(n)
+                    if n.op == "PHI":
+                        phi_nodes.insert(0, n)
+                    else:
+                        merged_nodes.append(n)
+            merged_nodes = phi_nodes + merged_nodes
             # Mirror 0x1d6a530: relinking multiple predecessors onto merged_bb reverses PHI arg order
             if len(pm.get(chain_head.bb_id, [])) >= 2:
                 for n in chain_head.nodes:

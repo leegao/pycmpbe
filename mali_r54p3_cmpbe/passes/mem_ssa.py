@@ -409,7 +409,11 @@ def p_alloca2const(mod: LIRModule, cfg: CompilerConfig) -> bool:
 
 
 def p_forward_tls_const(mod: LIRModule, cfg: CompilerConfig) -> bool:
-    return False
+    changed = False
+    for fn in mod.functions:
+        if fn.sweep_st2():
+            changed = True
+    return changed
 
 
 # ---- Stage 5: Loops, CSE, DCE, Reassociate, RemoveUndefs ----

@@ -473,10 +473,12 @@ def _cse_function(fn: LIRFunction) -> bool:
             if n1.swizzle != n2.swizzle:
                 return False
         elif n1.op in _OPAQUE_PAYLOAD_OPS:
-            p1 = {t for t in n1.tags if t.startswith(("pred:", "deriv:", "swizzle:", "builtin:", "lane:"))}
-            p2 = {t for t in n2.tags if t.startswith(("pred:", "deriv:", "swizzle:", "builtin:", "lane:"))}
+            p1 = {t for t in n1.tags if t.startswith(("pred:", "cse_pred:", "deriv:", "swizzle:", "builtin:", "lane:"))}
+            p2 = {t for t in n2.tags if t.startswith(("pred:", "cse_pred:", "deriv:", "swizzle:", "builtin:", "lane:"))}
             if not p1 or not p2 or p1 != p2:
                 return False
+        if n1.op == "PHI" and uid_to_bb.get(u1) is not uid_to_bb.get(u2):
+            return False
         if n1.op == "SYMBOL":
             return sym_identity.get(u1, u1) == sym_identity.get(u2, u2)
         if n1.op in _CSE_SIDE_EFFECT_OPS:
@@ -559,33 +561,58 @@ def _cse_function(fn: LIRFunction) -> bool:
                     _cmpbep_node_replace(fn, n, new_op, uid_to_bb, uid_to_node)
                     changed = True
 
-        # 0x1d61700..0x1d61944: recursive cross-BB user CSE for Phase-1 hoisted loads (depth <= 5).
-        def cse_users_rec(users: list[LIRNode], depth: int) -> None:
+        # 0x1d61700..0x1d61944: traverse_list_do_cse(list, depth, out_flag).
+        # Finds a single dominating node u1 whose BB dominates ALL other cross-BB nodes
+        # in `users` (0x1d6179c -> 0x1d617d4 clears S if any cross-BB u2 is not dominated),
+        # recurses on combined users up to depth 5, and only replaces at this level if
+        # no deeper level performed CSE (out_flag == True).
+        def cse_users_rec(users: list[LIRNode], depth: int) -> bool:
+            nonlocal changed
             if depth > 5 or len(users) < 2:
-                return
+                return True
+            dom_node: Optional[LIRNode] = None
+            dominated_eq: list[LIRNode] = []
             for i, u1 in enumerate(users):
                 if u1.st == 2:
                     continue
                 b1 = uid_to_bb[u1.uid]
-                dominated_eq: list[LIRNode] = []
+                cur_eq: list[LIRNode] = []
+                aborted = False
                 for j, u2 in enumerate(users):
                     if i == j or u2.st == 2:
                         continue
                     b2 = uid_to_bb[u2.uid]
                     if b1 is b2:
                         continue
-                    if _dominates(idom, b1.bb_id, b2.bb_id) and node_cse_equal(u1.uid, u2.uid, 0):
-                        dominated_eq.append(u2)
-                if dominated_eq:
-                    next_users = [
-                        cand for blk in fn.blocks for cand in blk.nodes
-                        if cand.st != 2 and (u1.uid in cand.args or any(d.uid in cand.args for d in dominated_eq))
-                    ]
-                    cse_users_rec(next_users, depth + 1)
-                    for d in dominated_eq:
-                        _cmpbep_node_replace(fn, d, u1, uid_to_bb, uid_to_node)
+                    if not _dominates(idom, b1.bb_id, b2.bb_id):
+                        cur_eq.clear()
+                        aborted = True
+                        break
+                    if node_cse_equal(u1.uid, u2.uid, 0):
+                        cur_eq.append(u2)
+                if not aborted and cur_eq:
+                    dom_node = u1
+                    dominated_eq = cur_eq
+                    break
+            if dom_node is None:
+                return True
+            use_counts = fn.use_counts()
+            if use_counts.get(dom_node.uid, 0) == 0:
+                return True
+            dom_set = {d.uid for d in dominated_eq}
+            next_users = [
+                cand for blk in fn.blocks for cand in blk.nodes
+                if cand.st != 2 and (dom_node.uid in cand.args or any(a in dom_set for a in cand.args))
+            ]
+            should_replace_here = cse_users_rec(next_users, depth + 1)
+            if should_replace_here:
+                use_counts = fn.use_counts()
+                for d in dominated_eq:
+                    if d.st != 2 and use_counts.get(d.uid, 0) > 0:
+                        _cmpbep_node_replace(fn, d, dom_node, uid_to_bb, uid_to_node)
                         changed = True
-                    return
+                return False
+            return False
 
         for hoisted in hoisted_sym_loads.values():
             direct_users = [

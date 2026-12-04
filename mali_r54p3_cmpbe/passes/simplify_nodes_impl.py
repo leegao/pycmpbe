@@ -633,14 +633,52 @@ def transform_add_and_sub(fn: LIRFunction, b: LIRBlock, n: LIRNode, nmap: dict) 
                 fn.remove_node(n.uid)
                 _remove_if_dead(fn, [const_n.uid])
                 return True
-        # IADD(a, SUB(0, b)) -> SUB(a, b)
-        for sub_n, other_n in ((rn, ln), (ln, rn)):
+        # IADD(IADD(x, c1), c2) -> IADD(x, c1 + c2) (transform_add 0x1d74b98..0x1d74e68)
+        if ln.op == "IADD" and len(ln.args) == 2 and rn.op == "CONST" and n.ty in ("i8", "i16", "i32", "i64"):
+            ln_r = nmap.get(ln.args[1])
+            if ln_r and ln_r[1].op == "CONST":
+                v1 = _parse_int_const(ln_r[1].imm_text)
+                v2 = _parse_int_const(rn.imm_text)
+                if v1 is not None and v2 is not None:
+                    sum_v = (v1 + v2) & ((1 << bits) - 1)
+                    old_ln, old_c1, old_c2 = ln.uid, ln_r[1].uid, rn.uid
+                    if sum_v == 0:
+                        fn.replace_all_uses(n.uid, ln.args[0])
+                        fn.remove_node(n.uid)
+                        _remove_if_dead(fn, [old_ln, old_c1, old_c2])
+                        return True
+                    new_c = LIRNode(uid=fn.alloc_uid(), op="CONST", ty=n.ty, imm_text=_format_int_const(sum_v, bits))
+                    pos = b.nodes.index(n)
+                    b.nodes.insert(pos, new_c)
+                    n.args = [ln.args[0], new_c.uid]
+                    _remove_if_dead(fn, [old_ln, old_c1, old_c2])
+                    _sink_before_first_use(b, [new_c, n], n.uid)
+                    return True
+        # IADD(SUB(c1, x), c2) -> SUB(c1 + c2, x) (transform_add 0x1d74f04..0x1d74fd8)
+        if ln.op == "op_15" and len(ln.args) == 2 and rn.op == "CONST" and n.ty in ("i8", "i16", "i32", "i64"):
+            ln_l = nmap.get(ln.args[0])
+            if ln_l and ln_l[1].op == "CONST":
+                v1 = _parse_int_const(ln_l[1].imm_text)
+                v2 = _parse_int_const(rn.imm_text)
+                if v1 is not None and v2 is not None:
+                    new_c = LIRNode(uid=fn.alloc_uid(), op="CONST", ty=n.ty, imm_text=_format_int_const(v1 + v2, bits))
+                    old_ln, old_c1, old_c2 = ln.uid, ln_l[1].uid, rn.uid
+                    pos = b.nodes.index(n)
+                    b.nodes.insert(pos, new_c)
+                    n.op = "op_15"
+                    n.args = [new_c.uid, ln.args[1]]
+                    _remove_if_dead(fn, [old_ln, old_c1, old_c2])
+                    _sink_before_first_use(b, [new_c, n], n.uid)
+                    return True
+        # IADD(SUB(0, a), b) -> SUB(b, a) (checks child(0) before child(1), transform_add 0x1d74fdc)
+        for sub_n, other_n in ((ln, rn), (rn, ln)):
             if sub_n.op == "op_15" and len(sub_n.args) == 2:
                 z_rec = nmap.get(sub_n.args[0])
                 if z_rec and z_rec[1].op == "CONST" and _parse_int_const(z_rec[1].imm_text) == 0:
                     n.op = "op_15"
                     n.args = [other_n.uid, sub_n.args[1]]
                     _remove_if_dead(fn, [sub_n.uid, z_rec[1].uid])
+                    _sink_before_first_use(b, [n], n.uid)
                     return True
         return False
 
@@ -789,12 +827,21 @@ def transform_icmp(fn: LIRFunction, b: LIRBlock, n: LIRNode, nmap: dict) -> bool
 
 def transform_int_to_float_roundtrip(fn: LIRFunction, b: LIRBlock, n: LIRNode, nmap: dict) -> bool:
     """Simplify SITOFP(FPTOSI(x)) / UITOFP(FPTOUI(x)) -> FTRUNC(x) (0x1d6ecd0..0x1d6ed64) and FTRUNC(FTRUNC(x)) -> FTRUNC(x)."""
-    if n.op == "op_173" and len(n.args) == 1:
+    # cmpbe_optimize_node 0x1d6f5e4..0x1d6f670:
+    # FROUND (op_152/158/169/173) of an already-integral value (FROUND, op_171, SITOFP op_48, UITOFP op_49) -> child
+    if n.op in _FROUND_OPS and len(n.args) == 1:
         si = nmap.get(n.args[0])
-        if si and si[1].op == "op_173" and si[1].ty == n.ty:
-            fn.replace_all_uses(n.uid, si[1].uid)
-            fn.remove_node(n.uid)
-            return True
+        if si is not None:
+            child = si[1]
+            inner = child
+            if inner.op == "EXTRACT_0" and len(inner.args) == 1:
+                sw_src = nmap.get(inner.args[0])
+                if sw_src is not None and _vec_len(inner.ty) < _vec_len(sw_src[1].ty):
+                    inner = sw_src[1]
+            if inner.op in (_FROUND_OPS | {"op_171", "op_48", "op_49"}):
+                fn.replace_all_uses(n.uid, child.uid)
+                fn.remove_node(n.uid)
+                return True
     if n.op in ("op_48", "op_49") and len(n.args) == 1:
         want_inner = "op_38" if n.op == "op_48" else "op_39"
         si = nmap.get(n.args[0])
@@ -1463,22 +1510,10 @@ def p_simplify_nodes_upstream(mod: LIRModule, cfg: CompilerConfig) -> bool:
                                 if fn.use_counts().get(si[1].uid, 0) == 1:
                                     si[1].imm_text = mul_imm
                                     n.op = "IMUL"
-                                    cur_i = b.nodes.index(n)
-                                    c_i = b.nodes.index(si[1]) if si[1] in b.nodes else -1
-                                    use_i = next((j for j in range(cur_i + 1, len(b.nodes)) if n.uid in b.nodes[j].args), None)
-                                    if use_i is not None and c_i >= 0 and c_i < cur_i:
-                                        if use_i > cur_i + 1 and all(
-                                            b.nodes[kk].op in ("CONST", "op_164", "LSHR", "ASHR", "SHL")
-                                            for kk in range(cur_i + 1, use_i)
-                                        ):
-                                            b.nodes.pop(cur_i)
-                                            b.nodes.pop(c_i)
-                                            ins = use_i - 2
-                                            b.nodes.insert(ins, si[1])
-                                            b.nodes.insert(ins + 1, n)
-                                        elif c_i < cur_i - 1:
-                                            b.nodes.pop(c_i)
-                                            b.nodes.insert(cur_i - 1, si[1])
+                                    if si[1] in b.nodes:
+                                        _sink_before_first_use(b, [si[1], n], n.uid)
+                                    else:
+                                        _sink_before_first_use(b, [n], n.uid)
                                 else:
                                     mc = LIRNode(uid=fn.alloc_uid(), op="CONST", ty=n.ty, imm_text=mul_imm)
                                     idx = b.nodes.index(n)

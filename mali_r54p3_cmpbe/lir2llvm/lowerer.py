@@ -242,6 +242,52 @@ def annotate_lir_from_spirv(mod: LIRModule, spv_mod: object) -> None:
         mod.metadata["fcmp_preds"] = fcmp_preds
     if icmp_preds:
         mod.metadata["icmp_preds"] = icmp_preds
+        # Match SPIR-V integer compare predicates onto LIR ICMP nodes using structural
+        # (rhs_const_val, fed_into_logical_not) buckets so block reordering in legalize_cfg
+        # cannot misalign predicates.
+        spv_consts: dict[int, int] = {}
+        not_inputs: set[int] = set()
+        for ins in insns:
+            if ins.opname == "OpConstant" and ins.result_id is not None and len(ins.operands) >= 3:
+                if isinstance(ins.operands[2].value, int):
+                    spv_consts[ins.result_id] = int(ins.operands[2].value)
+            elif ins.opname == "OpConstantNull" and ins.result_id is not None:
+                spv_consts[ins.result_id] = 0
+            elif ins.opname == "OpLogicalNot" and len(ins.operands) >= 3:
+                if isinstance(ins.operands[2].value, int):
+                    not_inputs.add(int(ins.operands[2].value))
+        spv_buckets: dict[tuple[Optional[int], bool], list[str]] = {}
+        for ins in insns:
+            if ins.opname in _SPV_ICMP_PRED and len(ins.operands) >= 4:
+                rhs_id = ins.operands[3].value
+                rhs_val = spv_consts.get(rhs_id) if isinstance(rhs_id, int) else None
+                used_not = ins.result_id in not_inputs
+                spv_buckets.setdefault((rhs_val, used_not), []).append(ins.opname)
+        lir_buckets: dict[tuple[Optional[int], bool], list[object]] = {}
+        for fn in mod.functions:
+            nmap = fn.node_map()
+            lir_not_inputs = {
+                n.args[0]
+                for b in fn.blocks
+                for n in b.nodes
+                if n.op == "op_126" and len(n.args) == 1
+            }
+            for b in sorted(fn.blocks, key=lambda blk: blk.bb_id):
+                for n in b.nodes:
+                    if n.op == "ICMP" and len(n.args) == 2:
+                        rhs_rec = nmap.get(n.args[1])
+                        rhs_val = None
+                        if rhs_rec is not None and rhs_rec[1].op == "CONST" and rhs_rec[1].imm_text:
+                            m_int = re.match(r"(-?\d+)", rhs_rec[1].imm_text.strip())
+                            if m_int:
+                                rhs_val = int(m_int.group(1))
+                        used_not = n.uid in lir_not_inputs
+                        lir_buckets.setdefault((rhs_val, used_not), []).append(n)
+        for key, nodes in lir_buckets.items():
+            preds_for_key = spv_buckets.get(key, [])
+            if len(nodes) == len(preds_for_key):
+                for nd, spv_op in zip(nodes, preds_for_key):
+                    nd.tags.add(f"cse_pred:{spv_op}")
     if workgroup_var is not None:
         mod.metadata["workgroup_var"] = workgroup_var
     if referenced_bindings:

@@ -19,7 +19,7 @@ _VEC_TY_RE = re.compile(r"^v(\d+)([fib])(\d+)$")
 _SCALAR_TY_RE = re.compile(r"^([fib])(\d+)$")
 _HEX_IMM_RE = re.compile(r"\(0x([0-9a-fA-F]+)\)")
 
-_REMOVABLE_PURE_OPS = PURE_OPS | {"EXTRACT_0", "op_66", "UNDEF", "op_189", "op_48", "op_32", "op_33", "op_152", "op_164", "op_166", "ICMP", "LD_BUF_BASE"}
+_REMOVABLE_PURE_OPS = PURE_OPS | {"EXTRACT_0", "op_66", "op_8", "op_15", "UNDEF", "op_189", "op_48", "op_32", "op_33", "op_152", "op_164", "op_166", "ICMP", "LD_BUF_BASE"}
 
 
 def _vec_len(ty: str) -> int:
