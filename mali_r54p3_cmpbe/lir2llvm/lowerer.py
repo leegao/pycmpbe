@@ -880,7 +880,7 @@ class Lir2LlvmLowerer:
                                     else:
                                         lp += 1
                                 break
-                        if "splat" in n.tags:
+                        if "splat" in n.tags or (elem_lty == "i1" and nlanes > 1):
                             lines.append(f"  {shf} = shufflevector <1 x {elem_lty}> {ins}, <1 x {elem_lty}> undef, <{nlanes} x i32> zeroinitializer")
                         else:
                             mask_elems = ["i32 0" if j == lane_pos else "i32 undef" for j in range(nlanes)]

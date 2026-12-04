@@ -98,7 +98,7 @@ def constant_fold_function(fn: LIRFunction) -> bool:
         changed = True
     folded_branch = False
     for b in list(fn.blocks):
-        if len(b.succs) == 2 and b.nodes and b.nodes[-1].op == "CONST" and b.nodes[-1].imm_text == "0 (0x0)":
+        if len(b.succs) == 2 and b.nodes and b.nodes[-1].op == "CONST" and b.nodes[-1].ty in ("b8", "b16", "b32") and b.nodes[-1].imm_text == "0 (0x0)":
             dead_bid = b.succs[1]
             dead_bb = fn.block_by_id(dead_bid)
             if dead_bb and all(n.st == 2 for n in dead_bb.nodes):
@@ -130,7 +130,7 @@ def constant_fold_function(fn: LIRFunction) -> bool:
             for idx, n in enumerate(b.nodes)
             if n.op in DCE_PURE_OPS
             and uc.get(n.uid, 0) == 0
-            and not (len(b.succs) == 2 and idx == len(b.nodes) - 1)
+            and not (len(b.succs) == 2 and (idx == len(b.nodes) - 1 or n.ty in ("b8", "b16", "b32")))
         ]
         if not dead:
             break

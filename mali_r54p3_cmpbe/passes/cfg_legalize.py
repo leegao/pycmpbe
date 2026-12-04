@@ -523,7 +523,7 @@ def p_optimize_basic_block_joins(mod: LIRModule, cfg: CompilerConfig) -> bool:
                 continue
             if set(preds_b) & set(preds_succ):
                 continue
-            if not b.nodes or not all((n.op == "PHI" or n.op in PURE_OPS) and n.op != "op_9" for n in b.nodes):
+            if not all((n.op in ("PHI", "UNDEF") or n.st == 2 or n.op in PURE_OPS) and n.op != "op_9" for n in b.nodes):
                 continue
             if len(b.nodes) + len(succ.nodes) > DEFAULT_MAX_NODES_IN_BB:
                 continue

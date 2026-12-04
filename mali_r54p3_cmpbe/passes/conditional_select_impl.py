@@ -532,3 +532,43 @@ def run_conditional_select(mod: LIRModule, cfg: CompilerConfig) -> bool:
             fn.blocks = [b for b in fn.blocks if b.bb_id not in step_del]
             changed = True
     return changed
+
+
+class CdepTracker:
+    """Control- and memory-dependency tracker for speculative if-conversion (0x1d5f320..0x1d5ff70)."""
+
+    def __init__(self) -> None:
+        self.tracked: list[LIRNode] = []
+
+    def add(self, node: LIRNode) -> None:
+        """Register a node in the dependency tracker (cmpbep_cdep_tracker_add 0x1d5f340)."""
+        self.tracked.append(node)
+
+    @staticmethod
+    def do_memory_operations_depend_on_each_other(a: LIRNode, b: LIRNode) -> bool:
+        """Conservative memory hazard check between two memory ops (0x1d5ff70)."""
+        mem_writes = {"ST_BUF", "ATOMIC", "op_216", "op_236", "op_223", "BLEND"}
+        return a.op in mem_writes or b.op in mem_writes
+
+    def do_nodes_depend_on_each_other(self, a: LIRNode, b: LIRNode) -> bool:
+        """Check data or memory dependency between two nodes (0x1d5f5d0)."""
+        if a.uid in b.args or b.uid in a.args:
+            return True
+        return self.do_memory_operations_depend_on_each_other(a, b)
+
+    def check_cdep_preds_for_dependencies(self, node: LIRNode) -> bool:
+        """Check whether node depends on any previously tracked control-dependent op (0x1d5f920)."""
+        return any(self.do_nodes_depend_on_each_other(prev, node) for prev in self.tracked)
+
+
+def swizzle_scalar_to_vec(fn: LIRFunction, scalar_uid: int, vec_ty: str) -> LIRNode:
+    """Broadcast a scalar selector to vector type via splat EXTRACT_0 (0x1da3cd0)."""
+    width = int(vec_ty[1]) if vec_ty.startswith("v") and len(vec_ty) > 1 and vec_ty[1].isdigit() else 1
+    return LIRNode(
+        uid=fn.alloc_uid(),
+        op="EXTRACT_0",
+        ty=vec_ty,
+        args=[scalar_uid],
+        swizzle=[0] * width,
+        tags={"splat"},
+    )

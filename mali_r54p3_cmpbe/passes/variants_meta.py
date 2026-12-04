@@ -274,12 +274,48 @@ def p_coalesce_fifo_attributes(mod: LIRModule, cfg: CompilerConfig) -> bool:
     return changed
 
 
+def cmpbep_look_through_broadcast(nmap: dict[int, tuple], uid: int) -> int:
+    """Unwrap subgroup broadcast ops (op_101 / op_102) on an expression (0x1da6ef0)."""
+    rec = nmap.get(uid)
+    if rec is not None and rec[1].op in ("op_101", "op_102") and rec[1].args:
+        return rec[1].args[0]
+    return uid
+
+
+def cmpbe_get_tpge_from_address_expr(nmap: dict[int, tuple], uid: int) -> Optional[LIRNode]:
+    """Walk an address expression through broadcasts and child(0) to its base SYMBOL (0x1d9d620)."""
+    cur = cmpbep_look_through_broadcast(nmap, uid)
+    seen: set[int] = set()
+    while cur not in seen:
+        seen.add(cur)
+        rec = nmap.get(cur)
+        if rec is None:
+            return None
+        node = rec[1]
+        if node.op == "SYMBOL":
+            return node
+        if not node.args:
+            return None
+        cur = node.args[0]
+    return None
+
+
+def can_reduce_load_or_tex_precision(node: LIRNode) -> bool:
+    """Return True if a load/tex node is eligible for fp16 narrowing (0x1d6bf50)."""
+    return node.op in ("LD_VAR", "op_214", "op_191", "op_192", "op_193") and "f32" in node.ty
+
+
 def p_noperspective_interpolation(mod: LIRModule, cfg: CompilerConfig) -> bool:
     """Apply noperspective interpolation fixups (cmpbep_apply_noperspective_interpolation 0x1d93010)."""
     changed = False
     for fn in mod.functions:
         if fn.sweep_st2():
             changed = True
+        nmap = fn.node_map()
+        for b in fn.blocks:
+            for n in b.nodes:
+                if n.op in ("LD_VAR", "op_214") and n.args:
+                    _ = cmpbe_get_tpge_from_address_expr(nmap, n.args[0])
     return changed
 
 
