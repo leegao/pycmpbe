@@ -19,7 +19,10 @@ def parse_f32_const(imm_text: Optional[str]) -> Optional[float]:
 def format_f32_const(val: float) -> str:
     bits = struct.unpack("<I", struct.pack("<f", val))[0]
     v = struct.unpack("<f", struct.pack("<I", bits))[0]
-    s = str(int(v)) if (v.is_integer() and abs(v) < 1e7) else f"{v:g}"
+    if bits == 0x80000000:
+        s = "-0"
+    else:
+        s = str(int(v)) if (v.is_integer() and abs(v) < 1e7) else f"{v:g}"
     return f"{s} ({hex(bits)})"
 
 
@@ -68,6 +71,17 @@ def parse_oracle_lir_dump(text: str, name: str = "__start") -> LIRModule:
                 else:
                     imm_text = rest
             bb.nodes.append(LIRNode(uid=uid, op=op, ty=ty, args=args, imm_text=imm_text, st=st))
+        if len(bb.succs) == 2 and bb.cond_uid is None:
+            used_in_blk = {a for x in bb.nodes if x.st != 2 for a in x.args}
+            for x in reversed(bb.nodes):
+                if (
+                    x.st != 2
+                    and not x.op.startswith(("ST_", "DISCARD", "PHI"))
+                    and x.ty in ("b8", "b16", "b32", "i1")
+                    and x.uid not in used_in_blk
+                ):
+                    bb.cond_uid = x.uid
+                    break
         fn.blocks.append(bb)
     fn.next_uid = max_uid + 100
     return LIRModule(functions=[fn])

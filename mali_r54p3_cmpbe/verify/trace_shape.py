@@ -557,6 +557,15 @@ KNOWN_PASS_SHAPES: dict[str, PassShapeSpec] = {
             "cmpbep_loop_get_inner_from_tree": "ifconv_loops.get_inner_loops_from_tree (0x1d9bff0)",
         },
     ),
+    "varying_precision": PassShapeSpec(
+        pass_name="varying_precision",
+        py_symbol="mali_r54p3_cmpbe.passes.variants_meta:p_varying_precision",
+        oracle_entry_rva="0x1d8c100",
+        expected_helpers={
+            "varying_precision": "p_varying_precision",
+            "upconvert_precision": "variants_meta.upconvert_precision (0x1d8c3f0)",
+        },
+    ),
     "range_analysis": PassShapeSpec(
         pass_name="range_analysis",
         py_symbol="mali_r54p3_cmpbe.passes.ifconv_loops:p_range_analysis",
@@ -564,7 +573,11 @@ KNOWN_PASS_SHAPES: dict[str, PassShapeSpec] = {
         expected_helpers={
             "range_analysis": "p_range_analysis",
             "cmpbep_create_identity_swizzle": "ifconv_loops.create_identity_swizzle (0x1da32e0)",
+            "cmpbep_create_broadcast_swizzle": "ifconv_loops.cmpbep_create_broadcast_swizzle (0x1da3e80)",
             "find_pred_fcmp": "ifconv_loops.find_pred_fcmp (0x1d81e20)",
+            "node_cse_equal": "ifconv_loops.node_cse_equal (0x1d9eaa0)",
+            "swizzled_components_are_equal": "ifconv_loops.swizzled_components_are_equal (0x1d81fc0)",
+            "pred_bb_unreachable_given_condition": "ifconv_loops.pred_bb_unreachable_given_condition (0x1d82410)",
         },
     ),
     "coalesce_fifo_attributes": PassShapeSpec(
@@ -630,6 +643,8 @@ KNOWN_PASS_SHAPES: dict[str, PassShapeSpec] = {
             "cmpbep_init_viewport_transform_symbol": "p_normalize_before_llvm viewport sysval setup",
             "cmpbep_attribs_new": "symbol attributes allocation (helper)",
             "cmpbep_create_identity_swizzle": "ifconv_loops.create_identity_swizzle (helper)",
+            "all_uses_are_integer_values": "variants_meta.all_uses_are_integer_values (0x1c9da50)",
+            "cmpbep_combine_swizzles": "variants_meta.cmpbep_combine_swizzles (0x1da4350)",
         },
     ),
     "optimize_precision": PassShapeSpec(

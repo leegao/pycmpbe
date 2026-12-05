@@ -102,22 +102,41 @@ def constant_fold_function(fn: LIRFunction) -> bool:
             dead_bid = b.succs[1]
             dead_bb = fn.block_by_id(dead_bid)
             if dead_bb and all(n.st == 2 for n in dead_bb.nodes):
+                preds_map = fn.preds_map()
                 keep_bid = b.succs[0]
                 b.succs = [keep_bid]
+                b.cond_uid = None
                 b.nodes[-1].st = 2
                 fn.blocks = [blk for blk in fn.blocks if blk.bb_id != dead_bid]
-                join_bb = fn.block_by_id(keep_bid)
-                if join_bb:
-                    for n in join_bb.nodes:
-                        if n.op == "PHI" and len(n.args) == 2:
-                            nmap = fn.node_map()
-                            live_arg = next((a for a in n.args if a in nmap and nmap[a][1].op != "UNDEF"), n.args[-1])
-                            for a in n.args:
-                                if a != live_arg and a in nmap and nmap[a][1].op == "UNDEF":
-                                    nmap[a][1].st = 2
-                            fn.replace_all_uses(n.uid, live_arg)
-                            n.args = [live_arg]
-                            n.st = 2
+                # Remove dead_bb's incoming edge from its successors' PHIs (0x1d3abf0)
+                nmap = fn.node_map()
+                for succ_id in dead_bb.succs:
+                    succ_preds = preds_map.get(succ_id, [])
+                    if dead_bid not in succ_preds:
+                        continue
+                    dead_idx = succ_preds.index(dead_bid)
+                    succ_bb = fn.block_by_id(succ_id)
+                    if succ_bb is None:
+                        continue
+                    for n in succ_bb.nodes:
+                        if n.st != 2 and n.op == "PHI" and n.args:
+                            # An all-tombstone DISCARD block always feeds UNDEF into join/exit PHIs;
+                            # prefer removing an UNDEF slot when preds_map order differs from PHI.args order.
+                            undef_idx = next(
+                                (idx for idx, a in enumerate(n.args) if a in nmap and nmap[a][1].op == "UNDEF"),
+                                None,
+                            )
+                            pop_idx = undef_idx if undef_idx is not None else (dead_idx if dead_idx < len(n.args) else None)
+                            if pop_idx is None:
+                                continue
+                            removed_arg = n.args.pop(pop_idx)
+                            if removed_arg in nmap and nmap[removed_arg][1].op == "UNDEF":
+                                if fn.use_counts().get(removed_arg, 0) == 0:
+                                    nmap[removed_arg][1].st = 2
+                            if len(n.args) == 1:
+                                live_arg = n.args[0]
+                                fn.replace_all_uses(n.uid, live_arg)
+                                n.st = 2
                 folded_branch = True
                 changed = True
     # Fold trivial/duplicate-input PHIs (all non-self args identical -> replace uses, mark st=2)

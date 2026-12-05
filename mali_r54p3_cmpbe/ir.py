@@ -19,6 +19,7 @@ class LIRNode:
     swizzle: Optional[list[int]] = None
     combine_mask: Optional[list[int]] = None
     const_lanes: Optional[list[int]] = None
+    phi_preds: Optional[list[int]] = None
 
 
 @dataclass
@@ -27,6 +28,7 @@ class LIRBlock:
     nodes: list[LIRNode] = field(default_factory=list)
     succs: list[int] = field(default_factory=list)
     rpo_idx: int = -1
+    cond_uid: Optional[int] = None
 
 
 @dataclass
@@ -112,6 +114,8 @@ class LIRFunction:
 
     def replace_all_uses(self, old_uid: int, new_uid: int) -> None:
         for b in self.blocks:
+            if b.cond_uid == old_uid:
+                b.cond_uid = new_uid
             for n in b.nodes:
                 n.args = [new_uid if a == old_uid else a for a in n.args]
 

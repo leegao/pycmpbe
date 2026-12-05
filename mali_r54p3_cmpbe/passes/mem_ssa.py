@@ -145,7 +145,7 @@ def do_inline_functions(mod: LIRModule, cfg: CompilerConfig) -> bool:
         caller.next_bb_id = max(caller.next_bb_id, next_id)
 
         if cont_nodes is not None:
-            cont_bb = LIRBlock(bb_id=caller.next_bb_id, nodes=cont_nodes, succs=cont_succs)
+            cont_bb = LIRBlock(bb_id=caller.next_bb_id, nodes=cont_nodes, succs=cont_succs, cond_uid=b.cond_uid)
             caller.next_bb_id += 1
             b.nodes = b.nodes[:call_idx]
             prepend_cont = True
@@ -209,11 +209,14 @@ def do_inline_functions(mod: LIRModule, cfg: CompilerConfig) -> bool:
             cloned_blocks.append(nb)
 
         b.succs = [id_map[callee_entry.bb_id]]
+        b.cond_uid = None
         if prepend_cont:
             caller.blocks = list(reversed(cloned_blocks)) + [cont_bb] + caller.blocks
         else:
             caller.blocks = list(reversed(cloned_blocks)) + caller.blocks
         for sb, nb in zip(src_order, cloned_blocks):
+            if sb.cond_uid is not None:
+                nb.cond_uid = uid_map.get(sb.cond_uid, sb.cond_uid)
             for n in nb.nodes:
                 n.args = [uid_map.get(a, a) for a in n.args]
             if sb.succs:

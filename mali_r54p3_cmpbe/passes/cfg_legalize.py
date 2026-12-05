@@ -211,9 +211,11 @@ def split_large_block(
         cur_bb.nodes.append(n)
 
     cur_bb.succs = orig_succs
+    cur_bb.cond_uid = bb.cond_uid
     fixup_phi_nodes_on_block_split(fn, bb, cur_bb)
     bb.nodes = phi_nodes
     bb.succs = [first_bb.bb_id]
+    bb.cond_uid = None
     # cmpbe_build_bb prepends each newly allocated block to the function's BB list.
     fn.blocks = list(reversed(new_blocks)) + fn.blocks
     return True
@@ -462,8 +464,10 @@ def p_optimize_basic_block_sequences(mod: LIRModule, cfg: CompilerConfig) -> boo
                 for n in chain_head.nodes:
                     if n.op == "PHI" and len(n.args) >= 2:
                         n.args = list(reversed(n.args))
+                        if n.phi_preds is not None and len(n.phi_preds) == len(n.args):
+                            n.phi_preds = list(reversed(n.phi_preds))
             merged_succs = [new_id if s == chain_head.bb_id else s for s in chain[-1].succs]
-            merged_bb = LIRBlock(bb_id=new_id, nodes=merged_nodes, succs=merged_succs)
+            merged_bb = LIRBlock(bb_id=new_id, nodes=merged_nodes, succs=merged_succs, cond_uid=chain[-1].cond_uid)
             old_ids = {blk.bb_id for blk in chain}
             # Redirect predecessors of chain_head to new_id
             for blk in fn.blocks:
@@ -805,6 +809,7 @@ def p_optimize_basic_block_joins(mod: LIRModule, cfg: CompilerConfig) -> bool:
                     if len(new_succs) == 2 and new_succs[0] == new_succs[1]:
                         new_succs = [new_succs[0]]
                         p_blk.succs = new_succs
+                        p_blk.cond_uid = None
                         _mark_dead_branch_cond(fn, p_blk)
                     else:
                         p_blk.succs = new_succs

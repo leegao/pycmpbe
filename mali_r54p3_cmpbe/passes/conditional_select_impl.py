@@ -34,6 +34,20 @@ def _parse_ty(ty: str) -> Optional[tuple[int, str, int]]:
     return vlen, m.group(2), int(m.group(3))
 
 
+# Free (weight-0) ops from cmpbep_calc_op_weight jump table at 0x40e4d7
+_FREE_WEIGHT_OPS = frozenset({
+    "op_0", "op_8", "EXTRACT_0", "op_13",
+    "op_19", "op_20", "op_21", "op_22", "op_23", "op_24", "FCMP", "ICMP", "op_27",
+    "OR", "op_125", "AND", "op_128", "op_131", "op_132", "op_134", "op_135",
+    "op_142", "op_145", "op_147", "op_166",
+})
+_UNWRAP_WEIGHT_OPS = frozenset({
+    "op_32", "op_33", "op_34", "op_35", "op_36", "op_37", "op_38", "op_39",
+    "op_40", "op_41", "op_42", "BITCAST", "op_44", "op_45", "op_46", "op_47",
+    "op_48", "op_49", "op_50",
+})
+
+
 def _calc_op_weight(
     uid: int,
     bb: LIRBlock,
@@ -47,13 +61,19 @@ def _calc_op_weight(
     n = bb_nodes[uid]
     if n.op == "PHI":
         return 1
-    n_args = len(n.args)
-    if n_args == 1:
-        w = 3
-    elif n_args == 2:
-        w = 2
+    eff_op = n.op
+    if eff_op in _UNWRAP_WEIGHT_OPS and n.args and n.args[0] in bb_nodes:
+        eff_op = bb_nodes[n.args[0]].op
+    if eff_op in _FREE_WEIGHT_OPS or n.op in _UNWRAP_WEIGHT_OPS:
+        w = 0
     else:
-        w = 1
+        n_args = len(n.args)
+        if n_args == 1:
+            w = 3
+        elif n_args == 2:
+            w = 2
+        else:
+            w = 1
     for a in n.args:
         w += _calc_op_weight(a, bb, bb_nodes, visited)
     return w
@@ -165,6 +185,12 @@ def _branch_source(
     nmap = fn.node_map()
 
     def _find_local_cond(blk: LIRBlock) -> Optional[LIRNode]:
+        if blk.cond_uid is not None and blk.cond_uid in nmap:
+            cur = nmap[blk.cond_uid][1]
+            if cur.st != 2:
+                while cur.op in ("op_33", "op_36") and cur.args and cur.args[0] in nmap:
+                    cur = nmap[cur.args[0]][1]
+                return cur
         used_in_blk = {a for x in blk.nodes if x.st != 2 for a in x.args}
         # Prefer a bool node with no same-BB consumer (true branch source, not MUX selector)
         other_bb_nots = {
@@ -234,12 +260,27 @@ def _can_speculate_arm(arm: LIRBlock, head_id: int, preds_map: dict[int, list[in
     return True
 
 
+def _bb_direct_source(b: LIRBlock) -> Optional[LIRNode]:
+    """Return the direct branch source node of `b` (cmpbep_bb_get_source 0x1da7910)."""
+    if b.cond_uid is not None:
+        for n in b.nodes:
+            if n.uid == b.cond_uid and n.st != 2:
+                return n
+    used_in_blk = {a for x in b.nodes if x.st != 2 for a in x.args}
+    for n in reversed(b.nodes):
+        if n.st != 2 and n.ty in ("b8", "b16", "b32") and n.uid not in used_in_blk:
+            return n
+    return None
+
+
 def _try_ifconv_discard(fn: LIRFunction) -> set[int]:
-    """If-convert conditional DISCARD triangle (try_rewrite_discard, probe_07)."""
+    """If-convert conditional DISCARD triangle (try_rewrite_discard 0x1d3a8b0, probe_07)."""
     rewritten: set[int] = set()
     for b in fn.blocks:
         if len(b.succs) == 2 and b.nodes:
-            cond_node = next((n for n in reversed(b.nodes) if n.op in ("FCMP", "ICMP")), None)
+            cond_node = _bb_direct_source(b)
+            if cond_node is None:
+                cond_node = next((n for n in reversed(b.nodes) if n.op in ("FCMP", "ICMP")), None)
             if cond_node is None:
                 continue
             t_bb = fn.block_by_id(b.succs[1])
@@ -275,17 +316,151 @@ def _postorder_blocks(fn: LIRFunction) -> list[LIRBlock]:
     return order
 
 
+
+def _rpo_blocks(fn: LIRFunction) -> list[LIRBlock]:
+    """Return reachable blocks in reverse postorder (matching cmpbep_bb_iter_rpo_init 0x1d97f00)."""
+    return list(reversed(_postorder_blocks(fn)))
+
+
+def _is_pure_for_shortcircuit(n: LIRNode) -> bool:
+    """Purity check matching cmpbep_node_is_pure + LD_VAR/LD_BUF_BASE guard (0x1d39204..0x1d39264)."""
+    if n.st == 2 or n.op == "PHI":
+        return False
+    if n.op in _FORBIDDEN_IFCONV_OPS:
+        return False
+    if n.op.startswith("op_"):
+        try:
+            if int(n.op[3:]) >= 195 and n.op not in ("op_220", "op_222"):
+                return False
+        except ValueError:
+            pass
+    return True
+
+
+def _fold_shortcircuit_branches(fn: LIRFunction, cached_src: dict[int, Optional[LIRNode]]) -> bool:
+    """Phase 1 of conditional_select (0x1d38ee0..0x1d396e4): fold short-circuit && / || branches."""
+    changed = False
+    entry = fn.entry_block()
+    entry_id = entry.bb_id if entry is not None else -1
+    exit_ids = {b.bb_id for b in fn.blocks if not b.succs}
+    idom = _compute_idom(fn)
+    deleted: set[int] = set()
+
+    for bb in _rpo_blocks(fn):
+        if bb.bb_id in deleted or bb.bb_id == entry_id or bb.bb_id in exit_ids:
+            continue
+        if len(bb.nodes) >= 9 or len(bb.succs) != 2:
+            continue
+        preds_map = fn.preds_map()
+        preds = preds_map.get(bb.bb_id, [])
+        if len(preds) != 1:
+            continue
+        pred = fn.block_by_id(preds[0])
+        if pred is None or pred.bb_id in deleted or len(pred.succs) != 2:
+            continue
+
+        s0_p, s1_p = pred.succs[0], pred.succs[1]
+        if s0_p == s1_p:
+            continue
+        other_id = s1_p if s0_p == bb.bb_id else s0_p
+        if s0_p == bb.bb_id:
+            # pred goes to bb when false (succs[0]) -> requires bb.succs[1] == other -> OR (0x7c)
+            if bb.succs[1] != other_id:
+                continue
+            target_id = bb.succs[0]
+            comb_op = "OR"
+        else:
+            # pred goes to bb when true (succs[1]) -> requires bb.succs[0] == other -> AND (0x7f)
+            if bb.succs[0] != other_id:
+                continue
+            target_id = bb.succs[1]
+            comb_op = "AND"
+
+        other_bb = fn.block_by_id(other_id)
+        target_bb = fn.block_by_id(target_id)
+        if other_bb is None or target_bb is None:
+            continue
+        if any(not _is_pure_for_shortcircuit(n) for n in bb.nodes):
+            continue
+
+        # Check node budget: pred + bb + other + target <= _MAX_NODES_IN_BB (0x1d39378..0x1d393a8)
+        if len(pred.nodes) + len(bb.nodes) + len(other_bb.nodes) + len(target_bb.nodes) > _MAX_NODES_IN_BB:
+            continue
+
+        # Verify PHIs in `other_bb` have identical incoming values from `pred` and `bb` (0x1d392a0..0x1d39374)
+        other_preds = preds_map.get(other_id, [])
+        if pred.bb_id not in other_preds or bb.bb_id not in other_preds:
+            continue
+        p_idx = other_preds.index(pred.bb_id)
+        b_idx = other_preds.index(bb.bb_id)
+        phi_ok = True
+        for pn in other_bb.nodes:
+            if pn.op != "PHI":
+                continue
+            if p_idx >= len(pn.args) or b_idx >= len(pn.args) or pn.args[p_idx] != pn.args[b_idx]:
+                phi_ok = False
+                break
+        if not phi_ok:
+            continue
+
+        cond_pred = _branch_source(pred, fn, idom, cached_src)
+        cond_bb = _branch_source(bb, fn, idom, cached_src)
+        if cond_pred is None or cond_bb is None:
+            continue
+
+        # Move non-PHI nodes from bb -> pred (0x1d393cc..0x1d39454)
+        for nd in list(bb.nodes):
+            if nd.op != "PHI":
+                _move_node_to_bb(nd, bb, pred)
+
+        # Match selector bitwidths via op_33 if needed (0x1d39488..0x1d394dc)
+        cp = _parse_ty(cond_pred.ty)
+        cb = _parse_ty(cond_bb.ty)
+        if cp and cb and cp[2] != cb[2]:
+            if cp[2] < cb[2]:
+                w_ty = f"v{cp[0]}b{cb[2]}" if cp[0] > 1 else f"b{cb[2]}"
+                cond_pred = LIRNode(uid=fn.alloc_uid(), op="op_33", ty=w_ty, args=[cond_pred.uid])
+                pred.nodes.append(cond_pred)
+            else:
+                w_ty = f"v{cb[0]}b{cp[2]}" if cb[0] > 1 else f"b{cp[2]}"
+                cond_bb = LIRNode(uid=fn.alloc_uid(), op="op_33", ty=w_ty, args=[cond_bb.uid])
+                pred.nodes.append(cond_bb)
+
+        comb = LIRNode(uid=fn.alloc_uid(), op=comb_op, ty=cond_pred.ty, args=[cond_pred.uid, cond_bb.uid])
+        pred.nodes.append(comb)
+        pred.cond_uid = comb.uid
+        cached_src[pred.bb_id] = comb
+
+        # Fix PHIs in `other_bb` (drop edge from `bb`) and `target_bb` (replace `bb` -> `pred`)
+        for pn in other_bb.nodes:
+            if pn.op == "PHI" and b_idx < len(pn.args):
+                pn.args.pop(b_idx)
+        pred.succs = [target_id if s == bb.bb_id else s for s in pred.succs]
+
+        deleted.add(bb.bb_id)
+        fn.blocks = [blk for blk in fn.blocks if blk.bb_id != bb.bb_id]
+        changed = True
+    return changed
+
+
 def run_conditional_select(mod: LIRModule, cfg: CompilerConfig) -> bool:
     """Upstream-structured conditional_select pass (0x1d38e30)."""
     changed = False
-    max_weight = 8 if cfg.stage == "fragment" else 20
+    max_weight = 20
     for fn in mod.functions:
-        discard_heads = _try_ifconv_discard(fn)
-        if discard_heads:
+        cached_src: dict[int, Optional[LIRNode]] = {}
+        if _fold_shortcircuit_branches(fn, cached_src):
             changed = True
         # Phase 2: Postorder diamond / triangle if-conversion (0x1d39d68..0x1d3a87c)
         idom = _compute_idom(fn)
-        cached_src: dict[int, Optional[LIRNode]] = {}
+        # Pre-seed branch sources BEFORE try_rewrite_discard appends CONST.b16 0 (0x0),
+        # since upstream runs try_rewrite_discard in postorder after inner blocks read head's cond.
+        for _b in fn.blocks:
+            if len(_b.succs) == 2 and _b.bb_id not in cached_src:
+                _branch_source(_b, fn, idom, cached_src)
+        discard_heads = _try_ifconv_discard(fn)
+        if discard_heads:
+            changed = True
         nmap_all = fn.node_map()
         global_uses = fn.use_counts()
 
@@ -368,7 +543,7 @@ def run_conditional_select(mod: LIRModule, cfg: CompilerConfig) -> bool:
                     while cur_b is not None and len(chain) < k:
                         if len(cur_b.succs) != 2 or cur_b.bb_id in cached_src:
                             break
-                        if len(chain) > 0 and local_unused_bools.get(cur_b.bb_id):
+                        if local_unused_bools.get(cur_b.bb_id):
                             break
                         s0 = fn.block_by_id(cur_b.succs[0])
                         s1 = fn.block_by_id(cur_b.succs[1])
@@ -516,12 +691,12 @@ def run_conditional_select(mod: LIRModule, cfg: CompilerConfig) -> bool:
                 join.nodes.insert(0, p)
             for nd in list(head_rest):
                 _move_node_to_bb(nd, head, join)
-            if true_bb is not None:
-                for nd in list(true_bb.nodes):
-                    _move_node_to_bb(nd, true_bb, join)
             if false_bb is not None:
                 for nd in list(false_bb.nodes):
                     _move_node_to_bb(nd, false_bb, join)
+            if true_bb is not None:
+                for nd in list(true_bb.nodes):
+                    _move_node_to_bb(nd, true_bb, join)
 
             step_del = {head.bb_id}
             if true_bb is not None:

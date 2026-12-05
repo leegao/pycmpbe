@@ -115,9 +115,48 @@ def p_optimize_precision(mod: LIRModule, cfg: CompilerConfig) -> bool:
     return changed
 
 
+_UPCONVERT_ALU_OPS = frozenset({
+    "FADD", "FMUL", "FSUB", "op_5", "op_8", "op_9",
+    "EXTRACT_0", "op_66", "op_142", "op_143", "op_144", "op_145", "op_147",
+    "op_160", "op_166", "op_169", "PHI",
+})
+
+
+def upconvert_precision(
+    node_uid: int,
+    nmap: dict[int, tuple[LIRBlock, LIRNode]],
+    memo: dict[int, int],
+) -> int:
+    """Recursively trace/memoize fp16->fp32 upconversion eligibility (upconvert_precision 0x1d8c3f0)."""
+    if node_uid in memo:
+        return memo[node_uid]
+    rec = nmap.get(node_uid)
+    if not rec:
+        memo[node_uid] = node_uid
+        return node_uid
+    node = rec[1]
+    memo[node_uid] = node_uid
+    if node.op == "op_40" and len(node.args) == 1:
+        res = upconvert_precision(node.args[0], nmap, memo)
+        memo[node_uid] = res
+        return res
+    if node.op in _UPCONVERT_ALU_OPS and node.args:
+        for a in node.args:
+            upconvert_precision(a, nmap, memo)
+    return memo[node_uid]
+
+
 def p_varying_precision(mod: LIRModule, cfg: CompilerConfig) -> bool:
+    """Analyze varying load precision upconversion eligibility (varying_precision 0x1d8c100, 0x1d8c3f0)."""
     if not cfg.allow_fp16():
         return False
+    for fn in mod.functions:
+        nmap = fn.node_map()
+        memo: dict[int, int] = {}
+        for b in fn.blocks:
+            for n in b.nodes:
+                if n.op == "LD_VAR" and "f16" in n.ty:
+                    upconvert_precision(n.uid, nmap, memo)
     return False
 
 
@@ -237,21 +276,23 @@ def p_coalesce_fifo_attributes(mod: LIRModule, cfg: CompilerConfig) -> bool:
                             fifo_stores.append((b, n, srec[1], tag[9:]))
         if not fifo_stores:
             continue
-        # Allocate gl_mali_PositionFifoAttributes SYMBOL.p1.ptr32 in entry block (0x1dcce54)
-        fifo_sym = LIRNode(uid=fn.alloc_uid(), op="SYMBOL", ty="p1.ptr32", tags={"pos_fifo:coalesced"})
-        entry.nodes.append(fifo_sym)
+        fifo_sym: LIRNode | None = None
         for b, st_node, old_sym, kind in fifo_stores:
             val_uid = st_node.args[1]
             # Mark old SYMBOL as [st=2] if this store was its only use
             if fn.use_counts().get(old_sym.uid, 0) <= 1:
                 old_sym.st = 2
             pos = b.nodes.index(st_node)
+            # Anchor at the original successor node (None if st_node was last in block),
+            # mirroring doubly-linked list insert_before(next_orig) in rewrite_fifo_attributes (0x1dccd10).
+            next_orig = b.nodes[pos + 1] if (pos + 1) < len(b.nodes) else None
             # Replace store with UNDEF [st=2] tombstone + 16-byte FIFO pack + op_236.v4i32 store
             st_node.op = "UNDEF"
             st_node.args = []
             st_node.st = 2
             zero_buf = LIRNode(uid=fn.alloc_uid(), op="CONST", ty="v16i8", imm_text="0 (0x0)")
-            ins_nodes: list[LIRNode] = [zero_buf]
+            pre_nodes: list[LIRNode] = [zero_buf]
+            post_nodes: list[LIRNode] = []
             if kind == "PointSize":
                 f16_val = LIRNode(uid=fn.alloc_uid(), op="op_40", ty="f16", args=[val_uid])
                 bc_v2i8 = LIRNode(uid=fn.alloc_uid(), op="BITCAST", ty="v2i8", args=[f16_val.uid])
@@ -262,6 +303,9 @@ def p_coalesce_fifo_attributes(mod: LIRModule, cfg: CompilerConfig) -> bool:
                     args=[bc_v2i8.uid],
                     swizzle=[0, 1] + [-1] * 14,
                 )
+                pre_nodes.extend([f16_val, bc_v2i8, ext_v16])
+                if fifo_sym is None:
+                    fifo_sym = LIRNode(uid=fn.alloc_uid(), op="SYMBOL", ty="p1.ptr32", tags={"pos_fifo:coalesced"})
                 comb = LIRNode(
                     uid=fn.alloc_uid(),
                     op="op_66",
@@ -271,9 +315,19 @@ def p_coalesce_fifo_attributes(mod: LIRModule, cfg: CompilerConfig) -> bool:
                 )
                 bc_v4i32 = LIRNode(uid=fn.alloc_uid(), op="BITCAST", ty="v4i32", args=[comb.uid])
                 st_fifo = LIRNode(uid=fn.alloc_uid(), op="op_236", ty="v4i32", args=[fifo_sym.uid, bc_v4i32.uid])
-                ins_nodes.extend([f16_val, bc_v2i8, ext_v16, comb, bc_v4i32, st_fifo])
-            for off, nd in enumerate(ins_nodes, start=1):
-                b.nodes.insert(pos + off, nd)
+                post_nodes.extend([comb, bc_v4i32, st_fifo])
+            for nd in pre_nodes:
+                if next_orig is not None:
+                    b.nodes.insert(b.nodes.index(next_orig), nd)
+                else:
+                    b.nodes.append(nd)
+            if fifo_sym is not None and fifo_sym not in entry.nodes:
+                entry.nodes.append(fifo_sym)
+            for nd in post_nodes:
+                if next_orig is not None:
+                    b.nodes.insert(b.nodes.index(next_orig), nd)
+                else:
+                    b.nodes.append(nd)
             changed = True
     return changed
 
@@ -346,6 +400,64 @@ def p_noop(mod: LIRModule, cfg: CompilerConfig) -> bool:
 
 
 
+def cmpbep_combine_swizzles(outer_swz: list[int], inner_swz: list[int]) -> list[int]:
+    """Compose two 16-lane signed-byte swizzles: out[i] = inner[outer[i]] (0x1da4350)."""
+    out = [-1] * 16
+    for i in range(min(len(outer_swz), 16)):
+        idx = outer_swz[i]
+        if idx == -1:
+            out[i] = -1
+        elif 0 <= idx < len(inner_swz):
+            out[i] = inner_swz[idx]
+    return out
+
+
+_DIRECT_INT_USE_OPS = frozenset({"op_37", "op_152", "op_158", "op_173"})
+_PASSTHROUGH_INT_USE_OPS = frozenset({"PHI", "op_40", "op_166"})
+
+
+def all_uses_are_integer_values(
+    node_uid: int,
+    swizzle: list[int],
+    users_map: dict[int, list[LIRNode]],
+    visited: set[int] | None = None,
+) -> bool:
+    """Return True iff every use of `node_uid` consumes only integer-valued results (0x1c9da50)."""
+    if visited is None:
+        visited = set()
+    if node_uid in visited:
+        return True
+    visited.add(node_uid)
+    users = users_map.get(node_uid, [])
+    if not users:
+        return True
+    for user in users:
+        if user.op in _DIRECT_INT_USE_OPS:
+            continue
+        if user.op in ("op_38", "op_39"):
+            # F2I/F2U with rounding mode <= 2 (0x1c9db04..0x1c9db0c)
+            continue
+        if user.op == "EXTRACT_0":
+            lane_tag = next((int(t[5:]) for t in user.tags if t.startswith("lane:") and t[5:].isdigit()), None)
+            u_swz = [lane_tag if lane_tag is not None else i for i in range(16)]
+            combined = cmpbep_combine_swizzles(u_swz, swizzle)
+            if not all_uses_are_integer_values(user.uid, combined, users_map, visited):
+                return False
+            continue
+        if user.op == "op_66":
+            u_swz = [i if (i < len(user.args) and user.args[i] == node_uid) else -1 for i in range(16)]
+            combined = cmpbep_combine_swizzles(u_swz, swizzle)
+            if not all_uses_are_integer_values(user.uid, combined, users_map, visited):
+                return False
+            continue
+        if user.op in _PASSTHROUGH_INT_USE_OPS:
+            if not all_uses_are_integer_values(user.uid, swizzle, users_map, visited):
+                return False
+            continue
+        return False
+    return True
+
+
 def p_normalize_before_llvm(mod: LIRModule, cfg: CompilerConfig) -> bool:
     """r54p3 normalize_before_llvm (0x1c9c940):
     Expands op_252.v4f32 (gl_mali_ViewportTransform) into the exact 67-node
@@ -378,6 +490,13 @@ def p_normalize_before_llvm(mod: LIRModule, cfg: CompilerConfig) -> bool:
             for n in list(b.nodes):
                 if n in b.nodes and n.op == "op_66" and n.st != 2:
                     if cmpbep_constant_fold_vector_combine(fn, b, n, fn.node_map()):
+                        # cmpbe_build_constant_generic appends new CONST to b.nodes and hoists before first same-BB user
+                        b.nodes.remove(n)
+                        first_use = next((idx for idx, nd in enumerate(b.nodes) if n.uid in nd.args), None)
+                        if first_use is not None:
+                            b.nodes.insert(first_use, n)
+                        else:
+                            b.nodes.append(n)
                         changed = True
         for b in fn.blocks:
             i = 0

@@ -932,8 +932,8 @@ def mark_all_liveness(fn: LIRFunction, live: dict[int, int]) -> list[LIRNode]:
     worklist: list[LIRNode] = []
     uc = fn.use_counts()
     for b in fn.blocks:
-        bcond_uid = None
-        if len(b.succs) == 2:
+        bcond_uid = b.cond_uid if (len(b.succs) == 2 and b.cond_uid is not None) else None
+        if len(b.succs) == 2 and bcond_uid is None:
             for nd in reversed(b.nodes):
                 if nd.st != 2 and nd.op != "CONST" and nd.ty in ("b8", "b16", "b32", "i1") and uc.get(nd.uid, 0) == 0:
                     bcond_uid = nd.uid

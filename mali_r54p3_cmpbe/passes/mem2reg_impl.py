@@ -854,7 +854,7 @@ def run_mem2reg_function(fn: LIRFunction) -> bool:
                     if y_bb is None:
                         continue
                     phi_inserted.add(y_bid)
-                    phi = LIRNode(uid=fn.alloc_uid(), op="PHI", ty=ai_ty, args=[])
+                    phi = LIRNode(uid=fn.alloc_uid(), op="PHI", ty=ai_ty, args=[], phi_preds=[])
                     y_bb.nodes.insert(0, phi)
                     phis_by_bb.setdefault(y_bid, []).append((iv, phi))
                     worklist.append(y_bid)
@@ -970,6 +970,8 @@ def run_mem2reg_function(fn: LIRFunction) -> bool:
                 continue
             for iv, phi in succ_phis:
                 phi.args.append(iv.val_stack[-1])
+                if phi.phi_preds is not None:
+                    phi.phi_preds.append(bid)
 
         for child_bid in sorted(dinfo.dom_children.get(bid, [])):
             _rename_bb(child_bid)
@@ -982,6 +984,8 @@ def run_mem2reg_function(fn: LIRFunction) -> bool:
     # Resolve any remaining deferred replacements (e.g. PHI operands or backedges)
     if replacements:
         for b in fn.blocks:
+            if b.cond_uid is not None:
+                b.cond_uid = _resolve(b.cond_uid)
             for n in b.nodes:
                 if n.args:
                     n.args = [_resolve(a) if a != -1 else a for a in n.args]

@@ -1830,6 +1830,8 @@ def transform_shift(fn: LIRFunction, b: LIRBlock, n: LIRNode, nmap: dict) -> boo
     n.args = [ln.args[0], new_c.uid]
     _remove_if_dead(fn, [old_c2_uid, old_ln_uid, old_c1_uid])
     _sink_before_first_use(b, [new_c, n], n.uid)
+    nmap[new_c.uid] = (b, new_c)
+    transform_shift(fn, b, n, nmap)
     return True
 
 

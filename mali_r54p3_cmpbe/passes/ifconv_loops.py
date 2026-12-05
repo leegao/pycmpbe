@@ -108,8 +108,26 @@ def p_loop_unroll(mod: LIRModule, cfg: CompilerConfig) -> bool:
     for fn in mod.functions:
         if not fn.blocks:
             continue
-        root, _ = build_loop_tree(fn)
-        _ = get_inner_loops_from_tree(root)
+        root, dom = build_loop_tree(fn)
+        inner_loops = get_inner_loops_from_tree(root)
+        # Mirror cmpbep_sim_loop_iterations (0x1d9c160 -> 0x1d9c320..0x1d9c35c):
+        # For each inner natural loop that has a conditional exit block control-equivalent
+        # to the loop header (e.g. header itself exits the loop), cmpbep_sim_loop_iterations
+        # allocates 4 scratch BBs from fn.next_bb_id (preheader, header, latch, exit) before
+        # discarding the scratch CFG if unrolling does not trigger.
+        for lp in inner_loops:
+            body_set = set(lp.blocks)
+            has_ce_exit = False
+            for bid in lp.blocks:
+                bb = fn.block_by_id(bid)
+                if bb is None or len(bb.succs) != 2:
+                    continue
+                in_cnt = sum(1 for sc in bb.succs if sc in body_set)
+                if in_cnt == 1 and (bid == lp.header or lp.header in bb.succs):
+                    has_ce_exit = True
+                    break
+            if has_ce_exit:
+                fn.next_bb_id += 4
     mod.metadata["loop_unroll_checked"] = True
     return False
 
@@ -154,16 +172,137 @@ def find_pred_fcmp(
     return None
 
 
+_CSE_COMMUTATIVE_OPS = frozenset({"FADD", "FMUL", "IADD", "IMUL", "AND", "OR", "XOR", "op_5"})
+
+
+def cmpbep_create_broadcast_swizzle(lane: int, count: int) -> list[int]:
+    """Create a 16-lane swizzle broadcasting `lane` across lanes 0..count-1 (0x1da3e80)."""
+    swz = [-1] * 16
+    limit = min(max(count, 0), 16)
+    for i in range(limit):
+        swz[i] = lane
+    return swz
+
+
+def node_cse_equal(
+    a_uid: int,
+    b_uid: int,
+    nmap: dict[int, tuple[LIRBlock, LIRNode]],
+    depth: int = 5,
+) -> bool:
+    """Bounded structural/value equivalence check used by range_analysis (0x1d9eaa0)."""
+    if a_uid == b_uid:
+        return True
+    if depth <= 0:
+        return False
+    ra, rb = nmap.get(a_uid), nmap.get(b_uid)
+    if not (ra and rb):
+        return False
+    na, nb = ra[1], rb[1]
+    if na.op != nb.op or na.ty != nb.ty or na.imm_text != nb.imm_text or len(na.args) != len(nb.args):
+        return False
+    if na.op in ("PHI", "LD_VAR", "LD_BUF", "LD_BUF_BASE", "CALL", "SYMBOL"):
+        return False
+    if all(node_cse_equal(x, y, nmap, depth - 1) for x, y in zip(na.args, nb.args)):
+        return True
+    if na.op in _CSE_COMMUTATIVE_OPS and len(na.args) == 2:
+        return (
+            node_cse_equal(na.args[0], nb.args[1], nmap, depth - 1)
+            and node_cse_equal(na.args[1], nb.args[0], nmap, depth - 1)
+        )
+    return False
+
+
+def _unpack_node_components(
+    uid: int,
+    nmap: dict[int, tuple[LIRBlock, LIRNode]],
+    depth: int = 3,
+) -> list[tuple[int, int]]:
+    """Unpack per-lane (source_uid, lane_index) pairs up to depth 3 (0x1d9f500)."""
+    rec = nmap.get(uid)
+    if not rec or depth <= 0:
+        return [(uid, i) for i in range(16)]
+    node = rec[1]
+    if node.op == "op_66" and node.args:
+        lanes: list[tuple[int, int]] = []
+        for a in node.args:
+            lanes.append((a, 0))
+        while len(lanes) < 16:
+            lanes.append((uid, len(lanes)))
+        return lanes[:16]
+    if node.op == "EXTRACT_0" and len(node.args) == 1:
+        lane_tag = next((int(t[5:]) for t in node.tags if t.startswith("lane:") and t[5:].isdigit()), None)
+        if lane_tag is not None:
+            return [(node.args[0], lane_tag)] * 16
+    return [(uid, i) for i in range(16)]
+
+
+def swizzled_components_are_equal(
+    node_a_uid: int,
+    swizzle: list[int],
+    node_b_uid: int,
+    nmap: dict[int, tuple[LIRBlock, LIRNode]],
+) -> bool:
+    """Compare active swizzled lanes of `node_a` against `node_b` (0x1d81fc0)."""
+    comps_a = _unpack_node_components(node_a_uid, nmap, depth=3)
+    comps_b = _unpack_node_components(node_b_uid, nmap, depth=3)
+    for lane_idx, src_lane in enumerate(swizzle[:16]):
+        if src_lane == -1:
+            continue
+        if src_lane < 0 or src_lane >= 16:
+            return False
+        au, al = comps_a[src_lane]
+        bu, bl = comps_b[lane_idx]
+        if al != bl:
+            return False
+        if not node_cse_equal(au, bu, nmap, depth=5):
+            return False
+    return True
+
+
+def pred_bb_unreachable_given_condition(
+    fn: LIRFunction,
+    bb: LIRBlock,
+    cond_uid: int,
+    want_true: bool,
+    nmap: dict[int, tuple[LIRBlock, LIRNode]],
+    preds_map: dict[int, list[LIRBlock]],
+    depth: int = 4,
+) -> bool:
+    """Check whether `bb` is unreachable along the edge where `cond_uid == want_true` (0x1d82410)."""
+    if depth <= 0:
+        return False
+    preds = preds_map.get(bb.bb_id, [])
+    if len(preds) != 1:
+        return False
+    pred = preds[0]
+    if len(pred.succs) == 2 and pred.nodes:
+        pcond = pred.nodes[-1]
+        swz = cmpbep_create_broadcast_swizzle(0, 1)
+        if swizzled_components_are_equal(pcond.uid, swz, cond_uid, nmap):
+            true_succ, false_succ = pred.succs[0], pred.succs[1]
+            if want_true and bb.bb_id == false_succ and true_succ != false_succ:
+                return True
+            if (not want_true) and bb.bb_id == true_succ and true_succ != false_succ:
+                return True
+    return pred_bb_unreachable_given_condition(fn, pred, cond_uid, want_true, nmap, preds_map, depth - 1)
+
+
 def p_range_analysis(mod: LIRModule, cfg: CompilerConfig) -> bool:
-    """Value-range analysis and tombstone cleanup (range_analysis 0x1d81810)."""
+    """Value-range analysis, condition-reachability queries, and tombstone cleanup (0x1d81810)."""
     changed = False
     for fn in mod.functions:
         if fn.sweep_st2():
             changed = True
         nmap = fn.node_map()
+        preds_map: dict[int, list[LIRBlock]] = {}
+        for b in fn.blocks:
+            for s in b.succs:
+                preds_map.setdefault(s, []).append(b)
         for b in fn.blocks:
             if len(b.succs) == 2 and b.nodes:
                 cond = b.nodes[-1]
                 if cond.ty in ("b8", "b16", "b32") and cond.args:
                     _ = find_pred_fcmp(nmap, cond.uid, cond.args[0])
+                    _ = pred_bb_unreachable_given_condition(fn, b, cond.uid, True, nmap, preds_map, depth=4)
     return changed
