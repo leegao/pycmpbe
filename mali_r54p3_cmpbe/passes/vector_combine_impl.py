@@ -19,7 +19,7 @@ _VEC_TY_RE = re.compile(r"^v(\d+)([fib])(\d+)$")
 _SCALAR_TY_RE = re.compile(r"^([fib])(\d+)$")
 _HEX_IMM_RE = re.compile(r"\(0x([0-9a-fA-F]+)\)")
 
-_REMOVABLE_PURE_OPS = PURE_OPS | {"EXTRACT_0", "op_66", "UNDEF", "op_8", "op_15", "op_189", "op_48", "op_49", "op_32", "op_40", "op_33", "op_36", "op_38", "op_39", "op_144", "op_145", "op_147", "op_150", "op_152", "op_158", "op_164", "op_166", "op_169", "op_173", "ICMP", "LD_BUF_BASE", "op_248"}
+_REMOVABLE_PURE_OPS = PURE_OPS | {"EXTRACT_0", "op_66", "UNDEF", "op_8", "op_15", "op_189", "op_48", "op_49", "op_32", "op_40", "op_33", "op_36", "op_38", "op_39", "op_144", "op_145", "op_147", "op_150", "op_152", "op_158", "op_164", "op_166", "op_169", "op_173", "ICMP", "FCMP", "LD_BUF_BASE", "op_248"}
 
 
 def _vec_len(ty: str) -> int:
@@ -435,7 +435,16 @@ def transform_vector_combine_upstream(
             new_mask[lane] = found
             entries[found][1][lane] = 0
             continue
-        found = next((idx for idx, e in enumerate(entries) if e[0] is not None and e[0].uid == cnode.uid), None)
+        found = next(
+            (
+                idx for idx, e in enumerate(entries)
+                if e[0] is not None and (
+                    e[0].uid == cnode.uid
+                    or (e[0].op == "BITCAST" and cnode.op == "BITCAST" and e[0].ty == cnode.ty and e[0].args == cnode.args)
+                )
+            ),
+            None,
+        )
         if found is None:
             found = len(entries)
             entries.append([cnode, [-1] * n_lanes])
@@ -472,6 +481,18 @@ def transform_vector_combine_upstream(
                 n.const_lanes = merged_bits
                 n.imm_text = format_const_for_type(disp_bits, n.ty)
                 remove_dead_pure_tree(fn, old_args)
+                # Mirror cmpbe_create_const + cmpbep_node_replace: new CONST sits at BB tail
+                # unless hoisted immediately before its first same-BB non-PHI consumer.
+                if n in b.nodes:
+                    b.nodes.remove(n)
+                    use_i = next(
+                        (idx for idx, x in enumerate(b.nodes) if x.st != 2 and x.op not in ("PHI", "op_258") and n.uid in x.args),
+                        None,
+                    )
+                    if use_i is not None:
+                        b.nodes.insert(use_i, n)
+                    else:
+                        b.nodes.append(n)
                 return True
             # Collapse all CONST entries into the first CONST entry index
             keep_idx = const_entry_indices[0]
@@ -596,7 +617,7 @@ def transform_vector_combine_upstream(
             and len(cnode.args) == 1
             and not cnode.ty.startswith("v")
             and cnode.uid in nmap
-            and (cnode.op == "BITCAST" or nmap[cnode.uid][0] is b)
+            and (cnode.op == "BITCAST" or nmap[cnode.uid][0] is b or fn.use_counts().get(cnode.uid, 0) == 1)
         ):
             rebuilt_conv = LIRNode(
                 uid=fn.alloc_uid(),

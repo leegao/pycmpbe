@@ -771,27 +771,162 @@ def p_cse_nodes(mod: LIRModule, cfg: CompilerConfig) -> bool:
     return changed
 
 
-def clear_all_liveness(fn: LIRFunction) -> set[int]:
-    """Reset per-node liveness state before mark-and-sweep (clear_all_liveness 0x1d83000)."""
-    return set()
+# Exact lane-wise vector narrowing opcodes from process_node jump table (0x40da50):
+# 0x1d84438 (74 ops): unconditional lane-wise vector narrowing.
+_DCE_LANEWISE_OPS: frozenset[str] = frozenset(
+    {f"op_{i}" for i in (
+        list(range(0, 17)) + [19, 22, 25] + list(range(32, 51))
+        + [89, 93, 103, 104, 105, 106, 107, 108, 124, 125, 127, 128,
+           134, 135, 143, 145, 146, 147, 149, 150, 151, 152, 153, 154,
+           158, 159, 160, 161, 164, 165, 166, 167, 169, 170, 173]
+    )}
+    | {
+        "IADD", "ISUB", "IMUL", "FADD", "FSUB", "FMUL", "FDIV",
+        "AND", "OR", "XOR", "SHL", "ICMP", "FCMP",
+        "ZEXT", "SEXT", "TRUNC",
+    }
+)
+
+# 0x1d84720 (26 ops): lane-wise vector narrowing only when vec_len < 5.
+_DCE_LANEWISE_LT5_OPS: frozenset[str] = frozenset(
+    {f"op_{i}" for i in (
+        list(range(109, 124)) + list(range(129, 134))
+        + [142, 144, 155, 168, 171, 172]
+    )}
+)
+
+
+def _elem_ty_and_len(ty: str) -> tuple[str, int]:
+    """Split a vector/scalar LIR type into `(elem_ty, vec_len)`."""
+    if ty.startswith("v") and len(ty) >= 3 and ty[1].isdigit():
+        j = 1
+        while j < len(ty) and ty[j].isdigit():
+            j += 1
+        return ty[j:], int(ty[1:j])
+    return ty, 1
+
+
+def _make_vec_ty(elem_ty: str, lanes: int) -> str:
+    return elem_ty if lanes == 1 else f"v{lanes}{elem_ty}"
+
+
+def _elem_bits(elem_ty: str) -> int:
+    for suffix, bits in (("64", 64), ("32", 32), ("16", 16), ("8", 8)):
+        if elem_ty.endswith(suffix):
+            return bits
+    return 32
+
+
+def _parse_const_raw(imm_text: Optional[str]) -> Optional[int]:
+    """Extract unsigned raw bit pattern from LIR CONST imm_text (e.g. '4294967297 (0x100000001)')."""
+    if not imm_text:
+        return None
+    lpar = imm_text.rfind("(0x")
+    if lpar != -1 and imm_text.endswith(")"):
+        try:
+            return int(imm_text[lpar + 3 : -1], 16)
+        except ValueError:
+            return None
+    try:
+        return int(imm_text.split()[0], 0)
+    except ValueError:
+        return None
+
+
+def _format_const_imm(raw: int, elem_ty: str, lanes: int) -> str:
+    """Format a packed or scalar integer/bool/float constant into LIR imm_text."""
+    import struct
+    bits = _elem_bits(elem_ty)
+    total_bits = bits * lanes
+    mask = (1 << total_bits) - 1
+    uval = raw & mask
+    if lanes == 1 and elem_ty == "f32":
+        fval = struct.unpack("<f", struct.pack("<I", uval & 0xFFFFFFFF))[0]
+        if fval == 0.0:
+            s = "-0" if (uval & 0x80000000) else "0"
+        elif fval == int(fval) and abs(fval) < 1e7:
+            s = str(int(fval))
+        else:
+            s = f"{fval:g}"
+        return f"{s} (0x{uval:x})"
+    if lanes == 1 and elem_ty in ("i32", "i16", "i8", "i64"):
+        sign_bit = 1 << (bits - 1)
+        sval = uval - (1 << bits) if (uval & sign_bit) else uval
+        return f"{sval} (0x{uval:x})"
+    return f"{uval} (0x{uval:x})"
+
+
+def _op66_lane_sources(
+    node: LIRNode,
+    uid_to_node: dict[int, LIRNode],
+) -> Optional[list[tuple[int, int]]]:
+    """Map each output lane of `op_66` (VECTOR_COMBINE) to `(arg_idx, src_lane)`.
+
+    Returns None if lane ownership cannot be determined unambiguously.
+    """
+    _, out_len = _elem_ty_and_len(node.ty)
+    if out_len <= 1 or not node.args:
+        return None
+    # Check if args are same-width vectors (with EXTRACT_0 lane masks)
+    arg_nodes = [uid_to_node.get(a) for a in node.args]
+    if any(an is None for an in arg_nodes):
+        return None
+    arg_lens = [_elem_ty_and_len(an.ty)[1] for an in arg_nodes]  # type: ignore[union-attr]
+    if all(al == out_len for al in arg_lens):
+        owners: list[Optional[tuple[int, int]]] = [None] * out_len
+        unmasked_idx: Optional[int] = None
+        for ai, an in enumerate(arg_nodes):
+            assert an is not None
+            if an.op == "EXTRACT_0" and an.swizzle is not None and len(an.swizzle) == out_len:
+                for lane in range(out_len):
+                    if an.swizzle[lane] >= 0:
+                        owners[lane] = (ai, lane)
+            else:
+                if unmasked_idx is not None:
+                    return None
+                unmasked_idx = ai
+        if unmasked_idx is not None:
+            for lane in range(out_len):
+                if owners[lane] is None:
+                    owners[lane] = (unmasked_idx, lane)
+        if any(o is None for o in owners):
+            return None
+        return owners  # type: ignore[return-value]
+    if sum(arg_lens) == out_len:
+        res: list[tuple[int, int]] = []
+        for ai, al in enumerate(arg_lens):
+            for sl in range(al):
+                res.append((ai, sl))
+        return res
+    return None
+
+
+def clear_all_liveness(fn: LIRFunction) -> dict[int, int]:
+    """Reset per-node per-lane liveness bitmasks (clear_all_liveness 0x1d83000)."""
+    return {}
 
 
 def process_node(
     node: LIRNode,
-    live: set[int],
+    live: dict[int, int],
     worklist: list[LIRNode],
     uid_to_node: dict[int, LIRNode],
+    add_mask: Optional[int] = None,
 ) -> None:
-    """Mark a node live and propagate liveness to its operand definitions (process_node 0x1d84280)."""
-    if node.uid in live:
+    """Propagate per-lane liveness bitmask to `node` and enqueue if mask grew."""
+    _, vlen = _elem_ty_and_len(node.ty)
+    full_mask = (1 << vlen) - 1
+    mask = full_mask if add_mask is None else (add_mask & full_mask)
+    if mask == 0:
         return
-    live.add(node.uid)
-    for arg_uid in node.args:
-        if arg_uid not in live and arg_uid in uid_to_node:
-            worklist.append(uid_to_node[arg_uid])
+    prev = live.get(node.uid, 0)
+    if (prev | mask) == prev:
+        return
+    live[node.uid] = prev | mask
+    worklist.append(node)
 
 
-def mark_all_liveness(fn: LIRFunction, live: set[int]) -> list[LIRNode]:
+def mark_all_liveness(fn: LIRFunction, live: dict[int, int]) -> list[LIRNode]:
     """Seed liveness worklist with side-effecting roots and branch conditions (mark_all_liveness 0x1d833a0)."""
     uid_to_node = {n.uid: n for b in fn.blocks for n in b.nodes}
     worklist: list[LIRNode] = []
@@ -803,27 +938,165 @@ def mark_all_liveness(fn: LIRFunction, live: set[int]) -> list[LIRNode]:
                 if nd.st != 2 and nd.op != "CONST" and nd.ty in ("b8", "b16", "b32", "i1") and uc.get(nd.uid, 0) == 0:
                     bcond_uid = nd.uid
                     break
+            if bcond_uid is None:
+                for nd in reversed(b.nodes):
+                    if nd.st != 2 and nd.op != "CONST" and nd.ty in ("b8", "b16", "b32", "i1"):
+                        bcond_uid = nd.uid
+                        break
         for idx, n in enumerate(b.nodes):
-            is_branch_cond = (len(b.succs) == 2 and (idx == len(b.nodes) - 1 or n.uid == bcond_uid))
-            if n.op not in DCE_PURE_OPS or is_branch_cond:
+            is_branch_cond = (len(b.succs) == 2 and (n.uid == bcond_uid if bcond_uid is not None else idx == len(b.nodes) - 1))
+            _, n_vlen = _elem_ty_and_len(n.ty)
+            is_pure_for_liveness = (
+                (n.op in DCE_PURE_OPS and n.op != "LD_BUF_BASE")
+                or n.op in ("PHI", "op_66")
+                or (n_vlen >= 2 and (n.op in _DCE_LANEWISE_OPS or n.op in _DCE_LANEWISE_LT5_OPS))
+            )
+            if not is_pure_for_liveness or is_branch_cond:
                 process_node(n, live, worklist, uid_to_node)
     return worklist
 
 
 def transfer_liveness(
     fn: LIRFunction,
-    live: set[int],
+    live: dict[int, int],
     worklist: list[LIRNode],
 ) -> None:
-    """Propagate liveness backward through SSA operands to fixed point (transfer_liveness 0x1d835d0)."""
+    """Propagate per-lane liveness masks backward through SSA operands to fixed point (transfer_liveness 0x1d835d0)."""
     uid_to_node = {n.uid: n for b in fn.blocks for n in b.nodes}
     while worklist:
         cur = worklist.pop()
-        process_node(cur, live, worklist, uid_to_node)
+        m = live.get(cur.uid, 0)
+        if m == 0:
+            continue
+        _, cur_len = _elem_ty_and_len(cur.ty)
+        if cur.op == "EXTRACT_0" and len(cur.args) == 1:
+            src = uid_to_node.get(cur.args[0])
+            if src is None:
+                continue
+            _, src_len = _elem_ty_and_len(src.ty)
+            if cur.swizzle is not None and len(cur.swizzle) == cur_len:
+                smask = 0
+                for out_i in range(cur_len):
+                    if (m >> out_i) & 1:
+                        in_i = cur.swizzle[out_i]
+                        if 0 <= in_i < src_len:
+                            smask |= (1 << in_i)
+                process_node(src, live, worklist, uid_to_node, smask)
+            elif src_len == 1:
+                process_node(src, live, worklist, uid_to_node, 1)
+            else:
+                process_node(src, live, worklist, uid_to_node)
+            continue
+        if cur.op == "op_66":
+            owners = _op66_lane_sources(cur, uid_to_node)
+            if owners is not None:
+                arg_masks: dict[int, int] = {}
+                for out_i, (ai, sl) in enumerate(owners):
+                    if (m >> out_i) & 1:
+                        arg_masks[ai] = arg_masks.get(ai, 0) | (1 << sl)
+                for ai, amask in arg_masks.items():
+                    src = uid_to_node.get(cur.args[ai])
+                    if src is not None:
+                        process_node(src, live, worklist, uid_to_node, amask)
+                continue
+        if (
+            cur.op == "PHI"
+            or cur.op in _DCE_LANEWISE_OPS
+            or (cur.op in _DCE_LANEWISE_LT5_OPS and cur_len < 5)
+        ):
+            for arg_uid in cur.args:
+                src = uid_to_node.get(arg_uid)
+                if src is None:
+                    continue
+                _, src_len = _elem_ty_and_len(src.ty)
+                if src_len == cur_len:
+                    process_node(src, live, worklist, uid_to_node, m)
+                else:
+                    process_node(src, live, worklist, uid_to_node)
+            continue
+        for arg_uid in cur.args:
+            src = uid_to_node.get(arg_uid)
+            if src is not None:
+                process_node(src, live, worklist, uid_to_node)
+
+
+def _dce_simplify_swizzle(
+    fn: LIRFunction,
+    swz_node: LIRNode,
+    uid_to_bb: dict[int, LIRBlock],
+    uid_to_node: dict[int, LIRNode],
+) -> LIRNode:
+    """Match libGLES_mali.so 0x1d86dc0 (constant-fold / simplify_swizzle_node during DCE narrowing).
+
+    Creates replacement nodes appended to `swz_node`'s BB and marks replaced temporary
+    `EXTRACT_0` nodes as `[st=2]` tombstones, matching exact oracle tombstone parity.
+    """
+    if swz_node.op != "EXTRACT_0" or len(swz_node.args) != 1 or swz_node.swizzle is None:
+        return swz_node
+    src = uid_to_node.get(swz_node.args[0])
+    if src is None:
+        return swz_node
+    bb = uid_to_bb[swz_node.uid]
+    out_elem, out_len = _elem_ty_and_len(swz_node.ty)
+    src_elem, src_len = _elem_ty_and_len(src.ty)
+
+    # 1. Constant fold EXTRACT_0(CONST) (0x1d87010)
+    if src.op == "CONST" and out_elem == src_elem:
+        raw = _parse_const_raw(src.imm_text)
+        if raw is not None:
+            ebits = _elem_bits(out_elem)
+            emask = (1 << ebits) - 1
+            packed = 0
+            for i, lane in enumerate(swz_node.swizzle):
+                val = ((raw >> (lane * ebits)) & emask) if 0 <= lane < src_len else 0
+                packed |= (val << (i * ebits))
+            new_c = LIRNode(
+                uid=fn.alloc_uid(),
+                op="CONST",
+                ty=swz_node.ty,
+                imm_text=_format_const_imm(packed, out_elem, out_len),
+            )
+            bb.nodes.append(new_c)
+            uid_to_bb[new_c.uid] = bb
+            uid_to_node[new_c.uid] = new_c
+            swz_node.st = 2
+            return new_c
+
+    # 2. Identity swizzle EXTRACT_0(x, [0, 1, ...]) -> x
+    if src.ty == swz_node.ty and swz_node.swizzle == list(range(src_len)):
+        swz_node.st = 2
+        return src
+
+    # 3. Swizzle-of-swizzle (0x1d6e8d0 -> optimize_swizzle_of_swizzle 0x1d6dfc0)
+    if src.op == "EXTRACT_0" and len(src.args) == 1 and src.swizzle is not None:
+        inner = uid_to_node.get(src.args[0])
+        if inner is not None:
+            _, inner_len = _elem_ty_and_len(inner.ty)
+            composed = [
+                src.swizzle[l] if (0 <= l < len(src.swizzle) and src.swizzle[l] >= 0) else -1
+                for l in swz_node.swizzle
+            ]
+            if inner.ty == swz_node.ty and composed == list(range(inner_len)):
+                swz_node.st = 2
+                return inner
+            new_swz = LIRNode(
+                uid=fn.alloc_uid(),
+                op="EXTRACT_0",
+                ty=swz_node.ty,
+                args=[inner.uid],
+                swizzle=composed,
+            )
+            bb.nodes.append(new_swz)
+            uid_to_bb[new_swz.uid] = bb
+            uid_to_node[new_swz.uid] = new_swz
+            swz_node.st = 2
+            return _dce_simplify_swizzle(fn, new_swz, uid_to_bb, uid_to_node)
+
+    return swz_node
 
 
 def p_remove_dead_code(mod: LIRModule, cfg: CompilerConfig) -> bool:
-    """4-phase liveness mark-and-sweep DCE matching libGLES_mali.so remove_dead_code (0x1d82b20)."""
+    """4-phase liveness mark-and-sweep DCE + per-lane vector narrowing (remove_dead_code 0x1d82b20)."""
     changed = False
     for fn in mod.functions:
         if fn.sweep_st2():
@@ -849,102 +1122,212 @@ def p_remove_dead_code(mod: LIRModule, cfg: CompilerConfig) -> bool:
                             n.args = [re_v2.uid]
                             vec_op.st = 2
                             changed = True
+
         live = clear_all_liveness(fn)
         worklist = mark_all_liveness(fn, live)
         transfer_liveness(fn, live, worklist)
-        for b in fn.blocks:
-            kept = [n for n in b.nodes if n.uid in live or n.op not in DCE_PURE_OPS]
-            if len(kept) != len(b.nodes):
-                b.nodes = kept
-                changed = True
-        # Per-lane vector PHI narrowing (process_node 0x1d84438..0x1d8458c + 0x1d857f8..0x1d85864):
-        # When a live vector PHI's users are all EXTRACT_0 nodes with known swizzles demanding a
-        # strict subset of lanes (0 < popcount(mask) < vec_len), narrow the PHI, extract+simplify
-        # each incoming operand in its pred BB (cmpbe_add_phi_node_src 0x1da72d0), and replace the
-        # old PHI with a widening EXTRACT_0 built from the live-lane mask (0x1da4720).
-        from mali_r54p3_cmpbe.passes.vector_combine_impl import (
-            _vec_len,
-            cmpbep_get_concrete_node_at_index,
-        )
+        initial_dead: set[int] = {
+            n.uid for b in fn.blocks for n in b.nodes
+            if live.get(n.uid, 0) == 0 and n.op in DCE_PURE_OPS
+        }
+
+        # Per-lane vector narrowing (process_node 0x1d84280):
+        # DFS post-order traversal (operands before consumers) narrowing op_66, PHI, and
+        # lane-wise vector ALU ops whose live_mask demands a strict subset of lanes.
         preds_m = fn.preds_map()
-        nmap = fn.node_map()
         uid_to_bb = {nd.uid: blk for blk in fn.blocks for nd in blk.nodes}
         uid_to_node = {nd.uid: nd for blk in fn.blocks for nd in blk.nodes}
-        for b in fn.blocks:
-            for phi in list(b.nodes):
-                if phi.st == 2 or phi.op != "PHI":
-                    continue
-                orig_lanes = _vec_len(phi.ty)
-                if orig_lanes <= 1 or not phi.args:
-                    continue
+        processed: set[int] = set()
+        in_progress: set[int] = set()
+
+        def narrow_node(node: LIRNode) -> None:
+            if node.uid in processed or node.uid in in_progress or node.st == 2:
+                return
+            in_progress.add(node.uid)
+            for arg_uid in list(node.args):
+                src = uid_to_node.get(arg_uid)
+                if src is not None and src.uid not in processed and src.uid not in in_progress:
+                    narrow_node(src)
+            in_progress.discard(node.uid)
+            processed.add(node.uid)
+
+            elem_ty, orig_lanes = _elem_ty_and_len(node.ty)
+            if orig_lanes < 2:
+                return
+            mask = live.get(node.uid, (1 << orig_lanes) - 1) & ((1 << orig_lanes) - 1)
+            narrow_swz = [l for l in range(orig_lanes) if (mask >> l) & 1]
+            if not narrow_swz or len(narrow_swz) >= orig_lanes:
+                return
+            narrow_ty = _make_vec_ty(elem_ty, len(narrow_swz))
+            widen_swz = [narrow_swz.index(l) if l in narrow_swz else -1 for l in range(orig_lanes)]
+            node_bb = uid_to_bb[node.uid]
+
+            # Case 1: op_66 (VECTOR_COMBINE, 0x1d84690 -> 0x1d84e00)
+            if node.op == "op_66":
+                owners = _op66_lane_sources(node, uid_to_node)
+                if owners is None:
+                    return
+                used_ais = sorted({owners[l][0] for l in narrow_swz})
+                if len(used_ais) == 1:
+                    src = uid_to_node[node.args[used_ais[0]]]
+                    if src.ty == node.ty:
+                        single_swz = [owners[l][1] if l in narrow_swz else -1 for l in range(orig_lanes)]
+                        widen = LIRNode(
+                            uid=fn.alloc_uid(),
+                            op="EXTRACT_0",
+                            ty=node.ty,
+                            args=[src.uid],
+                            swizzle=single_swz,
+                        )
+                        node_bb.nodes.append(widen)
+                        uid_to_bb[widen.uid] = node_bb
+                        uid_to_node[widen.uid] = widen
+                        live[widen.uid] = mask
+                        _cmpbep_node_replace(fn, node, widen, uid_to_bb, uid_to_node)
+                        nonlocal changed
+                        changed = True
+                return
+
+            # Case 2: PHI narrowing (0x1d844f0..0x1d8458c + 0x1d857f8..0x1d85864)
+            if node.op == "PHI":
+                pred_ids = preds_m.get(node_bb.bb_id, [])
+                if len(pred_ids) != len(node.args):
+                    return
+                # Only narrow when all users are EXTRACT_0 with known swizzles
                 users = [
                     u for blk in fn.blocks for u in blk.nodes
-                    if u.st != 2 and phi.uid in u.args
+                    if u.st != 2 and node.uid in u.args
                 ]
                 if not users or not all(u.op == "EXTRACT_0" and u.swizzle is not None for u in users):
-                    continue
-                live_mask = 0
-                for u in users:
-                    for lane_i in u.swizzle:
-                        if 0 <= lane_i < orig_lanes:
-                            live_mask |= (1 << lane_i)
-                narrow_swz = [l for l in range(orig_lanes) if (live_mask >> l) & 1]
-                if not narrow_swz or len(narrow_swz) >= orig_lanes:
-                    continue
-                elem_ty = phi.ty[2:] if phi.ty.startswith("v") and len(phi.ty) >= 3 and phi.ty[1].isdigit() else phi.ty
-                narrow_ty = elem_ty if len(narrow_swz) == 1 else f"v{len(narrow_swz)}{elem_ty}"
-                widen_swz = [narrow_swz.index(l) if l in narrow_swz else -1 for l in range(orig_lanes)]
-                pred_ids = preds_m.get(b.bb_id, [])
-                if len(pred_ids) != len(phi.args):
-                    continue
-                # Resolve each incoming value through op_66/EXTRACT_0 to verify exact lane extraction
-                resolved_in: list[tuple[int, LIRBlock, int]] = []
-                all_exact = True
-                for inc_uid, pbid in zip(phi.args, pred_ids):
-                    pbb = fn.block_by_id(pbid)
-                    inc_rec = nmap.get(inc_uid)
-                    if pbb is None or inc_rec is None:
-                        all_exact = False
-                        break
-                    if len(narrow_swz) == 1:
-                        cnode, clane, exact = cmpbep_get_concrete_node_at_index(inc_rec[1], narrow_swz[0], nmap)
-                        if exact and cnode is not None and _vec_len(cnode.ty) == 1 and clane == 0 and cnode.ty == narrow_ty:
-                            resolved_in.append((cnode.uid, pbb, inc_uid))
-                            continue
-                    all_exact = False
-                    break
-                if not all_exact:
-                    continue
-                new_phi = LIRNode(
-                    uid=fn.alloc_uid(),
-                    op="PHI",
-                    ty=narrow_ty,
-                    args=[r_uid for r_uid, _, _ in reversed(resolved_in)],
-                )
-                phi_pos = b.nodes.index(phi)
-                b.nodes.insert(phi_pos, new_phi)
-                uid_to_bb[new_phi.uid] = b
+                    return
+                new_phi = LIRNode(uid=fn.alloc_uid(), op="PHI", ty=narrow_ty, args=[])
+                phi_pos = node_bb.nodes.index(node)
+                node_bb.nodes.insert(phi_pos, new_phi)
+                uid_to_bb[new_phi.uid] = node_bb
                 uid_to_node[new_phi.uid] = new_phi
+                in_uids: list[int] = []
+                pred_set = set(pred_ids)
+                for inc_uid, pbid in zip(list(node.args), pred_ids):
+                    inc_nd = uid_to_node.get(inc_uid)
+                    def_bb = uid_to_bb.get(inc_uid)
+                    pbb = def_bb if (def_bb is not None and def_bb.bb_id in pred_set) else fn.block_by_id(pbid)
+                    if pbb is None or inc_nd is None:
+                        node_bb.nodes.remove(new_phi)
+                        return
+                    inc_elem, _ = _elem_ty_and_len(inc_nd.ty)
+                    tmp = LIRNode(
+                        uid=fn.alloc_uid(),
+                        op="EXTRACT_0",
+                        ty=_make_vec_ty(inc_elem, len(narrow_swz)),
+                        args=[inc_uid],
+                        swizzle=list(narrow_swz),
+                    )
+                    pbb.nodes.append(tmp)
+                    uid_to_bb[tmp.uid] = pbb
+                    uid_to_node[tmp.uid] = tmp
+                    res = _dce_simplify_swizzle(fn, tmp, uid_to_bb, uid_to_node)
+                    in_uids.append(res.uid)
+                # cmpbe_add_phi_node_src (0x1da72d0) prepends each edge, reversing order.
+                new_phi.args = list(reversed(in_uids))
                 widen = LIRNode(
                     uid=fn.alloc_uid(),
                     op="EXTRACT_0",
-                    ty=phi.ty,
+                    ty=node.ty,
                     args=[new_phi.uid],
                     swizzle=widen_swz,
                 )
-                b.nodes.append(widen)
-                uid_to_bb[widen.uid] = b
+                node_bb.nodes.append(widen)
+                uid_to_bb[widen.uid] = node_bb
                 uid_to_node[widen.uid] = widen
-                _cmpbep_node_replace(fn, phi, widen, uid_to_bb, uid_to_node)
-                b.nodes.remove(phi)
-                # Mark now-unused incoming op_66s as tombstones (st=2)
-                uc_post = fn.use_counts()
-                for _, _, old_inc_uid in resolved_in:
-                    old_inc = uid_to_node.get(old_inc_uid)
-                    if old_inc is not None and uc_post.get(old_inc_uid, 0) == 0 and old_inc.op in DCE_PURE_OPS:
-                        old_inc.st = 2
-                nmap = fn.node_map()
+                live[widen.uid] = mask
+                _cmpbep_node_replace(fn, node, widen, uid_to_bb, uid_to_node)
+                # Dead PHI sweep (0x1d82e1c..0x1d82e44): remove dead PHI and emit UNDEF tombstone.
+                node_bb.nodes.remove(node)
+                undef_tomb = LIRNode(uid=fn.alloc_uid(), op="UNDEF", ty=node.ty, st=2)
+                node_bb.nodes.append(undef_tomb)
+                uid_to_bb[undef_tomb.uid] = node_bb
+                uid_to_node[undef_tomb.uid] = undef_tomb
                 changed = True
+                return
+
+            # Case 3: Lane-wise vector ALU narrowing (0x1d84eb8..0x1d85864)
+            is_lanewise = (
+                node.op in _DCE_LANEWISE_OPS
+                or (node.op in _DCE_LANEWISE_LT5_OPS and orig_lanes < 5)
+            )
+            if not is_lanewise:
+                return
+            # Skip op_5(LD_VAR, op_85) here; handled by the existing perspective-interp path below
+            # when swizzles on users are not yet populated.
+            if node.op == "op_5" and len(node.args) == 2:
+                r1 = uid_to_node.get(node.args[1])
+                if r1 is not None and r1.op == "EXTRACT_0" and len(r1.args) == 1:
+                    r1_in = uid_to_node.get(r1.args[0])
+                    if r1_in is not None and r1_in.op == "op_85" and r1_in.ty == "f32":
+                        return
+
+            new_args: list[int] = []
+            for arg_uid in list(node.args):
+                src = uid_to_node.get(arg_uid)
+                if src is None:
+                    return
+                src_elem, src_len = _elem_ty_and_len(src.ty)
+                if src_len == 1:
+                    new_args.append(src.uid)
+                    continue
+                src_bb = uid_to_bb[src.uid]
+                tmp = LIRNode(
+                    uid=fn.alloc_uid(),
+                    op="EXTRACT_0",
+                    ty=_make_vec_ty(src_elem, len(narrow_swz)),
+                    args=[src.uid],
+                    swizzle=list(narrow_swz),
+                )
+                src_bb.nodes.append(tmp)
+                uid_to_bb[tmp.uid] = src_bb
+                uid_to_node[tmp.uid] = tmp
+                res = _dce_simplify_swizzle(fn, tmp, uid_to_bb, uid_to_node)
+                new_args.append(res.uid)
+
+            narrow = LIRNode(
+                uid=fn.alloc_uid(),
+                op=node.op,
+                ty=narrow_ty,
+                args=new_args,
+                imm_text=node.imm_text,
+                tags=set(node.tags),
+            )
+            node_bb.nodes.append(narrow)
+            uid_to_bb[narrow.uid] = node_bb
+            uid_to_node[narrow.uid] = narrow
+            widen = LIRNode(
+                uid=fn.alloc_uid(),
+                op="EXTRACT_0",
+                ty=node.ty,
+                args=[narrow.uid],
+                swizzle=widen_swz,
+            )
+            node_bb.nodes.append(widen)
+            uid_to_bb[widen.uid] = node_bb
+            uid_to_node[widen.uid] = widen
+            live[widen.uid] = mask
+            _cmpbep_node_replace(fn, node, widen, uid_to_bb, uid_to_node)
+            changed = True
+
+        for b in fn.blocks:
+            for nd in list(b.nodes):
+                if nd.st != 2 and nd.uid not in initial_dead:
+                    narrow_node(nd)
+
+        if initial_dead:
+            still_referenced = {a for b in fn.blocks for n in b.nodes for a in n.args}
+            truly_dead = initial_dead - still_referenced
+            if truly_dead:
+                for b in fn.blocks:
+                    kept = [n for n in b.nodes if n.uid not in truly_dead]
+                    if len(kept) != len(b.nodes):
+                        b.nodes = kept
+                        changed = True
 
         nmap = fn.node_map()
         for b in fn.blocks:
@@ -966,8 +1349,6 @@ def p_remove_dead_code(mod: LIRModule, cfg: CompilerConfig) -> bool:
                 if not users:
                     continue
                 if all(u.op == "EXTRACT_0" and u.ty in ("v2f32", "v3f32", "f32") for u in users):
-                    # Determine narrow width: v2f32 if any v2f32 user (or <=2 scalar extracts with no lane>=2),
-                    # v3f32 if any v3f32 user or exactly 3 scalar f32 extracts (e.g. RGB without A).
                     has_v3 = any(u.ty == "v3f32" for u in users)
                     has_v2 = any(u.ty == "v2f32" for u in users)
                     f32_cnt = sum(1 for u in users if u.ty == "f32")

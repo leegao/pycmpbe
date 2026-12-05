@@ -120,6 +120,15 @@ def constant_fold_function(fn: LIRFunction) -> bool:
                             n.st = 2
                 folded_branch = True
                 changed = True
+    # Fold trivial/duplicate-input PHIs (all non-self args identical -> replace uses, mark st=2)
+    for b in fn.blocks:
+        for n in b.nodes:
+            if n.st != 2 and n.op == "PHI" and n.args:
+                uniq = [a for a in dict.fromkeys(n.args) if a != n.uid]
+                if len(uniq) == 1:
+                    fn.replace_all_uses(n.uid, uniq[0])
+                    n.st = 2
+                    changed = True
     if folded_branch:
         return changed
     while True:

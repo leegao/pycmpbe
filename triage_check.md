@@ -1,32 +1,17 @@
 # LIR Early-Exit Divergence Triage (`sweep-200`)
 
-**Total:** 100 | **Runnable:** 100 | **LIR Exact:** 84/100 (84.0%) | **Diffs:** 16 | **Errors:** 0 | **Elapsed:** 196.26s
+**Total:** 100 | **Runnable:** 100 | **LIR Exact:** 98/100 (98.0%) | **Diffs:** 2 | **Errors:** 0 | **Elapsed:** 205.64s
 
 ## First-Divergence Clusters
 
 | Count | Pass (occ) | Signature | Example Shaders |
 | ---: | :--- | :--- | :--- |
-| 2 | `remove_dead_code` (occ=1) | `ssa-id-shift(PHI.i32)` | `d425b9ec2df4bf20a682`, `de6a8f1558a3b353b2ab` |
-| 2 | `simplify_nodes` (occ=2) | `ssa-id-shift(PHI.f32)` | `d3b3de2cfce30e5a7eea`, `d8db1eae13fd6c8e8ada` |
-| 1 | `optimize_basic_block_joins` (occ=1) | `ssa-id-shift(PHI.i32)` | `d8dc896d356ab0b979c3` |
 | 1 | `optimize_basic_block_sequences` (occ=2) | `op-mismatch(135 vs 139)` | `df11858037b5515813ea` |
-| 1 | `remove_dead_code` (occ=1) | `ssa-id-shift(op_143.f32)` | `da91e6b05b31dbd8ad5d` |
-| 1 | `simplify_nodes` (occ=1) | `ssa-id-shift(FADD.f32)` | `d78314fe884a13099fd0` |
-| 1 | `simplify_nodes` (occ=1) | `ssa-id-shift(LD_BUF_BASE.f32)` | `d59ce6746a6e08360aa1` |
-| 1 | `simplify_nodes` (occ=1) | `ssa-id-shift(LD_VAR.v4f32)` | `db67dc3b33a7b26113be` |
-| 1 | `simplify_nodes` (occ=1) | `ssa-id-shift(PHI.v4f32)` | `d98ec91cbe451460f744` |
-| 1 | `simplify_nodes` (occ=1) | `ssa-id-shift(op_164.i32)` | `d7d2b692f1100b1f5558` |
-| 1 | `simplify_nodes` (occ=1) | `ssa-id-shift(op_5.f32)` | `ddd2441fa924d0a8ad3f` |
-| 1 | `simplify_nodes` (occ=1) | `ssa-id-shift(op_66.v4f32)` | `d9793c43f9f3f91b989c` |
-| 1 | `simplify_nodes` (occ=1) | `ssa-id-shift(op_8.f32)` | `d3b66d87e23643b24c3c` |
 | 1 | `simplify_nodes` (occ=2) | `op-mismatch(op_169.f32 vs CONST.f32)` | `d1a9e5ba9485c233d733` |
 
 ## Per-Pass First-Divergence Totals
 
 | Pass (occ) | First-Divergence Count |
 | :--- | ---: |
-| `simplify_nodes` (occ=1) | 8 |
-| `simplify_nodes` (occ=2) | 3 |
-| `remove_dead_code` (occ=1) | 3 |
-| `optimize_basic_block_joins` (occ=1) | 1 |
+| `simplify_nodes` (occ=2) | 1 |
 | `optimize_basic_block_sequences` (occ=2) | 1 |

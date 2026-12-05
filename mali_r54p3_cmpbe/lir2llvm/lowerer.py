@@ -73,6 +73,15 @@ def annotate_lir_from_spirv(mod: LIRModule, spv_mod: object) -> None:
     fcmp_preds: list[str] = []
     has_image_gather = False
     has_point_size_builtin = False
+    for ins in insns:
+        if ins.opname == "OpExecutionMode" and len(ins.operands) >= 2:
+            mode_op = ins.operands[1]
+            if mode_op.value == 17 or str(mode_op.value) == "LocalSize":
+                ex = getattr(mode_op, "extra_operands", ())
+                if len(ex) >= 3 and all(isinstance(o.value, int) for o in ex[:3]):
+                    mod.metadata["local_size"] = (int(ex[0].value), int(ex[1].value), int(ex[2].value))
+                elif len(ins.raw_words) >= 6:
+                    mod.metadata["local_size"] = (int(ins.raw_words[3]), int(ins.raw_words[4]), int(ins.raw_words[5]))
     icmp_preds: list[str] = []
     bindings: dict[int, int] = {}
     type_size_bytes: dict[int, int] = {}
@@ -453,6 +462,54 @@ def annotate_lir_from_spirv(mod: LIRModule, spv_mod: object) -> None:
                                         lane = next(lane_it, None)
                                         if lane is not None:
                                             nd.swizzle = [lane]
+
+    # Annotate OpImageQuerySizeLod / OpImageQuerySize -> OpCompositeExtract scalar lane swizzles
+    # onto the Mali descriptor size-computation chain:
+    # EXTRACT_0.i32(op_131.v2i32(op_150.v2i32(IADD.v2i32(ZEXT.v2i32(op_66.v2i16(...)), ...))))
+    qsize_ids = {
+        ins.result_id for ins in insns
+        if ins.opname in ("OpImageQuerySizeLod", "OpImageQuerySize") and ins.result_id is not None
+    }
+    if qsize_ids:
+        qsize_lanes: list[int] = []
+        for ins in insns:
+            if ins.opname == "OpCompositeExtract" and len(ins.operands) >= 4:
+                if ins.operands[2].value in qsize_ids and isinstance(ins.operands[3].value, int):
+                    qsize_lanes.append(int(ins.operands[3].value))
+        if qsize_lanes:
+            lane_it = iter(qsize_lanes)
+            for fn in mod.functions:
+                nmap = fn.node_map()
+                for bb in fn.blocks:
+                    for nd in bb.nodes:
+                        if nd.op == "EXTRACT_0" and nd.ty == "i32" and nd.swizzle is None and len(nd.args) == 1:
+                            s0 = nmap.get(nd.args[0])
+                            if s0 is None or s0[1].op != "op_131" or s0[1].ty != "v2i32" or not s0[1].args:
+                                continue
+                            s1 = nmap.get(s0[1].args[0])
+                            if s1 is None or s1[1].op != "op_150" or s1[1].ty != "v2i32" or len(s1[1].args) < 2:
+                                continue
+                            s2 = nmap.get(s1[1].args[0])
+                            if s2 is not None and s2[1].op == "EXTRACT_0" and s2[1].ty == "v2i32" and len(s2[1].args) == 1:
+                                s2 = nmap.get(s2[1].args[0])
+                            if s2 is None or s2[1].op != "IADD" or s2[1].ty != "v2i32" or not s2[1].args:
+                                continue
+                            s3 = nmap.get(s2[1].args[0])
+                            if s3 is None or s3[1].op != "ZEXT" or s3[1].ty != "v2i32" or not s3[1].args:
+                                continue
+                            s4 = nmap.get(s3[1].args[0])
+                            if s4 is None or s4[1].op != "op_66" or s4[1].ty != "v2i16" or len(s4[1].args) != 2:
+                                continue
+                            lane = next(lane_it, None)
+                            if lane is not None:
+                                nd.swizzle = [lane]
+                                # Also set known swizzles on the descriptor combine & lod broadcast
+                                c1 = nmap.get(s4[1].args[1])
+                                if c1 is not None and c1[1].op == "EXTRACT_0" and c1[1].ty == "v2i16" and c1[1].swizzle is None:
+                                    c1[1].swizzle = [-1, 0]
+                                lod_b = nmap.get(s1[1].args[1])
+                                if lod_b is not None and lod_b[1].op == "EXTRACT_0" and lod_b[1].ty == "v2i32" and lod_b[1].swizzle is None:
+                                    lod_b[1].swizzle = [0, 0]
 
 
     # Tag gl_PointSize output SYMBOL.p1.ptr32 (SPIR2LIR clamps PointSize to [16.0, 1024.0])

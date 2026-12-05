@@ -403,25 +403,18 @@ def p_optimize_basic_block_sequences(mod: LIRModule, cfg: CompilerConfig) -> boo
     changed = False
     max_nodes = int(mod.metadata.get("max_nodes_in_bb", DEFAULT_MAX_NODES_IN_BB))
     for fn in mod.functions:
+        if fn.sweep_st2():
+            changed = True
         if len(fn.blocks) <= 1:
             continue
         skipped_heads: set[int] = set()
         while True:
             pm = fn.preds_map()
-            entry = fn.entry_block()
-            order = []
-            if entry:
-                seen, q = set(), [entry.bb_id]
-                while q:
-                    bid = q.pop(0)
-                    if bid in seen:
-                        continue
-                    seen.add(bid)
-                    blk = fn.block_by_id(bid)
-                    if blk:
-                        order.append(blk)
-                        q.extend(s for s in blk.succs if s not in seen)
-            order.extend(b for b in fn.blocks if b not in order)
+            dom = compute_dominance_information(fn)
+            order = [fn.block_by_id(bid) for bid in dom.rpo_order] if dom.rpo_order else []
+            order = [blk for blk in order if blk is not None]
+            seen_ids = {blk.bb_id for blk in order}
+            order.extend(b for b in fn.blocks if b.bb_id not in seen_ids)
             # Find a maximal linear chain a -> b1 -> b2 ... starting at chain head a
             chain_head = None
             for a in order:
@@ -469,7 +462,8 @@ def p_optimize_basic_block_sequences(mod: LIRModule, cfg: CompilerConfig) -> boo
                 for n in chain_head.nodes:
                     if n.op == "PHI" and len(n.args) >= 2:
                         n.args = list(reversed(n.args))
-            merged_bb = LIRBlock(bb_id=new_id, nodes=merged_nodes, succs=list(chain[-1].succs))
+            merged_succs = [new_id if s == chain_head.bb_id else s for s in chain[-1].succs]
+            merged_bb = LIRBlock(bb_id=new_id, nodes=merged_nodes, succs=merged_succs)
             old_ids = {blk.bb_id for blk in chain}
             # Redirect predecessors of chain_head to new_id
             for blk in fn.blocks:
@@ -619,7 +613,25 @@ def p_optimize_basic_block_joins(mod: LIRModule, cfg: CompilerConfig) -> bool:
                         other_reach.add(pr)
                         stack.append(pr)
             b_only = (b_reach - other_reach) | {b.bb_id}
+            other_only = other_reach - b_reach
             default_b_idx = preds_succ.index(b.bb_id)
+
+            # Determine consensus PHI slot for `b` across all PHIs in `succ` (they share
+            # the same predecessor-edge list in C), falling back to `default_b_idx`.
+            consensus_b_idx: int | None = None
+            for phi_s in succ_phis:
+                cand = next((idx for idx, a in enumerate(phi_s.args) if a in b_phi_map), None)
+                if cand is None:
+                    cand = next((idx for idx, a in enumerate(phi_s.args) if def_bb.get(a) == b.bb_id), None)
+                if cand is None:
+                    cand = next((idx for idx, a in enumerate(phi_s.args) if def_bb.get(a) in b_only), None)
+                if cand is None and len(phi_s.args) == 2:
+                    o_idx = next((idx for idx, a in enumerate(phi_s.args) if def_bb.get(a) in other_only), None)
+                    if o_idx is not None:
+                        cand = 1 - o_idx
+                if cand is not None:
+                    consensus_b_idx = cand
+                    break
 
             phi_b_indices: dict[int, int] = {}
             succ_phi_vals_in_b: set[int] = set()
@@ -639,7 +651,13 @@ def p_optimize_basic_block_joins(mod: LIRModule, cfg: CompilerConfig) -> bool:
                 if b_idx is None:
                     b_idx = next((idx for idx, a in enumerate(phi_s.args) if def_bb.get(a) == b.bb_id), None)
                 if b_idx is None:
-                    b_idx = next((idx for idx, a in enumerate(phi_s.args) if def_bb.get(a) in b_only), default_b_idx)
+                    b_idx = next((idx for idx, a in enumerate(phi_s.args) if def_bb.get(a) in b_only), None)
+                if b_idx is None and len(phi_s.args) == 2:
+                    o_idx = next((idx for idx, a in enumerate(phi_s.args) if def_bb.get(a) in other_only), None)
+                    if o_idx is not None:
+                        b_idx = 1 - o_idx
+                if b_idx is None:
+                    b_idx = consensus_b_idx if consensus_b_idx is not None else default_b_idx
                 if b_idx >= len(phi_s.args):
                     continue
                 phi_b_indices[phi_s.uid] = b_idx

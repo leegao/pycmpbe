@@ -183,11 +183,21 @@ def cmpbep_expand_node(fn: LIRFunction, b: LIRBlock, i: int, cfg: CompilerConfig
                     return True
             if sn.op == "op_15" and len(sn.args) == 2:
                 z_rec = nmap.get(sn.args[0])
-                if z_rec is not None and z_rec[1].op == "CONST" and _parse_int_const(z_rec[1].imm_text) == 0:
-                    fn.replace_all_uses(n.uid, sn.args[1])
-                    fn.remove_node(n.uid)
-                    _remove_if_dead(fn, [sn.uid, z_rec[1].uid])
-                    return True
+                if z_rec is not None and z_rec[1].op == "CONST":
+                    zv = _parse_int_const(z_rec[1].imm_text)
+                    if zv == 0:
+                        fn.replace_all_uses(n.uid, sn.args[1])
+                        fn.remove_node(n.uid)
+                        _remove_if_dead(fn, [sn.uid, z_rec[1].uid])
+                        return True
+                    if zv is not None:
+                        neg_c = LIRNode(uid=fn.alloc_uid(), op="CONST", ty=n.ty, imm_text=_format_int_const(-zv, bits))
+                        n.op = "IADD"
+                        n.args = [sn.args[1], neg_c.uid]
+                        b.nodes.insert(i, neg_c)
+                        _remove_if_dead(fn, [sn.uid, z_rec[1].uid])
+                        _sink_before_first_use(b, [neg_c, n], n.uid)
+                        return True
         zero = LIRNode(uid=fn.alloc_uid(), op="CONST", ty=n.ty, imm_text=_format_int_const(0, bits))
         n.op = "op_15"
         n.args = [zero.uid, n.args[0]]
@@ -267,10 +277,14 @@ def canonicalize_compare_const_lhs(n: LIRNode, nmap: dict) -> bool:
 
 def move_constant_param_commutative_binop(n: LIRNode, nmap: dict) -> bool:
     """Canonicalize commutative binary ops so CONST sits on RHS (0x1d7d2a0)."""
-    if n.op in ("IADD", "IMUL", "FADD", "FMUL", "op_5", "AND", "OR", "XOR", "op_127", "op_128", "op_145", "op_147") and len(n.args) == 2:
+    if n.op in ("IADD", "IMUL", "FADD", "FMUL", "op_5", "AND", "OR", "XOR", "op_127", "op_128", "op_131", "op_132", "op_134", "op_135", "op_145", "op_147") and len(n.args) == 2:
         li, ri = nmap.get(n.args[0]), nmap.get(n.args[1])
         if li and ri and li[1].op == "CONST" and ri[1].op != "CONST":
             n.args = [n.args[1], n.args[0]]
+            if n.op in ("op_131", "op_132", "op_134", "op_135"):
+                rec = nmap.get(n.uid)
+                if rec is not None:
+                    _sink_before_first_use(rec[0], [n], n.uid)
             return True
     return False
 
@@ -1300,6 +1314,35 @@ def cmpbep_constant_fold_node(fn: LIRFunction, b: LIRBlock, n: LIRNode, nmap: di
                 n.op, n.args, n.imm_text = "CONST", [], format_f32_const(fv)
                 _remove_if_dead(fn, [r0[1].uid])
                 return True
+    # Push SITOFP (op_48) / UITOFP (op_49) through SELECT (op_166) with constant integer arms (type_convert_node 0x1d7cfe0)
+    if n.op in ("op_48", "op_49") and n.ty == "f32" and len(n.args) == 1:
+        r0 = nmap.get(n.args[0])
+        if r0 and r0[1].op == "op_166" and len(r0[1].args) == 3:
+            sel = r0[1]
+            a0, a1 = nmap.get(sel.args[0]), nmap.get(sel.args[1])
+            if a0 and a1 and a0[1].op == "CONST" and a1[1].op == "CONST" and fn.use_counts().get(sel.uid, 0) == 1:
+                v0 = _parse_int_const(a0[1].imm_text)
+                v1 = _parse_int_const(a1[1].imm_text)
+                sbits = _scalar_bits(sel.ty) or 32
+                if v0 is not None and v1 is not None:
+                    if n.op == "op_48":
+                        if v0 & (1 << (sbits - 1)):
+                            v0 -= (1 << sbits)
+                        if v1 & (1 << (sbits - 1)):
+                            v1 -= (1 << sbits)
+                    f0 = struct.unpack("<f", struct.pack("<f", float(v0)))[0]
+                    f1 = struct.unpack("<f", struct.pack("<f", float(v1)))[0]
+                    c0 = LIRNode(uid=fn.alloc_uid(), op="CONST", ty="f32", imm_text=format_f32_const(f0))
+                    c1 = LIRNode(uid=fn.alloc_uid(), op="CONST", ty="f32", imm_text=format_f32_const(f1))
+                    old_sel_uids = [sel.uid, sel.args[0], sel.args[1]]
+                    n.op = "op_166"
+                    n.args = [c0.uid, c1.uid, sel.args[2]]
+                    pos = b.nodes.index(n)
+                    b.nodes.insert(pos, c0)
+                    b.nodes.insert(pos + 1, c1)
+                    _remove_if_dead(fn, old_sel_uids)
+                    _sink_before_first_use(b, [c1, c0, n], n.uid)
+                    return True
     # cmpbep_constant_fold_UITOFP (0x1d502a0) / SITOFP (op_48)
     if n.op in ("op_49", "op_48") and n.ty == "f32" and len(n.args) == 1:
         r0 = nmap.get(n.args[0])
@@ -1352,8 +1395,77 @@ def cmpbep_constant_fold_node(fn: LIRFunction, b: LIRBlock, n: LIRNode, nmap: di
                 n.op, n.args, n.imm_text = "CONST", [], _format_int_const(iv, bits)
                 _remove_if_dead(fn, [r0[1].uid])
                 return True
+    # Constant fold SEXT (op_47 / SEXT) and ZEXT on scalar integer CONST
+    if n.op in ("op_47", "SEXT", "ZEXT") and n.ty in ("i16", "i32", "i64") and len(n.args) == 1:
+        r0 = nmap.get(n.args[0])
+        if r0 and r0[1].op == "CONST":
+            iv = _parse_int_const(r0[1].imm_text)
+            sbits = _scalar_bits(r0[1].ty)
+            dbits = _scalar_bits(n.ty)
+            if iv is not None and sbits is not None and dbits is not None:
+                if n.op in ("op_47", "SEXT") and (iv & (1 << (sbits - 1))):
+                    iv -= (1 << sbits)
+                n.op, n.args, n.imm_text = "CONST", [], _format_int_const(iv, dbits)
+                _remove_if_dead(fn, [r0[1].uid])
+                return True
+    # Constant fold LocalInvocationId (op_248.v3i32) lane extraction when LocalSize[lane] == 1
+    if n.op in ("EXTRACT_0", "EXTRACT") and n.ty == "i32" and len(n.args) >= 1:
+        r0 = nmap.get(n.args[0])
+        if r0 and r0[1].op == "op_248" and r0[1].ty == "v3i32":
+            lsize = getattr(fn, "_local_size", None)
+            if lsize is not None:
+                lane = None
+                if n.op == "EXTRACT" and len(n.args) == 2:
+                    r1 = nmap.get(n.args[1])
+                    if r1 and r1[1].op == "CONST":
+                        lane = _parse_int_const(r1[1].imm_text)
+                elif n.swizzle and len(n.swizzle) == 1:
+                    lane = n.swizzle[0]
+                if (lane is not None and 0 <= lane < 3 and lsize[lane] == 1) or lsize == (1, 1, 1):
+                    old_args = list(n.args)
+                    n.op, n.args, n.swizzle, n.imm_text = "CONST", [], None, "0 (0x0)"
+                    _remove_if_dead(fn, old_args)
+                    return True
+    # ISUB(y, ISUB(c, x)) -> IADD(y, IADD(x, -c)) for scalar integers
+    if n.op == "op_15" and n.ty in ("i8", "i16", "i32", "i64") and len(n.args) == 2:
+        ri = nmap.get(n.args[1])
+        if ri and ri[1].op == "op_15" and ri[1].ty == n.ty and len(ri[1].args) == 2:
+            c_rec = nmap.get(ri[1].args[0])
+            if c_rec and c_rec[1].op == "CONST":
+                cv = _parse_int_const(c_rec[1].imm_text)
+                bits = _scalar_bits(n.ty)
+                if cv is not None and bits is not None:
+                    neg_c = LIRNode(uid=fn.alloc_uid(), op="CONST", ty=n.ty, imm_text=_format_int_const(-cv, bits))
+                    add_inner = LIRNode(uid=fn.alloc_uid(), op="IADD", ty=n.ty, args=[ri[1].args[1], neg_c.uid])
+                    old_sub = ri[1].uid
+                    old_c = c_rec[1].uid
+                    n.op = "IADD"
+                    n.args = [n.args[0], add_inner.uid]
+                    pos = b.nodes.index(n)
+                    b.nodes.insert(pos, neg_c)
+                    b.nodes.insert(pos + 1, add_inner)
+                    _remove_if_dead(fn, [old_sub, old_c])
+                    return True
+    # Reassociate IMUL(IMUL(x, c1), c2) -> IMUL(x, c1 * c2) for scalar integers
+    if n.op == "IMUL" and n.ty in ("i8", "i16", "i32", "i64") and len(n.args) == 2:
+        li, ri = nmap.get(n.args[0]), nmap.get(n.args[1])
+        if li and ri and ri[1].op == "CONST" and li[1].op == "IMUL" and li[1].ty == n.ty and len(li[1].args) == 2:
+            c1_rec = nmap.get(li[1].args[1])
+            if c1_rec and c1_rec[1].op == "CONST":
+                v1 = _parse_int_const(c1_rec[1].imm_text)
+                v2 = _parse_int_const(ri[1].imm_text)
+                bits = _scalar_bits(n.ty)
+                if v1 is not None and v2 is not None and bits is not None:
+                    prod = (v1 * v2) & ((1 << bits) - 1)
+                    old_imul, old_c2 = li[1].uid, ri[1].uid
+                    new_c = LIRNode(uid=fn.alloc_uid(), op="CONST", ty=n.ty, imm_text=_format_int_const(prod, bits))
+                    pos = b.nodes.index(n)
+                    b.nodes.insert(pos, new_c)
+                    n.args = [li[1].args[0], new_c.uid]
+                    _remove_if_dead(fn, [old_imul, old_c2])
+                    return True
     # Integer binary constant folding (IMUL, AND, OR, XOR, SHL, op_164/LSHR, op_150/ASHR)
-    if n.op in ("IADD", "IMUL", "AND", "OR", "XOR", "SHL", "op_164", "op_150") and n.ty in ("i8", "i16", "i32") and len(n.args) == 2:
+    if n.op in ("IADD", "IMUL", "AND", "OR", "XOR", "SHL", "op_164", "op_150") and n.ty in ("i8", "i16", "i32", "i64") and len(n.args) == 2:
         r0, r1 = nmap.get(n.args[0]), nmap.get(n.args[1])
         if r0 and r1 and r0[1].op == "CONST" and r1[1].op == "CONST":
             v0, v1 = _parse_int_const(r0[1].imm_text), _parse_int_const(r1[1].imm_text)
@@ -1726,10 +1838,14 @@ def transform_phi(fn: LIRFunction, b: LIRBlock, n: LIRNode, nmap: dict) -> bool:
     if n.op != "PHI" or not n.args:
         return False
     unique = [a for a in dict.fromkeys(n.args) if a != n.uid]
+    # 0x1d7ce08: transform_phi only folds PHIs whose incoming args are CONST (0x36) or EXTRACT_0 (0x41)
+    # (or 1-arg trivial PHIs); general multi-edge PHI(x, x) is left for shrink_phis.
     if len(unique) == 1:
-        fn.replace_all_uses(n.uid, unique[0])
-        fn.remove_node(n.uid)
-        return True
+        u_rec = nmap.get(unique[0])
+        if len(n.args) == 1 or (u_rec is not None and u_rec[1].op in ("CONST", "EXTRACT_0", "UNDEF")):
+            fn.replace_all_uses(n.uid, unique[0])
+            fn.remove_node(n.uid)
+            return True
     if len(unique) > 1:
         recs = [nmap.get(a) for a in unique]
         if all(r is not None for r in recs):
@@ -1837,7 +1953,10 @@ def _sweep_dead_consts_and_symbols(fn: LIRFunction) -> bool:
 def p_simplify_nodes_upstream(mod: LIRModule, cfg: CompilerConfig) -> bool:
     """Upstream-structured simplify_nodes pass driver (0x1d86e40)."""
     changed = False
+    lsize = mod.metadata.get("local_size")
     for fn in mod.functions:
+        if lsize is not None:
+            fn._local_size = lsize  # type: ignore[attr-defined]
         st2_args = [a for _b in fn.blocks for _n in _b.nodes if _n.st == 2 for a in _n.args]
         if fn.sweep_st2():
             changed = True
@@ -2122,6 +2241,29 @@ def p_simplify_nodes_upstream(mod: LIRModule, cfg: CompilerConfig) -> bool:
                             n.ty = src_i[1].ty
                             n.args[1] = src_i[1].uid
                             _remove_if_dead(fn, [bc.uid])
+                            # Mirror cmpbe_create_store + cmpbep_node_replace cdep chain:
+                            # new ST_BUF is appended to BB tail, then hoisted before the next
+                            # same-BB memory/side-effecting cdep consumer (if any).
+                            cur_pos = b.nodes.index(n)
+                            _CDEP_MEM_OPS = {
+                                "ST_BUF", "LD_BUF", "ST_ATTR", "ST_VAR", "ST_TILE",
+                                "op_188", "op_189", "op_191", "op_192", "op_193", "op_194", "op_195", "op_196",
+                                "op_197", "op_207", "op_208", "op_209", "op_210",
+                                "op_216", "op_223", "op_231", "op_232",
+                            }
+                            next_cdep = next(
+                                (x for x in b.nodes[cur_pos + 1:] if x.st != 2 and x.op in _CDEP_MEM_OPS),
+                                None,
+                            )
+                            b.nodes.pop(cur_pos)
+                            if next_cdep is not None:
+                                b.nodes.insert(b.nodes.index(next_cdep), n)
+                            else:
+                                # Keep trailing 2-succ branch condition at the very end if present
+                                if len(b.succs) == 2 and b.nodes and b.nodes[-1].ty in ("b8", "b16", "b32", "i1"):
+                                    b.nodes.insert(len(b.nodes) - 1, n)
+                                else:
+                                    b.nodes.append(n)
                             if src_i[1].op == "op_66" and len(src_i[1].args) == 2:
                                 e0i, e1i = nmap.get(src_i[1].args[0]), nmap.get(src_i[1].args[1])
                                 if (
