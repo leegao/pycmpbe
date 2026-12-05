@@ -109,15 +109,28 @@ def _list_move_up_before(b: LIRBlock, target_idx: int, node: LIRNode) -> None:
 
 
 def _move_node_to_bb(node: LIRNode, src_bb: LIRBlock, dst_bb: LIRBlock) -> None:
-    """Move `node` from `src_bb` to `dst_bb`, hoisting before earliest same-BB user (0x1da7480)."""
+    """Move `node` from `src_bb` to `dst_bb`, hoisting before earliest same-BB data/cdep user (0x1da7480)."""
+    from mali_r54p3_cmpbe.passes.cfg_legalize import move_before_with_deps
+
     src_bb.nodes = [x for x in src_bb.nodes if x.uid != node.uid]
     dst_bb.nodes.append(node)
-    first_use_idx = next(
-        (idx for idx, x in enumerate(dst_bb.nodes[:-1]) if x.st != 2 and x.op != "PHI" and node.uid in x.args),
-        None,
-    )
-    if first_use_idx is not None:
-        _list_move_up_before(dst_bb, first_use_idx, node)
+    cdep_use_set = set(node.cdep_uses)
+    first_use = None
+    first_is_cdep = False
+    for idx, x in enumerate(dst_bb.nodes[:-1]):
+        if x.st == 2:
+            continue
+        is_data = x.op not in ("PHI", "op_258") and node.uid in x.args
+        is_cdep = x.uid in cdep_use_set
+        if is_data or is_cdep:
+            first_use = (idx, x)
+            first_is_cdep = is_cdep and not is_data
+            break
+    if first_use is not None:
+        if first_is_cdep:
+            move_before_with_deps(dst_bb, first_use[1], node)
+        else:
+            _list_move_up_before(dst_bb, first_use[0], node)
 
 
 def _transform_selector(fn: LIRFunction, head: LIRBlock, cond: LIRNode, phi_ty: str) -> LIRNode:
@@ -480,7 +493,8 @@ def _fold_shortcircuit_branches(fn: LIRFunction, cached_src: dict[int, Optional[
 def run_conditional_select(mod: LIRModule, cfg: CompilerConfig) -> bool:
     """Upstream-structured conditional_select pass (0x1d38e30)."""
     changed = False
-    max_weight = 20
+    # 0x1d38e8c..0x1d38e9c: stage == 4 (compute) uses max_weight = 8, else 20 (0x14)
+    max_weight = 8 if cfg.stage == "compute" else 20
     for fn in mod.functions:
         cached_src: dict[int, Optional[LIRNode]] = {}
         if _fold_shortcircuit_branches(fn, cached_src):
@@ -725,6 +739,17 @@ def run_conditional_select(mod: LIRModule, cfg: CompilerConfig) -> bool:
                     continue
                 if head.bb_id in b.succs:
                     b.succs = [join.bb_id if s == head.bb_id else s for s in b.succs]
+
+            # Track cdep edges across head and join before moving nodes (0x1d3a4dc..0x1d3a5bc)
+            from mali_r54p3_cmpbe.passes.cfg_legalize import CdepTracker as _CfgCdepTracker, cdep_tracker_add as _cfg_cdep_add
+            _cdep_tr = _CfgCdepTracker()
+            _uid_map_all = {x.uid: x for b in fn.blocks for x in b.nodes if x.st != 2}
+            for _nd in head.nodes:
+                if _nd.st != 2:
+                    _cfg_cdep_add(_cdep_tr, _nd, _uid_map_all)
+            for _nd in join.nodes:
+                if _nd.st != 2:
+                    _cfg_cdep_add(_cdep_tr, _nd, _uid_map_all)
 
             # Move nodes from head, true_bb, false_bb into join (0x1d3a5ac..0x1d3a778)
             head_phis = [n for n in head.nodes if n.op == "PHI"]

@@ -29,12 +29,17 @@ from mali_r54p3_cmpbe.cli import (
     DEFAULT_DDK,
     DEFAULT_LIBCPP,
     DEFAULT_ORACLE,
+    IMPLEMENTED_LIR_PASSES,
+    IMPLEMENTED_NEWPM_PASSES,
     OraclePassDump,
     OracleRunResult,
     compile_spirv_to_lir_and_llvm,
     mask_oracle_const_padding,
+    normalize_llvm_body,
     STAGE_ALIAS,
+    run_newpm_pipeline,
     run_oracle,
+    strip_stop_occurrence,
 )
 from mali_r54p3_cmpbe.spirv import parse_spirv_file
 from mali_r54p3_cmpbe.verify.trace_shape import (
@@ -173,12 +178,17 @@ def triage_shader_lir(
         spv_mod = parse_spirv_file(spirv_path)
         detected = spv_mod.detect_stage(None)
         stage = STAGE_ALIAS.get(detected or "fragment", "fragment")
+        stop_base = strip_stop_occurrence(stop_at)
+        want_llvm = stop_base not in IMPLEMENTED_LIR_PASSES
+        want_newpm = stop_base in IMPLEMENTED_NEWPM_PASSES
+        oracle_emit = "all" if want_llvm else "lir-full"
+        oracle_stop = stop_base if (want_newpm or stop_base in IMPLEMENTED_LIR_PASSES) else "DummyModulePass"
         if cache is not None:
             ores = cache.get_or_run(
                 spirv_path,
                 stage=stage,
-                emit="lir-full",
-                stop_at=stop_at,
+                emit=oracle_emit,
+                stop_at=oracle_stop,
                 timeout=timeout,
                 ddk_so=ddk_so,
                 libcpp_so=libcpp_so,
@@ -187,8 +197,8 @@ def triage_shader_lir(
             ores = run_oracle(
                 spirv_path,
                 stage=stage,
-                emit="lir-full",
-                stop_at=stop_at,
+                emit=oracle_emit,
+                stop_at=oracle_stop,
                 timeout=timeout,
                 oracle_bin=oracle_bin,
                 ddk_so=ddk_so,
@@ -206,8 +216,8 @@ def triage_shader_lir(
         py_res = compile_spirv_to_lir_and_llvm(
             spirv_path,
             stage=stage,
-            emit="lir-full",
-            stop_at=stop_at,
+            emit="ll" if want_llvm else "lir-full",
+            stop_at=stop_at if not want_llvm else "DummyModulePass",
             initial_lir_dumps=legalize_dumps,
             oracle_bin=oracle_bin,
             ddk_so=ddk_so,
@@ -251,6 +261,45 @@ def triage_shader_lir(
                     oracle_lines=len(or_txt.splitlines()),
                     elapsed_sec=round(time.time() - t0, 2),
                 )
+        if want_llvm and py_res.llvm_ir is not None and ores.llvm_ir is not None:
+            py_ll = "\n".join(normalize_llvm_body(py_res.llvm_ir))
+            or_ll = "\n".join(normalize_llvm_body(ores.llvm_ir))
+            if py_ll != or_ll:
+                return TriageResult(
+                    shader=shader,
+                    path=spirv_path,
+                    stage=stage,
+                    exact=False,
+                    first_pass="DummyModulePass",
+                    first_occ=1,
+                    diff_signature=classify_diff_signature(py_ll, or_ll),
+                    py_lines=len(py_ll.splitlines()),
+                    oracle_lines=len(or_ll.splitlines()),
+                    elapsed_sec=round(time.time() - t0, 2),
+                )
+        if want_newpm and py_res.llvm_ir is not None and ores.newpm_dumps:
+            newpm_seq = [d.pass_name for d in ores.newpm_dumps]
+            _, py_newpm_snaps = run_newpm_pipeline(
+                py_res.llvm_ir,
+                pass_sequence=newpm_seq,
+                stop_at=stop_at,
+            )
+            for snap, od_npm in zip(py_newpm_snaps, ores.newpm_dumps):
+                py_np = "\n".join(normalize_llvm_body(snap.ir_text))
+                or_np = "\n".join(normalize_llvm_body(od_npm.body))
+                if py_np != or_np:
+                    return TriageResult(
+                        shader=shader,
+                        path=spirv_path,
+                        stage=stage,
+                        exact=False,
+                        first_pass=od_npm.pass_name,
+                        first_occ=od_npm.occurrence,
+                        diff_signature=classify_diff_signature(py_np, or_np),
+                        py_lines=len(py_np.splitlines()),
+                        oracle_lines=len(or_np.splitlines()),
+                        elapsed_sec=round(time.time() - t0, 2),
+                    )
         return TriageResult(
             shader=shader,
             path=spirv_path,

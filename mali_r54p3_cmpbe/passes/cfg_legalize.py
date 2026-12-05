@@ -1,5 +1,7 @@
 """Stage 1 & Stage 4 CFG passes: legalize_cfg, split_blocks, bb_sequences, bb_joins."""
 from __future__ import annotations
+
+import re
 import copy
 
 from dataclasses import dataclass, field
@@ -20,17 +22,17 @@ from mali_r54p3_cmpbe.ir import (
 DEFAULT_MAX_NODES_IN_BB = 1024
 
 _MEMORY_LOAD_OPS: frozenset[str] = frozenset({
-    "LD_BUF", "LD_BUF_BASE", "LD_VAR", "LD_ATTR", "LD_UNIFORM", "LD_TILE",
+    "LD_BUF", "LD_VAR", "LD_ATTR", "LD_UNIFORM", "LD_TILE",
     "op_214", "op_215", "op_220", "op_222", "op_225", "op_226", "op_227",
 })
 _MEMORY_STORE_OPS: frozenset[str] = frozenset({
-    "ST_BUF", "ST_TILE", "ST_ATTR", "ST_VAR", "ST_IMAGE", "MEMCPY", "op_223",
+    "ST_BUF", "ST_TILE", "ST_ATTR", "ST_VAR", "ST_IMAGE", "MEMCPY", "op_216", "op_217", "op_219", "op_223",
 })
 _VOLATILE_OR_BARRIER_OPS: frozenset[str] = frozenset({
     "BARRIER", "DISCARD", "ATEST", "BLEND", "ATOMIC_ADD", "ATOMIC_MIN",
     "ATOMIC_MAX", "ATOMIC_AND", "ATOMIC_OR", "ATOMIC_XOR", "ATOMIC_XCHG",
-    "ATOMIC_CMPXCHG", "op_197", "op_208", "op_209", "op_210", "op_216",
-    "op_231", "op_232",
+    "ATOMIC_CMPXCHG", "op_197", "op_208", "op_209", "op_210",
+    "op_231", "op_232", "op_236",
 })
 
 
@@ -346,8 +348,14 @@ def do_addresses_interfere(
     if base_a == base_b:
         return off_a == off_b
     na, nb = uid_to_node.get(base_a), uid_to_node.get(base_b)
-    if na is not None and nb is not None and na.op == "SYMBOL" and nb.op == "SYMBOL":
-        return na.uid == nb.uid
+    if na is not None and nb is not None:
+        # Different pointer address spaces (e.g., p1 varying vs p7/p10 buffer) cannot alias (0x1da6d00)
+        ma = re.match(r"^(p\d+)\.", na.ty)
+        mb = re.match(r"^(p\d+)\.", nb.ty)
+        if ma and mb and ma.group(1) != mb.group(1):
+            return False
+        if na.op == "SYMBOL" and nb.op == "SYMBOL":
+            return na.uid == nb.uid
     return True
 
 
@@ -399,8 +407,99 @@ def cdep_tracker_add(
     for prev in reversed(tracker.tracked):
         if do_nodes_depend_on_each_other(prev, node, uid_to_node):
             tracker.edges.append((prev.uid, node.uid))
+            if node.uid not in prev.cdep_uses:
+                prev.cdep_uses.append(node.uid)
+            if prev.uid not in node.cdep_srcs:
+                node.cdep_srcs.append(prev.uid)
     tracker.tracked.append(node)
 
+
+
+def move_before_with_deps(
+    bb: LIRBlock,
+    target: LIRNode,
+    node: LIRNode,
+    _seen: Optional[set[int]] = None,
+) -> None:
+    """Move `node` before `target` in `bb`, hoisting same-BB srcs/cdep_srcs (0x1d9dae0)."""
+    if _seen is None:
+        _seen = set()
+    if node.uid in _seen or node.uid == target.uid:
+        return
+    _seen.add(node.uid)
+    if node not in bb.nodes or target not in bb.nodes:
+        return
+    n_idx = bb.nodes.index(node)
+    t_idx = bb.nodes.index(target)
+    if n_idx > t_idx:
+        bb.nodes.pop(n_idx)
+        t_idx = bb.nodes.index(target)
+        bb.nodes.insert(t_idx, node)
+    bb_node_map = {x.uid: x for x in bb.nodes}
+    for du in list(reversed(node.args)) + list(node.cdep_srcs):
+        dep = bb_node_map.get(du)
+        if dep is not None and dep.op != "PHI":
+            if bb.nodes.index(dep) > bb.nodes.index(node):
+                move_before_with_deps(bb, node, dep, _seen)
+
+
+def hoist_before_users(bb: LIRBlock, node: LIRNode) -> None:
+    """Hoist `node` before its earliest same-BB data or cdep user (0x1da00f0)."""
+    if node not in bb.nodes:
+        return
+    cdep_use_set = set(node.cdep_uses)
+    earliest: Optional[LIRNode] = None
+    for x in bb.nodes:
+        if x.uid == node.uid or x.st == 2:
+            continue
+        is_data_use = x.op not in ("PHI", "op_258") and node.uid in x.args
+        is_cdep_use = x.uid in cdep_use_set
+        if is_data_use or is_cdep_use:
+            earliest = x
+            break
+    if earliest is not None and bb.nodes.index(node) > bb.nodes.index(earliest):
+        move_before_with_deps(bb, earliest, node)
+
+
+def sink_after_deps(bb: LIRBlock, node: LIRNode) -> None:
+    """Sink `node` after its latest same-BB data or cdep src (0x1da0000)."""
+    if node not in bb.nodes:
+        return
+    src_set = set(node.args)
+    cdep_src_set = set(node.cdep_srcs)
+    latest: Optional[LIRNode] = None
+    for x in reversed(bb.nodes):
+        if x.uid == node.uid or x.st == 2:
+            continue
+        is_data_src = x.op != "PHI" and x.uid in src_set
+        is_cdep_src = x.uid in cdep_src_set
+        if is_data_src or is_cdep_src:
+            latest = x
+            break
+    if latest is not None and bb.nodes.index(node) < bb.nodes.index(latest):
+        n_idx = bb.nodes.index(node)
+        bb.nodes.pop(n_idx)
+        l_idx = bb.nodes.index(latest)
+        bb.nodes.insert(l_idx + 1, node)
+
+
+def clone_control_dependent_op(fn: LIRFunction, bb: LIRBlock, old_node: LIRNode, new_node: LIRNode) -> None:
+    """Clone cdep edges from `old_node` to `new_node` and place via hoist/sink (0x1da7220)."""
+    nmap = fn.node_map()
+    for su in old_node.cdep_srcs:
+        if su not in new_node.cdep_srcs:
+            new_node.cdep_srcs.append(su)
+        rec = nmap.get(su)
+        if rec is not None and new_node.uid not in rec[1].cdep_uses:
+            rec[1].cdep_uses.append(new_node.uid)
+    for uu in old_node.cdep_uses:
+        if uu not in new_node.cdep_uses:
+            new_node.cdep_uses.append(uu)
+        rec = nmap.get(uu)
+        if rec is not None and new_node.uid not in rec[1].cdep_srcs:
+            rec[1].cdep_srcs.append(new_node.uid)
+    hoist_before_users(bb, new_node)
+    sink_after_deps(bb, new_node)
 
 # ---- Stage 2 ----
 

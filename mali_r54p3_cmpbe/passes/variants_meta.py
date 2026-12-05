@@ -107,6 +107,8 @@ def p_optimize_precision(mod: LIRModule, cfg: CompilerConfig) -> bool:
                                     tags=set(n.tags),
                                 )
                                 b.nodes.append(new_store)
+                                from mali_r54p3_cmpbe.passes.cfg_legalize import clone_control_dependent_op
+                                clone_control_dependent_op(fn, b, n, new_store)
                                 fn.remove_node(n.uid)
                                 remove_dead_pure_tree(fn, [old_val_uid])
                                 changed = True

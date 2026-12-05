@@ -20,6 +20,8 @@ class LIRNode:
     combine_mask: Optional[list[int]] = None
     const_lanes: Optional[list[int]] = None
     phi_preds: Optional[list[int]] = None
+    cdep_srcs: list[int] = field(default_factory=list)
+    cdep_uses: list[int] = field(default_factory=list)
 
 
 @dataclass
