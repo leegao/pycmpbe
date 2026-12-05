@@ -57,11 +57,11 @@ class TestV24Fixes(unittest.TestCase):
         n4 = LIRNode(uid=4, op="FADD", ty="f32", args=[1, 11])
         dummy_bb = LIRBlock(bb_id=99, nodes=[n1, n2, n3, n4])
         bbm = {1: n1, 2: n2, 3: n3, 4: n4}
-        # op_8 (0x8) is free (w=0) in 0x40e4d7; FADD is 2; op_143 (3-arg) is 1
-        self.assertEqual(_calc_op_weight(1, dummy_bb, bbm, set()), 0)
+        # 0x1da8630 only consults 0x40e4d7 when unwrapping [0x20..0x32]; direct op_8 (1-arg) is 3, FADD is 2, op_143 (3-arg) is 1
+        self.assertEqual(_calc_op_weight(1, dummy_bb, bbm, set()), 3)
         self.assertEqual(_calc_op_weight(2, dummy_bb, bbm, set()), 2)
         self.assertEqual(_calc_op_weight(3, dummy_bb, bbm, set()), 1)
-        self.assertEqual(_calc_op_weight(4, dummy_bb, bbm, set()), 2)
+        self.assertEqual(_calc_op_weight(4, dummy_bb, bbm, set()), 5)
 
         # Diamond: bb0 (cond) -> [bb1 (c1), bb2 (c2)] -> bb3 (PHI)
         cond = LIRNode(uid=1, op="FCMP", ty="b32", args=[])

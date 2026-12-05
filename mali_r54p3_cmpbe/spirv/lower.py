@@ -275,7 +275,7 @@ def lower_spirv_module_to_lir(spv: SpirvModule, entry_name: Optional[str] = None
     spv_to_uid: dict[int, int] = {}
     # Track pointer chains: ptr_id -> (kind, base_var_id, byte_offset_uid_or_None, elem_ty)
     ptr_origin: dict[int, tuple[str, int, Optional[int], str]] = {}
-    pending_phis: list[tuple[LIRNode, list[int]]] = []
+    pending_phis: list[tuple[LIRNode, list[int], list[int]]] = []
     global_id_uid: Optional[int] = None
 
     def emit_ssbo_base(blk: LIRBlock, var_id: int) -> int:
@@ -356,10 +356,11 @@ def lower_spirv_module_to_lir(spv: SpirvModule, entry_name: Optional[str] = None
         if op == "OpPhi" and inst.result_id is not None and inst.result_type_id is not None:
             res_ty = _spirv_type_to_lir(spv, inst.result_type_id)
             val_ids = [int(inst.operands[k].value) for k in range(2, len(inst.operands), 2)]
-            phi = LIRNode(uid=fn.alloc_uid(), op="PHI", ty=res_ty, args=[])
+            pred_label_ids = [int(inst.operands[k].value) for k in range(3, len(inst.operands), 2)]
+            phi = LIRNode(uid=fn.alloc_uid(), op="PHI", ty=res_ty, args=[], phi_preds=[])
             cur_bb.nodes.append(phi)
             spv_to_uid[inst.result_id] = phi.uid
-            pending_phis.append((phi, val_ids))
+            pending_phis.append((phi, val_ids, pred_label_ids))
             continue
 
         if op in ("OpAccessChain", "OpInBoundsAccessChain") and inst.result_id is not None and inst.result_type_id is not None:
@@ -605,8 +606,16 @@ def lower_spirv_module_to_lir(spv: SpirvModule, entry_name: Optional[str] = None
                 continue
 
     # Resolve OpPhi incoming values now that all blocks/SSA IDs are lowered
-    for phi, val_ids in pending_phis:
-        phi.args = [spv_to_uid[v] for v in val_ids if v in spv_to_uid]
+    for phi, val_ids, pred_label_ids in pending_phis:
+        args_out: list[int] = []
+        preds_out: list[int] = []
+        for v, pl in zip(val_ids, pred_label_ids):
+            if v in spv_to_uid:
+                args_out.append(spv_to_uid[v])
+                if pl in label_to_bb:
+                    preds_out.append(label_to_bb[pl].bb_id)
+        phi.args = args_out
+        phi.phi_preds = preds_out if len(preds_out) == len(args_out) else None
 
     # Ensure terminal body block links to epilogue
     if len(body_blocks) == 1 and not body_blocks[0].succs:

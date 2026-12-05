@@ -23,8 +23,8 @@ python3 -m mali_r54p3_cmpbe.verify.trace_shape --spirv shaders/sweep-200/d1295a4
 python3 -m mali_r54p3_cmpbe.cli --spirv shaders/sweep-200/d1295a471a5f54c6fd48093b596da70e60778b67ac2967005eddc7297b40ae4b.spv --waterfall | tee d1295a47_waterfall.txt
 ```
 
-Update the gap-analysis triage (stop at remove_undefs for now)
+Update the gap-analysis triage (stop at MaliTexGatherOptimize for now)
 
 ```sh
-python3 -m mali_r54p3_cmpbe.tools.gap_finder --corpus sweep-200 --limit 100 --stop-at remove_undefs --cache-dir oracle_cache --out triage_check.md
+python3 -m mali_r54p3_cmpbe.tools.gap_finder --corpus sweep-200 --limit 100 --stop-at MaliTexGatherOptimize --cache-dir oracle_cache --out triage_check.md
 ```

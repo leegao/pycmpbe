@@ -61,19 +61,16 @@ def _calc_op_weight(
     n = bb_nodes[uid]
     if n.op == "PHI":
         return 1
-    eff_op = n.op
-    if eff_op in _UNWRAP_WEIGHT_OPS and n.args and n.args[0] in bb_nodes:
-        eff_op = bb_nodes[n.args[0]].op
-    if eff_op in _FREE_WEIGHT_OPS or n.op in _UNWRAP_WEIGHT_OPS:
-        w = 0
+    n_args = len(n.args)
+    if n_args == 1:
+        w = 3
+    elif n_args == 2:
+        w = 2
     else:
-        n_args = len(n.args)
-        if n_args == 1:
-            w = 3
-        elif n_args == 2:
-            w = 2
-        else:
-            w = 1
+        w = 1
+    if n.op in _UNWRAP_WEIGHT_OPS and n_args >= 1 and n.args[0] in bb_nodes:
+        if bb_nodes[n.args[0]].op in _FREE_WEIGHT_OPS:
+            w = 0
     for a in n.args:
         w += _calc_op_weight(a, bb, bb_nodes, visited)
     return w
@@ -273,24 +270,55 @@ def _bb_direct_source(b: LIRBlock) -> Optional[LIRNode]:
     return None
 
 
-def _try_ifconv_discard(fn: LIRFunction) -> set[int]:
+def _try_ifconv_discard(
+    fn: LIRFunction,
+    idom: dict[int, Optional[int]],
+    cached_src: dict[int, Optional[LIRNode]],
+) -> set[int]:
     """If-convert conditional DISCARD triangle (try_rewrite_discard 0x1d3a8b0, probe_07)."""
     rewritten: set[int] = set()
+    preds_map = fn.preds_map()
     for b in fn.blocks:
-        if len(b.succs) == 2 and b.nodes:
-            cond_node = _bb_direct_source(b)
-            if cond_node is None:
-                cond_node = next((n for n in reversed(b.nodes) if n.op in ("FCMP", "ICMP")), None)
-            if cond_node is None:
+        if len(b.succs) != 2:
+            continue
+        cond_node = _branch_source(b, fn, idom, cached_src)
+        if cond_node is None:
+            cond_node = next((n for n in reversed(b.nodes) if n.op in ("FCMP", "ICMP")), None)
+        if cond_node is None:
+            continue
+        nmap = fn.node_map()
+        for idx, invert in ((1, False), (0, True)):
+            arm = fn.block_by_id(b.succs[idx])
+            if arm is None or any(p != b.bb_id for p in preds_map.get(arm.bb_id, [])):
                 continue
-            t_bb = fn.block_by_id(b.succs[1])
-            if t_bb and len(t_bb.nodes) == 2 and t_bb.nodes[0].op == "CONST" and t_bb.nodes[1].op == "DISCARD":
-                disc = LIRNode(uid=fn.alloc_uid(), op="DISCARD", ty=t_bb.nodes[1].ty, args=[cond_node.uid])
-                c0 = LIRNode(uid=fn.alloc_uid(), op="CONST", ty="b16", imm_text="0 (0x0)")
-                b.nodes.extend([disc, c0])
-                t_bb.nodes[0].st = 2
-                t_bb.nodes = [t_bb.nodes[0]]
-                rewritten.add(b.bb_id)
+            other_nodes = [n for n in arm.nodes if n.op not in ("CONST", "UNDEF")]
+            if len(other_nodes) != 1 or other_nodes[0].op != "DISCARD":
+                continue
+            disc_node = other_nodes[0]
+            if not disc_node.args or disc_node.args[0] not in nmap:
+                continue
+            c_node = nmap[disc_node.args[0]][1]
+            if c_node.op != "CONST" or ("65535" not in c_node.imm_text and "-1" not in c_node.imm_text):
+                continue
+            if invert:
+                if cond_node.op == "op_126" and len(cond_node.args) == 1 and cond_node.args[0] in nmap:
+                    disc_arg = nmap[cond_node.args[0]][1]
+                else:
+                    disc_arg = LIRNode(uid=fn.alloc_uid(), op="op_126", ty=cond_node.ty, args=[cond_node.uid])
+                    b.nodes.append(disc_arg)
+                c_imm = "65535 (0xffff)"
+            else:
+                disc_arg = cond_node
+                c_imm = "0 (0x0)"
+            disc = LIRNode(uid=fn.alloc_uid(), op="DISCARD", ty=disc_node.ty, args=[disc_arg.uid])
+            c_repl = LIRNode(uid=fn.alloc_uid(), op="CONST", ty="b16", imm_text=c_imm)
+            b.nodes.extend([disc, c_repl])
+            c_node.st = 2
+            arm.nodes = [n for n in arm.nodes if n is not disc_node]
+            b.cond_uid = c_repl.uid
+            cached_src[b.bb_id] = c_repl
+            rewritten.add(b.bb_id)
+            break
     return rewritten
 
 
@@ -434,7 +462,13 @@ def _fold_shortcircuit_branches(fn: LIRFunction, cached_src: dict[int, Optional[
         # Fix PHIs in `other_bb` (drop edge from `bb`) and `target_bb` (replace `bb` -> `pred`)
         for pn in other_bb.nodes:
             if pn.op == "PHI" and b_idx < len(pn.args):
-                pn.args.pop(b_idx)
+                pop_i = pn.phi_preds.index(bb.bb_id) if (pn.phi_preds is not None and len(pn.phi_preds) == len(pn.args) and bb.bb_id in pn.phi_preds) else b_idx
+                pn.args.pop(pop_i)
+                if pn.phi_preds is not None and pop_i < len(pn.phi_preds):
+                    pn.phi_preds.pop(pop_i)
+        for pn in target_bb.nodes:
+            if pn.op == "PHI" and pn.phi_preds is not None:
+                pn.phi_preds = [pred.bb_id if pb == bb.bb_id else pb for pb in pn.phi_preds]
         pred.succs = [target_id if s == bb.bb_id else s for s in pred.succs]
 
         deleted.add(bb.bb_id)
@@ -458,7 +492,7 @@ def run_conditional_select(mod: LIRModule, cfg: CompilerConfig) -> bool:
         for _b in fn.blocks:
             if len(_b.succs) == 2 and _b.bb_id not in cached_src:
                 _branch_source(_b, fn, idom, cached_src)
-        discard_heads = _try_ifconv_discard(fn)
+        discard_heads = _try_ifconv_discard(fn, idom, cached_src)
         if discard_heads:
             changed = True
         nmap_all = fn.node_map()
@@ -494,7 +528,7 @@ def run_conditional_select(mod: LIRModule, cfg: CompilerConfig) -> bool:
                                     for pa in pn.args:
                                         not_cond_by_phi[pa] = inner_r[1]
         for _b in fn.blocks:
-            if len(_b.succs) != 2 or len(local_unused_bools.get(_b.bb_id, [])) == 1:
+            if len(_b.succs) != 2 or _b.bb_id in cached_src or len(local_unused_bools.get(_b.bb_id, [])) == 1:
                 continue
             for sid in _b.succs:
                 sb = fn.block_by_id(sid)
@@ -646,7 +680,17 @@ def run_conditional_select(mod: LIRModule, cfg: CompilerConfig) -> bool:
                 if len(phi.args) != 2:
                     continue
                 a0, a1 = phi.args[0], phi.args[1]
-                if true_bb is not None and a0 in true_nodes:
+                if (
+                    phi.phi_preds is not None
+                    and len(phi.phi_preds) == 2
+                    and set(phi.phi_preds) == {true_pred_id, false_pred_id}
+                    and true_pred_id != false_pred_id
+                ):
+                    if phi.phi_preds[0] == true_pred_id:
+                        v_true, v_false = a0, a1
+                    else:
+                        v_true, v_false = a1, a0
+                elif true_bb is not None and a0 in true_nodes:
                     v_true, v_false = a0, a1
                 elif true_bb is not None and a1 in true_nodes:
                     v_true, v_false = a1, a0
@@ -688,15 +732,25 @@ def run_conditional_select(mod: LIRModule, cfg: CompilerConfig) -> bool:
             for p in head_phis:
                 head.nodes.remove(p)
                 p.args.reverse()
+                if p.phi_preds is not None:
+                    p.phi_preds.reverse()
                 join.nodes.insert(0, p)
+            uc_after_mux = fn.use_counts()
             for nd in list(head_rest):
+                if (
+                    nd.uid == head.cond_uid
+                    and nd.op in ("op_33", "op_36")
+                    and uc_after_mux.get(nd.uid, 0) == 0
+                ):
+                    head.nodes = [x for x in head.nodes if x.uid != nd.uid]
+                    continue
                 _move_node_to_bb(nd, head, join)
-            if false_bb is not None:
-                for nd in list(false_bb.nodes):
-                    _move_node_to_bb(nd, false_bb, join)
             if true_bb is not None:
                 for nd in list(true_bb.nodes):
                     _move_node_to_bb(nd, true_bb, join)
+            if false_bb is not None:
+                for nd in list(false_bb.nodes):
+                    _move_node_to_bb(nd, false_bb, join)
 
             step_del = {head.bb_id}
             if true_bb is not None:

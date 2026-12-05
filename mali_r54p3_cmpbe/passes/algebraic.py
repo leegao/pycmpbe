@@ -98,15 +98,27 @@ def constant_fold_function(fn: LIRFunction) -> bool:
         changed = True
     folded_branch = False
     for b in list(fn.blocks):
-        if len(b.succs) == 2 and b.nodes and b.nodes[-1].op == "CONST" and b.nodes[-1].ty in ("b8", "b16", "b32") and b.nodes[-1].imm_text == "0 (0x0)":
-            dead_bid = b.succs[1]
+        if len(b.succs) == 2 and b.nodes:
+            cond_n = None
+            if b.cond_uid is not None:
+                cond_n = next((n for n in b.nodes if n.uid == b.cond_uid and n.st != 2), None)
+            if cond_n is None:
+                cond_n = b.nodes[-1]
+            if cond_n.op != "CONST" or cond_n.ty not in ("b8", "b16", "b32"):
+                continue
+            imm = cond_n.imm_text
+            if imm == "0 (0x0)":
+                dead_bid, keep_bid = b.succs[1], b.succs[0]
+            elif imm in ("65535 (0xffff)", "255 (0xff)", "4294967295 (0xffffffff)", "1 (0x1)", "-1 (0xffffffff)"):
+                dead_bid, keep_bid = b.succs[0], b.succs[1]
+            else:
+                continue
             dead_bb = fn.block_by_id(dead_bid)
-            if dead_bb and all(n.st == 2 for n in dead_bb.nodes):
+            if dead_bb and all(n.st == 2 or n.op in ("CONST", "UNDEF") for n in dead_bb.nodes):
                 preds_map = fn.preds_map()
-                keep_bid = b.succs[0]
                 b.succs = [keep_bid]
                 b.cond_uid = None
-                b.nodes[-1].st = 2
+                cond_n.st = 2
                 fn.blocks = [blk for blk in fn.blocks if blk.bb_id != dead_bid]
                 # Remove dead_bb's incoming edge from its successors' PHIs (0x1d3abf0)
                 nmap = fn.node_map()
@@ -126,10 +138,17 @@ def constant_fold_function(fn: LIRFunction) -> bool:
                                 (idx for idx, a in enumerate(n.args) if a in nmap and nmap[a][1].op == "UNDEF"),
                                 None,
                             )
-                            pop_idx = undef_idx if undef_idx is not None else (dead_idx if dead_idx < len(n.args) else None)
+                            if undef_idx is not None:
+                                pop_idx = undef_idx
+                            elif n.phi_preds is not None and len(n.phi_preds) == len(n.args) and dead_bid in n.phi_preds:
+                                pop_idx = n.phi_preds.index(dead_bid)
+                            else:
+                                pop_idx = dead_idx if dead_idx < len(n.args) else None
                             if pop_idx is None:
                                 continue
                             removed_arg = n.args.pop(pop_idx)
+                            if n.phi_preds is not None and pop_idx < len(n.phi_preds):
+                                n.phi_preds.pop(pop_idx)
                             if removed_arg in nmap and nmap[removed_arg][1].op == "UNDEF":
                                 if fn.use_counts().get(removed_arg, 0) == 0:
                                     nmap[removed_arg][1].st = 2

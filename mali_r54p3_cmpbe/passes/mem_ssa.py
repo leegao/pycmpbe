@@ -204,8 +204,13 @@ def do_inline_functions(mod: LIRModule, cfg: CompilerConfig) -> bool:
                 uid_map[sn.uid] = nu
                 # Preserve r54p3 reversed PHI operand order after cloning
                 new_args = list(reversed(sn.args)) if sn.op == "PHI" else list(sn.args)
+                new_preds = (
+                    list(reversed(sn.phi_preds))
+                    if (sn.op == "PHI" and sn.phi_preds is not None)
+                    else (list(sn.phi_preds) if sn.phi_preds is not None else None)
+                )
                 nb.nodes.append(LIRNode(uid=nu, op=sn.op, ty=sn.ty, args=new_args,
-                                        imm_text=sn.imm_text, st=sn.st))
+                                        imm_text=sn.imm_text, st=sn.st, phi_preds=new_preds))
             cloned_blocks.append(nb)
 
         b.succs = [id_map[callee_entry.bb_id]]
@@ -219,6 +224,8 @@ def do_inline_functions(mod: LIRModule, cfg: CompilerConfig) -> bool:
                 nb.cond_uid = uid_map.get(sb.cond_uid, sb.cond_uid)
             for n in nb.nodes:
                 n.args = [uid_map.get(a, a) for a in n.args]
+                if n.phi_preds is not None:
+                    n.phi_preds = [id_map.get(pb, pb) for pb in n.phi_preds]
             if sb.succs:
                 nb.succs = [id_map[s] for s in sb.succs if s in id_map]
             else:

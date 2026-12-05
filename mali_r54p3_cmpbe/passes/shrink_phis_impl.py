@@ -15,7 +15,7 @@ _TY_RE = re.compile(r"^(?:v(\d+))?([fib])(\d+)$")
 
 # Decoded from libGLES_mali.so 0x1da70a0 (can_use_16bit) jump table 0x40e2fd
 _CAN_USE_16BIT_OPS = {
-    "FADD", "FSUB", "FMUL",
+    "FADD", "FSUB", "FMUL", "FCMP", "BLEND",
     "op_1", "op_3", "op_5", "op_8", "op_9", "op_10", "op_22",
     "op_69", "op_70", "op_121", "op_142", "op_143", "op_145", "op_147",
     "op_165", "op_174", "op_176", "op_179", "op_180", "op_183",
@@ -165,7 +165,7 @@ def _can_shrink_phi(
             in_work.append(n.args[1])
             continue
         if n.op == "CONST":
-            words = _parse_const_words(n.imm_text)
+            words = list(n.const_lanes) if n.const_lanes else _parse_const_words(n.imm_text)
             np = _parse_scalar_or_vec_ty(n.ty)
             if not words or not np or np[2] != 32:
                 state.has_non_16bit_input = True
@@ -362,18 +362,29 @@ def _get_truncated_node(
         return undef.uid
 
     if cur_n.op == "CONST":
-        words = _parse_const_words(cur_n.imm_text)
+        words = list(cur_n.const_lanes) if cur_n.const_lanes else _parse_const_words(cur_n.imm_text)
         if words is not None:
             vals16 = [
                 (_f32_bits_to_f16_exact(w) if out_base == "f" else _i32_bits_to_i16_exact(w))
                 for w in words
             ]
             if all(v is not None for v in vals16):
+                v16_list = [v for v in vals16 if v is not None]
+                if cur_n.const_lanes and len(v16_list) > 1:
+                    packed = 0
+                    for idx_l, lv in enumerate(v16_list):
+                        packed |= (lv & 0xFFFF) << (16 * idx_l)
+                    imm_s = f"{packed} ({hex(packed)})"
+                    c_lanes = v16_list
+                else:
+                    imm_s = _format_const_16(out_base, v16_list)
+                    c_lanes = None
                 c16 = LIRNode(
                     uid=fn.alloc_uid(),
                     op="CONST",
                     ty=ty16,
-                    imm_text=_format_const_16(out_base, [v for v in vals16 if v is not None]),
+                    imm_text=imm_s,
+                    const_lanes=c_lanes,
                 )
                 def_bb.nodes.append(c16)
                 nmap[c16.uid] = (def_bb, c16)
@@ -494,6 +505,8 @@ def p_shrink_phis_upstream(mod: LIRModule, cfg: CompilerConfig) -> bool:
                     else:
                         new_args.append(_get_truncated_node(fn, nmap, a, out_base, ty16, ty32, folded_old_consts))
                 new_phi.args = list(reversed(new_args))
+                if n.phi_preds is not None and len(n.phi_preds) == len(n.args):
+                    new_phi.phi_preds = list(reversed(n.phi_preds))
 
                 if out_base == "f":
                     widen_op = "op_32"

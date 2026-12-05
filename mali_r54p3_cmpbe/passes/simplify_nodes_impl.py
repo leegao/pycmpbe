@@ -1270,6 +1270,25 @@ def transform_clamped_fround(fn: LIRFunction, b: LIRBlock, n: LIRNode, nmap: dic
 
 def cmpbep_constant_fold_node(fn: LIRFunction, b: LIRBlock, n: LIRNode, nmap: dict) -> bool:
     """Fold constant unary/cast/clamp/minmax nodes (cmpbep_constant_fold_node 0x1d3b210)."""
+    if n.op == "op_32" and len(n.args) == 1 and n.ty in ("f32", "v2f32", "v3f32", "v4f32"):
+        si = nmap.get(n.args[0])
+        if si and si[1].op == "CONST" and si[1].ty.endswith("f16"):
+            cn = si[1]
+            lanes16 = list(cn.const_lanes) if cn.const_lanes else []
+            if not lanes16 and cn.imm_text:
+                m_h = re.search(r"\(0x([0-9a-fA-F]+)\)", cn.imm_text)
+                if m_h:
+                    v = int(m_h.group(1), 16)
+                    vlen = int(n.ty[1]) if n.ty.startswith("v") else 1
+                    lanes16 = [(v >> (16 * i)) & 0xFFFF for i in range(vlen)] if vlen > 1 and v > 0xFFFF else [v & 0xFFFF]
+            if lanes16:
+                lanes32 = [struct.unpack("<I", struct.pack("<f", struct.unpack("<e", struct.pack("<H", h & 0xFFFF))[0]))[0] for h in lanes16]
+                f0 = struct.unpack("<f", struct.pack("<I", lanes32[0]))[0]
+                n.op, n.args, n.imm_text = "CONST", [], format_f32_const(f0)
+                n.const_lanes = lanes32 if n.ty.startswith("v") else None
+                _remove_if_dead(fn, [cn.uid])
+                _sink_before_first_use(b, [n], n.uid)
+                return True
     if n.op == "ZEXT" and n.ty == "i32" and len(n.args) == 1:
         si = nmap.get(n.args[0])
         if si and si[1].op == "CONST" and si[1].ty == "i16":
@@ -1665,6 +1684,7 @@ def cmpbep_constant_fold_node(fn: LIRFunction, b: LIRBlock, n: LIRNode, nmap: di
                         n.const_lanes = dst_lanes
                         n.imm_text = format_const_for_type(dst_lanes[0], n.ty)
                         remove_dead_pure_tree(fn, [sn.uid])
+                        _sink_before_first_use(b, [n], n.uid)
                         return True
     return False
 

@@ -44,8 +44,8 @@ class TestV35Fixes(unittest.TestCase):
         bc = LIRNode(uid=5, op="BITCAST", ty="i32", args=[4])
         bb = LIRBlock(bb_id=1, nodes=[c0, neg, fcmp, mux, bc])
         bb_nodes = {n.uid: n for n in bb.nodes}
-        # Only CONST (uid=1) has non-zero weight (1); BITCAST/op_166/FCMP/op_8 are all free (0).
-        self.assertEqual(_calc_op_weight(5, bb, bb_nodes, set()), 1)
+        # 0x1da8630: BITCAST unwraps op_166 (0x40e4d7 -> 0); op_166(3-arg)=1, FCMP(2-arg)=2, op_8(1-arg)=3, CONST=1 => 7.
+        self.assertEqual(_calc_op_weight(5, bb, bb_nodes, set()), 7)
 
     def test_fold_shortcircuit_and_branch(self) -> None:
         """Phase 1 folds pred -> (other, bb) -> (other, target) into pred -> (other, target) with AND."""

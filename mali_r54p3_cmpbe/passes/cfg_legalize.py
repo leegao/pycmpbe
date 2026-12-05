@@ -247,6 +247,11 @@ def fixup_phi_nodes_on_block_split(
                     if pbid == old_bb.bb_id:
                         pred_bbs[idx] = new_tail_bb.bb_id
                         updated += 1
+            if isinstance(node.phi_preds, list):
+                for idx, pbid in enumerate(node.phi_preds):
+                    if pbid == old_bb.bb_id:
+                        node.phi_preds[idx] = new_tail_bb.bb_id
+                        updated += 1
     return updated
 
 
@@ -473,6 +478,13 @@ def p_optimize_basic_block_sequences(mod: LIRModule, cfg: CompilerConfig) -> boo
             for blk in fn.blocks:
                 if blk.bb_id not in old_ids:
                     blk.succs = [new_id if s == chain_head.bb_id else s for s in blk.succs]
+            tail_id = chain[-1].bb_id
+            for sid in merged_succs:
+                sblk = fn.block_by_id(sid)
+                if sblk is not None:
+                    for n in sblk.nodes:
+                        if n.op == "PHI" and n.phi_preds is not None:
+                            n.phi_preds = [new_id if pb in (tail_id, chain_head.bb_id) else pb for pb in n.phi_preds]
             fn.blocks = [merged_bb] + [blk for blk in fn.blocks if blk.bb_id not in old_ids]
             changed = True
         if changed:
@@ -651,7 +663,13 @@ def p_optimize_basic_block_joins(mod: LIRModule, cfg: CompilerConfig) -> bool:
                 if any(rpo_pos.get(pr, -1) >= succ_rpo for pr in other_preds):
                     legal = False
                     break
-                b_idx = next((idx for idx, a in enumerate(phi_s.args) if a in b_phi_map), None)
+                b_idx = (
+                    phi_s.phi_preds.index(b.bb_id)
+                    if (phi_s.phi_preds is not None and len(phi_s.phi_preds) == len(phi_s.args) and b.bb_id in phi_s.phi_preds)
+                    else None
+                )
+                if b_idx is None:
+                    b_idx = next((idx for idx, a in enumerate(phi_s.args) if a in b_phi_map), None)
                 if b_idx is None:
                     b_idx = next((idx for idx, a in enumerate(phi_s.args) if def_bb.get(a) == b.bb_id), None)
                 if b_idx is None:
@@ -750,16 +768,24 @@ def p_optimize_basic_block_joins(mod: LIRModule, cfg: CompilerConfig) -> bool:
                     continue
                 in_uid = phi_s.args[b_idx]
                 in_node = node_map.get(in_uid)
+                has_preds = phi_s.phi_preds is not None and len(phi_s.phi_preds) == len(phi_s.args)
                 if in_uid in b_phi_map:
                     phi_b = b_phi_map[in_uid]
                     new_args = phi_s.args[:b_idx] + phi_s.args[b_idx + 1:]
                     new_args.extend(reversed(phi_b.args))
                     phi_s.args = new_args
+                    if has_preds and phi_b.phi_preds is not None and len(phi_b.phi_preds) == len(phi_b.args):
+                        new_preds = phi_s.phi_preds[:b_idx] + phi_s.phi_preds[b_idx + 1:]
+                        new_preds.extend(reversed(phi_b.phi_preds))
+                        phi_s.phi_preds = new_preds
+                    else:
+                        phi_s.phi_preds = None
                 elif in_node is not None and def_bb.get(in_uid) == b.bb_id:
                     if in_uid not in move_to_p0_uids:
                         move_to_p0_uids.add(in_uid)
                         move_to_p0.append(in_node)
                     extra_uids: list[int] = []
+                    extra_preds: list[int] = []
                     for p_id in preds_b[1:]:
                         p_blk = fn.block_by_id(p_id)
                         if p_blk is None:
@@ -770,11 +796,20 @@ def p_optimize_basic_block_joins(mod: LIRModule, cfg: CompilerConfig) -> bool:
                         node_map[cloned.uid] = cloned
                         def_bb[cloned.uid] = p_blk.bb_id
                         extra_uids.append(cloned.uid)
+                        extra_preds.append(p_id)
+                    if has_preds:
+                        phi_s.phi_preds[b_idx] = preds_b[0]
                     if extra_uids:
                         phi_s.args = phi_s.args[:b_idx + 1] + extra_uids + phi_s.args[b_idx + 1:]
+                        if has_preds:
+                            phi_s.phi_preds = phi_s.phi_preds[:b_idx + 1] + extra_preds + phi_s.phi_preds[b_idx + 1:]
                 else:
+                    if has_preds:
+                        phi_s.phi_preds[b_idx] = preds_b[0]
                     if len(preds_b) > 1:
                         phi_s.args = list(phi_s.args) + [in_uid] * (len(preds_b) - 1)
+                        if has_preds:
+                            phi_s.phi_preds = list(phi_s.phi_preds) + list(preds_b[1:])
 
             if move_to_p0 and p0_blk is not None:
                 b.nodes = [n for n in b.nodes if n.uid not in move_to_p0_uids]

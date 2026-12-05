@@ -771,6 +771,16 @@ def cmpbep_constant_fold_vector_combine(fn: LIRFunction, b: LIRBlock, n: LIRNode
     n.const_lanes = lane_vals
     n.imm_text = _format_const_lanes(kind, bits, lane_vals, multi_lane=any_multi)
     remove_dead_pure_tree(fn, old_args)
+    if n in b.nodes:
+        b.nodes.remove(n)
+        use_i = next(
+            (idx for idx, x in enumerate(b.nodes) if x.st != 2 and x.op not in ("PHI", "op_258") and n.uid in x.args),
+            None,
+        )
+        if use_i is not None:
+            b.nodes.insert(use_i, n)
+        else:
+            b.nodes.append(n)
     return True
 
 
@@ -802,7 +812,8 @@ def optimize_swizzle_of_phi(fn: LIRFunction, b: LIRBlock, n: LIRNode, nmap: dict
         sw = LIRNode(uid=fn.alloc_uid(), op="EXTRACT_0", ty=n.ty, args=[an.uid], swizzle=list(n.swizzle))
         abb.nodes.append(sw)
         new_phi_args.append(sw.uid)
-    new_phi = LIRNode(uid=fn.alloc_uid(), op="PHI", ty=n.ty, args=new_phi_args)
+    new_phi_preds = list(phi_n.phi_preds) if phi_n.phi_preds is not None else None
+    new_phi = LIRNode(uid=fn.alloc_uid(), op="PHI", ty=n.ty, args=new_phi_args, phi_preds=new_phi_preds)
     phi_bb.nodes.insert(phi_bb.nodes.index(phi_n), new_phi)
     fn.replace_all_uses(n.uid, new_phi.uid)
     fn.remove_node(n.uid)

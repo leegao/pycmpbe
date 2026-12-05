@@ -1190,7 +1190,11 @@ def p_remove_dead_code(mod: LIRModule, cfg: CompilerConfig) -> bool:
 
             # Case 2: PHI narrowing (0x1d844f0..0x1d8458c + 0x1d857f8..0x1d85864)
             if node.op == "PHI":
-                pred_ids = preds_m.get(node_bb.bb_id, [])
+                pred_ids = (
+                    list(node.phi_preds)
+                    if (node.phi_preds is not None and len(node.phi_preds) == len(node.args))
+                    else preds_m.get(node_bb.bb_id, [])
+                )
                 if len(pred_ids) != len(node.args):
                     return
                 # Only narrow when all users are EXTRACT_0 with known swizzles
@@ -1229,6 +1233,8 @@ def p_remove_dead_code(mod: LIRModule, cfg: CompilerConfig) -> bool:
                     in_uids.append(res.uid)
                 # cmpbe_add_phi_node_src (0x1da72d0) prepends each edge, reversing order.
                 new_phi.args = list(reversed(in_uids))
+                if node.phi_preds is not None and len(node.phi_preds) == len(node.args):
+                    new_phi.phi_preds = list(reversed(pred_ids))
                 widen = LIRNode(
                     uid=fn.alloc_uid(),
                     op="EXTRACT_0",
