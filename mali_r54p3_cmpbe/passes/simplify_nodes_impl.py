@@ -1220,6 +1220,7 @@ def transform_fcmp(fn: LIRFunction, b: LIRBlock, n: LIRNode, nmap: dict, cfg: Co
     old_lhs_uid, old_c1_uid, old_rhs_uid = lhs.uid, c1_n.uid, rhs.uid
     n.args = [x_u, new_c.uid]
     _remove_if_dead(fn, [old_lhs_uid, old_c1_uid, old_rhs_uid])
+    _sink_before_first_use(b, [new_c, n], n.uid)
     return True
 
 
@@ -1438,6 +1439,74 @@ def cmpbep_constant_fold_node(fn: LIRFunction, b: LIRBlock, n: LIRNode, nmap: di
                 n.imm_text = f"{h_bits} ({hex(h_bits)})"
                 _remove_if_dead(fn, [r0[1].uid])
                 return True
+    # cmpbep_constant_fold_ITRUNC_SSAT (0x1d4d500): signed saturating integer truncation (op_45)
+    if n.op == "op_45" and len(n.args) == 1:
+        r0 = nmap.get(n.args[0])
+        if r0 and r0[1].op == "CONST":
+            sn = r0[1]
+            sp_ty, dp_ty = _parse_ty(sn.ty), _parse_ty(n.ty)
+            if sp_ty and dp_ty and sp_ty[0] == dp_ty[0] and sp_ty[1] == "i" and dp_ty[1] == "i":
+                vlen, _, sbits = sp_ty
+                _, _, dbits = dp_ty
+                src_lanes = list(sn.const_lanes) if sn.const_lanes is not None else None
+                if src_lanes is None and vlen * sbits <= 64:
+                    raw_u = _parse_int_const(sn.imm_text)
+                    if raw_u is not None:
+                        smask = (1 << sbits) - 1
+                        src_lanes = [(raw_u >> (i * sbits)) & smask for i in range(vlen)]
+                if src_lanes is not None and len(src_lanes) == vlen:
+                    dmin = -(1 << (dbits - 1))
+                    dmax = (1 << (dbits - 1)) - 1
+                    dmask = (1 << dbits) - 1
+                    s_sign = 1 << (sbits - 1)
+                    out_lanes = []
+                    for lv in src_lanes:
+                        sv = lv - (1 << sbits) if (lv & s_sign) else lv
+                        clamped = max(dmin, min(dmax, sv))
+                        out_lanes.append(clamped & dmask)
+                    n.op, n.args = "CONST", []
+                    n.const_lanes = out_lanes if vlen > 1 else None
+                    if vlen > 1 and vlen * dbits <= 64:
+                        packed = sum((v & dmask) << (i * dbits) for i, v in enumerate(out_lanes))
+                        n.imm_text = f"{packed} ({hex(packed)})"
+                    else:
+                        n.imm_text = format_const_for_type(out_lanes[0], n.ty)
+                    remove_dead_pure_tree(fn, [sn.uid])
+                    return True
+    # cmpbep_constant_fold_SCLAMP (0x1d5e550): signed integer clamp (op_130)
+    if n.op == "op_130" and len(n.args) == 3:
+        r0, r1, r2 = nmap.get(n.args[0]), nmap.get(n.args[1]), nmap.get(n.args[2])
+        if r0 and r1 and r2 and r0[1].op == "CONST" and r1[1].op == "CONST" and r2[1].op == "CONST":
+            dp_ty = _parse_ty(n.ty)
+            if dp_ty and dp_ty[1] == "i":
+                vlen, _, bits = dp_ty
+                mask = (1 << bits) - 1
+                sign = 1 << (bits - 1)
+                def _unpack_int_lanes(cn):
+                    if cn.const_lanes is not None and len(cn.const_lanes) == vlen:
+                        return list(cn.const_lanes)
+                    if vlen * bits <= 64:
+                        raw_u = _parse_int_const(cn.imm_text)
+                        if raw_u is not None:
+                            return [(raw_u >> (i * bits)) & mask for i in range(vlen)]
+                    return None
+                xl, lol, hil = _unpack_int_lanes(r0[1]), _unpack_int_lanes(r1[1]), _unpack_int_lanes(r2[1])
+                if xl is not None and lol is not None and hil is not None:
+                    out_lanes = []
+                    for xv, lov, hiv in zip(xl, lol, hil):
+                        sx = xv - (1 << bits) if (xv & sign) else xv
+                        slo = lov - (1 << bits) if (lov & sign) else lov
+                        shi = hiv - (1 << bits) if (hiv & sign) else hiv
+                        out_lanes.append(max(slo, min(shi, sx)) & mask)
+                    n.op, n.args = "CONST", []
+                    n.const_lanes = out_lanes if vlen > 1 else None
+                    if vlen > 1 and vlen * bits <= 64:
+                        packed = sum((v & mask) << (i * bits) for i, v in enumerate(out_lanes))
+                        n.imm_text = f"{packed} ({hex(packed)})"
+                    else:
+                        n.imm_text = format_const_for_type(out_lanes[0], n.ty)
+                    remove_dead_pure_tree(fn, [r0[1].uid, r1[1].uid, r2[1].uid])
+                    return True
     # cmpbep_constant_fold_SWIZZLE (0x1d517d0): EXTRACT_0(CONST) with explicit swizzle
     if n.op == "EXTRACT_0" and len(n.args) == 1 and n.swizzle is not None:
         r0 = nmap.get(n.args[0])
@@ -1450,7 +1519,13 @@ def cmpbep_constant_fold_node(fn: LIRFunction, b: LIRBlock, n: LIRNode, nmap: di
                 disp_bits = out_lanes[0] if (n.swizzle[0] >= 0 or first_valid is None) else first_valid
                 n.op, n.args, n.swizzle = "CONST", [], None
                 n.const_lanes = out_lanes
-                n.imm_text = format_const_for_type(disp_bits, n.ty)
+                dp_ty = _parse_ty(n.ty)
+                if dp_ty and dp_ty[0] > 1 and dp_ty[1] == "i" and dp_ty[0] * dp_ty[2] <= 64:
+                    dmask = (1 << dp_ty[2]) - 1
+                    packed = sum((v & dmask) << (i * dp_ty[2]) for i, v in enumerate(out_lanes))
+                    n.imm_text = f"{packed} ({hex(packed)})"
+                else:
+                    n.imm_text = format_const_for_type(disp_bits, n.ty)
                 remove_dead_pure_tree(fn, [sn.uid])
                 return True
     # cmpbep_constant_fold_BITCAST (0x1d42550): raw little-endian byte reinterpretation
@@ -1941,7 +2016,14 @@ def p_simplify_nodes_upstream(mod: LIRModule, cfg: CompilerConfig) -> bool:
                         nmap = fn.node_map()
                 elif n.op == "AND" and n.ty == "i32" and len(n.args) == 2:
                     ci = nmap.get(n.args[1])
-                    if ci and ci[1].op == "CONST" and ci[1].imm_text in ("65535 (0xffff)", "255 (0xff)"):
+                    xi = nmap.get(n.args[0])
+                    if (
+                        ci and ci[1].op == "CONST"
+                        and (
+                            ci[1].imm_text == "65535 (0xffff)"
+                            or (ci[1].imm_text == "255 (0xff)" and not (xi and xi[1].op == "op_39"))
+                        )
+                    ):
                         cn = ci[1]
                         narrow_ty = "i16" if cn.imm_text == "65535 (0xffff)" else "i8"
                         idx = b.nodes.index(n)

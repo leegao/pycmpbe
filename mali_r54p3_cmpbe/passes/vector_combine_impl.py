@@ -116,14 +116,24 @@ def seed_vector_payloads(fn: LIRFunction) -> None:
             # them in an ordered prefix EXTRACT_0 ([0..out_lanes-1]) matching the SPIR-V result type.
             if n.op == "EXTRACT_0" and n.swizzle is None and len(n.args) == 1:
                 srec = nmap.get(n.args[0])
-                if srec is not None and srec[1].op in _TEX_SAMPLE_OPS:
+                if srec is not None:
                     out_l, in_l = _vec_len(n.ty), _vec_len(srec[1].ty)
-                    if 1 <= out_l < in_l:
-                        n.swizzle = list(range(out_l))
-                    elif out_l == in_l and out_l > 1:
-                        # Only treat same-width texture wrapper as identity if all consumers are scalar extracts
+                    if srec[1].op in _TEX_SAMPLE_OPS:
+                        if 1 <= out_l < in_l:
+                            n.swizzle = list(range(out_l))
+                        elif out_l == in_l and out_l > 1:
+                            users = [u for blk in fn.blocks for u in blk.nodes if u.st != 2 and n.uid in u.args]
+                            if users and all(
+                                (u.op == "EXTRACT_0" and _vec_len(u.ty) == 1) or u.op == "op_66"
+                                for u in users
+                            ):
+                                n.swizzle = list(range(out_l))
+                    elif n.ty == "v3i16" and srec[1].ty == "v2i16":
+                        # 2D texture ConstOffset (v2i16) padded to Valhall 3D offset (v3i16) reuses lane 0 in Z
+                        n.swizzle = [0, 1, 0]
+                    elif out_l == in_l and out_l > 1 and srec[1].ty == n.ty and srec[1].op in ("LD_BUF_BASE", "IADD"):
                         users = [u for blk in fn.blocks for u in blk.nodes if u.st != 2 and n.uid in u.args]
-                        if users and all(u.op == "EXTRACT_0" and _vec_len(u.ty) == 1 for u in users):
+                        if not any(u.op == "op_66" and n.uid in u.args[1:] for u in users):
                             n.swizzle = list(range(out_l))
             if n.op != "op_66" or n.combine_mask is not None or not n.args:
                 continue

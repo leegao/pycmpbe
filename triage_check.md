@@ -1,18 +1,17 @@
 # LIR Early-Exit Divergence Triage (`sweep-200`)
 
-**Total:** 100 | **Runnable:** 100 | **LIR Exact:** 76/100 (76.0%) | **Diffs:** 24 | **Errors:** 0 | **Elapsed:** 185.35s
+**Total:** 100 | **Runnable:** 100 | **LIR Exact:** 79/100 (79.0%) | **Diffs:** 21 | **Errors:** 0 | **Elapsed:** 191.09s
 
 ## First-Divergence Clusters
 
 | Count | Pass (occ) | Signature | Example Shaders |
 | ---: | :--- | :--- | :--- |
-| 2 | `simplify_nodes` (occ=1) | `ssa-id-shift(PHI.i32)` | `d3a8028f6ee6296bb24a`, `d8dc896d356ab0b979c3` |
-| 2 | `simplify_nodes` (occ=1) | `ssa-id-shift(op_143.f32)` | `d1c1ab8d7e2ee8e377dc`, `df40b355a86137389825` |
-| 2 | `simplify_nodes` (occ=1) | `ssa-id-shift(op_48.f32)` | `d425b9ec2df4bf20a682`, `de6a8f1558a3b353b2ab` |
+| 2 | `cse_nodes` (occ=1) | `ssa-id-shift(PHI.i32)` | `d425b9ec2df4bf20a682`, `de6a8f1558a3b353b2ab` |
 | 1 | `cse_nodes` (occ=1) | `operand-diff(op_126.b32)` | `da91e6b05b31dbd8ad5d` |
 | 1 | `cse_nodes` (occ=1) | `ssa-id-shift(op_143.f32)` | `d5acb972ed425d0a1a15` |
 | 1 | `cse_nodes` (occ=1) | `ssa-id-shift(op_15.i32)` | `d3b3de2cfce30e5a7eea` |
 | 1 | `cse_nodes` (occ=1) | `ssa-id-shift(op_8.f32)` | `dc598756df88c4ad60fd` |
+| 1 | `optimize_basic_block_joins` (occ=1) | `ssa-id-shift(PHI.i32)` | `d8dc896d356ab0b979c3` |
 | 1 | `optimize_basic_block_sequences` (occ=2) | `op-mismatch(135 vs 139)` | `df11858037b5515813ea` |
 | 1 | `simplify_nodes` (occ=1) | `ssa-id-shift(EXTRACT_0.v2f32)` | `d78867edb6ef1a1bf31d` |
 | 1 | `simplify_nodes` (occ=1) | `ssa-id-shift(FADD.f32)` | `d78314fe884a13099fd0` |
@@ -32,7 +31,8 @@
 
 | Pass (occ) | First-Divergence Count |
 | :--- | ---: |
-| `simplify_nodes` (occ=1) | 15 |
+| `simplify_nodes` (occ=1) | 9 |
+| `cse_nodes` (occ=1) | 6 |
 | `simplify_nodes` (occ=2) | 4 |
-| `cse_nodes` (occ=1) | 4 |
+| `optimize_basic_block_joins` (occ=1) | 1 |
 | `optimize_basic_block_sequences` (occ=2) | 1 |
