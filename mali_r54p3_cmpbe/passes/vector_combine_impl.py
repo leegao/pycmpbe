@@ -577,12 +577,10 @@ def transform_vector_combine_upstream(
             ),
             None,
         )
-        if existing_swz is not None and cnode.op in ("op_48", "op_49"):
-            c_idx = b.nodes.index(cnode) if (cnode.uid in nmap and nmap[cnode.uid][0] is b) else -1
-            s_idx = b.nodes.index(existing_swz) if nmap[existing_swz.uid][0] is b else -1
-            if c_idx >= 0 and s_idx == c_idx + 1 and (b.nodes.index(n) - s_idx) <= 4:
-                new_children.append(existing_swz.uid)
-                continue
+        # Note: aggregate_child_and_swizzle (0x1d7d500) always rebuilds peeled scalar converts
+        # (op_48/op_49/BITCAST) + EXTRACT_0 at the BB tail; cmpbep_node_replace -> list_move_up_before
+        # (0x1d9dae0) then hoists newly created children in reverse-arg order before the earliest
+        # same-BB non-PHI consumer of `n`.
 
         # If cnode was freshly created (merged CONST), insert it into block
         if cnode.uid not in nmap:
@@ -628,10 +626,37 @@ def transform_vector_combine_upstream(
     if new_children == old_args and new_mask == old_mask and not created_nodes:
         return False
 
-    # Insert newly created nodes right before `n`
+    # Mirror transform_vector_combine (0x1d7295c..0x1d72a4c) + cmpbep_node_replace (0x1da58e0)
+    # -> list_move_up_before (0x1d9dae0): new children are built at BB tail in forward order,
+    # then when `n` has a same-BB non-PHI consumer, list_move_up_before hoists `n`'s newly
+    # created children in reversed(new_children) order before `n` (hoisting each child's own
+    # newly created operands, e.g. rebuilt op_48/op_49/BITCAST, immediately before that child).
+    ordered_created: list[LIRNode] = []
     if created_nodes:
+        has_same_bb_consumer = any(
+            cand.st != 2 and cand.op not in ("PHI", "op_258") and n.uid in cand.args
+            for cand in b.nodes
+        )
+        if has_same_bb_consumer and len(new_children) > 1:
+            created_by_uid = {cn.uid: cn for cn in created_nodes}
+            placed: set[int] = set()
+            def _emit_hoisted(u: int) -> None:
+                cn = created_by_uid.get(u)
+                if cn is None or u in placed:
+                    return
+                placed.add(u)
+                for a in reversed(cn.args):
+                    _emit_hoisted(a)
+                ordered_created.append(cn)
+            for cu in reversed(new_children):
+                _emit_hoisted(cu)
+            for cn in created_nodes:
+                if cn.uid not in placed:
+                    ordered_created.append(cn)
+        else:
+            ordered_created = list(created_nodes)
         pos = b.nodes.index(n)
-        for off, cn in enumerate(created_nodes):
+        for off, cn in enumerate(ordered_created):
             b.nodes.insert(pos + off, cn)
 
     if len(new_children) == 1:
@@ -649,7 +674,7 @@ def transform_vector_combine_upstream(
     # Place [created_nodes..., n] per cmpbep_node_replace (0x1da58e0):
     # sink newly built combine + its extracts immediately before `n`'s first same-BB non-PHI user
     # (or to BB tail if `n` has no same-BB non-PHI user).
-    group = [cn for cn in created_nodes if cn in b.nodes] + ([n] if n in b.nodes else [])
+    group = [cn for cn in ordered_created if cn in b.nodes] + ([n] if n in b.nodes else [])
     gset = {g.uid for g in group}
     rest = [x for x in b.nodes if x.uid not in gset]
     first_use_idx = next(

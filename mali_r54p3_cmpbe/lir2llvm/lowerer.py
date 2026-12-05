@@ -274,6 +274,70 @@ def annotate_lir_from_spirv(mod: LIRModule, spv_mod: object) -> None:
             if isinstance(ins.operands[2].value, int):
                 not_inputs.add(int(ins.operands[2].value))
 
+    # Per-BB 1:1 SPIR-V OpLabel <-> legalize_cfg BB payload recovery (bb_id=2 entry, bb_id=3 exit,
+    # bb_id>=4 map in declaration order to SPIR-V OpLabels). Recovers hidden [node+0x90] payloads
+    # omitted from text LIR dumps: ICMP/FCMP predicates (for node_cse_equal 0x1d9eaa0) and scalar
+    # OpCompositeExtract lane indices (for transform_vector_combine 0x1d71710).
+    if len(mod.functions) == 1:
+        fn0 = mod.functions[0]
+        lir_bbs_sorted = sorted(fn0.blocks, key=lambda blk: blk.bb_id)
+        vec_type_ids = {
+            ins.result_id for ins in insns
+            if ins.opname == "OpTypeVector" and ins.result_id is not None
+        }
+        res_type_map = {
+            ins.result_id: ins.operands[0].value
+            for ins in insns
+            if ins.result_id is not None and ins.operands
+        }
+        spv_bbs: list[dict[str, list]] = []
+        in_fn_bb = False
+        cur_bb: Optional[dict[str, list]] = None
+        for ins in insns:
+            if ins.opname == "OpFunction":
+                in_fn_bb = True
+            elif ins.opname == "OpFunctionEnd":
+                in_fn_bb = False
+                cur_bb = None
+            elif in_fn_bb and ins.opname == "OpLabel":
+                cur_bb = {"icmps": [], "fcmps": [], "extracts": []}
+                spv_bbs.append(cur_bb)
+            elif in_fn_bb and cur_bb is not None:
+                opn = ins.opname
+                if opn in _SPV_ICMP_PRED:
+                    cur_bb["icmps"].append(opn)
+                elif opn.startswith("OpFOrd") or opn.startswith("OpFUnord"):
+                    if opn == "OpFOrdNotEqual":
+                        # SPIR2LIR lowers ordered != to two distinct FCMPs (LT, GT) with identical args
+                        cur_bb["fcmps"].extend(["OpFOrdNotEqual_0", "OpFOrdNotEqual_1"])
+                    else:
+                        cur_bb["fcmps"].append(opn)
+                elif opn == "OpCompositeExtract" and len(ins.operands) == 4:
+                    comp_id = ins.operands[2].value
+                    idx_val = ins.operands[3].value
+                    if res_type_map.get(comp_id) in vec_type_ids and isinstance(idx_val, int):
+                        cur_bb["extracts"].append(idx_val)
+        if len(spv_bbs) == len(lir_bbs_sorted) - 2 and len(lir_bbs_sorted) >= 3:
+            nmap0 = fn0.node_map()
+            for sb, lb in zip(spv_bbs, lir_bbs_sorted[2:]):
+                lb_icmps = [n for n in lb.nodes if n.op == "ICMP" and len(n.args) == 2]
+                if sb["icmps"] and len(sb["icmps"]) == len(lb_icmps):
+                    for nd, spv_op in zip(lb_icmps, sb["icmps"]):
+                        nd.tags.add(f"cse_pred:{spv_op}")
+                lb_fcmps = [n for n in lb.nodes if n.op == "FCMP" and len(n.args) == 2]
+                if sb["fcmps"] and len(sb["fcmps"]) == len(lb_fcmps):
+                    for nd, spv_op in zip(lb_fcmps, sb["fcmps"]):
+                        nd.tags.add(f"cse_pred:{spv_op}")
+                lb_exts = [
+                    n for n in lb.nodes
+                    if n.op == "EXTRACT_0" and not n.ty.startswith("v") and len(n.args) == 1
+                    and n.args[0] in nmap0 and nmap0[n.args[0]][1].ty.startswith("v")
+                ]
+                if sb["extracts"] and len(sb["extracts"]) == len(lb_exts):
+                    for nd, lane_idx in zip(lb_exts, sb["extracts"]):
+                        if nd.swizzle is None:
+                            nd.swizzle = [lane_idx]
+
     if icmp_preds:
         mod.metadata["icmp_preds"] = icmp_preds
         spv_buckets: dict[tuple[Optional[int], bool], list[str]] = {}
@@ -307,7 +371,8 @@ def annotate_lir_from_spirv(mod: LIRModule, spv_mod: object) -> None:
             preds_for_key = spv_buckets.get(key, [])
             if len(nodes) == len(preds_for_key):
                 for nd, spv_op in zip(nodes, preds_for_key):
-                    nd.tags.add(f"cse_pred:{spv_op}")
+                    if not any(t.startswith("cse_pred:") for t in nd.tags):
+                        nd.tags.add(f"cse_pred:{spv_op}")
     else:
         # When SPIR-V has no integer compare ops, LIR ICMP.b8 against 0/1 comes from bool lowering.
         for fn in mod.functions:
@@ -342,7 +407,8 @@ def annotate_lir_from_spirv(mod: LIRModule, spv_mod: object) -> None:
                                 rhs_val = int(m_hex.group(1), 16)
                         ops = spv_fcmp_by_rhs.get(rhs_val) if (rhs_val is not None and rhs_val != 0) else None
                         if ops and len(ops) == 1:
-                            n.tags.add(f"cse_pred:{next(iter(ops))}")
+                            if not any(t.startswith("cse_pred:") for t in n.tags):
+                                n.tags.add(f"cse_pred:{next(iter(ops))}")
 
     if workgroup_var is not None:
         mod.metadata["workgroup_var"] = workgroup_var
