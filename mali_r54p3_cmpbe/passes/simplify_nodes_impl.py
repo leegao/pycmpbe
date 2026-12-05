@@ -267,7 +267,7 @@ def canonicalize_compare_const_lhs(n: LIRNode, nmap: dict) -> bool:
 
 def move_constant_param_commutative_binop(n: LIRNode, nmap: dict) -> bool:
     """Canonicalize commutative binary ops so CONST sits on RHS (0x1d7d2a0)."""
-    if n.op in ("IADD", "IMUL", "FADD", "FMUL", "op_5", "AND", "OR", "XOR", "op_145", "op_147") and len(n.args) == 2:
+    if n.op in ("IADD", "IMUL", "FADD", "FMUL", "op_5", "AND", "OR", "XOR", "op_127", "op_128", "op_145", "op_147") and len(n.args) == 2:
         li, ri = nmap.get(n.args[0]), nmap.get(n.args[1])
         if li and ri and li[1].op == "CONST" and ri[1].op != "CONST":
             n.args = [n.args[1], n.args[0]]
@@ -375,7 +375,7 @@ def transform_fmul(fn: LIRFunction, b: LIRBlock, n: LIRNode, nmap: dict, cfg: Co
                 fn.remove_node(n.uid)
                 _remove_if_dead(fn, [other_n.uid])
             return True
-    if ln.op == "op_8" and rn.op == "op_8" and len(ln.args) == 1 and len(rn.args) == 1:
+    if ln.op == "op_8" and rn.op == "op_8" and ln.uid != rn.uid and len(ln.args) == 1 and len(rn.args) == 1:
         n.args = [ln.args[0], rn.args[0]]
         _remove_if_dead(fn, [ln.uid, rn.uid])
         return True
@@ -1446,9 +1446,11 @@ def cmpbep_constant_fold_node(fn: LIRFunction, b: LIRBlock, n: LIRNode, nmap: di
             src_lanes = list(sn.const_lanes) if sn.const_lanes is not None else _parse_const_lane_bits(sn.imm_text, sn.ty)
             if src_lanes:
                 out_lanes = [src_lanes[idx] if 0 <= idx < len(src_lanes) else 0 for idx in n.swizzle]
+                first_valid = next((src_lanes[idx] for idx in n.swizzle if 0 <= idx < len(src_lanes)), None)
+                disp_bits = out_lanes[0] if (n.swizzle[0] >= 0 or first_valid is None) else first_valid
                 n.op, n.args, n.swizzle = "CONST", [], None
                 n.const_lanes = out_lanes
-                n.imm_text = format_const_for_type(out_lanes[0], n.ty)
+                n.imm_text = format_const_for_type(disp_bits, n.ty)
                 remove_dead_pure_tree(fn, [sn.uid])
                 return True
     # cmpbep_constant_fold_BITCAST (0x1d42550): raw little-endian byte reinterpretation
@@ -1744,7 +1746,7 @@ def _sweep_dead_consts_and_symbols(fn: LIRFunction) -> bool:
             dn.uid
             for db in fn.blocks
             for di, dn in enumerate(db.nodes)
-            if dn.op in ("CONST", "SYMBOL", "BITCAST", "op_32", "op_40", "op_66", "EXTRACT_0", "op_214", "op_149")
+            if dn.op in ("CONST", "SYMBOL", "BITCAST", "op_32", "op_40", "op_66", "EXTRACT_0", "op_214", "op_149", "op_248")
             and uc.get(dn.uid, 0) == 0
             and not (len(db.succs) == 2 and di == len(db.nodes) - 1 and dn.ty in ("b8", "b16", "b32"))
         ]

@@ -128,7 +128,7 @@ def constant_fold_function(fn: LIRFunction) -> bool:
             n.uid
             for b in fn.blocks
             for idx, n in enumerate(b.nodes)
-            if n.op in DCE_PURE_OPS
+            if n.op in ("CONST", "UNDEF")
             and uc.get(n.uid, 0) == 0
             and not (len(b.succs) == 2 and (idx == len(b.nodes) - 1 or n.ty in ("b8", "b16", "b32")))
         ]

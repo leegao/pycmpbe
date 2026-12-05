@@ -19,7 +19,7 @@ _VEC_TY_RE = re.compile(r"^v(\d+)([fib])(\d+)$")
 _SCALAR_TY_RE = re.compile(r"^([fib])(\d+)$")
 _HEX_IMM_RE = re.compile(r"\(0x([0-9a-fA-F]+)\)")
 
-_REMOVABLE_PURE_OPS = PURE_OPS | {"EXTRACT_0", "op_66", "UNDEF", "op_8", "op_15", "op_189", "op_48", "op_49", "op_32", "op_40", "op_33", "op_36", "op_38", "op_39", "op_144", "op_145", "op_147", "op_150", "op_152", "op_158", "op_164", "op_166", "op_169", "op_173", "ICMP", "LD_BUF_BASE"}
+_REMOVABLE_PURE_OPS = PURE_OPS | {"EXTRACT_0", "op_66", "UNDEF", "op_8", "op_15", "op_189", "op_48", "op_49", "op_32", "op_40", "op_33", "op_36", "op_38", "op_39", "op_144", "op_145", "op_147", "op_150", "op_152", "op_158", "op_164", "op_166", "op_169", "op_173", "ICMP", "LD_BUF_BASE", "op_248"}
 
 
 def _vec_len(ty: str) -> int:
@@ -551,29 +551,54 @@ def transform_vector_combine_upstream(
                 new_children.append(undef_node.uid)
             continue
 
+        # If an existing old_arg is already an exact matching EXTRACT_0 of cnode (with
+        # identical swizzle and no convert sinking needed), reuse it in place rather than
+        # recreating it after newly merged swizzles.
+        existing_swz = next(
+            (
+                nmap[u][1]
+                for u in old_args
+                if u in nmap
+                and nmap[u][1].op == "EXTRACT_0"
+                and nmap[u][1].ty == n.ty
+                and len(nmap[u][1].args) == 1
+                and nmap[u][1].args[0] == cnode.uid
+                and nmap[u][1].swizzle == cswz
+            ),
+            None,
+        )
+        if existing_swz is not None and cnode.op in ("op_48", "op_49"):
+            c_idx = b.nodes.index(cnode) if (cnode.uid in nmap and nmap[cnode.uid][0] is b) else -1
+            s_idx = b.nodes.index(existing_swz) if nmap[existing_swz.uid][0] is b else -1
+            if c_idx >= 0 and s_idx == c_idx + 1 and (b.nodes.index(n) - s_idx) <= 4:
+                new_children.append(existing_swz.uid)
+                continue
+
         # If cnode was freshly created (merged CONST), insert it into block
         if cnode.uid not in nmap:
             created_nodes.append(cnode)
 
         # Mirror aggregate_child_and_swizzle (0x1d7d534..0x1d7d710):
-        # transform_vector_combine peels scalar BITCAST (0x1f) and aggregate_child_and_swizzle
-        # rebuilds it immediately before building its EXTRACT_0 swizzle.
+        # transform_vector_combine peels scalar converts (BITCAST 0x1f and type-convert
+        # bitmask 0x3ffc000000000 = op_38..op_49, notably op_48 SITOFP / op_49 UITOFP)
+        # and aggregate_child_and_swizzle rebuilds them immediately before EXTRACT_0.
         emit_src = cnode
         if (
-            cnode.op == "BITCAST"
+            cnode.op in ("BITCAST", "op_38", "op_39", "op_40", "op_48", "op_49")
             and len(cnode.args) == 1
             and not cnode.ty.startswith("v")
             and cnode.uid in nmap
-            and nmap[cnode.uid][0] is b
+            and (cnode.op == "BITCAST" or nmap[cnode.uid][0] is b)
         ):
-            rebuilt_bc = LIRNode(
+            rebuilt_conv = LIRNode(
                 uid=fn.alloc_uid(),
-                op="BITCAST",
+                op=cnode.op,
                 ty=cnode.ty,
                 args=[cnode.args[0]],
+                tags=set(cnode.tags),
             )
-            created_nodes.append(rebuilt_bc)
-            emit_src = rebuilt_bc
+            created_nodes.append(rebuilt_conv)
+            emit_src = rebuilt_conv
             old_args.append(cnode.uid)
 
         if _swizzle_matches_combine_lanes(emit_src, cswz, new_mask, eidx, n_lanes):
