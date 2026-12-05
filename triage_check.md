@@ -1,12 +1,12 @@
 # LIR Early-Exit Divergence Triage (`sweep-200`)
 
-**Total:** 100 | **Runnable:** 100 | **LIR Exact:** 84/100 (84.0%) | **Diffs:** 16 | **Errors:** 0 | **Elapsed:** 197.46s
+**Total:** 100 | **Runnable:** 100 | **LIR Exact:** 84/100 (84.0%) | **Diffs:** 16 | **Errors:** 0 | **Elapsed:** 196.26s
 
 ## First-Divergence Clusters
 
 | Count | Pass (occ) | Signature | Example Shaders |
 | ---: | :--- | :--- | :--- |
-| 2 | `cse_nodes` (occ=1) | `ssa-id-shift(PHI.i32)` | `d425b9ec2df4bf20a682`, `de6a8f1558a3b353b2ab` |
+| 2 | `remove_dead_code` (occ=1) | `ssa-id-shift(PHI.i32)` | `d425b9ec2df4bf20a682`, `de6a8f1558a3b353b2ab` |
 | 2 | `simplify_nodes` (occ=2) | `ssa-id-shift(PHI.f32)` | `d3b3de2cfce30e5a7eea`, `d8db1eae13fd6c8e8ada` |
 | 1 | `optimize_basic_block_joins` (occ=1) | `ssa-id-shift(PHI.i32)` | `d8dc896d356ab0b979c3` |
 | 1 | `optimize_basic_block_sequences` (occ=2) | `op-mismatch(135 vs 139)` | `df11858037b5515813ea` |
@@ -27,7 +27,6 @@
 | :--- | ---: |
 | `simplify_nodes` (occ=1) | 8 |
 | `simplify_nodes` (occ=2) | 3 |
-| `cse_nodes` (occ=1) | 2 |
+| `remove_dead_code` (occ=1) | 3 |
 | `optimize_basic_block_joins` (occ=1) | 1 |
-| `remove_dead_code` (occ=1) | 1 |
 | `optimize_basic_block_sequences` (occ=2) | 1 |

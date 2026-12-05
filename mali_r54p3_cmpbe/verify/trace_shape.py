@@ -354,6 +354,7 @@ KNOWN_PASS_SHAPES: dict[str, PassShapeSpec] = {
         oracle_entry_rva="0x1d38e30",
         expected_helpers={
             "cmpbep_do_optimize_conditional_selects": "p_conditional_select",
+            "cmpbep_node_edge_change_pred": "p_conditional_select PHI/edge rewiring (0x1da55a0)",
             "try_rewrite_discard": "if-discard hoisting to predicated DISCARD",
             "cmpbep_node_change_arg": "DISCARD condition rewiring",
             "is_possible_to_remove_unused": "dead branch CONST [st=2] marking",
@@ -390,6 +391,10 @@ KNOWN_PASS_SHAPES: dict[str, PassShapeSpec] = {
         oracle_entry_rva="0x1d3b0b0",
         expected_helpers={
             "constant_fold_blocks": "p_constant_fold_blocks",
+            "cmpbep_fix_phi_preds_on_edge_delete": "constant_fold_nodes_and_blocks PHI pred pruning (0x1d97690)",
+            "cmpbep_delete_edge": "constant_fold_nodes_and_blocks edge removal (0x1d9ff40)",
+            "cmpbep_node_handle_unused_status": "constant_fold_nodes_and_blocks unused tombstone cleanup (0x1d9fd90)",
+            "cmpbep_cfg_delete_edge": "constant_fold_nodes_and_blocks CFG succ deletion (0x1d97130)",
             "constant_fold_nodes_and_blocks": "constant_fold_nodes_and_blocks",
             "constant_fold_function": "constant_fold_function",
             "cmpbep_node_free_unused": "pre-pass fn.sweep_st2",
@@ -426,6 +431,7 @@ KNOWN_PASS_SHAPES: dict[str, PassShapeSpec] = {
         py_symbol="mali_r54p3_cmpbe.passes.cfg_legalize:p_optimize_basic_block_joins",
         expected_helpers={
             "optimize_basic_block_joins": "p_optimize_basic_block_joins",
+            "cmpbep_cdep_tracker_add": "p_optimize_basic_block_joins side-effect cdep guard (0x1d5f340)",
             "move_nodes_from_block_to_block": "p_optimize_basic_block_joins",
             "cmpbep_cdep_tracker_init": "CdepTracker",
             "cmpbep_cfg_delete_edge": "CFG edge cleanup",
@@ -475,6 +481,10 @@ KNOWN_PASS_SHAPES: dict[str, PassShapeSpec] = {
             "transfer_liveness": "transfer_liveness",
             "process_node": "process_node",
             "is_possible_to_remove_unused": "fn.sweep_st2 / _REMOVABLE_PURE_OPS",
+            "cmpbep_create_identity_swizzle_from_mask": "p_remove_dead_code per-lane PHI widen_swz (0x1da4720)",
+            "cmpbe_add_phi_node_src": "p_remove_dead_code narrowed PHI incoming wiring (0x1da72d0)",
+            "cmpbep_node_replace": "_cmpbep_node_replace (0x1da58e0)",
+            "cmpbep_node_remove": "p_remove_dead_code PHI removal (0x1da5b40)",
         },
     ),
     "reassociate_nodes": PassShapeSpec(
@@ -628,6 +638,7 @@ KNOWN_PASS_SHAPES: dict[str, PassShapeSpec] = {
         oracle_entry_rva="0x1d6c2f0",
         expected_helpers={
             "optimize_precision": "p_optimize_precision",
+            "optimize_swizzle_of_phi": "vector_combine_impl.optimize_swizzle_of_phi (0x1d6e600)",
             "cmpbe_simplify_node": "p_simplify_nodes",
             "cmpbep_expand_node": "cmpbep_expand_node",
             "cmpbep_constant_fold_node": "cmpbep_constant_fold_node",

@@ -66,6 +66,7 @@ def p_optimize_precision(mod: LIRModule, cfg: CompilerConfig) -> bool:
     from mali_r54p3_cmpbe.passes.vector_combine_impl import (
         remove_dead_pure_tree,
         seed_vector_payloads,
+        simplify_swizzle_node,
         transform_vector_combine_upstream,
     )
 
@@ -80,6 +81,9 @@ def p_optimize_precision(mod: LIRModule, cfg: CompilerConfig) -> bool:
                 # 0x1d6c4a0 -> 0x1d6c600: simplify FPTRUNC (op_40), SWIZZLE (EXTRACT_0), VECTOR_COMBINE (op_66)
                 if n.op == "op_40":
                     if cmpbep_constant_fold_node(fn, b, n, nmap):
+                        changed = True
+                elif n.op == "EXTRACT_0" and len(n.args) == 1:
+                    if simplify_swizzle_node(fn, b, n, nmap):
                         changed = True
                 elif n.op == "op_66":
                     if transform_vector_combine_upstream(fn, b, n, nmap):

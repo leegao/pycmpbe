@@ -682,26 +682,54 @@ def _cse_function(fn: LIRFunction) -> bool:
                         and n1.op == "FADD" and n2.op == "FADD"
                         and n1.ty == n2.ty and len(n1.args) == 2 and len(n2.args) == 2
                     ):
-                        def _split_fadd_neg(nd: LIRNode):
-                            a0, a1 = uid_to_node.get(nd.args[0]), uid_to_node.get(nd.args[1])
-                            if a1 is not None and a1.op == "op_8" and len(a1.args) == 1:
-                                return (nd.args[0], a1.args[0])
-                            if a0 is not None and a0.op == "op_8" and len(a0.args) == 1:
-                                return (nd.args[1], a0.args[0])
-                            return None
-                        s1 = _split_fadd_neg(n1)
-                        s2 = _split_fadd_neg(n2)
-                        if (
-                            s1 is not None and s2 is not None
-                            and node_cse_equal(resolve(s1[0]), resolve(s2[1]), 0)
-                            and node_cse_equal(resolve(s1[1]), resolve(s2[0]), 0)
-                        ):
-                            neg_node = LIRNode(uid=fn.alloc_uid(), op="op_8", ty=n1.ty, args=[n1.uid])
-                            b.nodes.append(neg_node)
-                            uid_to_bb[neg_node.uid] = b
-                            uid_to_node[neg_node.uid] = neg_node
-                            alive[j] = False
-                            replace_dict[n2.uid] = neg_node.uid
+                        def _fadd_flip_sign_equal(fa: LIRNode, fb: LIRNode) -> bool:
+                            # Mirror cmpbep_node_cse_equal_fadd_flip_sign (0x1d9f030):
+                            # Case 1 (0x1d9f26c..0x1d9f358): (x + (-y)) vs (y + (-x))
+                            # Case 2 (0x1d9f35c..0x1d9f480): ((-a) + (-b)) vs (a + b) or (b + a)
+                            a0, a1 = uid_to_node.get(fa.args[0]), uid_to_node.get(fa.args[1])
+                            b0, b1 = uid_to_node.get(fb.args[0]), uid_to_node.get(fb.args[1])
+                            a0_neg = a0 is not None and a0.op == "op_8" and len(a0.args) == 1
+                            a1_neg = a1 is not None and a1.op == "op_8" and len(a1.args) == 1
+                            b0_neg = b0 is not None and b0.op == "op_8" and len(b0.args) == 1
+                            b1_neg = b1 is not None and b1.op == "op_8" and len(b1.args) == 1
+                            if (a0_neg != a1_neg) and (b0_neg != b1_neg):
+                                pos_a = fa.args[1] if a0_neg else fa.args[0]
+                                neg_a = a0.args[0] if a0_neg else a1.args[0]
+                                pos_b = fb.args[1] if b0_neg else fb.args[0]
+                                neg_b = b0.args[0] if b0_neg else b1.args[0]
+                                return (
+                                    node_cse_equal(resolve(pos_a), resolve(neg_b), 0)
+                                    and node_cse_equal(resolve(neg_a), resolve(pos_b), 0)
+                                )
+                            if (a0_neg and a1_neg) and (not b0_neg and not b1_neg):
+                                u0, u1 = a0.args[0], a1.args[0]
+                                v0, v1 = fb.args[0], fb.args[1]
+                                return (
+                                    (node_cse_equal(resolve(u0), resolve(v0), 0) and node_cse_equal(resolve(u1), resolve(v1), 0))
+                                    or (node_cse_equal(resolve(u0), resolve(v1), 0) and node_cse_equal(resolve(u1), resolve(v0), 0))
+                                )
+                            if (not a0_neg and not a1_neg) and (b0_neg and b1_neg):
+                                u0, u1 = fa.args[0], fa.args[1]
+                                v0, v1 = b0.args[0], b1.args[0]
+                                return (
+                                    (node_cse_equal(resolve(u0), resolve(v0), 0) and node_cse_equal(resolve(u1), resolve(v1), 0))
+                                    or (node_cse_equal(resolve(u0), resolve(v1), 0) and node_cse_equal(resolve(u1), resolve(v0), 0))
+                                )
+                            return False
+                        if _fadd_flip_sign_equal(n1, n2):
+                            # 0x1d61068..0x1d610c0: reuse orig if replace_dict[n1] is already op_8(orig)
+                            prev_r = replace_dict.get(n1.uid)
+                            prev_rn = uid_to_node.get(prev_r) if prev_r is not None else None
+                            if prev_rn is not None and prev_rn.op == "op_8" and len(prev_rn.args) == 1:
+                                alive[j] = False
+                                replace_dict[n2.uid] = prev_rn.args[0]
+                            else:
+                                neg_node = LIRNode(uid=fn.alloc_uid(), op="op_8", ty=n1.ty, args=[n1.uid])
+                                b.nodes.append(neg_node)
+                                uid_to_bb[neg_node.uid] = b
+                                uid_to_node[neg_node.uid] = neg_node
+                                alive[j] = False
+                                replace_dict[n2.uid] = neg_node.uid
 
     if replace_dict:
         for b in fn.blocks:
@@ -829,6 +857,95 @@ def p_remove_dead_code(mod: LIRModule, cfg: CompilerConfig) -> bool:
             if len(kept) != len(b.nodes):
                 b.nodes = kept
                 changed = True
+        # Per-lane vector PHI narrowing (process_node 0x1d84438..0x1d8458c + 0x1d857f8..0x1d85864):
+        # When a live vector PHI's users are all EXTRACT_0 nodes with known swizzles demanding a
+        # strict subset of lanes (0 < popcount(mask) < vec_len), narrow the PHI, extract+simplify
+        # each incoming operand in its pred BB (cmpbe_add_phi_node_src 0x1da72d0), and replace the
+        # old PHI with a widening EXTRACT_0 built from the live-lane mask (0x1da4720).
+        from mali_r54p3_cmpbe.passes.vector_combine_impl import (
+            _vec_len,
+            cmpbep_get_concrete_node_at_index,
+        )
+        preds_m = fn.preds_map()
+        nmap = fn.node_map()
+        uid_to_bb = {nd.uid: blk for blk in fn.blocks for nd in blk.nodes}
+        uid_to_node = {nd.uid: nd for blk in fn.blocks for nd in blk.nodes}
+        for b in fn.blocks:
+            for phi in list(b.nodes):
+                if phi.st == 2 or phi.op != "PHI":
+                    continue
+                orig_lanes = _vec_len(phi.ty)
+                if orig_lanes <= 1 or not phi.args:
+                    continue
+                users = [
+                    u for blk in fn.blocks for u in blk.nodes
+                    if u.st != 2 and phi.uid in u.args
+                ]
+                if not users or not all(u.op == "EXTRACT_0" and u.swizzle is not None for u in users):
+                    continue
+                live_mask = 0
+                for u in users:
+                    for lane_i in u.swizzle:
+                        if 0 <= lane_i < orig_lanes:
+                            live_mask |= (1 << lane_i)
+                narrow_swz = [l for l in range(orig_lanes) if (live_mask >> l) & 1]
+                if not narrow_swz or len(narrow_swz) >= orig_lanes:
+                    continue
+                elem_ty = phi.ty[2:] if phi.ty.startswith("v") and len(phi.ty) >= 3 and phi.ty[1].isdigit() else phi.ty
+                narrow_ty = elem_ty if len(narrow_swz) == 1 else f"v{len(narrow_swz)}{elem_ty}"
+                widen_swz = [narrow_swz.index(l) if l in narrow_swz else -1 for l in range(orig_lanes)]
+                pred_ids = preds_m.get(b.bb_id, [])
+                if len(pred_ids) != len(phi.args):
+                    continue
+                # Resolve each incoming value through op_66/EXTRACT_0 to verify exact lane extraction
+                resolved_in: list[tuple[int, LIRBlock, int]] = []
+                all_exact = True
+                for inc_uid, pbid in zip(phi.args, pred_ids):
+                    pbb = fn.block_by_id(pbid)
+                    inc_rec = nmap.get(inc_uid)
+                    if pbb is None or inc_rec is None:
+                        all_exact = False
+                        break
+                    if len(narrow_swz) == 1:
+                        cnode, clane, exact = cmpbep_get_concrete_node_at_index(inc_rec[1], narrow_swz[0], nmap)
+                        if exact and cnode is not None and _vec_len(cnode.ty) == 1 and clane == 0 and cnode.ty == narrow_ty:
+                            resolved_in.append((cnode.uid, pbb, inc_uid))
+                            continue
+                    all_exact = False
+                    break
+                if not all_exact:
+                    continue
+                new_phi = LIRNode(
+                    uid=fn.alloc_uid(),
+                    op="PHI",
+                    ty=narrow_ty,
+                    args=[r_uid for r_uid, _, _ in reversed(resolved_in)],
+                )
+                phi_pos = b.nodes.index(phi)
+                b.nodes.insert(phi_pos, new_phi)
+                uid_to_bb[new_phi.uid] = b
+                uid_to_node[new_phi.uid] = new_phi
+                widen = LIRNode(
+                    uid=fn.alloc_uid(),
+                    op="EXTRACT_0",
+                    ty=phi.ty,
+                    args=[new_phi.uid],
+                    swizzle=widen_swz,
+                )
+                b.nodes.append(widen)
+                uid_to_bb[widen.uid] = b
+                uid_to_node[widen.uid] = widen
+                _cmpbep_node_replace(fn, phi, widen, uid_to_bb, uid_to_node)
+                b.nodes.remove(phi)
+                # Mark now-unused incoming op_66s as tombstones (st=2)
+                uc_post = fn.use_counts()
+                for _, _, old_inc_uid in resolved_in:
+                    old_inc = uid_to_node.get(old_inc_uid)
+                    if old_inc is not None and uc_post.get(old_inc_uid, 0) == 0 and old_inc.op in DCE_PURE_OPS:
+                        old_inc.st = 2
+                nmap = fn.node_map()
+                changed = True
+
         nmap = fn.node_map()
         for b in fn.blocks:
             # Demanded-lane vector narrowing (0x1d86dc0): op_5.v4f32(lhs, EXTRACT_0.v4f32(op_85.f32))
