@@ -53,7 +53,7 @@ def format_llvm_float(val: float) -> str:
     f32 = struct.unpack("<f", struct.pack("<f", val))[0]
     dec_s = f"{f32:.6e}"
     try:
-        if struct.pack("<f", float(dec_s)) == struct.pack("<f", f32):
+        if struct.pack("<d", float(dec_s)) == struct.pack("<d", float(f32)):
             # LLVM also uses hex for very small sub-1e-4 powers like 2^-15 (0x38000000)
             if f32 == 0.0 or abs(f32) >= 1e-4:
                 return dec_s
@@ -74,6 +74,11 @@ def lir_const_to_llvm(node: LIRNode) -> str:
         return f"0xH{h:04X}"
     if ty.startswith("v") and ty.endswith("f32"):
         nlanes = int(ty[1:-3])
+        if node.const_lanes and len(node.const_lanes) == nlanes:
+            if all(b == 0 for b in node.const_lanes):
+                return "zeroinitializer"
+            vals = [struct.unpack("<f", struct.pack("<I", b & 0xFFFFFFFF))[0] for b in node.const_lanes]
+            return "<" + ", ".join(f"float {format_llvm_float(fv)}" for fv in vals) + ">"
         v = parse_f32_const(node.imm_text)
         if v == 0.0:
             return "zeroinitializer"

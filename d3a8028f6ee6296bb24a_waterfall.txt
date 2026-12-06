@@ -78,33 +78,18 @@
 --- FIRST DIVERGENCE: LIR2LLVM: DummyModulePass ---
 LINE | Python pycmpbe                                             | LINE | Oracle r54p3                                              
 -----------------------------------------------------------------+-----------------------------------------------------------------
-   1   br label %1                                                |    1   br label %1                                               
-   2   1: ; preds = %0                                            |    2   1: ; preds = %0                                           
-   3   %2 = call i32 @llvm.bifrost.get.attribute.index(metadata ~ |    3   %2 = call i32 @llvm.bifrost.get.attribute.index(metadata ~
-   4 | %3 = call i32 @llvm.bifrost.get.buffer.of(metadata !6, i3~ |    4 | %3 = call i32 @llvm.bifrost.get.buffer.of(metadata !9, i3~
-   5 | %4 = call i32 @llvm.bifrost.get.buffer.of(metadata !6, i3~ |    5 | %4 = call i32 @llvm.bifrost.get.buffer.of(metadata !10, i~
-   6   %5 = call i16 @llvm.bifrost.get.cumulative.coverage()      |    6   %5 = call i16 @llvm.bifrost.get.cumulative.coverage()     
-   7   %6 = call i32 @llvm.bifrost.get.sample.centroid.id()       |    7   %6 = call i32 @llvm.bifrost.get.sample.centroid.id()      
-   8 | %7 = call nsz contract malinnan <4 x float> @llvm.bifrost~ |    8 | %7 = call <4 x float> @llvm.bifrost.ld.var.v4f32(i64 2, i~
-   9   %8 = shufflevector <4 x float> %7, <4 x float> undef, <2 ~ |    9   %8 = shufflevector <4 x float> %7, <4 x float> undef, <2 ~
-  10 | %9 = call i32 @llvm.bifrost.isnan.v2i1.v2f32(<2 x float> ~ |   10 | %9 = call <2 x i1> @llvm.bifrost.isnan.v2i1.v2f32(<2 x fl~
-  11 | %10 = select nsz contract malinnan i1 %9, <2 x float> zer~ |   11 | %10 = select nsz contract malinnan <2 x i1> %9, <2 x floa~
-  12   %11 = shufflevector <2 x float> %10, <2 x float> undef, <~ |   12   %11 = shufflevector <2 x float> %10, <2 x float> undef, <~
-  13   %12 = extractelement <2 x float> %10, i32 0                |   13   %12 = extractelement <2 x float> %10, i32 0               
-  14   %13 = extractelement <2 x float> %10, i32 1                |   14   %13 = extractelement <2 x float> %10, i32 1               
-  15 | %14 = call <4 x float> (float, float, i64, i32, i32, ...)~ |   15 | %14 = call <4 x float> (float, float, i64, i32, i32, ...)~
-  16 | %15 = extractelement <4 x float> %14, i32 0                |   16 | %15 = extractelement <4 x float> %14, i32 1               
+  16   %15 = extractelement <4 x float> %14, i32 1                |   16   %15 = extractelement <4 x float> %14, i32 1               
   17   %16 = fcmp nsz contract malinnan ogt float %15, 0.000000e~ |   17   %16 = fcmp nsz contract malinnan ogt float %15, 0.000000e~
   18   %17 = extractelement <4 x float> %14, i32 0                |   18   %17 = extractelement <4 x float> %14, i32 0               
   19 | %18 = call i32 @llvm.bifrost.get.attribute.index(metadata~ |   19 | %18 = call i32 @llvm.bifrost.get.attribute.index(metadata~
   20   %19 = call i32 @llvm.bifrost.get.sample.centroid.id()      |   20   %19 = call i32 @llvm.bifrost.get.sample.centroid.id()     
-  21 | %20 = call nsz contract malinnan <4 x float> @llvm.bifros~ |   21 | %20 = call <4 x float> @llvm.bifrost.ld.var.v4f32(i64 2, ~
+  21   %20 = call <4 x float> @llvm.bifrost.ld.var.v4f32(i64 2, ~ |   21   %20 = call <4 x float> @llvm.bifrost.ld.var.v4f32(i64 2, ~
   22 | %21 = call i32 @llvm.bifrost.get.attribute.index(metadata~ |   22 | %21 = call i32 @llvm.bifrost.get.attribute.index(metadata~
   23   %22 = call i32 @llvm.bifrost.get.sample.centroid.id()      |   23   %22 = call i32 @llvm.bifrost.get.sample.centroid.id()     
-  24 | %23 = call nsz contract malinnan <4 x float> @llvm.bifros~ |   24 | %23 = call <4 x float> @llvm.bifrost.ld.var.v4f32(i64 2, ~
+  24   %23 = call <4 x float> @llvm.bifrost.ld.var.v4f32(i64 2, ~ |   24   %23 = call <4 x float> @llvm.bifrost.ld.var.v4f32(i64 2, ~
   25 | %24 = call i32 @llvm.bifrost.get.attribute.index(metadata~ |   25 | %24 = call i32 @llvm.bifrost.get.attribute.index(metadata~
   26   %25 = call i32 @llvm.bifrost.get.sample.centroid.id()      |   26   %25 = call i32 @llvm.bifrost.get.sample.centroid.id()     
-  27 | %26 = call nsz contract malinnan <4 x float> @llvm.bifros~ |   27 | %26 = call <4 x float> @llvm.bifrost.ld.var.v4f32(i64 2, ~
+  27   %26 = call <4 x float> @llvm.bifrost.ld.var.v4f32(i64 2, ~ |   27   %26 = call <4 x float> @llvm.bifrost.ld.var.v4f32(i64 2, ~
   28   br i1 %16, label %822, label %27                           |   28   br i1 %16, label %822, label %27                          
   29   27: ; preds = %1, %1050                                    |   29   27: ; preds = %1, %1050                                   
   30   %28 = phi i32 [ %1129, %1050 ], [ 0, %1 ]                  |   30   %28 = phi i32 [ %1129, %1050 ], [ 0, %1 ]                 
@@ -113,15 +98,9 @@ LINE | Python pycmpbe                                             | LINE | Oracl
   33   %31 = xor i1 %30, true                                     |   33   %31 = xor i1 %30, true                                    
   34   br i1 %31, label %813, label %32                           |   34   br i1 %31, label %813, label %32                          
   35   32: ; preds = %27                                          |   35   32: ; preds = %27                                         
-  36   %33 = call i1 @llvm.bifrost.isnan.i1.f32(float 0.000000e+~ |   36   %33 = call i1 @llvm.bifrost.isnan.i1.f32(float 0.000000e+~
-  37   %34 = shufflevector <4 x float> %26, <4 x float> undef, <~ |   37   %34 = shufflevector <4 x float> %26, <4 x float> undef, <~
-  38 | %35 = call i32 @llvm.bifrost.isnan.v2i1.v2f32(<2 x float>~ |   38 | %35 = call <2 x i1> @llvm.bifrost.isnan.v2i1.v2f32(<2 x f~
-  39 | %36 = select nsz contract malinnan i1 %35, <2 x float> ze~ |   39 | %36 = select nsz contract malinnan <2 x i1> %35, <2 x flo~
-  40   %37 = shufflevector <2 x float> %36, <2 x float> undef, <~ |   40   %37 = shufflevector <2 x float> %36, <2 x float> undef, <~
-  41   %38 = extractelement <2 x float> %36, i32 0                |   41   %38 = extractelement <2 x float> %36, i32 0               
-  42   %39 = extractelement <2 x float> %36, i32 1                |   42   %39 = extractelement <2 x float> %36, i32 1               
-  43 | %40 = call <4 x float> (float, float, i64, i32, i32, ...)~ |   43 | %40 = call <4 x float> (float, float, i64, i32, i32, ...)~
-  44 | %41 = extractelement <4 x float> %40, i32 0                |   44 | %41 = extractelement <4 x float> %40, i32 1               
+ ... | ...                                                        |  ... | ...                                                       
+  43   %40 = call <4 x float> (float, float, i64, i32, i32, ...)~ |   43   %40 = call <4 x float> (float, float, i64, i32, i32, ...)~
+  44   %41 = extractelement <4 x float> %40, i32 1                |   44   %41 = extractelement <4 x float> %40, i32 1               
   45   %42 = call i1 @llvm.bifrost.isnan.i1.f32(float %41)        |   45   %42 = call i1 @llvm.bifrost.isnan.i1.f32(float %41)       
   46 | %43 = fcmp nsz contract malinnan olt float %41, 0.000000e~ |   46 | %43 = fcmp nsz contract malinnan ogt float %41, 0.000000e~
   47 | %44 = fcmp nsz contract malinnan one float %41, 0.000000e~ |   47 | %44 = fcmp nsz contract malinnan olt float %41, 0.000000e~
@@ -134,16 +113,9 @@ LINE | Python pycmpbe                                             | LINE | Oracl
   54   %51 = or i1 %50, %47                                       |   54   %51 = or i1 %50, %47                                      
   55   %52 = select i1 %51, i32 1, i32 0                          |   55   %52 = select i1 %51, i32 1, i32 0                         
   56   %53 = icmp eq i32 %52, 0                                   |   56   %53 = icmp eq i32 %52, 0                                  
-  57   %54 = xor i1 %51, true                                     |   57   %54 = xor i1 %51, true                                    
-  58 | %55 = extractelement <4 x float> %26, i32 0                |   58 | %55 = extractelement <4 x float> %26, i32 1               
-  59   %56 = call float @llvm.bifrost.ld.uniform.f32(i32 %3, i32~ |   59   %56 = call float @llvm.bifrost.ld.uniform.f32(i32 %3, i32~
-  60   %57 = call nsz malinnan float @llvm.fma.f32(float %56, fl~ |   60   %57 = call nsz malinnan float @llvm.fma.f32(float %56, fl~
-  61   %58 = bitcast float %41 to i32                             |   61   %58 = bitcast float %41 to i32                            
  ... | ...                                                        |  ... | ...                                                       
-  69   %65 = bitcast i32 %64 to float                             |   69   %65 = bitcast i32 %64 to float                            
-  70   %66 = bitcast i32 %63 to float                             |   70   %66 = bitcast i32 %63 to float                            
   71   %67 = bitcast i32 %62 to float                             |   71   %67 = bitcast i32 %62 to float                            
-  72 | br i1 %0, label %718, label %68                            |   72 | br i1 %53, label %718, label %68                          
+  72   br i1 %53, label %718, label %68                           |   72   br i1 %53, label %718, label %68                          
   73   68: ; preds = %61, %741                                    |   73   68: ; preds = %61, %741                                   
   74 | %69 = phi i32 [ %745, %741 ], [ %52, %61 ]                 |   74 | %69 = phi i32 [ %52, %61 ], [ %745, %741 ]                
   75 | %70 = phi i32 [ %744, %741 ], [ %64, %61 ]                 |   75 | %70 = phi i32 [ %64, %61 ], [ %744, %741 ]                
@@ -161,10 +133,8 @@ LINE | Python pycmpbe                                             | LINE | Oracl
   87   %82 = select i1 %78, i32 %72, i32 0                        |   87   %82 = select i1 %78, i32 %72, i32 0                       
   88   %83 = select i1 %78, i32 %71, i32 0                        |   88   %83 = select i1 %78, i32 %71, i32 0                       
  ... | ...                                                        |  ... | ...                                                       
-  97   %92 = select i1 %78, i32 %72, i32 %76                      |   97   %92 = select i1 %78, i32 %72, i32 %76                     
-  98   %93 = select i1 %78, i32 %71, i32 %75                      |   98   %93 = select i1 %78, i32 %71, i32 %75                     
   99   %94 = select i1 %78, i32 %70, i32 %74                      |   99   %94 = select i1 %78, i32 %70, i32 %74                     
- 100 | br i1 %79, label %638, label %95                           |  100 | br i1 %81, label %638, label %95                          
+ 100   br i1 %81, label %638, label %95                           |  100   br i1 %81, label %638, label %95                          
  101   95: ; preds = %68, %651                                    |  101   95: ; preds = %68, %651                                   
  102 | %96 = phi i1 [ %649, %651 ], [ 0, %68 ]                    |  102 | %96 = phi i1 [ %649, %651 ], [ false, %68 ]               
  103   %97 = phi i32 [ %641, %651 ], [ 0, %68 ]                   |  103   %97 = phi i32 [ %641, %651 ], [ 0, %68 ]                  
@@ -187,36 +157,10 @@ LINE | Python pycmpbe                                             | LINE | Oracl
  131 | %124 = icmp eq i32 %108, 0                                 |  131 | %124 = icmp ne i32 %108, 0                                
  132   %125 = or i1 %124, %123                                    |  132   %125 = or i1 %124, %123                                   
  133   %126 = xor i1 %125, true                                   |  133   %126 = xor i1 %125, true                                  
- 134 | %127 = extractelement <4 x float> %26, i32 0               |  134 | %127 = extractelement <4 x float> %26, i32 3              
- 135   br i1 %126, label %579, label %128                         |  135   br i1 %126, label %579, label %128                        
- 136   128: ; preds = %106, %579                                  |  136   128: ; preds = %106, %579                                 
- 137   %129 = phi i32 [ %596, %579 ], [ %107, %106 ]              |  137   %129 = phi i32 [ %596, %579 ], [ %107, %106 ]             
+ 134   %127 = extractelement <4 x float> %26, i32 3               |  134   %127 = extractelement <4 x float> %26, i32 3              
  ... | ...                                                        |  ... | ...                                                       
- 142   %134 = bitcast i32 %129 to float                           |  142   %134 = bitcast i32 %129 to float                          
- 143   %135 = call nsz malinnan float @llvm.fma.f32(float %132, ~ |  143   %135 = call nsz malinnan float @llvm.fma.f32(float %132, ~
- 144   %136 = call nsz malinnan float @llvm.fma.f32(float %133, ~ |  144   %136 = call nsz malinnan float @llvm.fma.f32(float %133, ~
- 145 | %137 = shufflevector <4 x float> %26, <4 x float> undef, ~ |  145 | %137 = shufflevector <4 x float> %26, <4 x float> undef, ~
- 146 | %138 = call i32 @llvm.bifrost.isnan.v2i1.v2f32(<2 x float~ |  146 | %138 = call <2 x i1> @llvm.bifrost.isnan.v2i1.v2f32(<2 x ~
- 147 | %139 = select nsz contract malinnan i1 %138, <2 x float> ~ |  147 | %139 = select nsz contract malinnan <2 x i1> %138, <2 x f~
- 148   %140 = shufflevector <2 x float> %139, <2 x float> undef,~ |  148   %140 = shufflevector <2 x float> %139, <2 x float> undef,~
- 149   %141 = extractelement <2 x float> %139, i32 0              |  149   %141 = extractelement <2 x float> %139, i32 0             
- 150   %142 = extractelement <2 x float> %139, i32 1              |  150   %142 = extractelement <2 x float> %139, i32 1             
- 151 | %143 = call <4 x float> (float, float, i64, i32, i32, ...~ |  151 | %143 = call <4 x float> (float, float, i64, i32, i32, ...~
- 152   %144 = insertelement <1 x float> undef, float %136, i32 0  |  152   %144 = insertelement <1 x float> undef, float %136, i32 0 
- 153   %145 = shufflevector <1 x float> %144, <1 x float> undef,~ |  153   %145 = shufflevector <1 x float> %144, <1 x float> undef,~
- 154   %146 = insertelement <1 x float> undef, float %135, i32 0  |  154   %146 = insertelement <1 x float> undef, float %135, i32 0 
- 155   %147 = shufflevector <1 x float> %146, <1 x float> undef,~ |  155   %147 = shufflevector <1 x float> %146, <1 x float> undef,~
- 156   %148 = shufflevector <2 x float> %145, <2 x float> %147, ~ |  156   %148 = shufflevector <2 x float> %145, <2 x float> %147, ~
- 157 | %149 = call i32 @llvm.bifrost.isnan.v2i1.v2f32(<2 x float~ |  157 | %149 = call <2 x i1> @llvm.bifrost.isnan.v2i1.v2f32(<2 x ~
- 158 | %150 = select nsz contract malinnan i1 %149, <2 x float> ~ |  158 | %150 = select nsz contract malinnan <2 x i1> %149, <2 x f~
- 159   %151 = shufflevector <2 x float> %150, <2 x float> undef,~ |  159   %151 = shufflevector <2 x float> %150, <2 x float> undef,~
- 160   %152 = extractelement <2 x float> %150, i32 0              |  160   %152 = extractelement <2 x float> %150, i32 0             
- 161   %153 = extractelement <2 x float> %150, i32 1              |  161   %153 = extractelement <2 x float> %150, i32 1             
- 162 | %154 = call <4 x float> (float, float, i64, i32, i32, ...~ |  162 | %154 = call <4 x float> (float, float, i64, i32, i32, ...~
- 163   %155 = extractelement <4 x float> %154, i32 0              |  163   %155 = extractelement <4 x float> %154, i32 0             
- 164   %156 = call float @llvm.bifrost.ld.uniform.f32(i32 %3, i3~ |  164   %156 = call float @llvm.bifrost.ld.uniform.f32(i32 %3, i3~
  165   %157 = call nsz malinnan float @llvm.fma.f32(float %156, ~ |  165   %157 = call nsz malinnan float @llvm.fma.f32(float %156, ~
- 166 | %158 = extractelement <4 x float> %143, i32 0              |  166 | %158 = extractelement <4 x float> %143, i32 1             
+ 166   %158 = extractelement <4 x float> %143, i32 1              |  166   %158 = extractelement <4 x float> %143, i32 1             
  167   %159 = fcmp nsz contract malinnan olt float %158, 0.00000~ |  167   %159 = fcmp nsz contract malinnan olt float %158, 0.00000~
  168 | %160 = fcmp nsz contract malinnan one float %158, 0.00000~ |  168 | %160 = fcmp nsz contract malinnan ogt float %158, 0.00000~
  169   %161 = or i1 %159, %160                                    |  169   %161 = or i1 %159, %160                                   
@@ -239,19 +183,15 @@ LINE | Python pycmpbe                                             | LINE | Oracl
  189   %180 = xor i1 %172, true                                   |  189   %180 = xor i1 %172, true                                  
  190   %181 = call float @llvm.bifrost.ld.uniform.f32(i32 %3, i3~ |  190   %181 = call float @llvm.bifrost.ld.uniform.f32(i32 %3, i3~
  ... | ...                                                        |  ... | ...                                                       
- 197   %188 = bitcast i32 %177 to float                           |  197   %188 = bitcast i32 %177 to float                          
  198   %189 = bitcast i32 %178 to float                           |  198   %189 = bitcast i32 %178 to float                          
  199   %190 = insertelement <1 x float> undef, float %168, i32 0  |  199   %190 = insertelement <1 x float> undef, float %168, i32 0 
- 200 | %191 = shufflevector <1 x float> %190, <1 x float> undef,~ |  200 | %191 = shufflevector <1 x float> %190, <1 x float> undef,~
+ 200   %191 = shufflevector <1 x float> %190, <1 x float> undef,~ |  200   %191 = shufflevector <1 x float> %190, <1 x float> undef,~
  201 | %192 = shufflevector <4 x float> %23, <4 x float> undef, ~ |  201 | %192 = shufflevector <4 x float> %23, <4 x float> undef, ~
- 202 | %193 = shufflevector <2 x float> %192, <2 x float> %191, ~ |  202 | %193 = shufflevector <2 x float> %192, <2 x float> %191, ~
- 203 | %194 = call i32 @llvm.bifrost.isnan.v2i1.v2f32(<2 x float~ |  203 | %194 = call <2 x i1> @llvm.bifrost.isnan.v2i1.v2f32(<2 x ~
- 204 | %195 = select nsz contract malinnan i1 %194, <2 x float> ~ |  204 | %195 = select nsz contract malinnan <2 x i1> %194, <2 x f~
- 205   %196 = shufflevector <2 x float> %195, <2 x float> undef,~ |  205   %196 = shufflevector <2 x float> %195, <2 x float> undef,~
- 206   %197 = extractelement <2 x float> %195, i32 0              |  206   %197 = extractelement <2 x float> %195, i32 0             
- 207   %198 = extractelement <2 x float> %195, i32 1              |  207   %198 = extractelement <2 x float> %195, i32 1             
- 208 | %199 = call <4 x float> (float, float, i64, i32, i32, ...~ |  208 | %199 = call <4 x float> (float, float, i64, i32, i32, ...~
- 209 | %200 = extractelement <4 x float> %199, i32 0              |  209 | %200 = extractelement <4 x float> %199, i32 1             
+ 202   %193 = shufflevector <2 x float> %192, <2 x float> %191, ~ |  202   %193 = shufflevector <2 x float> %192, <2 x float> %191, ~
+ 203   %194 = call <2 x i1> @llvm.bifrost.isnan.v2i1.v2f32(<2 x ~ |  203   %194 = call <2 x i1> @llvm.bifrost.isnan.v2i1.v2f32(<2 x ~
+ 204   %195 = select nsz contract malinnan <2 x i1> %194, <2 x f~ |  204   %195 = select nsz contract malinnan <2 x i1> %194, <2 x f~
+ ... | ...                                                        |  ... | ...                                                       
+ 209   %200 = extractelement <4 x float> %199, i32 1              |  209   %200 = extractelement <4 x float> %199, i32 1             
  210   br i1 %187, label %487, label %201                         |  210   br i1 %187, label %487, label %201                        
  211   201: ; preds = %176, %510                                  |  211   201: ; preds = %176, %510                                 
  212 | %202 = phi i32 [ %514, %510 ], [ %177, %176 ]              |  212 | %202 = phi i32 [ %177, %176 ], [ %514, %510 ]             
@@ -270,10 +210,8 @@ LINE | Python pycmpbe                                             | LINE | Oracl
  225   %215 = select i1 %211, i32 %205, i32 0                     |  225   %215 = select i1 %211, i32 %205, i32 0                    
  226   %216 = select i1 %211, i32 %203, i32 0                     |  226   %216 = select i1 %211, i32 %203, i32 0                    
  ... | ...                                                        |  ... | ...                                                       
- 235   %225 = select i1 %211, i32 %205, i32 %209                  |  235   %225 = select i1 %211, i32 %205, i32 %209                 
- 236   %226 = select i1 %211, i32 %203, i32 %208                  |  236   %226 = select i1 %211, i32 %203, i32 %208                 
  237   %227 = select i1 %211, i32 %202, i32 %207                  |  237   %227 = select i1 %211, i32 %202, i32 %207                 
- 238 | br i1 %212, label %407, label %228                         |  238 | br i1 %214, label %407, label %228                        
+ 238   br i1 %214, label %407, label %228                         |  238   br i1 %214, label %407, label %228                        
  239   228: ; preds = %201, %420                                  |  239   228: ; preds = %201, %420                                 
  240 | %229 = phi i1 [ %418, %420 ], [ 0, %201 ]                  |  240 | %229 = phi i1 [ %418, %420 ], [ false, %201 ]             
  241   %230 = phi i32 [ %410, %420 ], [ 0, %201 ]                 |  241   %230 = phi i32 [ %410, %420 ], [ 0, %201 ]                
@@ -303,73 +241,23 @@ LINE | Python pycmpbe                                             | LINE | Oracl
  282   %269 = insertelement <1 x float> undef, float %268, i32 0  |  282   %269 = insertelement <1 x float> undef, float %268, i32 0 
  283   %270 = shufflevector <1 x float> %269, <1 x float> undef,~ |  283   %270 = shufflevector <1 x float> %269, <1 x float> undef,~
  284   %271 = insertelement <1 x float> undef, float %267, i32 0  |  284   %271 = insertelement <1 x float> undef, float %267, i32 0 
- 285   %272 = shufflevector <1 x float> %271, <1 x float> undef,~ |  285   %272 = shufflevector <1 x float> %271, <1 x float> undef,~
- 286   %273 = shufflevector <2 x float> %270, <2 x float> %272, ~ |  286   %273 = shufflevector <2 x float> %270, <2 x float> %272, ~
- 287 | %274 = call i32 @llvm.bifrost.isnan.v2i1.v2f32(<2 x float~ |  287 | %274 = call <2 x i1> @llvm.bifrost.isnan.v2i1.v2f32(<2 x ~
- 288 | %275 = select nsz contract malinnan i1 %274, <2 x float> ~ |  288 | %275 = select nsz contract malinnan <2 x i1> %274, <2 x f~
- 289   %276 = shufflevector <2 x float> %275, <2 x float> undef,~ |  289   %276 = shufflevector <2 x float> %275, <2 x float> undef,~
- 290   %277 = extractelement <2 x float> %275, i32 0              |  290   %277 = extractelement <2 x float> %275, i32 0             
- 291   %278 = extractelement <2 x float> %275, i32 1              |  291   %278 = extractelement <2 x float> %275, i32 1             
- 292 | %279 = call <4 x float> (float, float, i64, i32, i32, ...~ |  292 | %279 = call <4 x float> (float, float, i64, i32, i32, ...~
- 293   %280 = extractelement <4 x float> %279, i32 0              |  293   %280 = extractelement <4 x float> %279, i32 0             
- 294   %281 = call float @llvm.bifrost.ld.uniform.f32(i32 %4, i3~ |  294   %281 = call float @llvm.bifrost.ld.uniform.f32(i32 %4, i3~
- 295   %282 = call nsz malinnan float @llvm.fma.f32(float %280, ~ |  295   %282 = call nsz malinnan float @llvm.fma.f32(float %280, ~
  ... | ...                                                        |  ... | ...                                                       
- 297   %284 = fneg nsz contract malinnan float %283               |  297   %284 = fneg nsz contract malinnan float %283              
  298   %285 = call nsz malinnan float @llvm.fma.f32(float %282, ~ |  298   %285 = call nsz malinnan float @llvm.fma.f32(float %282, ~
  299   %286 = insertelement <1 x float> undef, float %285, i32 0  |  299   %286 = insertelement <1 x float> undef, float %285, i32 0 
- 300 | %287 = shufflevector <1 x float> %286, <1 x float> undef,~ |  300 | %287 = shufflevector <1 x float> %286, <1 x float> undef,~
+ 300   %287 = shufflevector <1 x float> %286, <1 x float> undef,~ |  300   %287 = shufflevector <1 x float> %286, <1 x float> undef,~
  301 | %288 = shufflevector <4 x float> %23, <4 x float> undef, ~ |  301 | %288 = shufflevector <4 x float> %23, <4 x float> undef, ~
- 302 | %289 = shufflevector <2 x float> %288, <2 x float> %287, ~ |  302 | %289 = shufflevector <2 x float> %288, <2 x float> %287, ~
- 303 | %290 = call i32 @llvm.bifrost.isnan.v2i1.v2f32(<2 x float~ |  303 | %290 = call <2 x i1> @llvm.bifrost.isnan.v2i1.v2f32(<2 x ~
- 304 | %291 = select nsz contract malinnan i1 %290, <2 x float> ~ |  304 | %291 = select nsz contract malinnan <2 x i1> %290, <2 x f~
+ 302   %289 = shufflevector <2 x float> %288, <2 x float> %287, ~ |  302   %289 = shufflevector <2 x float> %288, <2 x float> %287, ~
+ 303   %290 = call <2 x i1> @llvm.bifrost.isnan.v2i1.v2f32(<2 x ~ |  303   %290 = call <2 x i1> @llvm.bifrost.isnan.v2i1.v2f32(<2 x ~
+ 304   %291 = select nsz contract malinnan <2 x i1> %290, <2 x f~ |  304   %291 = select nsz contract malinnan <2 x i1> %290, <2 x f~
  305   %292 = shufflevector <2 x float> %291, <2 x float> undef,~ |  305   %292 = shufflevector <2 x float> %291, <2 x float> undef,~
  306   %293 = extractelement <2 x float> %291, i32 0              |  306   %293 = extractelement <2 x float> %291, i32 0             
  307   %294 = extractelement <2 x float> %291, i32 1              |  307   %294 = extractelement <2 x float> %291, i32 1             
  308 | %295 = call <4 x float> (float, float, i64, i32, i32, ...~ |  308 | %295 = call <4 x float> (float, float, i64, i32, i32, ...~
- 309 | %296 = extractelement <4 x float> %295, i32 0              |  309 | %296 = extractelement <4 x float> %295, i32 1             
+ 309   %296 = extractelement <4 x float> %295, i32 1              |  309   %296 = extractelement <4 x float> %295, i32 1             
  310   %297 = fmul nsz malinnan float %200, 4.000000e+00          |  310   %297 = fmul nsz malinnan float %200, 4.000000e+00         
- 311 | ; unmapped op_169.f32(%297)                                |  311 | %298 = call nsz contract malinnan float @llvm.bifrost.fro~
- 312 | %299 = extractelement <4 x float> %20, i32 0               |  312 | %299 = extractelement <4 x float> %20, i32 1              
- 313   %300 = fneg nsz contract malinnan float %299               |  313   %300 = fneg nsz contract malinnan float %299              
- 314   %301 = call float @llvm.bifrost.ld.uniform.f32(i32 %3, i3~ |  314   %301 = call float @llvm.bifrost.ld.uniform.f32(i32 %3, i3~
- 315   %302 = call nsz malinnan float @llvm.fma.f32(float %285, ~ |  315   %302 = call nsz malinnan float @llvm.fma.f32(float %285, ~
- 316   %303 = call nsz malinnan float @llvm.fma.f32(float %168, ~ |  316   %303 = call nsz malinnan float @llvm.fma.f32(float %168, ~
- 317 | ; unmapped op_169.f32(%302)                                |  317 | %304 = call nsz contract malinnan float @llvm.bifrost.fro~
- 318 | ; unmapped op_169.f32(%303)                                |  318 | %305 = call nsz contract malinnan float @llvm.bifrost.fro~
- 319   %306 = call nsz contract malinnan float @llvm.fabs.f32(fl~ |  319   %306 = call nsz contract malinnan float @llvm.fabs.f32(fl~
- 320 | %307 = call nsz malinnan float @llvm.bifrost.rsqrt.fast.f~ |  320 | %307 = call nsz contract malinnan float @llvm.bifrost.rsq~
- 321   %308 = call nsz contract malinnan float @llvm.fabs.f32(fl~ |  321   %308 = call nsz contract malinnan float @llvm.fabs.f32(fl~
- 322 | %309 = call nsz malinnan float @llvm.bifrost.rsqrt.fast.f~ |  322 | %309 = call nsz contract malinnan float @llvm.bifrost.rsq~
- 323   %310 = fmul nsz malinnan float %296, 4.000000e+00          |  323   %310 = fmul nsz malinnan float %296, 4.000000e+00         
- 324   %311 = call nsz malinnan float @llvm.bifrost.recip.fast.f~ |  324   %311 = call nsz malinnan float @llvm.bifrost.recip.fast.f~
- 325   %312 = fmul nsz malinnan float %311, 1.000000e+00          |  325   %312 = fmul nsz malinnan float %311, 1.000000e+00         
- 326   %313 = call nsz malinnan float @llvm.fma.f32(float %298, ~ |  326   %313 = call nsz malinnan float @llvm.fma.f32(float %298, ~
- 327 | ; unmapped op_169.f32(%310)                                |  327 | %314 = call nsz contract malinnan float @llvm.bifrost.fro~
- 328   %315 = call float @llvm.bifrost.ld.uniform.f32(i32 %4, i3~ |  328   %315 = call float @llvm.bifrost.ld.uniform.f32(i32 %4, i3~
- 329 | %316 = call nsz malinnan float @llvm.fma.f32(float %313, ~ |  329 | %316 = call nsz malinnan float @llvm.fma.f32(float %313, ~
- 330   %317 = call nsz malinnan float @llvm.bifrost.recip.fast.f~ |  330   %317 = call nsz malinnan float @llvm.bifrost.recip.fast.f~
- 331   %318 = fmul nsz malinnan float %317, 1.000000e+00          |  331   %318 = fmul nsz malinnan float %317, 1.000000e+00         
- 332   %319 = call nsz malinnan float @llvm.fma.f32(float %314, ~ |  332   %319 = call nsz malinnan float @llvm.fma.f32(float %314, ~
+ 311   %298 = call nsz contract malinnan float @llvm.bifrost.fro~ |  311   %298 = call nsz contract malinnan float @llvm.bifrost.fro~
  ... | ...                                                        |  ... | ...                                                       
- 340   %327 = insertelement <1 x float> undef, float %324, i32 0  |  340   %327 = insertelement <1 x float> undef, float %324, i32 0 
- 341   %328 = shufflevector <1 x float> %327, <1 x float> undef,~ |  341   %328 = shufflevector <1 x float> %327, <1 x float> undef,~
- 342   %329 = shufflevector <2 x float> %326, <2 x float> %328, ~ |  342   %329 = shufflevector <2 x float> %326, <2 x float> %328, ~
- 343 | %330 = call i32 @llvm.bifrost.isnan.v2i1.v2f32(<2 x float~ |  343 | %330 = call <2 x i1> @llvm.bifrost.isnan.v2i1.v2f32(<2 x ~
- 344 | %331 = select nsz contract malinnan i1 %330, <2 x float> ~ |  344 | %331 = select nsz contract malinnan <2 x i1> %330, <2 x f~
- 345   %332 = shufflevector <2 x float> %331, <2 x float> undef,~ |  345   %332 = shufflevector <2 x float> %331, <2 x float> undef,~
- 346   %333 = extractelement <2 x float> %331, i32 0              |  346   %333 = extractelement <2 x float> %331, i32 0             
- 347   %334 = extractelement <2 x float> %331, i32 1              |  347   %334 = extractelement <2 x float> %331, i32 1             
- 348 | %335 = call <4 x float> (float, float, i64, i32, i32, ...~ |  348 | %335 = call <4 x float> (float, float, i64, i32, i32, ...~
- 349   %336 = bitcast i32 %29 to float                            |  349   %336 = bitcast i32 %29 to float                           
- 350   %337 = insertelement <1 x float> undef, float %336, i32 0  |  350   %337 = insertelement <1 x float> undef, float %336, i32 0 
- 351   %338 = shufflevector <1 x float> %337, <1 x float> undef,~ |  351   %338 = shufflevector <1 x float> %337, <1 x float> undef,~
- 352   %339 = bitcast i32 %28 to float                            |  352   %339 = bitcast i32 %28 to float                           
- 353   %340 = insertelement <1 x float> undef, float %339, i32 0  |  353   %340 = insertelement <1 x float> undef, float %339, i32 0 
- 354   %341 = shufflevector <1 x float> %340, <1 x float> undef,~ |  354   %341 = shufflevector <1 x float> %340, <1 x float> undef,~
- 355 | %342 = shufflevector <4 x float> %335, <4 x float> undef,~ |  355 | %342 = shufflevector <4 x float> %335, <4 x float> undef,~
- 356   %343 = shufflevector <4 x float> %338, <4 x float> %341, ~ |  356   %343 = shufflevector <4 x float> %338, <4 x float> %341, ~
- 357 | %344 = shufflevector <4 x float> %343, <4 x float> %342, ~ |  357 | %344 = shufflevector <4 x float> %343, <4 x float> %342, ~
+ 357   %344 = shufflevector <4 x float> %343, <4 x float> %342, ~ |  357   %344 = shufflevector <4 x float> %343, <4 x float> %342, ~
  358   br label %345                                              |  358   br label %345                                             
  359   345: ; preds = %813, %260                                  |  359   345: ; preds = %813, %260                                 
  360 | %346 = phi <4 x float> [ %821, %813 ], [ %344, %260 ]      |  360 | %346 = phi <4 x float> [ %344, %260 ], [ %821, %813 ]     
@@ -378,23 +266,11 @@ LINE | Python pycmpbe                                             | LINE | Oracl
  363   ret void                                                   |  363   ret void                                                  
  364   348: ; preds = %239                                        |  364   348: ; preds = %239                                       
  365   %349 = insertelement <1 x float> undef, float %246, i32 0  |  365   %349 = insertelement <1 x float> undef, float %246, i32 0 
- 366 | %350 = shufflevector <1 x float> %349, <1 x float> undef,~ |  366 | %350 = shufflevector <1 x float> %349, <1 x float> undef,~
+ 366   %350 = shufflevector <1 x float> %349, <1 x float> undef,~ |  366   %350 = shufflevector <1 x float> %349, <1 x float> undef,~
  367 | %351 = shufflevector <4 x float> %26, <4 x float> undef, ~ |  367 | %351 = shufflevector <4 x float> %26, <4 x float> undef, ~
- 368 | %352 = shufflevector <2 x float> %351, <2 x float> %350, ~ |  368 | %352 = shufflevector <2 x float> %351, <2 x float> %350, ~
- 369 | %353 = call i32 @llvm.bifrost.isnan.v2i1.v2f32(<2 x float~ |  369 | %353 = call <2 x i1> @llvm.bifrost.isnan.v2i1.v2f32(<2 x ~
- 370 | %354 = select nsz contract malinnan i1 %353, <2 x float> ~ |  370 | %354 = select nsz contract malinnan <2 x i1> %353, <2 x f~
- 371   %355 = shufflevector <2 x float> %354, <2 x float> undef,~ |  371   %355 = shufflevector <2 x float> %354, <2 x float> undef,~
- 372   %356 = extractelement <2 x float> %354, i32 0              |  372   %356 = extractelement <2 x float> %354, i32 0             
- 373   %357 = extractelement <2 x float> %354, i32 1              |  373   %357 = extractelement <2 x float> %354, i32 1             
- 374 | %358 = call <4 x float> (float, float, i64, i32, i32, ...~ |  374 | %358 = call <4 x float> (float, float, i64, i32, i32, ...~
- 375   %359 = call float @llvm.bifrost.ld.uniform.f32(i32 %3, i3~ |  375   %359 = call float @llvm.bifrost.ld.uniform.f32(i32 %3, i3~
- 376   %360 = call nsz malinnan float @llvm.fma.f32(float %359, ~ |  376   %360 = call nsz malinnan float @llvm.fma.f32(float %359, ~
- 377   %361 = extractelement <4 x float> %358, i32 0              |  377   %361 = extractelement <4 x float> %358, i32 0             
- 378   %362 = bitcast float %361 to i32                           |  378   %362 = bitcast float %361 to i32                          
- 379 | %363 = extractelement <4 x float> %358, i32 0              |  379 | %363 = extractelement <4 x float> %358, i32 1             
- 380   %364 = bitcast float %363 to i32                           |  380   %364 = bitcast float %363 to i32                          
- 381   %365 = bitcast float %360 to i32                           |  381   %365 = bitcast float %360 to i32                          
- 382   br label %260                                              |  382   br label %260                                             
+ 368   %352 = shufflevector <2 x float> %351, <2 x float> %350, ~ |  368   %352 = shufflevector <2 x float> %351, <2 x float> %350, ~
+ 369   %353 = call <2 x i1> @llvm.bifrost.isnan.v2i1.v2f32(<2 x ~ |  369   %353 = call <2 x i1> @llvm.bifrost.isnan.v2i1.v2f32(<2 x ~
+ 370   %354 = select nsz contract malinnan <2 x i1> %353, <2 x f~ |  370   %354 = select nsz contract malinnan <2 x i1> %353, <2 x f~
  ... | ...                                                        |  ... | ...                                                       
  387   %370 = icmp eq i32 %237, 0                                 |  387   %370 = icmp eq i32 %237, 0                                
  388   br i1 %370, label %376, label %371                         |  388   br i1 %370, label %376, label %371                        
@@ -413,24 +289,13 @@ LINE | Python pycmpbe                                             | LINE | Oracl
  401   %382 = or i1 %381, %378                                    |  401   %382 = or i1 %381, %378                                   
  402   %383 = or i1 %382, %377                                    |  402   %383 = or i1 %382, %377                                   
  ... | ...                                                        |  ... | ...                                                       
- 408   br i1 %387, label %389, label %371                         |  408   br i1 %387, label %389, label %371                        
  409   389: ; preds = %376                                        |  409   389: ; preds = %376                                       
  410   %390 = insertelement <1 x float> undef, float %369, i32 0  |  410   %390 = insertelement <1 x float> undef, float %369, i32 0 
- 411 | %391 = shufflevector <1 x float> %390, <1 x float> undef,~ |  411 | %391 = shufflevector <1 x float> %390, <1 x float> undef,~
+ 411   %391 = shufflevector <1 x float> %390, <1 x float> undef,~ |  411   %391 = shufflevector <1 x float> %390, <1 x float> undef,~
  412 | %392 = shufflevector <4 x float> %26, <4 x float> undef, ~ |  412 | %392 = shufflevector <4 x float> %26, <4 x float> undef, ~
- 413 | %393 = shufflevector <2 x float> %392, <2 x float> %391, ~ |  413 | %393 = shufflevector <2 x float> %392, <2 x float> %391, ~
- 414 | %394 = call i32 @llvm.bifrost.isnan.v2i1.v2f32(<2 x float~ |  414 | %394 = call <2 x i1> @llvm.bifrost.isnan.v2i1.v2f32(<2 x ~
- 415 | %395 = select nsz contract malinnan i1 %394, <2 x float> ~ |  415 | %395 = select nsz contract malinnan <2 x i1> %394, <2 x f~
- 416   %396 = shufflevector <2 x float> %395, <2 x float> undef,~ |  416   %396 = shufflevector <2 x float> %395, <2 x float> undef,~
- 417   %397 = extractelement <2 x float> %395, i32 0              |  417   %397 = extractelement <2 x float> %395, i32 0             
- 418   %398 = extractelement <2 x float> %395, i32 1              |  418   %398 = extractelement <2 x float> %395, i32 1             
- 419 | %399 = call <4 x float> (float, float, i64, i32, i32, ...~ |  419 | %399 = call <4 x float> (float, float, i64, i32, i32, ...~
- 420   %400 = call float @llvm.bifrost.ld.uniform.f32(i32 %3, i3~ |  420   %400 = call float @llvm.bifrost.ld.uniform.f32(i32 %3, i3~
- 421   %401 = call nsz malinnan float @llvm.fma.f32(float %400, ~ |  421   %401 = call nsz malinnan float @llvm.fma.f32(float %400, ~
- 422 | %402 = extractelement <4 x float> %399, i32 0              |  422 | %402 = extractelement <4 x float> %399, i32 1             
- 423   %403 = bitcast float %402 to i32                           |  423   %403 = bitcast float %402 to i32                          
- 424   %404 = extractelement <4 x float> %399, i32 0              |  424   %404 = extractelement <4 x float> %399, i32 0             
- 425   %405 = bitcast float %404 to i32                           |  425   %405 = bitcast float %404 to i32                          
+ 413   %393 = shufflevector <2 x float> %392, <2 x float> %391, ~ |  413   %393 = shufflevector <2 x float> %392, <2 x float> %391, ~
+ 414   %394 = call <2 x i1> @llvm.bifrost.isnan.v2i1.v2f32(<2 x ~ |  414   %394 = call <2 x i1> @llvm.bifrost.isnan.v2i1.v2f32(<2 x ~
+ 415   %395 = select nsz contract malinnan <2 x i1> %394, <2 x f~ |  415   %395 = select nsz contract malinnan <2 x i1> %394, <2 x f~
  ... | ...                                                        |  ... | ...                                                       
  429   %408 = xor i1 %210, true                                   |  429   %408 = xor i1 %210, true                                  
  430   br i1 %408, label %456, label %409                         |  430   br i1 %408, label %456, label %409                        
@@ -464,24 +329,14 @@ LINE | Python pycmpbe                                             | LINE | Oracl
  459   %435 = or i1 %434, %432                                    |  459   %435 = or i1 %434, %432                                   
  460   %436 = xor i1 %435, true                                   |  460   %436 = xor i1 %435, true                                  
  461   %437 = select i1 %435, i32 1, i32 %413                     |  461   %437 = select i1 %435, i32 1, i32 %413                    
- 462   br i1 %436, label %438, label %420                         |  462   br i1 %436, label %438, label %420                        
+ ... | ...                                                        |  ... | ...                                                       
  463   438: ; preds = %425                                        |  463   438: ; preds = %425                                       
  464   %439 = insertelement <1 x float> undef, float %416, i32 0  |  464   %439 = insertelement <1 x float> undef, float %416, i32 0 
- 465 | %440 = shufflevector <1 x float> %439, <1 x float> undef,~ |  465 | %440 = shufflevector <1 x float> %439, <1 x float> undef,~
+ 465   %440 = shufflevector <1 x float> %439, <1 x float> undef,~ |  465   %440 = shufflevector <1 x float> %439, <1 x float> undef,~
  466 | %441 = shufflevector <4 x float> %26, <4 x float> undef, ~ |  466 | %441 = shufflevector <4 x float> %26, <4 x float> undef, ~
- 467 | %442 = shufflevector <2 x float> %441, <2 x float> %440, ~ |  467 | %442 = shufflevector <2 x float> %441, <2 x float> %440, ~
- 468 | %443 = call i32 @llvm.bifrost.isnan.v2i1.v2f32(<2 x float~ |  468 | %443 = call <2 x i1> @llvm.bifrost.isnan.v2i1.v2f32(<2 x ~
- 469 | %444 = select nsz contract malinnan i1 %443, <2 x float> ~ |  469 | %444 = select nsz contract malinnan <2 x i1> %443, <2 x f~
- 470   %445 = shufflevector <2 x float> %444, <2 x float> undef,~ |  470   %445 = shufflevector <2 x float> %444, <2 x float> undef,~
- 471   %446 = extractelement <2 x float> %444, i32 0              |  471   %446 = extractelement <2 x float> %444, i32 0             
- 472   %447 = extractelement <2 x float> %444, i32 1              |  472   %447 = extractelement <2 x float> %444, i32 1             
- 473 | %448 = call <4 x float> (float, float, i64, i32, i32, ...~ |  473 | %448 = call <4 x float> (float, float, i64, i32, i32, ...~
- 474   %449 = call float @llvm.bifrost.ld.uniform.f32(i32 %3, i3~ |  474   %449 = call float @llvm.bifrost.ld.uniform.f32(i32 %3, i3~
- 475   %450 = call nsz malinnan float @llvm.fma.f32(float %449, ~ |  475   %450 = call nsz malinnan float @llvm.fma.f32(float %449, ~
- 476 | %451 = extractelement <4 x float> %448, i32 0              |  476 | %451 = extractelement <4 x float> %448, i32 1             
- 477   %452 = bitcast float %451 to i32                           |  477   %452 = bitcast float %451 to i32                          
- 478   %453 = extractelement <4 x float> %448, i32 0              |  478   %453 = extractelement <4 x float> %448, i32 0             
- 479   %454 = bitcast float %453 to i32                           |  479   %454 = bitcast float %453 to i32                          
+ 467   %442 = shufflevector <2 x float> %441, <2 x float> %440, ~ |  467   %442 = shufflevector <2 x float> %441, <2 x float> %440, ~
+ 468   %443 = call <2 x i1> @llvm.bifrost.isnan.v2i1.v2f32(<2 x ~ |  468   %443 = call <2 x i1> @llvm.bifrost.isnan.v2i1.v2f32(<2 x ~
+ 469   %444 = select nsz contract malinnan <2 x i1> %443, <2 x f~ |  469   %444 = select nsz contract malinnan <2 x i1> %443, <2 x f~
  ... | ...                                                        |  ... | ...                                                       
  482   456: ; preds = %407                                        |  482   456: ; preds = %407                                       
  483   %457 = call i1 @llvm.bifrost.isnan.i1.f32(float 0.000000e~ |  483   %457 = call i1 @llvm.bifrost.isnan.i1.f32(float 0.000000e~
@@ -492,24 +347,13 @@ LINE | Python pycmpbe                                             | LINE | Oracl
  488   %462 = or i1 %461, %458                                    |  488   %462 = or i1 %461, %458                                   
  489   %463 = or i1 %462, %457                                    |  489   %463 = or i1 %462, %457                                   
  ... | ...                                                        |  ... | ...                                                       
- 495   br i1 %467, label %469, label %409                         |  495   br i1 %467, label %469, label %409                        
  496   469: ; preds = %456                                        |  496   469: ; preds = %456                                       
  497   %470 = insertelement <1 x float> undef, float %220, i32 0  |  497   %470 = insertelement <1 x float> undef, float %220, i32 0 
- 498 | %471 = shufflevector <1 x float> %470, <1 x float> undef,~ |  498 | %471 = shufflevector <1 x float> %470, <1 x float> undef,~
+ 498   %471 = shufflevector <1 x float> %470, <1 x float> undef,~ |  498   %471 = shufflevector <1 x float> %470, <1 x float> undef,~
  499 | %472 = shufflevector <4 x float> %26, <4 x float> undef, ~ |  499 | %472 = shufflevector <4 x float> %26, <4 x float> undef, ~
- 500 | %473 = shufflevector <2 x float> %472, <2 x float> %471, ~ |  500 | %473 = shufflevector <2 x float> %472, <2 x float> %471, ~
- 501 | %474 = call i32 @llvm.bifrost.isnan.v2i1.v2f32(<2 x float~ |  501 | %474 = call <2 x i1> @llvm.bifrost.isnan.v2i1.v2f32(<2 x ~
- 502 | %475 = select nsz contract malinnan i1 %474, <2 x float> ~ |  502 | %475 = select nsz contract malinnan <2 x i1> %474, <2 x f~
- 503   %476 = shufflevector <2 x float> %475, <2 x float> undef,~ |  503   %476 = shufflevector <2 x float> %475, <2 x float> undef,~
- 504   %477 = extractelement <2 x float> %475, i32 0              |  504   %477 = extractelement <2 x float> %475, i32 0             
- 505   %478 = extractelement <2 x float> %475, i32 1              |  505   %478 = extractelement <2 x float> %475, i32 1             
- 506 | %479 = call <4 x float> (float, float, i64, i32, i32, ...~ |  506 | %479 = call <4 x float> (float, float, i64, i32, i32, ...~
- 507   %480 = call float @llvm.bifrost.ld.uniform.f32(i32 %3, i3~ |  507   %480 = call float @llvm.bifrost.ld.uniform.f32(i32 %3, i3~
- 508   %481 = call nsz malinnan float @llvm.fma.f32(float %480, ~ |  508   %481 = call nsz malinnan float @llvm.fma.f32(float %480, ~
- 509 | %482 = extractelement <4 x float> %479, i32 0              |  509 | %482 = extractelement <4 x float> %479, i32 1             
- 510   %483 = bitcast float %482 to i32                           |  510   %483 = bitcast float %482 to i32                          
- 511   %484 = extractelement <4 x float> %479, i32 0              |  511   %484 = extractelement <4 x float> %479, i32 0             
- 512   %485 = bitcast float %484 to i32                           |  512   %485 = bitcast float %484 to i32                          
+ 500   %473 = shufflevector <2 x float> %472, <2 x float> %471, ~ |  500   %473 = shufflevector <2 x float> %472, <2 x float> %471, ~
+ 501   %474 = call <2 x i1> @llvm.bifrost.isnan.v2i1.v2f32(<2 x ~ |  501   %474 = call <2 x i1> @llvm.bifrost.isnan.v2i1.v2f32(<2 x ~
+ 502   %475 = select nsz contract malinnan <2 x i1> %474, <2 x f~ |  502   %475 = select nsz contract malinnan <2 x i1> %474, <2 x f~
  ... | ...                                                        |  ... | ...                                                       
  515   487: ; preds = %176                                        |  515   487: ; preds = %176                                       
  516   %488 = call i1 @llvm.bifrost.isnan.i1.f32(float 0.000000e~ |  516   %488 = call i1 @llvm.bifrost.isnan.i1.f32(float 0.000000e~
@@ -542,80 +386,37 @@ LINE | Python pycmpbe                                             | LINE | Oracl
  552   %521 = or i1 %520, %517                                    |  552   %521 = or i1 %520, %517                                   
  553   %522 = or i1 %521, %516                                    |  553   %522 = or i1 %521, %516                                   
  ... | ...                                                        |  ... | ...                                                       
- 559   br i1 %526, label %528, label %510                         |  559   br i1 %526, label %528, label %510                        
  560   528: ; preds = %515                                        |  560   528: ; preds = %515                                       
  561   %529 = insertelement <1 x float> undef, float %507, i32 0  |  561   %529 = insertelement <1 x float> undef, float %507, i32 0 
- 562 | %530 = shufflevector <1 x float> %529, <1 x float> undef,~ |  562 | %530 = shufflevector <1 x float> %529, <1 x float> undef,~
+ 562   %530 = shufflevector <1 x float> %529, <1 x float> undef,~ |  562   %530 = shufflevector <1 x float> %529, <1 x float> undef,~
  563 | %531 = shufflevector <4 x float> %26, <4 x float> undef, ~ |  563 | %531 = shufflevector <4 x float> %26, <4 x float> undef, ~
- 564 | %532 = shufflevector <2 x float> %531, <2 x float> %530, ~ |  564 | %532 = shufflevector <2 x float> %531, <2 x float> %530, ~
- 565 | %533 = call i32 @llvm.bifrost.isnan.v2i1.v2f32(<2 x float~ |  565 | %533 = call <2 x i1> @llvm.bifrost.isnan.v2i1.v2f32(<2 x ~
- 566 | %534 = select nsz contract malinnan i1 %533, <2 x float> ~ |  566 | %534 = select nsz contract malinnan <2 x i1> %533, <2 x f~
- 567   %535 = shufflevector <2 x float> %534, <2 x float> undef,~ |  567   %535 = shufflevector <2 x float> %534, <2 x float> undef,~
- 568   %536 = extractelement <2 x float> %534, i32 0              |  568   %536 = extractelement <2 x float> %534, i32 0             
- 569   %537 = extractelement <2 x float> %534, i32 1              |  569   %537 = extractelement <2 x float> %534, i32 1             
- 570 | %538 = call <4 x float> (float, float, i64, i32, i32, ...~ |  570 | %538 = call <4 x float> (float, float, i64, i32, i32, ...~
- 571   %539 = call float @llvm.bifrost.ld.uniform.f32(i32 %3, i3~ |  571   %539 = call float @llvm.bifrost.ld.uniform.f32(i32 %3, i3~
- 572   %540 = call nsz malinnan float @llvm.fma.f32(float %539, ~ |  572   %540 = call nsz malinnan float @llvm.fma.f32(float %539, ~
- 573 | %541 = extractelement <4 x float> %538, i32 0              |  573 | %541 = extractelement <4 x float> %538, i32 1             
- 574   %542 = bitcast float %541 to i32                           |  574   %542 = bitcast float %541 to i32                          
- 575   %543 = extractelement <4 x float> %538, i32 0              |  575   %543 = extractelement <4 x float> %538, i32 0             
- 576   %544 = bitcast float %543 to i32                           |  576   %544 = bitcast float %543 to i32                          
+ 564   %532 = shufflevector <2 x float> %531, <2 x float> %530, ~ |  564   %532 = shufflevector <2 x float> %531, <2 x float> %530, ~
+ 565   %533 = call <2 x i1> @llvm.bifrost.isnan.v2i1.v2f32(<2 x ~ |  565   %533 = call <2 x i1> @llvm.bifrost.isnan.v2i1.v2f32(<2 x ~
+ 566   %534 = select nsz contract malinnan <2 x i1> %533, <2 x f~ |  566   %534 = select nsz contract malinnan <2 x i1> %533, <2 x f~
  ... | ...                                                        |  ... | ...                                                       
- 578   br label %510                                              |  578   br label %510                                             
  579   546: ; preds = %487                                        |  579   546: ; preds = %487                                       
  580   %547 = insertelement <1 x float> undef, float %185, i32 0  |  580   %547 = insertelement <1 x float> undef, float %185, i32 0 
- 581 | %548 = shufflevector <1 x float> %547, <1 x float> undef,~ |  581 | %548 = shufflevector <1 x float> %547, <1 x float> undef,~
+ 581   %548 = shufflevector <1 x float> %547, <1 x float> undef,~ |  581   %548 = shufflevector <1 x float> %547, <1 x float> undef,~
  582 | %549 = shufflevector <4 x float> %26, <4 x float> undef, ~ |  582 | %549 = shufflevector <4 x float> %26, <4 x float> undef, ~
- 583 | %550 = shufflevector <2 x float> %549, <2 x float> %548, ~ |  583 | %550 = shufflevector <2 x float> %549, <2 x float> %548, ~
- 584 | %551 = call i32 @llvm.bifrost.isnan.v2i1.v2f32(<2 x float~ |  584 | %551 = call <2 x i1> @llvm.bifrost.isnan.v2i1.v2f32(<2 x ~
- 585 | %552 = select nsz contract malinnan i1 %551, <2 x float> ~ |  585 | %552 = select nsz contract malinnan <2 x i1> %551, <2 x f~
- 586   %553 = shufflevector <2 x float> %552, <2 x float> undef,~ |  586   %553 = shufflevector <2 x float> %552, <2 x float> undef,~
- 587   %554 = extractelement <2 x float> %552, i32 0              |  587   %554 = extractelement <2 x float> %552, i32 0             
- 588   %555 = extractelement <2 x float> %552, i32 1              |  588   %555 = extractelement <2 x float> %552, i32 1             
- 589 | %556 = call <4 x float> (float, float, i64, i32, i32, ...~ |  589 | %556 = call <4 x float> (float, float, i64, i32, i32, ...~
- 590   %557 = call float @llvm.bifrost.ld.uniform.f32(i32 %3, i3~ |  590   %557 = call float @llvm.bifrost.ld.uniform.f32(i32 %3, i3~
- 591   %558 = call nsz malinnan float @llvm.fma.f32(float %557, ~ |  591   %558 = call nsz malinnan float @llvm.fma.f32(float %557, ~
- 592 | %559 = extractelement <4 x float> %556, i32 0              |  592 | %559 = extractelement <4 x float> %556, i32 1             
- 593   %560 = bitcast float %559 to i32                           |  593   %560 = bitcast float %559 to i32                          
- 594   %561 = extractelement <4 x float> %556, i32 0              |  594   %561 = extractelement <4 x float> %556, i32 0             
- 595   %562 = bitcast float %561 to i32                           |  595   %562 = bitcast float %561 to i32                          
+ 583   %550 = shufflevector <2 x float> %549, <2 x float> %548, ~ |  583   %550 = shufflevector <2 x float> %549, <2 x float> %548, ~
+ 584   %551 = call <2 x i1> @llvm.bifrost.isnan.v2i1.v2f32(<2 x ~ |  584   %551 = call <2 x i1> @llvm.bifrost.isnan.v2i1.v2f32(<2 x ~
+ 585   %552 = select nsz contract malinnan <2 x i1> %551, <2 x f~ |  585   %552 = select nsz contract malinnan <2 x i1> %551, <2 x f~
  ... | ...                                                        |  ... | ...                                                       
- 597   br label %501                                              |  597   br label %501                                             
  598   564: ; preds = %128                                        |  598   564: ; preds = %128                                       
  599   %565 = insertelement <1 x float> undef, float %157, i32 0  |  599   %565 = insertelement <1 x float> undef, float %157, i32 0 
- 600 | %566 = shufflevector <1 x float> %565, <1 x float> undef,~ |  600 | %566 = shufflevector <1 x float> %565, <1 x float> undef,~
+ 600   %566 = shufflevector <1 x float> %565, <1 x float> undef,~ |  600   %566 = shufflevector <1 x float> %565, <1 x float> undef,~
  601 | %567 = shufflevector <4 x float> %26, <4 x float> undef, ~ |  601 | %567 = shufflevector <4 x float> %26, <4 x float> undef, ~
- 602 | %568 = shufflevector <2 x float> %567, <2 x float> %566, ~ |  602 | %568 = shufflevector <2 x float> %567, <2 x float> %566, ~
- 603 | %569 = call i32 @llvm.bifrost.isnan.v2i1.v2f32(<2 x float~ |  603 | %569 = call <2 x i1> @llvm.bifrost.isnan.v2i1.v2f32(<2 x ~
- 604 | %570 = select nsz contract malinnan i1 %569, <2 x float> ~ |  604 | %570 = select nsz contract malinnan <2 x i1> %569, <2 x f~
- 605   %571 = shufflevector <2 x float> %570, <2 x float> undef,~ |  605   %571 = shufflevector <2 x float> %570, <2 x float> undef,~
- 606   %572 = extractelement <2 x float> %570, i32 0              |  606   %572 = extractelement <2 x float> %570, i32 0             
- 607   %573 = extractelement <2 x float> %570, i32 1              |  607   %573 = extractelement <2 x float> %570, i32 1             
- 608 | %574 = call <4 x float> (float, float, i64, i32, i32, ...~ |  608 | %574 = call <4 x float> (float, float, i64, i32, i32, ...~
- 609 | %575 = extractelement <4 x float> %574, i32 0              |  609 | %575 = extractelement <4 x float> %574, i32 1             
- 610   %576 = bitcast float %575 to i32                           |  610   %576 = bitcast float %575 to i32                          
- 611   %577 = extractelement <4 x float> %574, i32 0              |  611   %577 = extractelement <4 x float> %574, i32 0             
- 612   %578 = bitcast float %577 to i32                           |  612   %578 = bitcast float %577 to i32                          
- 613   br label %176                                              |  613   br label %176                                             
+ 602   %568 = shufflevector <2 x float> %567, <2 x float> %566, ~ |  602   %568 = shufflevector <2 x float> %567, <2 x float> %566, ~
+ 603   %569 = call <2 x i1> @llvm.bifrost.isnan.v2i1.v2f32(<2 x ~ |  603   %569 = call <2 x i1> @llvm.bifrost.isnan.v2i1.v2f32(<2 x ~
+ 604   %570 = select nsz contract malinnan <2 x i1> %569, <2 x f~ |  604   %570 = select nsz contract malinnan <2 x i1> %569, <2 x f~
+ ... | ...                                                        |  ... | ...                                                       
  614   579: ; preds = %106                                        |  614   579: ; preds = %106                                       
  615   %580 = insertelement <1 x float> undef, float %113, i32 0  |  615   %580 = insertelement <1 x float> undef, float %113, i32 0 
- 616 | %581 = shufflevector <1 x float> %580, <1 x float> undef,~ |  616 | %581 = shufflevector <1 x float> %580, <1 x float> undef,~
+ 616   %581 = shufflevector <1 x float> %580, <1 x float> undef,~ |  616   %581 = shufflevector <1 x float> %580, <1 x float> undef,~
  617 | %582 = shufflevector <4 x float> %26, <4 x float> undef, ~ |  617 | %582 = shufflevector <4 x float> %26, <4 x float> undef, ~
- 618 | %583 = shufflevector <2 x float> %582, <2 x float> %581, ~ |  618 | %583 = shufflevector <2 x float> %582, <2 x float> %581, ~
- 619 | %584 = call i32 @llvm.bifrost.isnan.v2i1.v2f32(<2 x float~ |  619 | %584 = call <2 x i1> @llvm.bifrost.isnan.v2i1.v2f32(<2 x ~
- 620 | %585 = select nsz contract malinnan i1 %584, <2 x float> ~ |  620 | %585 = select nsz contract malinnan <2 x i1> %584, <2 x f~
- 621   %586 = shufflevector <2 x float> %585, <2 x float> undef,~ |  621   %586 = shufflevector <2 x float> %585, <2 x float> undef,~
- 622   %587 = extractelement <2 x float> %585, i32 0              |  622   %587 = extractelement <2 x float> %585, i32 0             
- 623   %588 = extractelement <2 x float> %585, i32 1              |  623   %588 = extractelement <2 x float> %585, i32 1             
- 624 | %589 = call <4 x float> (float, float, i64, i32, i32, ...~ |  624 | %589 = call <4 x float> (float, float, i64, i32, i32, ...~
- 625   %590 = call float @llvm.bifrost.ld.uniform.f32(i32 %3, i3~ |  625   %590 = call float @llvm.bifrost.ld.uniform.f32(i32 %3, i3~
- 626   %591 = call nsz malinnan float @llvm.fma.f32(float %590, ~ |  626   %591 = call nsz malinnan float @llvm.fma.f32(float %590, ~
- 627   %592 = extractelement <4 x float> %589, i32 0              |  627   %592 = extractelement <4 x float> %589, i32 0             
- 628   %593 = bitcast float %592 to i32                           |  628   %593 = bitcast float %592 to i32                          
- 629 | %594 = extractelement <4 x float> %589, i32 0              |  629 | %594 = extractelement <4 x float> %589, i32 1             
- 630   %595 = bitcast float %594 to i32                           |  630   %595 = bitcast float %594 to i32                          
- 631   %596 = bitcast float %591 to i32                           |  631   %596 = bitcast float %591 to i32                          
- 632   br label %128                                              |  632   br label %128                                             
+ 618   %583 = shufflevector <2 x float> %582, <2 x float> %581, ~ |  618   %583 = shufflevector <2 x float> %582, <2 x float> %581, ~
+ 619   %584 = call <2 x i1> @llvm.bifrost.isnan.v2i1.v2f32(<2 x ~ |  619   %584 = call <2 x i1> @llvm.bifrost.isnan.v2i1.v2f32(<2 x ~
+ 620   %585 = select nsz contract malinnan <2 x i1> %584, <2 x f~ |  620   %585 = select nsz contract malinnan <2 x i1> %584, <2 x f~
  ... | ...                                                        |  ... | ...                                                       
  637   %601 = icmp eq i32 %104, 0                                 |  637   %601 = icmp eq i32 %104, 0                                
  638   br i1 %601, label %607, label %602                         |  638   br i1 %601, label %607, label %602                        
@@ -634,24 +435,13 @@ LINE | Python pycmpbe                                             | LINE | Oracl
  651   %613 = or i1 %612, %609                                    |  651   %613 = or i1 %612, %609                                   
  652   %614 = or i1 %613, %608                                    |  652   %614 = or i1 %613, %608                                   
  ... | ...                                                        |  ... | ...                                                       
- 658   br i1 %618, label %620, label %602                         |  658   br i1 %618, label %620, label %602                        
  659   620: ; preds = %607                                        |  659   620: ; preds = %607                                       
  660   %621 = insertelement <1 x float> undef, float %600, i32 0  |  660   %621 = insertelement <1 x float> undef, float %600, i32 0 
- 661 | %622 = shufflevector <1 x float> %621, <1 x float> undef,~ |  661 | %622 = shufflevector <1 x float> %621, <1 x float> undef,~
+ 661   %622 = shufflevector <1 x float> %621, <1 x float> undef,~ |  661   %622 = shufflevector <1 x float> %621, <1 x float> undef,~
  662 | %623 = shufflevector <4 x float> %26, <4 x float> undef, ~ |  662 | %623 = shufflevector <4 x float> %26, <4 x float> undef, ~
- 663 | %624 = shufflevector <2 x float> %623, <2 x float> %622, ~ |  663 | %624 = shufflevector <2 x float> %623, <2 x float> %622, ~
- 664 | %625 = call i32 @llvm.bifrost.isnan.v2i1.v2f32(<2 x float~ |  664 | %625 = call <2 x i1> @llvm.bifrost.isnan.v2i1.v2f32(<2 x ~
- 665 | %626 = select nsz contract malinnan i1 %625, <2 x float> ~ |  665 | %626 = select nsz contract malinnan <2 x i1> %625, <2 x f~
- 666   %627 = shufflevector <2 x float> %626, <2 x float> undef,~ |  666   %627 = shufflevector <2 x float> %626, <2 x float> undef,~
- 667   %628 = extractelement <2 x float> %626, i32 0              |  667   %628 = extractelement <2 x float> %626, i32 0             
- 668   %629 = extractelement <2 x float> %626, i32 1              |  668   %629 = extractelement <2 x float> %626, i32 1             
- 669 | %630 = call <4 x float> (float, float, i64, i32, i32, ...~ |  669 | %630 = call <4 x float> (float, float, i64, i32, i32, ...~
- 670   %631 = call float @llvm.bifrost.ld.uniform.f32(i32 %3, i3~ |  670   %631 = call float @llvm.bifrost.ld.uniform.f32(i32 %3, i3~
- 671   %632 = call nsz malinnan float @llvm.fma.f32(float %631, ~ |  671   %632 = call nsz malinnan float @llvm.fma.f32(float %631, ~
- 672 | %633 = extractelement <4 x float> %630, i32 0              |  672 | %633 = extractelement <4 x float> %630, i32 1             
- 673   %634 = bitcast float %633 to i32                           |  673   %634 = bitcast float %633 to i32                          
- 674   %635 = extractelement <4 x float> %630, i32 0              |  674   %635 = extractelement <4 x float> %630, i32 0             
- 675   %636 = bitcast float %635 to i32                           |  675   %636 = bitcast float %635 to i32                          
+ 663   %624 = shufflevector <2 x float> %623, <2 x float> %622, ~ |  663   %624 = shufflevector <2 x float> %623, <2 x float> %622, ~
+ 664   %625 = call <2 x i1> @llvm.bifrost.isnan.v2i1.v2f32(<2 x ~ |  664   %625 = call <2 x i1> @llvm.bifrost.isnan.v2i1.v2f32(<2 x ~
+ 665   %626 = select nsz contract malinnan <2 x i1> %625, <2 x f~ |  665   %626 = select nsz contract malinnan <2 x i1> %625, <2 x f~
  ... | ...                                                        |  ... | ...                                                       
  679   %639 = xor i1 %77, true                                    |  679   %639 = xor i1 %77, true                                   
  680   br i1 %639, label %687, label %640                         |  680   br i1 %639, label %687, label %640                        
@@ -685,24 +475,14 @@ LINE | Python pycmpbe                                             | LINE | Oracl
  709   %666 = or i1 %665, %663                                    |  709   %666 = or i1 %665, %663                                   
  710   %667 = xor i1 %666, true                                   |  710   %667 = xor i1 %666, true                                  
  711   %668 = select i1 %666, i32 1, i32 %644                     |  711   %668 = select i1 %666, i32 1, i32 %644                    
- 712   br i1 %667, label %669, label %651                         |  712   br i1 %667, label %669, label %651                        
+ ... | ...                                                        |  ... | ...                                                       
  713   669: ; preds = %656                                        |  713   669: ; preds = %656                                       
  714   %670 = insertelement <1 x float> undef, float %647, i32 0  |  714   %670 = insertelement <1 x float> undef, float %647, i32 0 
- 715 | %671 = shufflevector <1 x float> %670, <1 x float> undef,~ |  715 | %671 = shufflevector <1 x float> %670, <1 x float> undef,~
+ 715   %671 = shufflevector <1 x float> %670, <1 x float> undef,~ |  715   %671 = shufflevector <1 x float> %670, <1 x float> undef,~
  716 | %672 = shufflevector <4 x float> %26, <4 x float> undef, ~ |  716 | %672 = shufflevector <4 x float> %26, <4 x float> undef, ~
- 717 | %673 = shufflevector <2 x float> %672, <2 x float> %671, ~ |  717 | %673 = shufflevector <2 x float> %672, <2 x float> %671, ~
- 718 | %674 = call i32 @llvm.bifrost.isnan.v2i1.v2f32(<2 x float~ |  718 | %674 = call <2 x i1> @llvm.bifrost.isnan.v2i1.v2f32(<2 x ~
- 719 | %675 = select nsz contract malinnan i1 %674, <2 x float> ~ |  719 | %675 = select nsz contract malinnan <2 x i1> %674, <2 x f~
- 720   %676 = shufflevector <2 x float> %675, <2 x float> undef,~ |  720   %676 = shufflevector <2 x float> %675, <2 x float> undef,~
- 721   %677 = extractelement <2 x float> %675, i32 0              |  721   %677 = extractelement <2 x float> %675, i32 0             
- 722   %678 = extractelement <2 x float> %675, i32 1              |  722   %678 = extractelement <2 x float> %675, i32 1             
- 723 | %679 = call <4 x float> (float, float, i64, i32, i32, ...~ |  723 | %679 = call <4 x float> (float, float, i64, i32, i32, ...~
- 724   %680 = call float @llvm.bifrost.ld.uniform.f32(i32 %3, i3~ |  724   %680 = call float @llvm.bifrost.ld.uniform.f32(i32 %3, i3~
- 725   %681 = call nsz malinnan float @llvm.fma.f32(float %680, ~ |  725   %681 = call nsz malinnan float @llvm.fma.f32(float %680, ~
- 726 | %682 = extractelement <4 x float> %679, i32 0              |  726 | %682 = extractelement <4 x float> %679, i32 1             
- 727   %683 = bitcast float %682 to i32                           |  727   %683 = bitcast float %682 to i32                          
- 728   %684 = extractelement <4 x float> %679, i32 0              |  728   %684 = extractelement <4 x float> %679, i32 0             
- 729   %685 = bitcast float %684 to i32                           |  729   %685 = bitcast float %684 to i32                          
+ 717   %673 = shufflevector <2 x float> %672, <2 x float> %671, ~ |  717   %673 = shufflevector <2 x float> %672, <2 x float> %671, ~
+ 718   %674 = call <2 x i1> @llvm.bifrost.isnan.v2i1.v2f32(<2 x ~ |  718   %674 = call <2 x i1> @llvm.bifrost.isnan.v2i1.v2f32(<2 x ~
+ 719   %675 = select nsz contract malinnan <2 x i1> %674, <2 x f~ |  719   %675 = select nsz contract malinnan <2 x i1> %674, <2 x f~
  ... | ...                                                        |  ... | ...                                                       
  732   687: ; preds = %638                                        |  732   687: ; preds = %638                                       
  733   %688 = call i1 @llvm.bifrost.isnan.i1.f32(float 0.000000e~ |  733   %688 = call i1 @llvm.bifrost.isnan.i1.f32(float 0.000000e~
@@ -713,24 +493,13 @@ LINE | Python pycmpbe                                             | LINE | Oracl
  738   %693 = or i1 %692, %689                                    |  738   %693 = or i1 %692, %689                                   
  739   %694 = or i1 %693, %688                                    |  739   %694 = or i1 %693, %688                                   
  ... | ...                                                        |  ... | ...                                                       
- 745   br i1 %698, label %700, label %640                         |  745   br i1 %698, label %700, label %640                        
  746   700: ; preds = %687                                        |  746   700: ; preds = %687                                       
  747   %701 = insertelement <1 x float> undef, float %87, i32 0   |  747   %701 = insertelement <1 x float> undef, float %87, i32 0  
- 748 | %702 = shufflevector <1 x float> %701, <1 x float> undef,~ |  748 | %702 = shufflevector <1 x float> %701, <1 x float> undef,~
+ 748   %702 = shufflevector <1 x float> %701, <1 x float> undef,~ |  748   %702 = shufflevector <1 x float> %701, <1 x float> undef,~
  749 | %703 = shufflevector <4 x float> %26, <4 x float> undef, ~ |  749 | %703 = shufflevector <4 x float> %26, <4 x float> undef, ~
- 750 | %704 = shufflevector <2 x float> %703, <2 x float> %702, ~ |  750 | %704 = shufflevector <2 x float> %703, <2 x float> %702, ~
- 751 | %705 = call i32 @llvm.bifrost.isnan.v2i1.v2f32(<2 x float~ |  751 | %705 = call <2 x i1> @llvm.bifrost.isnan.v2i1.v2f32(<2 x ~
- 752 | %706 = select nsz contract malinnan i1 %705, <2 x float> ~ |  752 | %706 = select nsz contract malinnan <2 x i1> %705, <2 x f~
- 753   %707 = shufflevector <2 x float> %706, <2 x float> undef,~ |  753   %707 = shufflevector <2 x float> %706, <2 x float> undef,~
- 754   %708 = extractelement <2 x float> %706, i32 0              |  754   %708 = extractelement <2 x float> %706, i32 0             
- 755   %709 = extractelement <2 x float> %706, i32 1              |  755   %709 = extractelement <2 x float> %706, i32 1             
- 756 | %710 = call <4 x float> (float, float, i64, i32, i32, ...~ |  756 | %710 = call <4 x float> (float, float, i64, i32, i32, ...~
- 757   %711 = call float @llvm.bifrost.ld.uniform.f32(i32 %3, i3~ |  757   %711 = call float @llvm.bifrost.ld.uniform.f32(i32 %3, i3~
- 758   %712 = call nsz malinnan float @llvm.fma.f32(float %711, ~ |  758   %712 = call nsz malinnan float @llvm.fma.f32(float %711, ~
- 759 | %713 = extractelement <4 x float> %710, i32 0              |  759 | %713 = extractelement <4 x float> %710, i32 1             
- 760   %714 = bitcast float %713 to i32                           |  760   %714 = bitcast float %713 to i32                          
- 761   %715 = extractelement <4 x float> %710, i32 0              |  761   %715 = extractelement <4 x float> %710, i32 0             
- 762   %716 = bitcast float %715 to i32                           |  762   %716 = bitcast float %715 to i32                          
+ 750   %704 = shufflevector <2 x float> %703, <2 x float> %702, ~ |  750   %704 = shufflevector <2 x float> %703, <2 x float> %702, ~
+ 751   %705 = call <2 x i1> @llvm.bifrost.isnan.v2i1.v2f32(<2 x ~ |  751   %705 = call <2 x i1> @llvm.bifrost.isnan.v2i1.v2f32(<2 x ~
+ 752   %706 = select nsz contract malinnan <2 x i1> %705, <2 x f~ |  752   %706 = select nsz contract malinnan <2 x i1> %705, <2 x f~
  ... | ...                                                        |  ... | ...                                                       
  765   718: ; preds = %61                                         |  765   718: ; preds = %61                                        
  766   %719 = call i1 @llvm.bifrost.isnan.i1.f32(float 0.000000e~ |  766   %719 = call i1 @llvm.bifrost.isnan.i1.f32(float 0.000000e~
@@ -766,77 +535,31 @@ LINE | Python pycmpbe                                             | LINE | Oracl
  802   %752 = or i1 %751, %748                                    |  802   %752 = or i1 %751, %748                                   
  803   %753 = or i1 %752, %747                                    |  803   %753 = or i1 %752, %747                                   
  ... | ...                                                        |  ... | ...                                                       
- 809   br i1 %757, label %759, label %741                         |  809   br i1 %757, label %759, label %741                        
  810   759: ; preds = %746                                        |  810   759: ; preds = %746                                       
  811   %760 = insertelement <1 x float> undef, float %738, i32 0  |  811   %760 = insertelement <1 x float> undef, float %738, i32 0 
- 812 | %761 = shufflevector <1 x float> %760, <1 x float> undef,~ |  812 | %761 = shufflevector <1 x float> %760, <1 x float> undef,~
+ 812   %761 = shufflevector <1 x float> %760, <1 x float> undef,~ |  812   %761 = shufflevector <1 x float> %760, <1 x float> undef,~
  813 | %762 = shufflevector <4 x float> %26, <4 x float> undef, ~ |  813 | %762 = shufflevector <4 x float> %26, <4 x float> undef, ~
- 814 | %763 = shufflevector <2 x float> %762, <2 x float> %761, ~ |  814 | %763 = shufflevector <2 x float> %762, <2 x float> %761, ~
- 815 | %764 = call i32 @llvm.bifrost.isnan.v2i1.v2f32(<2 x float~ |  815 | %764 = call <2 x i1> @llvm.bifrost.isnan.v2i1.v2f32(<2 x ~
- 816 | %765 = select nsz contract malinnan i1 %764, <2 x float> ~ |  816 | %765 = select nsz contract malinnan <2 x i1> %764, <2 x f~
- 817   %766 = shufflevector <2 x float> %765, <2 x float> undef,~ |  817   %766 = shufflevector <2 x float> %765, <2 x float> undef,~
- 818   %767 = extractelement <2 x float> %765, i32 0              |  818   %767 = extractelement <2 x float> %765, i32 0             
- 819   %768 = extractelement <2 x float> %765, i32 1              |  819   %768 = extractelement <2 x float> %765, i32 1             
- 820 | %769 = call <4 x float> (float, float, i64, i32, i32, ...~ |  820 | %769 = call <4 x float> (float, float, i64, i32, i32, ...~
- 821   %770 = call float @llvm.bifrost.ld.uniform.f32(i32 %3, i3~ |  821   %770 = call float @llvm.bifrost.ld.uniform.f32(i32 %3, i3~
- 822   %771 = call nsz malinnan float @llvm.fma.f32(float %770, ~ |  822   %771 = call nsz malinnan float @llvm.fma.f32(float %770, ~
- 823 | %772 = extractelement <4 x float> %769, i32 0              |  823 | %772 = extractelement <4 x float> %769, i32 1             
- 824   %773 = bitcast float %772 to i32                           |  824   %773 = bitcast float %772 to i32                          
- 825   %774 = extractelement <4 x float> %769, i32 0              |  825   %774 = extractelement <4 x float> %769, i32 0             
- 826   %775 = bitcast float %774 to i32                           |  826   %775 = bitcast float %774 to i32                          
+ 814   %763 = shufflevector <2 x float> %762, <2 x float> %761, ~ |  814   %763 = shufflevector <2 x float> %762, <2 x float> %761, ~
+ 815   %764 = call <2 x i1> @llvm.bifrost.isnan.v2i1.v2f32(<2 x ~ |  815   %764 = call <2 x i1> @llvm.bifrost.isnan.v2i1.v2f32(<2 x ~
+ 816   %765 = select nsz contract malinnan <2 x i1> %764, <2 x f~ |  816   %765 = select nsz contract malinnan <2 x i1> %764, <2 x f~
  ... | ...                                                        |  ... | ...                                                       
- 828   br label %741                                              |  828   br label %741                                             
  829   777: ; preds = %718                                        |  829   777: ; preds = %718                                       
  830   %778 = insertelement <1 x float> undef, float %67, i32 0   |  830   %778 = insertelement <1 x float> undef, float %67, i32 0  
- 831 | %779 = shufflevector <1 x float> %778, <1 x float> undef,~ |  831 | %779 = shufflevector <1 x float> %778, <1 x float> undef,~
+ 831   %779 = shufflevector <1 x float> %778, <1 x float> undef,~ |  831   %779 = shufflevector <1 x float> %778, <1 x float> undef,~
  832 | %780 = shufflevector <4 x float> %26, <4 x float> undef, ~ |  832 | %780 = shufflevector <4 x float> %26, <4 x float> undef, ~
- 833 | %781 = shufflevector <2 x float> %780, <2 x float> %779, ~ |  833 | %781 = shufflevector <2 x float> %780, <2 x float> %779, ~
- 834 | %782 = call i32 @llvm.bifrost.isnan.v2i1.v2f32(<2 x float~ |  834 | %782 = call <2 x i1> @llvm.bifrost.isnan.v2i1.v2f32(<2 x ~
- 835 | %783 = select nsz contract malinnan i1 %782, <2 x float> ~ |  835 | %783 = select nsz contract malinnan <2 x i1> %782, <2 x f~
- 836   %784 = shufflevector <2 x float> %783, <2 x float> undef,~ |  836   %784 = shufflevector <2 x float> %783, <2 x float> undef,~
- 837   %785 = extractelement <2 x float> %783, i32 0              |  837   %785 = extractelement <2 x float> %783, i32 0             
- 838   %786 = extractelement <2 x float> %783, i32 1              |  838   %786 = extractelement <2 x float> %783, i32 1             
- 839 | %787 = call <4 x float> (float, float, i64, i32, i32, ...~ |  839 | %787 = call <4 x float> (float, float, i64, i32, i32, ...~
- 840   %788 = call float @llvm.bifrost.ld.uniform.f32(i32 %3, i3~ |  840   %788 = call float @llvm.bifrost.ld.uniform.f32(i32 %3, i3~
- 841   %789 = call nsz malinnan float @llvm.fma.f32(float %788, ~ |  841   %789 = call nsz malinnan float @llvm.fma.f32(float %788, ~
- 842 | %790 = extractelement <4 x float> %787, i32 0              |  842 | %790 = extractelement <4 x float> %787, i32 1             
- 843   %791 = bitcast float %790 to i32                           |  843   %791 = bitcast float %790 to i32                          
- 844   %792 = extractelement <4 x float> %787, i32 0              |  844   %792 = extractelement <4 x float> %787, i32 0             
- 845   %793 = bitcast float %792 to i32                           |  845   %793 = bitcast float %792 to i32                          
+ 833   %781 = shufflevector <2 x float> %780, <2 x float> %779, ~ |  833   %781 = shufflevector <2 x float> %780, <2 x float> %779, ~
+ 834   %782 = call <2 x i1> @llvm.bifrost.isnan.v2i1.v2f32(<2 x ~ |  834   %782 = call <2 x i1> @llvm.bifrost.isnan.v2i1.v2f32(<2 x ~
+ 835   %783 = select nsz contract malinnan <2 x i1> %782, <2 x f~ |  835   %783 = select nsz contract malinnan <2 x i1> %782, <2 x f~
  ... | ...                                                        |  ... | ...                                                       
- 847   br label %732                                              |  847   br label %732                                             
  848   795: ; preds = %32                                         |  848   795: ; preds = %32                                        
  849   %796 = insertelement <1 x float> undef, float %57, i32 0   |  849   %796 = insertelement <1 x float> undef, float %57, i32 0  
- 850 | %797 = shufflevector <1 x float> %796, <1 x float> undef,~ |  850 | %797 = shufflevector <1 x float> %796, <1 x float> undef,~
+ 850   %797 = shufflevector <1 x float> %796, <1 x float> undef,~ |  850   %797 = shufflevector <1 x float> %796, <1 x float> undef,~
  851 | %798 = shufflevector <4 x float> %26, <4 x float> undef, ~ |  851 | %798 = shufflevector <4 x float> %26, <4 x float> undef, ~
- 852 | %799 = shufflevector <2 x float> %798, <2 x float> %797, ~ |  852 | %799 = shufflevector <2 x float> %798, <2 x float> %797, ~
- 853 | %800 = call i32 @llvm.bifrost.isnan.v2i1.v2f32(<2 x float~ |  853 | %800 = call <2 x i1> @llvm.bifrost.isnan.v2i1.v2f32(<2 x ~
- 854 | %801 = select nsz contract malinnan i1 %800, <2 x float> ~ |  854 | %801 = select nsz contract malinnan <2 x i1> %800, <2 x f~
- 855   %802 = shufflevector <2 x float> %801, <2 x float> undef,~ |  855   %802 = shufflevector <2 x float> %801, <2 x float> undef,~
- 856   %803 = extractelement <2 x float> %801, i32 0              |  856   %803 = extractelement <2 x float> %801, i32 0             
- 857   %804 = extractelement <2 x float> %801, i32 1              |  857   %804 = extractelement <2 x float> %801, i32 1             
- 858 | %805 = call <4 x float> (float, float, i64, i32, i32, ...~ |  858 | %805 = call <4 x float> (float, float, i64, i32, i32, ...~
- 859   %806 = call float @llvm.bifrost.ld.uniform.f32(i32 %3, i3~ |  859   %806 = call float @llvm.bifrost.ld.uniform.f32(i32 %3, i3~
- 860   %807 = call nsz malinnan float @llvm.fma.f32(float %806, ~ |  860   %807 = call nsz malinnan float @llvm.fma.f32(float %806, ~
- 861 | %808 = extractelement <4 x float> %805, i32 0              |  861 | %808 = extractelement <4 x float> %805, i32 1             
- 862   %809 = bitcast float %808 to i32                           |  862   %809 = bitcast float %808 to i32                          
- 863   %810 = extractelement <4 x float> %805, i32 0              |  863   %810 = extractelement <4 x float> %805, i32 0             
- 864   %811 = bitcast float %810 to i32                           |  864   %811 = bitcast float %810 to i32                          
+ 852   %799 = shufflevector <2 x float> %798, <2 x float> %797, ~ |  852   %799 = shufflevector <2 x float> %798, <2 x float> %797, ~
+ 853   %800 = call <2 x i1> @llvm.bifrost.isnan.v2i1.v2f32(<2 x ~ |  853   %800 = call <2 x i1> @llvm.bifrost.isnan.v2i1.v2f32(<2 x ~
+ 854   %801 = select nsz contract malinnan <2 x i1> %800, <2 x f~ |  854   %801 = select nsz contract malinnan <2 x i1> %800, <2 x f~
  ... | ...                                                        |  ... | ...                                                       
- 872   %818 = insertelement <1 x float> undef, float %817, i32 0  |  872   %818 = insertelement <1 x float> undef, float %817, i32 0 
- 873   %819 = shufflevector <1 x float> %818, <1 x float> undef,~ |  873   %819 = shufflevector <1 x float> %818, <1 x float> undef,~
- 874   %820 = shufflevector <4 x float> %816, <4 x float> %819, ~ |  874   %820 = shufflevector <4 x float> %816, <4 x float> %819, ~
- 875 | %821 = shufflevector <4 x float> %820, <4 x float> zeroin~ |  875 | %821 = shufflevector <4 x float> %820, <4 x float> zeroin~
- 876   br label %345                                              |  876   br label %345                                             
- 877   822: ; preds = %1                                          |  877   822: ; preds = %1                                         
- 878   %823 = call i1 @llvm.bifrost.isnan.i1.f32(float 0.000000e~ |  878   %823 = call i1 @llvm.bifrost.isnan.i1.f32(float 0.000000e~
- 879   %824 = shufflevector <4 x float> %23, <4 x float> undef, ~ |  879   %824 = shufflevector <4 x float> %23, <4 x float> undef, ~
- 880 | %825 = call i32 @llvm.bifrost.isnan.v2i1.v2f32(<2 x float~ |  880 | %825 = call <2 x i1> @llvm.bifrost.isnan.v2i1.v2f32(<2 x ~
- 881 | %826 = select nsz contract malinnan i1 %825, <2 x float> ~ |  881 | %826 = select nsz contract malinnan <2 x i1> %825, <2 x f~
- 882   %827 = shufflevector <2 x float> %826, <2 x float> undef,~ |  882   %827 = shufflevector <2 x float> %826, <2 x float> undef,~
- 883   %828 = extractelement <2 x float> %826, i32 0              |  883   %828 = extractelement <2 x float> %826, i32 0             
- 884   %829 = extractelement <2 x float> %826, i32 1              |  884   %829 = extractelement <2 x float> %826, i32 1             
- 885 | %830 = call <4 x float> (float, float, i64, i32, i32, ...~ |  885 | %830 = call <4 x float> (float, float, i64, i32, i32, ...~
+ 885   %830 = call <4 x float> (float, float, i64, i32, i32, ...~ |  885   %830 = call <4 x float> (float, float, i64, i32, i32, ...~
  886   %831 = extractelement <4 x float> %830, i32 0              |  886   %831 = extractelement <4 x float> %830, i32 0             
  887   %832 = call i1 @llvm.bifrost.isnan.i1.f32(float %831)      |  887   %832 = call i1 @llvm.bifrost.isnan.i1.f32(float %831)     
  888 | %833 = fcmp nsz contract malinnan one float %831, 0.00000~ |  888 | %833 = fcmp nsz contract malinnan ogt float %831, 0.00000~
@@ -845,16 +568,14 @@ LINE | Python pycmpbe                                             | LINE | Oracl
  891   %836 = or i1 %835, %832                                    |  891   %836 = or i1 %835, %832                                   
  892   %837 = or i1 %836, %823                                    |  892   %837 = or i1 %836, %823                                   
  893   %838 = call float @llvm.bifrost.ld.uniform.f32(i32 %4, i3~ |  893   %838 = call float @llvm.bifrost.ld.uniform.f32(i32 %4, i3~
- 894 | %839 = extractelement <4 x float> %830, i32 0              |  894 | %839 = extractelement <4 x float> %830, i32 1             
+ 894   %839 = extractelement <4 x float> %830, i32 1              |  894   %839 = extractelement <4 x float> %830, i32 1             
  895 | %840 = fcmp nsz contract malinnan one float %839, %838     |  895 | %840 = fcmp nsz contract malinnan olt float %839, %838    
  896   %841 = or i1 %840, %837                                    |  896   %841 = or i1 %840, %837                                   
  897   %842 = select i1 %841, i32 1, i32 0                        |  897   %842 = select i1 %841, i32 1, i32 0                       
  898   %843 = icmp eq i32 %842, 0                                 |  898   %843 = icmp eq i32 %842, 0                                
  ... | ...                                                        |  ... | ...                                                       
- 911   %855 = bitcast i32 %854 to float                           |  911   %855 = bitcast i32 %854 to float                          
- 912   %856 = bitcast i32 %853 to float                           |  912   %856 = bitcast i32 %853 to float                          
  913   %857 = bitcast i32 %852 to float                           |  913   %857 = bitcast i32 %852 to float                          
- 914 | br i1 %0, label %1500, label %858                          |  914 | br i1 %843, label %1500, label %858                       
+ 914   br i1 %843, label %1500, label %858                        |  914   br i1 %843, label %1500, label %858                       
  915   858: ; preds = %851, %1523                                 |  915   858: ; preds = %851, %1523                                
  916 | %859 = phi i32 [ %1527, %1523 ], [ %842, %851 ]            |  916 | %859 = phi i32 [ %842, %851 ], [ %1527, %1523 ]           
  917 | %860 = phi i32 [ %1526, %1523 ], [ %854, %851 ]            |  917 | %860 = phi i32 [ %854, %851 ], [ %1526, %1523 ]           
@@ -872,10 +593,8 @@ LINE | Python pycmpbe                                             | LINE | Oracl
  929   %872 = select i1 %868, i32 %862, i32 0                     |  929   %872 = select i1 %868, i32 %862, i32 0                    
  930   %873 = select i1 %868, i32 %861, i32 0                     |  930   %873 = select i1 %868, i32 %861, i32 0                    
  ... | ...                                                        |  ... | ...                                                       
- 939   %882 = select i1 %868, i32 %862, i32 %866                  |  939   %882 = select i1 %868, i32 %862, i32 %866                 
- 940   %883 = select i1 %868, i32 %861, i32 %865                  |  940   %883 = select i1 %868, i32 %861, i32 %865                 
  941   %884 = select i1 %868, i32 %860, i32 %864                  |  941   %884 = select i1 %868, i32 %860, i32 %864                 
- 942 | br i1 %869, label %1420, label %885                        |  942 | br i1 %871, label %1420, label %885                       
+ 942   br i1 %871, label %1420, label %885                        |  942   br i1 %871, label %1420, label %885                       
  943   885: ; preds = %858, %1433                                 |  943   885: ; preds = %858, %1433                                
  944 | %886 = phi i1 [ %1431, %1433 ], [ 0, %858 ]                |  944 | %886 = phi i1 [ %1431, %1433 ], [ false, %858 ]           
  945   %887 = phi i32 [ %1423, %1433 ], [ 0, %858 ]               |  945   %887 = phi i32 [ %1423, %1433 ], [ 0, %858 ]              
@@ -898,33 +617,8 @@ LINE | Python pycmpbe                                             | LINE | Oracl
  973 | %914 = icmp eq i32 %898, 0                                 |  973 | %914 = icmp ne i32 %898, 0                                
  974   %915 = or i1 %914, %913                                    |  974   %915 = or i1 %914, %913                                   
  975   %916 = xor i1 %915, true                                   |  975   %916 = xor i1 %915, true                                  
- 976 | %917 = extractelement <4 x float> %23, i32 0               |  976 | %917 = extractelement <4 x float> %23, i32 2              
- 977   br i1 %916, label %1361, label %918                        |  977   br i1 %916, label %1361, label %918                       
- 978   918: ; preds = %896, %1361                                 |  978   918: ; preds = %896, %1361                                
- 979   %919 = phi i32 [ %1378, %1361 ], [ %897, %896 ]            |  979   %919 = phi i32 [ %1378, %1361 ], [ %897, %896 ]           
+ 976   %917 = extractelement <4 x float> %23, i32 2               |  976   %917 = extractelement <4 x float> %23, i32 2              
  ... | ...                                                        |  ... | ...                                                       
- 984   %924 = bitcast i32 %919 to float                           |  984   %924 = bitcast i32 %919 to float                          
- 985   %925 = call nsz malinnan float @llvm.fma.f32(float %922, ~ |  985   %925 = call nsz malinnan float @llvm.fma.f32(float %922, ~
- 986   %926 = call nsz malinnan float @llvm.fma.f32(float %923, ~ |  986   %926 = call nsz malinnan float @llvm.fma.f32(float %923, ~
- 987 | %927 = shufflevector <4 x float> %23, <4 x float> undef, ~ |  987 | %927 = shufflevector <4 x float> %23, <4 x float> undef, ~
- 988 | %928 = call i32 @llvm.bifrost.isnan.v2i1.v2f32(<2 x float~ |  988 | %928 = call <2 x i1> @llvm.bifrost.isnan.v2i1.v2f32(<2 x ~
- 989 | %929 = select nsz contract malinnan i1 %928, <2 x float> ~ |  989 | %929 = select nsz contract malinnan <2 x i1> %928, <2 x f~
- 990   %930 = shufflevector <2 x float> %929, <2 x float> undef,~ |  990   %930 = shufflevector <2 x float> %929, <2 x float> undef,~
- 991   %931 = extractelement <2 x float> %929, i32 0              |  991   %931 = extractelement <2 x float> %929, i32 0             
- 992   %932 = extractelement <2 x float> %929, i32 1              |  992   %932 = extractelement <2 x float> %929, i32 1             
- 993 | %933 = call <4 x float> (float, float, i64, i32, i32, ...~ |  993 | %933 = call <4 x float> (float, float, i64, i32, i32, ...~
- 994   %934 = insertelement <1 x float> undef, float %925, i32 0  |  994   %934 = insertelement <1 x float> undef, float %925, i32 0 
- 995   %935 = shufflevector <1 x float> %934, <1 x float> undef,~ |  995   %935 = shufflevector <1 x float> %934, <1 x float> undef,~
- 996   %936 = insertelement <1 x float> undef, float %926, i32 0  |  996   %936 = insertelement <1 x float> undef, float %926, i32 0 
- 997   %937 = shufflevector <1 x float> %936, <1 x float> undef,~ |  997   %937 = shufflevector <1 x float> %936, <1 x float> undef,~
- 998   %938 = shufflevector <2 x float> %935, <2 x float> %937, ~ |  998   %938 = shufflevector <2 x float> %935, <2 x float> %937, ~
- 999 | %939 = call i32 @llvm.bifrost.isnan.v2i1.v2f32(<2 x float~ |  999 | %939 = call <2 x i1> @llvm.bifrost.isnan.v2i1.v2f32(<2 x ~
-1000 | %940 = select nsz contract malinnan i1 %939, <2 x float> ~ | 1000 | %940 = select nsz contract malinnan <2 x i1> %939, <2 x f~
-1001   %941 = shufflevector <2 x float> %940, <2 x float> undef,~ | 1001   %941 = shufflevector <2 x float> %940, <2 x float> undef,~
-1002   %942 = extractelement <2 x float> %940, i32 0              | 1002   %942 = extractelement <2 x float> %940, i32 0             
-1003   %943 = extractelement <2 x float> %940, i32 1              | 1003   %943 = extractelement <2 x float> %940, i32 1             
-1004 | %944 = call <4 x float> (float, float, i64, i32, i32, ...~ | 1004 | %944 = call <4 x float> (float, float, i64, i32, i32, ...~
-1005   %945 = extractelement <4 x float> %944, i32 0              | 1005   %945 = extractelement <4 x float> %944, i32 0             
 1006   %946 = call float @llvm.bifrost.ld.uniform.f32(i32 %3, i3~ | 1006   %946 = call float @llvm.bifrost.ld.uniform.f32(i32 %3, i3~
 1007   %947 = call nsz malinnan float @llvm.fma.f32(float %946, ~ | 1007   %947 = call nsz malinnan float @llvm.fma.f32(float %946, ~
 1008   %948 = extractelement <4 x float> %933, i32 0              | 1008   %948 = extractelement <4 x float> %933, i32 0             
@@ -934,10 +628,9 @@ LINE | Python pycmpbe                                             | LINE | Oracl
 1012   %952 = call i1 @llvm.bifrost.isnan.i1.f32(float %948)      | 1012   %952 = call i1 @llvm.bifrost.isnan.i1.f32(float %948)     
 1013   %953 = or i1 %951, %952                                    | 1013   %953 = or i1 %951, %952                                   
  ... | ...                                                        |  ... | ...                                                       
-1017   %957 = call nsz malinnan float @llvm.fma.f32(float %945, ~ | 1017   %957 = call nsz malinnan float @llvm.fma.f32(float %945, ~
 1018   %958 = call nsz malinnan float @llvm.fma.f32(float %957, ~ | 1018   %958 = call nsz malinnan float @llvm.fma.f32(float %957, ~
 1019   %959 = call float @llvm.bifrost.ld.uniform.f32(i32 %4, i3~ | 1019   %959 = call float @llvm.bifrost.ld.uniform.f32(i32 %4, i3~
-1020 | %960 = extractelement <4 x float> %933, i32 0              | 1020 | %960 = extractelement <4 x float> %933, i32 1             
+1020   %960 = extractelement <4 x float> %933, i32 1              | 1020   %960 = extractelement <4 x float> %933, i32 1             
 1021 | %961 = fcmp nsz contract malinnan one float %960, %959     | 1021 | %961 = fcmp nsz contract malinnan ole float %960, %959    
 1022   %962 = or i1 %961, %955                                    | 1022   %962 = or i1 %961, %955                                   
 1023   %963 = bitcast float %948 to i32                           | 1023   %963 = bitcast float %948 to i32                          
@@ -956,12 +649,9 @@ LINE | Python pycmpbe                                             | LINE | Oracl
 1042   %981 = shufflevector <1 x float> %980, <1 x float> undef,~ | 1042   %981 = shufflevector <1 x float> %980, <1 x float> undef,~
 1043 | %982 = shufflevector <4 x float> %26, <4 x float> undef, ~ | 1043 | %982 = shufflevector <4 x float> %26, <4 x float> undef, ~
 1044   %983 = shufflevector <2 x float> %981, <2 x float> %982, ~ | 1044   %983 = shufflevector <2 x float> %981, <2 x float> %982, ~
-1045 | %984 = call i32 @llvm.bifrost.isnan.v2i1.v2f32(<2 x float~ | 1045 | %984 = call <2 x i1> @llvm.bifrost.isnan.v2i1.v2f32(<2 x ~
-1046 | %985 = select nsz contract malinnan i1 %984, <2 x float> ~ | 1046 | %985 = select nsz contract malinnan <2 x i1> %984, <2 x f~
-1047   %986 = shufflevector <2 x float> %985, <2 x float> undef,~ | 1047   %986 = shufflevector <2 x float> %985, <2 x float> undef,~
-1048   %987 = extractelement <2 x float> %985, i32 0              | 1048   %987 = extractelement <2 x float> %985, i32 0             
-1049   %988 = extractelement <2 x float> %985, i32 1              | 1049   %988 = extractelement <2 x float> %985, i32 1             
-1050 | %989 = call <4 x float> (float, float, i64, i32, i32, ...~ | 1050 | %989 = call <4 x float> (float, float, i64, i32, i32, ...~
+1045   %984 = call <2 x i1> @llvm.bifrost.isnan.v2i1.v2f32(<2 x ~ | 1045   %984 = call <2 x i1> @llvm.bifrost.isnan.v2i1.v2f32(<2 x ~
+1046   %985 = select nsz contract malinnan <2 x i1> %984, <2 x f~ | 1046   %985 = select nsz contract malinnan <2 x i1> %984, <2 x f~
+ ... | ...                                                        |  ... | ...                                                       
 1051   %990 = extractelement <4 x float> %989, i32 0              | 1051   %990 = extractelement <4 x float> %989, i32 0             
 1052   br i1 %977, label %1269, label %991                        | 1052   br i1 %977, label %1269, label %991                       
 1053   991: ; preds = %966, %1292                                 | 1053   991: ; preds = %966, %1292                                
@@ -981,10 +671,8 @@ LINE | Python pycmpbe                                             | LINE | Oracl
 1067   %1005 = select i1 %1001, i32 %995, i32 0                   | 1067   %1005 = select i1 %1001, i32 %995, i32 0                  
 1068   %1006 = select i1 %1001, i32 %993, i32 0                   | 1068   %1006 = select i1 %1001, i32 %993, i32 0                  
  ... | ...                                                        |  ... | ...                                                       
-1077   %1015 = select i1 %1001, i32 %995, i32 %999                | 1077   %1015 = select i1 %1001, i32 %995, i32 %999               
-1078   %1016 = select i1 %1001, i32 %993, i32 %998                | 1078   %1016 = select i1 %1001, i32 %993, i32 %998               
 1079   %1017 = select i1 %1001, i32 %992, i32 %997                | 1079   %1017 = select i1 %1001, i32 %992, i32 %997               
-1080 | br i1 %1002, label %1189, label %1018                      | 1080 | br i1 %1004, label %1189, label %1018                     
+1080   br i1 %1004, label %1189, label %1018                      | 1080   br i1 %1004, label %1189, label %1018                     
 1081   1018: ; preds = %991, %1202                                | 1081   1018: ; preds = %991, %1202                               
 1082 | %1019 = phi i1 [ %1200, %1202 ], [ 0, %991 ]               | 1082 | %1019 = phi i1 [ %1200, %1202 ], [ false, %991 ]          
 1083   %1020 = phi i32 [ %1192, %1202 ], [ 0, %991 ]              | 1083   %1020 = phi i32 [ %1192, %1202 ], [ 0, %991 ]             
@@ -1007,85 +695,29 @@ LINE | Python pycmpbe                                             | LINE | Oracl
 1124   %1059 = insertelement <1 x float> undef, float %1058, i32~ | 1124   %1059 = insertelement <1 x float> undef, float %1058, i32~
 1125   %1060 = shufflevector <1 x float> %1059, <1 x float> unde~ | 1125   %1060 = shufflevector <1 x float> %1059, <1 x float> unde~
 1126   %1061 = insertelement <1 x float> undef, float %1057, i32~ | 1126   %1061 = insertelement <1 x float> undef, float %1057, i32~
-1127   %1062 = shufflevector <1 x float> %1061, <1 x float> unde~ | 1127   %1062 = shufflevector <1 x float> %1061, <1 x float> unde~
-1128   %1063 = shufflevector <2 x float> %1060, <2 x float> %106~ | 1128   %1063 = shufflevector <2 x float> %1060, <2 x float> %106~
-1129 | %1064 = call i32 @llvm.bifrost.isnan.v2i1.v2f32(<2 x floa~ | 1129 | %1064 = call <2 x i1> @llvm.bifrost.isnan.v2i1.v2f32(<2 x~
-1130 | %1065 = select nsz contract malinnan i1 %1064, <2 x float~ | 1130 | %1065 = select nsz contract malinnan <2 x i1> %1064, <2 x~
-1131   %1066 = shufflevector <2 x float> %1065, <2 x float> unde~ | 1131   %1066 = shufflevector <2 x float> %1065, <2 x float> unde~
-1132   %1067 = extractelement <2 x float> %1065, i32 0            | 1132   %1067 = extractelement <2 x float> %1065, i32 0           
-1133   %1068 = extractelement <2 x float> %1065, i32 1            | 1133   %1068 = extractelement <2 x float> %1065, i32 1           
-1134 | %1069 = call <4 x float> (float, float, i64, i32, i32, ..~ | 1134 | %1069 = call <4 x float> (float, float, i64, i32, i32, ..~
-1135   %1070 = extractelement <4 x float> %1069, i32 0            | 1135   %1070 = extractelement <4 x float> %1069, i32 0           
-1136   %1071 = call float @llvm.bifrost.ld.uniform.f32(i32 %4, i~ | 1136   %1071 = call float @llvm.bifrost.ld.uniform.f32(i32 %4, i~
-1137   %1072 = call nsz malinnan float @llvm.fma.f32(float %1070~ | 1137   %1072 = call nsz malinnan float @llvm.fma.f32(float %1070~
  ... | ...                                                        |  ... | ...                                                       
 1140   %1075 = call nsz malinnan float @llvm.fma.f32(float %1072~ | 1140   %1075 = call nsz malinnan float @llvm.fma.f32(float %1072~
 1141   %1076 = insertelement <1 x float> undef, float %1075, i32~ | 1141   %1076 = insertelement <1 x float> undef, float %1075, i32~
 1142   %1077 = shufflevector <1 x float> %1076, <1 x float> unde~ | 1142   %1077 = shufflevector <1 x float> %1076, <1 x float> unde~
 1143 | %1078 = shufflevector <4 x float> %26, <4 x float> undef,~ | 1143 | %1078 = shufflevector <4 x float> %26, <4 x float> undef,~
 1144   %1079 = shufflevector <2 x float> %1077, <2 x float> %107~ | 1144   %1079 = shufflevector <2 x float> %1077, <2 x float> %107~
-1145 | %1080 = call i32 @llvm.bifrost.isnan.v2i1.v2f32(<2 x floa~ | 1145 | %1080 = call <2 x i1> @llvm.bifrost.isnan.v2i1.v2f32(<2 x~
-1146 | %1081 = select nsz contract malinnan i1 %1080, <2 x float~ | 1146 | %1081 = select nsz contract malinnan <2 x i1> %1080, <2 x~
+1145   %1080 = call <2 x i1> @llvm.bifrost.isnan.v2i1.v2f32(<2 x~ | 1145   %1080 = call <2 x i1> @llvm.bifrost.isnan.v2i1.v2f32(<2 x~
+1146   %1081 = select nsz contract malinnan <2 x i1> %1080, <2 x~ | 1146   %1081 = select nsz contract malinnan <2 x i1> %1080, <2 x~
 1147   %1082 = shufflevector <2 x float> %1081, <2 x float> unde~ | 1147   %1082 = shufflevector <2 x float> %1081, <2 x float> unde~
 1148   %1083 = extractelement <2 x float> %1081, i32 0            | 1148   %1083 = extractelement <2 x float> %1081, i32 0           
 1149   %1084 = extractelement <2 x float> %1081, i32 1            | 1149   %1084 = extractelement <2 x float> %1081, i32 1           
 1150 | %1085 = call <4 x float> (float, float, i64, i32, i32, ..~ | 1150 | %1085 = call <4 x float> (float, float, i64, i32, i32, ..~
 1151   %1086 = extractelement <4 x float> %1085, i32 0            | 1151   %1086 = extractelement <4 x float> %1085, i32 0           
 1152   %1087 = fmul nsz malinnan float %990, 4.000000e+00         | 1152   %1087 = fmul nsz malinnan float %990, 4.000000e+00        
-1153 | ; unmapped op_169.f32(%1087)                               | 1153 | %1088 = call nsz contract malinnan float @llvm.bifrost.fr~
-1154   %1089 = extractelement <4 x float> %20, i32 0              | 1154   %1089 = extractelement <4 x float> %20, i32 0             
-1155   %1090 = fneg nsz contract malinnan float %1089             | 1155   %1090 = fneg nsz contract malinnan float %1089            
-1156   %1091 = call float @llvm.bifrost.ld.uniform.f32(i32 %3, i~ | 1156   %1091 = call float @llvm.bifrost.ld.uniform.f32(i32 %3, i~
-1157   %1092 = call nsz malinnan float @llvm.fma.f32(float %958,~ | 1157   %1092 = call nsz malinnan float @llvm.fma.f32(float %958,~
-1158   %1093 = call nsz malinnan float @llvm.fma.f32(float %1075~ | 1158   %1093 = call nsz malinnan float @llvm.fma.f32(float %1075~
-1159 | ; unmapped op_169.f32(%1092)                               | 1159 | %1094 = call nsz contract malinnan float @llvm.bifrost.fr~
-1160 | ; unmapped op_169.f32(%1093)                               | 1160 | %1095 = call nsz contract malinnan float @llvm.bifrost.fr~
-1161   %1096 = call nsz contract malinnan float @llvm.fabs.f32(f~ | 1161   %1096 = call nsz contract malinnan float @llvm.fabs.f32(f~
-1162 | %1097 = call nsz malinnan float @llvm.bifrost.rsqrt.fast.~ | 1162 | %1097 = call nsz contract malinnan float @llvm.bifrost.rs~
-1163   %1098 = call nsz contract malinnan float @llvm.fabs.f32(f~ | 1163   %1098 = call nsz contract malinnan float @llvm.fabs.f32(f~
-1164 | %1099 = call nsz malinnan float @llvm.bifrost.rsqrt.fast.~ | 1164 | %1099 = call nsz contract malinnan float @llvm.bifrost.rs~
-1165   %1100 = call nsz malinnan float @llvm.bifrost.recip.fast.~ | 1165   %1100 = call nsz malinnan float @llvm.bifrost.recip.fast.~
-1166   %1101 = fmul nsz malinnan float %1100, 1.000000e+00        | 1166   %1101 = fmul nsz malinnan float %1100, 1.000000e+00       
-1167   %1102 = call nsz malinnan float @llvm.fma.f32(float %1088~ | 1167   %1102 = call nsz malinnan float @llvm.fma.f32(float %1088~
-1168   %1103 = call float @llvm.bifrost.ld.uniform.f32(i32 %4, i~ | 1168   %1103 = call float @llvm.bifrost.ld.uniform.f32(i32 %4, i~
-1169 | %1104 = call nsz malinnan float @llvm.fma.f32(float %1102~ | 1169 | %1104 = call nsz malinnan float @llvm.fma.f32(float %1102~
-1170   %1105 = fmul nsz malinnan float %1086, 4.000000e+00        | 1170   %1105 = fmul nsz malinnan float %1086, 4.000000e+00       
-1171 | ; unmapped op_169.f32(%1105)                               | 1171 | %1106 = call nsz contract malinnan float @llvm.bifrost.fr~
-1172   %1107 = call nsz malinnan float @llvm.bifrost.recip.fast.~ | 1172   %1107 = call nsz malinnan float @llvm.bifrost.recip.fast.~
-1173   %1108 = fmul nsz malinnan float %1107, 1.000000e+00        | 1173   %1108 = fmul nsz malinnan float %1107, 1.000000e+00       
-1174   %1109 = call nsz malinnan float @llvm.fma.f32(float %1106~ | 1174   %1109 = call nsz malinnan float @llvm.fma.f32(float %1106~
+1153   %1088 = call nsz contract malinnan float @llvm.bifrost.fr~ | 1153   %1088 = call nsz contract malinnan float @llvm.bifrost.fr~
  ... | ...                                                        |  ... | ...                                                       
-1182   %1117 = insertelement <1 x float> undef, float %1114, i32~ | 1182   %1117 = insertelement <1 x float> undef, float %1114, i32~
-1183   %1118 = shufflevector <1 x float> %1117, <1 x float> unde~ | 1183   %1118 = shufflevector <1 x float> %1117, <1 x float> unde~
-1184   %1119 = shufflevector <2 x float> %1116, <2 x float> %111~ | 1184   %1119 = shufflevector <2 x float> %1116, <2 x float> %111~
-1185 | %1120 = call i32 @llvm.bifrost.isnan.v2i1.v2f32(<2 x floa~ | 1185 | %1120 = call <2 x i1> @llvm.bifrost.isnan.v2i1.v2f32(<2 x~
-1186 | %1121 = select nsz contract malinnan i1 %1120, <2 x float~ | 1186 | %1121 = select nsz contract malinnan <2 x i1> %1120, <2 x~
-1187   %1122 = shufflevector <2 x float> %1121, <2 x float> unde~ | 1187   %1122 = shufflevector <2 x float> %1121, <2 x float> unde~
-1188   %1123 = extractelement <2 x float> %1121, i32 0            | 1188   %1123 = extractelement <2 x float> %1121, i32 0           
-1189   %1124 = extractelement <2 x float> %1121, i32 1            | 1189   %1124 = extractelement <2 x float> %1121, i32 1           
-1190 | %1125 = call <4 x float> (float, float, i64, i32, i32, ..~ | 1190 | %1125 = call <4 x float> (float, float, i64, i32, i32, ..~
-1191   %1126 = extractelement <4 x float> %1125, i32 0            | 1191   %1126 = extractelement <4 x float> %1125, i32 0           
-1192   %1127 = bitcast float %1126 to i32                         | 1192   %1127 = bitcast float %1126 to i32                        
-1193 | %1128 = extractelement <4 x float> %1125, i32 0            | 1193 | %1128 = extractelement <4 x float> %1125, i32 1           
-1194   %1129 = bitcast float %1128 to i32                         | 1194   %1129 = bitcast float %1128 to i32                        
-1195   br label %27                                               | 1195   br label %27                                              
 1196   1130: ; preds = %1029                                      | 1196   1130: ; preds = %1029                                     
 1197   %1131 = insertelement <1 x float> undef, float %1036, i32~ | 1197   %1131 = insertelement <1 x float> undef, float %1036, i32~
 1198   %1132 = shufflevector <1 x float> %1131, <1 x float> unde~ | 1198   %1132 = shufflevector <1 x float> %1131, <1 x float> unde~
 1199 | %1133 = shufflevector <4 x float> %23, <4 x float> undef,~ | 1199 | %1133 = shufflevector <4 x float> %23, <4 x float> undef,~
 1200   %1134 = shufflevector <2 x float> %1132, <2 x float> %113~ | 1200   %1134 = shufflevector <2 x float> %1132, <2 x float> %113~
-1201 | %1135 = call i32 @llvm.bifrost.isnan.v2i1.v2f32(<2 x floa~ | 1201 | %1135 = call <2 x i1> @llvm.bifrost.isnan.v2i1.v2f32(<2 x~
-1202 | %1136 = select nsz contract malinnan i1 %1135, <2 x float~ | 1202 | %1136 = select nsz contract malinnan <2 x i1> %1135, <2 x~
-1203   %1137 = shufflevector <2 x float> %1136, <2 x float> unde~ | 1203   %1137 = shufflevector <2 x float> %1136, <2 x float> unde~
-1204   %1138 = extractelement <2 x float> %1136, i32 0            | 1204   %1138 = extractelement <2 x float> %1136, i32 0           
-1205   %1139 = extractelement <2 x float> %1136, i32 1            | 1205   %1139 = extractelement <2 x float> %1136, i32 1           
-1206 | %1140 = call <4 x float> (float, float, i64, i32, i32, ..~ | 1206 | %1140 = call <4 x float> (float, float, i64, i32, i32, ..~
-1207   %1141 = call float @llvm.bifrost.ld.uniform.f32(i32 %3, i~ | 1207   %1141 = call float @llvm.bifrost.ld.uniform.f32(i32 %3, i~
-1208   %1142 = call nsz malinnan float @llvm.fma.f32(float %1141~ | 1208   %1142 = call nsz malinnan float @llvm.fma.f32(float %1141~
-1209 | %1143 = extractelement <4 x float> %1140, i32 0            | 1209 | %1143 = extractelement <4 x float> %1140, i32 1           
-1210   %1144 = bitcast float %1143 to i32                         | 1210   %1144 = bitcast float %1143 to i32                        
-1211   %1145 = extractelement <4 x float> %1140, i32 0            | 1211   %1145 = extractelement <4 x float> %1140, i32 0           
-1212   %1146 = bitcast float %1145 to i32                         | 1212   %1146 = bitcast float %1145 to i32                        
+1201   %1135 = call <2 x i1> @llvm.bifrost.isnan.v2i1.v2f32(<2 x~ | 1201   %1135 = call <2 x i1> @llvm.bifrost.isnan.v2i1.v2f32(<2 x~
+1202   %1136 = select nsz contract malinnan <2 x i1> %1135, <2 x~ | 1202   %1136 = select nsz contract malinnan <2 x i1> %1135, <2 x~
  ... | ...                                                        |  ... | ...                                                       
 1219   %1152 = icmp eq i32 %1027, 0                               | 1219   %1152 = icmp eq i32 %1027, 0                              
 1220   br i1 %1152, label %1158, label %1153                      | 1220   br i1 %1152, label %1158, label %1153                     
@@ -1114,20 +746,8 @@ LINE | Python pycmpbe                                             | LINE | Oracl
 1243   %1173 = shufflevector <1 x float> %1172, <1 x float> unde~ | 1243   %1173 = shufflevector <1 x float> %1172, <1 x float> unde~
 1244 | %1174 = shufflevector <4 x float> %23, <4 x float> undef,~ | 1244 | %1174 = shufflevector <4 x float> %23, <4 x float> undef,~
 1245   %1175 = shufflevector <2 x float> %1173, <2 x float> %117~ | 1245   %1175 = shufflevector <2 x float> %1173, <2 x float> %117~
-1246 | %1176 = call i32 @llvm.bifrost.isnan.v2i1.v2f32(<2 x floa~ | 1246 | %1176 = call <2 x i1> @llvm.bifrost.isnan.v2i1.v2f32(<2 x~
-1247 | %1177 = select nsz contract malinnan i1 %1176, <2 x float~ | 1247 | %1177 = select nsz contract malinnan <2 x i1> %1176, <2 x~
-1248   %1178 = shufflevector <2 x float> %1177, <2 x float> unde~ | 1248   %1178 = shufflevector <2 x float> %1177, <2 x float> unde~
-1249   %1179 = extractelement <2 x float> %1177, i32 0            | 1249   %1179 = extractelement <2 x float> %1177, i32 0           
-1250   %1180 = extractelement <2 x float> %1177, i32 1            | 1250   %1180 = extractelement <2 x float> %1177, i32 1           
-1251 | %1181 = call <4 x float> (float, float, i64, i32, i32, ..~ | 1251 | %1181 = call <4 x float> (float, float, i64, i32, i32, ..~
-1252   %1182 = call float @llvm.bifrost.ld.uniform.f32(i32 %3, i~ | 1252   %1182 = call float @llvm.bifrost.ld.uniform.f32(i32 %3, i~
-1253   %1183 = call nsz malinnan float @llvm.fma.f32(float %1182~ | 1253   %1183 = call nsz malinnan float @llvm.fma.f32(float %1182~
-1254   %1184 = extractelement <4 x float> %1181, i32 0            | 1254   %1184 = extractelement <4 x float> %1181, i32 0           
-1255   %1185 = bitcast float %1184 to i32                         | 1255   %1185 = bitcast float %1184 to i32                        
-1256 | %1186 = extractelement <4 x float> %1181, i32 0            | 1256 | %1186 = extractelement <4 x float> %1181, i32 1           
-1257   %1187 = bitcast float %1186 to i32                         | 1257   %1187 = bitcast float %1186 to i32                        
-1258   %1188 = bitcast float %1183 to i32                         | 1258   %1188 = bitcast float %1183 to i32                        
-1259   br label %1153                                             | 1259   br label %1153                                            
+1246   %1176 = call <2 x i1> @llvm.bifrost.isnan.v2i1.v2f32(<2 x~ | 1246   %1176 = call <2 x i1> @llvm.bifrost.isnan.v2i1.v2f32(<2 x~
+1247   %1177 = select nsz contract malinnan <2 x i1> %1176, <2 x~ | 1247   %1177 = select nsz contract malinnan <2 x i1> %1176, <2 x~
  ... | ...                                                        |  ... | ...                                                       
 1261   %1190 = xor i1 %1000, true                                 | 1261   %1190 = xor i1 %1000, true                                
 1262   br i1 %1190, label %1238, label %1191                      | 1262   br i1 %1190, label %1238, label %1191                     
@@ -1167,20 +787,8 @@ LINE | Python pycmpbe                                             | LINE | Oracl
 1297   %1222 = shufflevector <1 x float> %1221, <1 x float> unde~ | 1297   %1222 = shufflevector <1 x float> %1221, <1 x float> unde~
 1298 | %1223 = shufflevector <4 x float> %23, <4 x float> undef,~ | 1298 | %1223 = shufflevector <4 x float> %23, <4 x float> undef,~
 1299   %1224 = shufflevector <2 x float> %1222, <2 x float> %122~ | 1299   %1224 = shufflevector <2 x float> %1222, <2 x float> %122~
-1300 | %1225 = call i32 @llvm.bifrost.isnan.v2i1.v2f32(<2 x floa~ | 1300 | %1225 = call <2 x i1> @llvm.bifrost.isnan.v2i1.v2f32(<2 x~
-1301 | %1226 = select nsz contract malinnan i1 %1225, <2 x float~ | 1301 | %1226 = select nsz contract malinnan <2 x i1> %1225, <2 x~
-1302   %1227 = shufflevector <2 x float> %1226, <2 x float> unde~ | 1302   %1227 = shufflevector <2 x float> %1226, <2 x float> unde~
-1303   %1228 = extractelement <2 x float> %1226, i32 0            | 1303   %1228 = extractelement <2 x float> %1226, i32 0           
-1304   %1229 = extractelement <2 x float> %1226, i32 1            | 1304   %1229 = extractelement <2 x float> %1226, i32 1           
-1305 | %1230 = call <4 x float> (float, float, i64, i32, i32, ..~ | 1305 | %1230 = call <4 x float> (float, float, i64, i32, i32, ..~
-1306   %1231 = call float @llvm.bifrost.ld.uniform.f32(i32 %3, i~ | 1306   %1231 = call float @llvm.bifrost.ld.uniform.f32(i32 %3, i~
-1307   %1232 = call nsz malinnan float @llvm.fma.f32(float %1231~ | 1307   %1232 = call nsz malinnan float @llvm.fma.f32(float %1231~
-1308   %1233 = extractelement <4 x float> %1230, i32 0            | 1308   %1233 = extractelement <4 x float> %1230, i32 0           
-1309   %1234 = bitcast float %1233 to i32                         | 1309   %1234 = bitcast float %1233 to i32                        
-1310 | %1235 = extractelement <4 x float> %1230, i32 0            | 1310 | %1235 = extractelement <4 x float> %1230, i32 1           
-1311   %1236 = bitcast float %1235 to i32                         | 1311   %1236 = bitcast float %1235 to i32                        
-1312   %1237 = bitcast float %1232 to i32                         | 1312   %1237 = bitcast float %1232 to i32                        
-1313   br label %1202                                             | 1313   br label %1202                                            
+1300   %1225 = call <2 x i1> @llvm.bifrost.isnan.v2i1.v2f32(<2 x~ | 1300   %1225 = call <2 x i1> @llvm.bifrost.isnan.v2i1.v2f32(<2 x~
+1301   %1226 = select nsz contract malinnan <2 x i1> %1225, <2 x~ | 1301   %1226 = select nsz contract malinnan <2 x i1> %1225, <2 x~
  ... | ...                                                        |  ... | ...                                                       
 1315   %1239 = call i1 @llvm.bifrost.isnan.i1.f32(float 0.000000~ | 1315   %1239 = call i1 @llvm.bifrost.isnan.i1.f32(float 0.000000~
 1316   %1240 = call i1 @llvm.bifrost.isnan.i1.f32(float %1014)    | 1316   %1240 = call i1 @llvm.bifrost.isnan.i1.f32(float %1014)   
@@ -1200,20 +808,8 @@ LINE | Python pycmpbe                                             | LINE | Oracl
 1330   %1253 = shufflevector <1 x float> %1252, <1 x float> unde~ | 1330   %1253 = shufflevector <1 x float> %1252, <1 x float> unde~
 1331 | %1254 = shufflevector <4 x float> %23, <4 x float> undef,~ | 1331 | %1254 = shufflevector <4 x float> %23, <4 x float> undef,~
 1332   %1255 = shufflevector <2 x float> %1253, <2 x float> %125~ | 1332   %1255 = shufflevector <2 x float> %1253, <2 x float> %125~
-1333 | %1256 = call i32 @llvm.bifrost.isnan.v2i1.v2f32(<2 x floa~ | 1333 | %1256 = call <2 x i1> @llvm.bifrost.isnan.v2i1.v2f32(<2 x~
-1334 | %1257 = select nsz contract malinnan i1 %1256, <2 x float~ | 1334 | %1257 = select nsz contract malinnan <2 x i1> %1256, <2 x~
-1335   %1258 = shufflevector <2 x float> %1257, <2 x float> unde~ | 1335   %1258 = shufflevector <2 x float> %1257, <2 x float> unde~
-1336   %1259 = extractelement <2 x float> %1257, i32 0            | 1336   %1259 = extractelement <2 x float> %1257, i32 0           
-1337   %1260 = extractelement <2 x float> %1257, i32 1            | 1337   %1260 = extractelement <2 x float> %1257, i32 1           
-1338 | %1261 = call <4 x float> (float, float, i64, i32, i32, ..~ | 1338 | %1261 = call <4 x float> (float, float, i64, i32, i32, ..~
-1339   %1262 = call float @llvm.bifrost.ld.uniform.f32(i32 %3, i~ | 1339   %1262 = call float @llvm.bifrost.ld.uniform.f32(i32 %3, i~
-1340   %1263 = call nsz malinnan float @llvm.fma.f32(float %1262~ | 1340   %1263 = call nsz malinnan float @llvm.fma.f32(float %1262~
-1341   %1264 = extractelement <4 x float> %1261, i32 0            | 1341   %1264 = extractelement <4 x float> %1261, i32 0           
-1342   %1265 = bitcast float %1264 to i32                         | 1342   %1265 = bitcast float %1264 to i32                        
-1343 | %1266 = extractelement <4 x float> %1261, i32 0            | 1343 | %1266 = extractelement <4 x float> %1261, i32 1           
-1344   %1267 = bitcast float %1266 to i32                         | 1344   %1267 = bitcast float %1266 to i32                        
-1345   %1268 = bitcast float %1263 to i32                         | 1345   %1268 = bitcast float %1263 to i32                        
-1346   br label %1191                                             | 1346   br label %1191                                            
+1333   %1256 = call <2 x i1> @llvm.bifrost.isnan.v2i1.v2f32(<2 x~ | 1333   %1256 = call <2 x i1> @llvm.bifrost.isnan.v2i1.v2f32(<2 x~
+1334   %1257 = select nsz contract malinnan <2 x i1> %1256, <2 x~ | 1334   %1257 = select nsz contract malinnan <2 x i1> %1256, <2 x~
  ... | ...                                                        |  ... | ...                                                       
 1348   %1270 = call i1 @llvm.bifrost.isnan.i1.f32(float 0.000000~ | 1348   %1270 = call i1 @llvm.bifrost.isnan.i1.f32(float 0.000000~
 1349   %1271 = call i1 @llvm.bifrost.isnan.i1.f32(float %978)     | 1349   %1271 = call i1 @llvm.bifrost.isnan.i1.f32(float %978)    
@@ -1255,74 +851,32 @@ LINE | Python pycmpbe                                             | LINE | Oracl
 1394   %1312 = shufflevector <1 x float> %1311, <1 x float> unde~ | 1394   %1312 = shufflevector <1 x float> %1311, <1 x float> unde~
 1395 | %1313 = shufflevector <4 x float> %23, <4 x float> undef,~ | 1395 | %1313 = shufflevector <4 x float> %23, <4 x float> undef,~
 1396   %1314 = shufflevector <2 x float> %1312, <2 x float> %131~ | 1396   %1314 = shufflevector <2 x float> %1312, <2 x float> %131~
-1397 | %1315 = call i32 @llvm.bifrost.isnan.v2i1.v2f32(<2 x floa~ | 1397 | %1315 = call <2 x i1> @llvm.bifrost.isnan.v2i1.v2f32(<2 x~
-1398 | %1316 = select nsz contract malinnan i1 %1315, <2 x float~ | 1398 | %1316 = select nsz contract malinnan <2 x i1> %1315, <2 x~
-1399   %1317 = shufflevector <2 x float> %1316, <2 x float> unde~ | 1399   %1317 = shufflevector <2 x float> %1316, <2 x float> unde~
-1400   %1318 = extractelement <2 x float> %1316, i32 0            | 1400   %1318 = extractelement <2 x float> %1316, i32 0           
-1401   %1319 = extractelement <2 x float> %1316, i32 1            | 1401   %1319 = extractelement <2 x float> %1316, i32 1           
-1402 | %1320 = call <4 x float> (float, float, i64, i32, i32, ..~ | 1402 | %1320 = call <4 x float> (float, float, i64, i32, i32, ..~
-1403   %1321 = call float @llvm.bifrost.ld.uniform.f32(i32 %3, i~ | 1403   %1321 = call float @llvm.bifrost.ld.uniform.f32(i32 %3, i~
-1404   %1322 = call nsz malinnan float @llvm.fma.f32(float %1321~ | 1404   %1322 = call nsz malinnan float @llvm.fma.f32(float %1321~
-1405   %1323 = extractelement <4 x float> %1320, i32 0            | 1405   %1323 = extractelement <4 x float> %1320, i32 0           
-1406   %1324 = bitcast float %1323 to i32                         | 1406   %1324 = bitcast float %1323 to i32                        
-1407 | %1325 = extractelement <4 x float> %1320, i32 0            | 1407 | %1325 = extractelement <4 x float> %1320, i32 1           
-1408   %1326 = bitcast float %1325 to i32                         | 1408   %1326 = bitcast float %1325 to i32                        
-1409   %1327 = bitcast float %1322 to i32                         | 1409   %1327 = bitcast float %1322 to i32                        
-1410   br label %1292                                             | 1410   br label %1292                                            
+1397   %1315 = call <2 x i1> @llvm.bifrost.isnan.v2i1.v2f32(<2 x~ | 1397   %1315 = call <2 x i1> @llvm.bifrost.isnan.v2i1.v2f32(<2 x~
+1398   %1316 = select nsz contract malinnan <2 x i1> %1315, <2 x~ | 1398   %1316 = select nsz contract malinnan <2 x i1> %1315, <2 x~
+ ... | ...                                                        |  ... | ...                                                       
 1411   1328: ; preds = %1269                                      | 1411   1328: ; preds = %1269                                     
 1412   %1329 = insertelement <1 x float> undef, float %975, i32 0 | 1412   %1329 = insertelement <1 x float> undef, float %975, i32 0
 1413   %1330 = shufflevector <1 x float> %1329, <1 x float> unde~ | 1413   %1330 = shufflevector <1 x float> %1329, <1 x float> unde~
 1414 | %1331 = shufflevector <4 x float> %23, <4 x float> undef,~ | 1414 | %1331 = shufflevector <4 x float> %23, <4 x float> undef,~
 1415   %1332 = shufflevector <2 x float> %1330, <2 x float> %133~ | 1415   %1332 = shufflevector <2 x float> %1330, <2 x float> %133~
-1416 | %1333 = call i32 @llvm.bifrost.isnan.v2i1.v2f32(<2 x floa~ | 1416 | %1333 = call <2 x i1> @llvm.bifrost.isnan.v2i1.v2f32(<2 x~
-1417 | %1334 = select nsz contract malinnan i1 %1333, <2 x float~ | 1417 | %1334 = select nsz contract malinnan <2 x i1> %1333, <2 x~
-1418   %1335 = shufflevector <2 x float> %1334, <2 x float> unde~ | 1418   %1335 = shufflevector <2 x float> %1334, <2 x float> unde~
-1419   %1336 = extractelement <2 x float> %1334, i32 0            | 1419   %1336 = extractelement <2 x float> %1334, i32 0           
-1420   %1337 = extractelement <2 x float> %1334, i32 1            | 1420   %1337 = extractelement <2 x float> %1334, i32 1           
-1421 | %1338 = call <4 x float> (float, float, i64, i32, i32, ..~ | 1421 | %1338 = call <4 x float> (float, float, i64, i32, i32, ..~
-1422   %1339 = call float @llvm.bifrost.ld.uniform.f32(i32 %3, i~ | 1422   %1339 = call float @llvm.bifrost.ld.uniform.f32(i32 %3, i~
-1423   %1340 = call nsz malinnan float @llvm.fma.f32(float %1339~ | 1423   %1340 = call nsz malinnan float @llvm.fma.f32(float %1339~
-1424   %1341 = extractelement <4 x float> %1338, i32 0            | 1424   %1341 = extractelement <4 x float> %1338, i32 0           
-1425   %1342 = bitcast float %1341 to i32                         | 1425   %1342 = bitcast float %1341 to i32                        
-1426 | %1343 = extractelement <4 x float> %1338, i32 0            | 1426 | %1343 = extractelement <4 x float> %1338, i32 1           
-1427   %1344 = bitcast float %1343 to i32                         | 1427   %1344 = bitcast float %1343 to i32                        
-1428   %1345 = bitcast float %1340 to i32                         | 1428   %1345 = bitcast float %1340 to i32                        
-1429   br label %1283                                             | 1429   br label %1283                                            
+1416   %1333 = call <2 x i1> @llvm.bifrost.isnan.v2i1.v2f32(<2 x~ | 1416   %1333 = call <2 x i1> @llvm.bifrost.isnan.v2i1.v2f32(<2 x~
+1417   %1334 = select nsz contract malinnan <2 x i1> %1333, <2 x~ | 1417   %1334 = select nsz contract malinnan <2 x i1> %1333, <2 x~
+ ... | ...                                                        |  ... | ...                                                       
 1430   1346: ; preds = %918                                       | 1430   1346: ; preds = %918                                      
 1431   %1347 = insertelement <1 x float> undef, float %947, i32 0 | 1431   %1347 = insertelement <1 x float> undef, float %947, i32 0
 1432   %1348 = shufflevector <1 x float> %1347, <1 x float> unde~ | 1432   %1348 = shufflevector <1 x float> %1347, <1 x float> unde~
 1433 | %1349 = shufflevector <4 x float> %23, <4 x float> undef,~ | 1433 | %1349 = shufflevector <4 x float> %23, <4 x float> undef,~
 1434   %1350 = shufflevector <2 x float> %1348, <2 x float> %134~ | 1434   %1350 = shufflevector <2 x float> %1348, <2 x float> %134~
-1435 | %1351 = call i32 @llvm.bifrost.isnan.v2i1.v2f32(<2 x floa~ | 1435 | %1351 = call <2 x i1> @llvm.bifrost.isnan.v2i1.v2f32(<2 x~
-1436 | %1352 = select nsz contract malinnan i1 %1351, <2 x float~ | 1436 | %1352 = select nsz contract malinnan <2 x i1> %1351, <2 x~
-1437   %1353 = shufflevector <2 x float> %1352, <2 x float> unde~ | 1437   %1353 = shufflevector <2 x float> %1352, <2 x float> unde~
-1438   %1354 = extractelement <2 x float> %1352, i32 0            | 1438   %1354 = extractelement <2 x float> %1352, i32 0           
-1439   %1355 = extractelement <2 x float> %1352, i32 1            | 1439   %1355 = extractelement <2 x float> %1352, i32 1           
-1440 | %1356 = call <4 x float> (float, float, i64, i32, i32, ..~ | 1440 | %1356 = call <4 x float> (float, float, i64, i32, i32, ..~
-1441   %1357 = extractelement <4 x float> %1356, i32 0            | 1441   %1357 = extractelement <4 x float> %1356, i32 0           
-1442   %1358 = bitcast float %1357 to i32                         | 1442   %1358 = bitcast float %1357 to i32                        
-1443 | %1359 = extractelement <4 x float> %1356, i32 0            | 1443 | %1359 = extractelement <4 x float> %1356, i32 1           
-1444   %1360 = bitcast float %1359 to i32                         | 1444   %1360 = bitcast float %1359 to i32                        
-1445   br label %966                                              | 1445   br label %966                                             
+1435   %1351 = call <2 x i1> @llvm.bifrost.isnan.v2i1.v2f32(<2 x~ | 1435   %1351 = call <2 x i1> @llvm.bifrost.isnan.v2i1.v2f32(<2 x~
+1436   %1352 = select nsz contract malinnan <2 x i1> %1351, <2 x~ | 1436   %1352 = select nsz contract malinnan <2 x i1> %1351, <2 x~
+ ... | ...                                                        |  ... | ...                                                       
 1446   1361: ; preds = %896                                       | 1446   1361: ; preds = %896                                      
 1447   %1362 = insertelement <1 x float> undef, float %903, i32 0 | 1447   %1362 = insertelement <1 x float> undef, float %903, i32 0
 1448   %1363 = shufflevector <1 x float> %1362, <1 x float> unde~ | 1448   %1363 = shufflevector <1 x float> %1362, <1 x float> unde~
 1449 | %1364 = shufflevector <4 x float> %23, <4 x float> undef,~ | 1449 | %1364 = shufflevector <4 x float> %23, <4 x float> undef,~
 1450   %1365 = shufflevector <2 x float> %1363, <2 x float> %136~ | 1450   %1365 = shufflevector <2 x float> %1363, <2 x float> %136~
-1451 | %1366 = call i32 @llvm.bifrost.isnan.v2i1.v2f32(<2 x floa~ | 1451 | %1366 = call <2 x i1> @llvm.bifrost.isnan.v2i1.v2f32(<2 x~
-1452 | %1367 = select nsz contract malinnan i1 %1366, <2 x float~ | 1452 | %1367 = select nsz contract malinnan <2 x i1> %1366, <2 x~
-1453   %1368 = shufflevector <2 x float> %1367, <2 x float> unde~ | 1453   %1368 = shufflevector <2 x float> %1367, <2 x float> unde~
-1454   %1369 = extractelement <2 x float> %1367, i32 0            | 1454   %1369 = extractelement <2 x float> %1367, i32 0           
-1455   %1370 = extractelement <2 x float> %1367, i32 1            | 1455   %1370 = extractelement <2 x float> %1367, i32 1           
-1456 | %1371 = call <4 x float> (float, float, i64, i32, i32, ..~ | 1456 | %1371 = call <4 x float> (float, float, i64, i32, i32, ..~
-1457   %1372 = call float @llvm.bifrost.ld.uniform.f32(i32 %3, i~ | 1457   %1372 = call float @llvm.bifrost.ld.uniform.f32(i32 %3, i~
-1458   %1373 = call nsz malinnan float @llvm.fma.f32(float %1372~ | 1458   %1373 = call nsz malinnan float @llvm.fma.f32(float %1372~
-1459   %1374 = extractelement <4 x float> %1371, i32 0            | 1459   %1374 = extractelement <4 x float> %1371, i32 0           
-1460   %1375 = bitcast float %1374 to i32                         | 1460   %1375 = bitcast float %1374 to i32                        
-1461 | %1376 = extractelement <4 x float> %1371, i32 0            | 1461 | %1376 = extractelement <4 x float> %1371, i32 1           
-1462   %1377 = bitcast float %1376 to i32                         | 1462   %1377 = bitcast float %1376 to i32                        
-1463   %1378 = bitcast float %1373 to i32                         | 1463   %1378 = bitcast float %1373 to i32                        
-1464   br label %918                                              | 1464   br label %918                                             
+1451   %1366 = call <2 x i1> @llvm.bifrost.isnan.v2i1.v2f32(<2 x~ | 1451   %1366 = call <2 x i1> @llvm.bifrost.isnan.v2i1.v2f32(<2 x~
+1452   %1367 = select nsz contract malinnan <2 x i1> %1366, <2 x~ | 1452   %1367 = select nsz contract malinnan <2 x i1> %1366, <2 x~
  ... | ...                                                        |  ... | ...                                                       
 1469   %1383 = icmp eq i32 %894, 0                                | 1469   %1383 = icmp eq i32 %894, 0                               
 1470   br i1 %1383, label %1389, label %1384                      | 1470   br i1 %1383, label %1389, label %1384                     
@@ -1351,20 +905,8 @@ LINE | Python pycmpbe                                             | LINE | Oracl
 1493   %1404 = shufflevector <1 x float> %1403, <1 x float> unde~ | 1493   %1404 = shufflevector <1 x float> %1403, <1 x float> unde~
 1494 | %1405 = shufflevector <4 x float> %23, <4 x float> undef,~ | 1494 | %1405 = shufflevector <4 x float> %23, <4 x float> undef,~
 1495   %1406 = shufflevector <2 x float> %1404, <2 x float> %140~ | 1495   %1406 = shufflevector <2 x float> %1404, <2 x float> %140~
-1496 | %1407 = call i32 @llvm.bifrost.isnan.v2i1.v2f32(<2 x floa~ | 1496 | %1407 = call <2 x i1> @llvm.bifrost.isnan.v2i1.v2f32(<2 x~
-1497 | %1408 = select nsz contract malinnan i1 %1407, <2 x float~ | 1497 | %1408 = select nsz contract malinnan <2 x i1> %1407, <2 x~
-1498   %1409 = shufflevector <2 x float> %1408, <2 x float> unde~ | 1498   %1409 = shufflevector <2 x float> %1408, <2 x float> unde~
-1499   %1410 = extractelement <2 x float> %1408, i32 0            | 1499   %1410 = extractelement <2 x float> %1408, i32 0           
-1500   %1411 = extractelement <2 x float> %1408, i32 1            | 1500   %1411 = extractelement <2 x float> %1408, i32 1           
-1501 | %1412 = call <4 x float> (float, float, i64, i32, i32, ..~ | 1501 | %1412 = call <4 x float> (float, float, i64, i32, i32, ..~
-1502   %1413 = call float @llvm.bifrost.ld.uniform.f32(i32 %3, i~ | 1502   %1413 = call float @llvm.bifrost.ld.uniform.f32(i32 %3, i~
-1503   %1414 = call nsz malinnan float @llvm.fma.f32(float %1413~ | 1503   %1414 = call nsz malinnan float @llvm.fma.f32(float %1413~
-1504   %1415 = extractelement <4 x float> %1412, i32 0            | 1504   %1415 = extractelement <4 x float> %1412, i32 0           
-1505   %1416 = bitcast float %1415 to i32                         | 1505   %1416 = bitcast float %1415 to i32                        
-1506 | %1417 = extractelement <4 x float> %1412, i32 0            | 1506 | %1417 = extractelement <4 x float> %1412, i32 1           
-1507   %1418 = bitcast float %1417 to i32                         | 1507   %1418 = bitcast float %1417 to i32                        
-1508   %1419 = bitcast float %1414 to i32                         | 1508   %1419 = bitcast float %1414 to i32                        
-1509   br label %1384                                             | 1509   br label %1384                                            
+1496   %1407 = call <2 x i1> @llvm.bifrost.isnan.v2i1.v2f32(<2 x~ | 1496   %1407 = call <2 x i1> @llvm.bifrost.isnan.v2i1.v2f32(<2 x~
+1497   %1408 = select nsz contract malinnan <2 x i1> %1407, <2 x~ | 1497   %1408 = select nsz contract malinnan <2 x i1> %1407, <2 x~
  ... | ...                                                        |  ... | ...                                                       
 1511   %1421 = xor i1 %867, true                                  | 1511   %1421 = xor i1 %867, true                                 
 1512   br i1 %1421, label %1469, label %1422                      | 1512   br i1 %1421, label %1469, label %1422                     
@@ -1404,20 +946,8 @@ LINE | Python pycmpbe                                             | LINE | Oracl
 1547   %1453 = shufflevector <1 x float> %1452, <1 x float> unde~ | 1547   %1453 = shufflevector <1 x float> %1452, <1 x float> unde~
 1548 | %1454 = shufflevector <4 x float> %23, <4 x float> undef,~ | 1548 | %1454 = shufflevector <4 x float> %23, <4 x float> undef,~
 1549   %1455 = shufflevector <2 x float> %1453, <2 x float> %145~ | 1549   %1455 = shufflevector <2 x float> %1453, <2 x float> %145~
-1550 | %1456 = call i32 @llvm.bifrost.isnan.v2i1.v2f32(<2 x floa~ | 1550 | %1456 = call <2 x i1> @llvm.bifrost.isnan.v2i1.v2f32(<2 x~
-1551 | %1457 = select nsz contract malinnan i1 %1456, <2 x float~ | 1551 | %1457 = select nsz contract malinnan <2 x i1> %1456, <2 x~
-1552   %1458 = shufflevector <2 x float> %1457, <2 x float> unde~ | 1552   %1458 = shufflevector <2 x float> %1457, <2 x float> unde~
-1553   %1459 = extractelement <2 x float> %1457, i32 0            | 1553   %1459 = extractelement <2 x float> %1457, i32 0           
-1554   %1460 = extractelement <2 x float> %1457, i32 1            | 1554   %1460 = extractelement <2 x float> %1457, i32 1           
-1555 | %1461 = call <4 x float> (float, float, i64, i32, i32, ..~ | 1555 | %1461 = call <4 x float> (float, float, i64, i32, i32, ..~
-1556   %1462 = call float @llvm.bifrost.ld.uniform.f32(i32 %3, i~ | 1556   %1462 = call float @llvm.bifrost.ld.uniform.f32(i32 %3, i~
-1557   %1463 = call nsz malinnan float @llvm.fma.f32(float %1462~ | 1557   %1463 = call nsz malinnan float @llvm.fma.f32(float %1462~
-1558   %1464 = extractelement <4 x float> %1461, i32 0            | 1558   %1464 = extractelement <4 x float> %1461, i32 0           
-1559   %1465 = bitcast float %1464 to i32                         | 1559   %1465 = bitcast float %1464 to i32                        
-1560 | %1466 = extractelement <4 x float> %1461, i32 0            | 1560 | %1466 = extractelement <4 x float> %1461, i32 1           
-1561   %1467 = bitcast float %1466 to i32                         | 1561   %1467 = bitcast float %1466 to i32                        
-1562   %1468 = bitcast float %1463 to i32                         | 1562   %1468 = bitcast float %1463 to i32                        
-1563   br label %1433                                             | 1563   br label %1433                                            
+1550   %1456 = call <2 x i1> @llvm.bifrost.isnan.v2i1.v2f32(<2 x~ | 1550   %1456 = call <2 x i1> @llvm.bifrost.isnan.v2i1.v2f32(<2 x~
+1551   %1457 = select nsz contract malinnan <2 x i1> %1456, <2 x~ | 1551   %1457 = select nsz contract malinnan <2 x i1> %1456, <2 x~
  ... | ...                                                        |  ... | ...                                                       
 1565   %1470 = call i1 @llvm.bifrost.isnan.i1.f32(float 0.000000~ | 1565   %1470 = call i1 @llvm.bifrost.isnan.i1.f32(float 0.000000~
 1566   %1471 = call i1 @llvm.bifrost.isnan.i1.f32(float %881)     | 1566   %1471 = call i1 @llvm.bifrost.isnan.i1.f32(float %881)    
@@ -1437,20 +967,8 @@ LINE | Python pycmpbe                                             | LINE | Oracl
 1580   %1484 = shufflevector <1 x float> %1483, <1 x float> unde~ | 1580   %1484 = shufflevector <1 x float> %1483, <1 x float> unde~
 1581 | %1485 = shufflevector <4 x float> %23, <4 x float> undef,~ | 1581 | %1485 = shufflevector <4 x float> %23, <4 x float> undef,~
 1582   %1486 = shufflevector <2 x float> %1484, <2 x float> %148~ | 1582   %1486 = shufflevector <2 x float> %1484, <2 x float> %148~
-1583 | %1487 = call i32 @llvm.bifrost.isnan.v2i1.v2f32(<2 x floa~ | 1583 | %1487 = call <2 x i1> @llvm.bifrost.isnan.v2i1.v2f32(<2 x~
-1584 | %1488 = select nsz contract malinnan i1 %1487, <2 x float~ | 1584 | %1488 = select nsz contract malinnan <2 x i1> %1487, <2 x~
-1585   %1489 = shufflevector <2 x float> %1488, <2 x float> unde~ | 1585   %1489 = shufflevector <2 x float> %1488, <2 x float> unde~
-1586   %1490 = extractelement <2 x float> %1488, i32 0            | 1586   %1490 = extractelement <2 x float> %1488, i32 0           
-1587   %1491 = extractelement <2 x float> %1488, i32 1            | 1587   %1491 = extractelement <2 x float> %1488, i32 1           
-1588 | %1492 = call <4 x float> (float, float, i64, i32, i32, ..~ | 1588 | %1492 = call <4 x float> (float, float, i64, i32, i32, ..~
-1589   %1493 = call float @llvm.bifrost.ld.uniform.f32(i32 %3, i~ | 1589   %1493 = call float @llvm.bifrost.ld.uniform.f32(i32 %3, i~
-1590   %1494 = call nsz malinnan float @llvm.fma.f32(float %1493~ | 1590   %1494 = call nsz malinnan float @llvm.fma.f32(float %1493~
-1591   %1495 = extractelement <4 x float> %1492, i32 0            | 1591   %1495 = extractelement <4 x float> %1492, i32 0           
-1592   %1496 = bitcast float %1495 to i32                         | 1592   %1496 = bitcast float %1495 to i32                        
-1593 | %1497 = extractelement <4 x float> %1492, i32 0            | 1593 | %1497 = extractelement <4 x float> %1492, i32 1           
-1594   %1498 = bitcast float %1497 to i32                         | 1594   %1498 = bitcast float %1497 to i32                        
-1595   %1499 = bitcast float %1494 to i32                         | 1595   %1499 = bitcast float %1494 to i32                        
-1596   br label %1422                                             | 1596   br label %1422                                            
+1583   %1487 = call <2 x i1> @llvm.bifrost.isnan.v2i1.v2f32(<2 x~ | 1583   %1487 = call <2 x i1> @llvm.bifrost.isnan.v2i1.v2f32(<2 x~
+1584   %1488 = select nsz contract malinnan <2 x i1> %1487, <2 x~ | 1584   %1488 = select nsz contract malinnan <2 x i1> %1487, <2 x~
  ... | ...                                                        |  ... | ...                                                       
 1598   %1501 = call i1 @llvm.bifrost.isnan.i1.f32(float 0.000000~ | 1598   %1501 = call i1 @llvm.bifrost.isnan.i1.f32(float 0.000000~
 1599   %1502 = call i1 @llvm.bifrost.isnan.i1.f32(float %855)     | 1599   %1502 = call i1 @llvm.bifrost.isnan.i1.f32(float %855)    
@@ -1495,55 +1013,21 @@ LINE | Python pycmpbe                                             | LINE | Oracl
 1644   %1543 = shufflevector <1 x float> %1542, <1 x float> unde~ | 1644   %1543 = shufflevector <1 x float> %1542, <1 x float> unde~
 1645 | %1544 = shufflevector <4 x float> %23, <4 x float> undef,~ | 1645 | %1544 = shufflevector <4 x float> %23, <4 x float> undef,~
 1646   %1545 = shufflevector <2 x float> %1543, <2 x float> %154~ | 1646   %1545 = shufflevector <2 x float> %1543, <2 x float> %154~
-1647 | %1546 = call i32 @llvm.bifrost.isnan.v2i1.v2f32(<2 x floa~ | 1647 | %1546 = call <2 x i1> @llvm.bifrost.isnan.v2i1.v2f32(<2 x~
-1648 | %1547 = select nsz contract malinnan i1 %1546, <2 x float~ | 1648 | %1547 = select nsz contract malinnan <2 x i1> %1546, <2 x~
-1649   %1548 = shufflevector <2 x float> %1547, <2 x float> unde~ | 1649   %1548 = shufflevector <2 x float> %1547, <2 x float> unde~
-1650   %1549 = extractelement <2 x float> %1547, i32 0            | 1650   %1549 = extractelement <2 x float> %1547, i32 0           
-1651   %1550 = extractelement <2 x float> %1547, i32 1            | 1651   %1550 = extractelement <2 x float> %1547, i32 1           
-1652 | %1551 = call <4 x float> (float, float, i64, i32, i32, ..~ | 1652 | %1551 = call <4 x float> (float, float, i64, i32, i32, ..~
-1653   %1552 = call float @llvm.bifrost.ld.uniform.f32(i32 %3, i~ | 1653   %1552 = call float @llvm.bifrost.ld.uniform.f32(i32 %3, i~
-1654   %1553 = call nsz malinnan float @llvm.fma.f32(float %1552~ | 1654   %1553 = call nsz malinnan float @llvm.fma.f32(float %1552~
-1655   %1554 = extractelement <4 x float> %1551, i32 0            | 1655   %1554 = extractelement <4 x float> %1551, i32 0           
-1656   %1555 = bitcast float %1554 to i32                         | 1656   %1555 = bitcast float %1554 to i32                        
-1657 | %1556 = extractelement <4 x float> %1551, i32 0            | 1657 | %1556 = extractelement <4 x float> %1551, i32 1           
-1658   %1557 = bitcast float %1556 to i32                         | 1658   %1557 = bitcast float %1556 to i32                        
-1659   %1558 = bitcast float %1553 to i32                         | 1659   %1558 = bitcast float %1553 to i32                        
-1660   br label %1523                                             | 1660   br label %1523                                            
+1647   %1546 = call <2 x i1> @llvm.bifrost.isnan.v2i1.v2f32(<2 x~ | 1647   %1546 = call <2 x i1> @llvm.bifrost.isnan.v2i1.v2f32(<2 x~
+1648   %1547 = select nsz contract malinnan <2 x i1> %1546, <2 x~ | 1648   %1547 = select nsz contract malinnan <2 x i1> %1546, <2 x~
+ ... | ...                                                        |  ... | ...                                                       
 1661   1559: ; preds = %1500                                      | 1661   1559: ; preds = %1500                                     
 1662   %1560 = insertelement <1 x float> undef, float %857, i32 0 | 1662   %1560 = insertelement <1 x float> undef, float %857, i32 0
 1663   %1561 = shufflevector <1 x float> %1560, <1 x float> unde~ | 1663   %1561 = shufflevector <1 x float> %1560, <1 x float> unde~
 1664 | %1562 = shufflevector <4 x float> %23, <4 x float> undef,~ | 1664 | %1562 = shufflevector <4 x float> %23, <4 x float> undef,~
 1665   %1563 = shufflevector <2 x float> %1561, <2 x float> %156~ | 1665   %1563 = shufflevector <2 x float> %1561, <2 x float> %156~
-1666 | %1564 = call i32 @llvm.bifrost.isnan.v2i1.v2f32(<2 x floa~ | 1666 | %1564 = call <2 x i1> @llvm.bifrost.isnan.v2i1.v2f32(<2 x~
-1667 | %1565 = select nsz contract malinnan i1 %1564, <2 x float~ | 1667 | %1565 = select nsz contract malinnan <2 x i1> %1564, <2 x~
-1668   %1566 = shufflevector <2 x float> %1565, <2 x float> unde~ | 1668   %1566 = shufflevector <2 x float> %1565, <2 x float> unde~
-1669   %1567 = extractelement <2 x float> %1565, i32 0            | 1669   %1567 = extractelement <2 x float> %1565, i32 0           
-1670   %1568 = extractelement <2 x float> %1565, i32 1            | 1670   %1568 = extractelement <2 x float> %1565, i32 1           
-1671 | %1569 = call <4 x float> (float, float, i64, i32, i32, ..~ | 1671 | %1569 = call <4 x float> (float, float, i64, i32, i32, ..~
-1672   %1570 = call float @llvm.bifrost.ld.uniform.f32(i32 %3, i~ | 1672   %1570 = call float @llvm.bifrost.ld.uniform.f32(i32 %3, i~
-1673   %1571 = call nsz malinnan float @llvm.fma.f32(float %1570~ | 1673   %1571 = call nsz malinnan float @llvm.fma.f32(float %1570~
-1674   %1572 = extractelement <4 x float> %1569, i32 0            | 1674   %1572 = extractelement <4 x float> %1569, i32 0           
-1675   %1573 = bitcast float %1572 to i32                         | 1675   %1573 = bitcast float %1572 to i32                        
-1676 | %1574 = extractelement <4 x float> %1569, i32 0            | 1676 | %1574 = extractelement <4 x float> %1569, i32 1           
-1677   %1575 = bitcast float %1574 to i32                         | 1677   %1575 = bitcast float %1574 to i32                        
-1678   %1576 = bitcast float %1571 to i32                         | 1678   %1576 = bitcast float %1571 to i32                        
-1679   br label %1514                                             | 1679   br label %1514                                            
+1666   %1564 = call <2 x i1> @llvm.bifrost.isnan.v2i1.v2f32(<2 x~ | 1666   %1564 = call <2 x i1> @llvm.bifrost.isnan.v2i1.v2f32(<2 x~
+1667   %1565 = select nsz contract malinnan <2 x i1> %1564, <2 x~ | 1667   %1565 = select nsz contract malinnan <2 x i1> %1564, <2 x~
+ ... | ...                                                        |  ... | ...                                                       
 1680   1577: ; preds = %822                                       | 1680   1577: ; preds = %822                                      
 1681   %1578 = insertelement <1 x float> undef, float %847, i32 0 | 1681   %1578 = insertelement <1 x float> undef, float %847, i32 0
 1682   %1579 = shufflevector <1 x float> %1578, <1 x float> unde~ | 1682   %1579 = shufflevector <1 x float> %1578, <1 x float> unde~
 1683 | %1580 = shufflevector <4 x float> %23, <4 x float> undef,~ | 1683 | %1580 = shufflevector <4 x float> %23, <4 x float> undef,~
 1684   %1581 = shufflevector <2 x float> %1579, <2 x float> %158~ | 1684   %1581 = shufflevector <2 x float> %1579, <2 x float> %158~
-1685 | %1582 = call i32 @llvm.bifrost.isnan.v2i1.v2f32(<2 x floa~ | 1685 | %1582 = call <2 x i1> @llvm.bifrost.isnan.v2i1.v2f32(<2 x~
-1686 | %1583 = select nsz contract malinnan i1 %1582, <2 x float~ | 1686 | %1583 = select nsz contract malinnan <2 x i1> %1582, <2 x~
-1687   %1584 = shufflevector <2 x float> %1583, <2 x float> unde~ | 1687   %1584 = shufflevector <2 x float> %1583, <2 x float> unde~
-1688   %1585 = extractelement <2 x float> %1583, i32 0            | 1688   %1585 = extractelement <2 x float> %1583, i32 0           
-1689   %1586 = extractelement <2 x float> %1583, i32 1            | 1689   %1586 = extractelement <2 x float> %1583, i32 1           
-1690 | %1587 = call <4 x float> (float, float, i64, i32, i32, ..~ | 1690 | %1587 = call <4 x float> (float, float, i64, i32, i32, ..~
-1691   %1588 = call float @llvm.bifrost.ld.uniform.f32(i32 %3, i~ | 1691   %1588 = call float @llvm.bifrost.ld.uniform.f32(i32 %3, i~
-1692   %1589 = call nsz malinnan float @llvm.fma.f32(float %1588~ | 1692   %1589 = call nsz malinnan float @llvm.fma.f32(float %1588~
-1693   %1590 = extractelement <4 x float> %1587, i32 0            | 1693   %1590 = extractelement <4 x float> %1587, i32 0           
-1694   %1591 = bitcast float %1590 to i32                         | 1694   %1591 = bitcast float %1590 to i32                        
-1695 | %1592 = extractelement <4 x float> %1587, i32 0            | 1695 | %1592 = extractelement <4 x float> %1587, i32 1           
-1696   %1593 = bitcast float %1592 to i32                         | 1696   %1593 = bitcast float %1592 to i32                        
-1697   %1594 = bitcast float %1589 to i32                         | 1697   %1594 = bitcast float %1589 to i32                        
-1698   br label %851                                              | 1698   br label %851                                             
+1685   %1582 = call <2 x i1> @llvm.bifrost.isnan.v2i1.v2f32(<2 x~ | 1685   %1582 = call <2 x i1> @llvm.bifrost.isnan.v2i1.v2f32(<2 x~
+1686   %1583 = select nsz contract malinnan <2 x i1> %1582, <2 x~ | 1686   %1583 = select nsz contract malinnan <2 x i1> %1582, <2 x~

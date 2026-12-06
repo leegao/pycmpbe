@@ -596,7 +596,7 @@ def p_normalize_before_llvm(mod: LIRModule, cfg: CompilerConfig) -> bool:
                     x_v3 = emit("EXTRACT_0", "v3f32", [x_out], tags={"splat"})
                     xyz_v3 = emit("op_66", "v3f32", [x_v3, y_v3, z_v3])
                     xyz_v4 = emit("EXTRACT_0", "v4f32", [xyz_v3])
-                    out_v4 = emit("op_66", "v4f32", [xyz_v4, inv_w_v4])
+                    out_v4 = emit("op_66", "v4f32", [xyz_v4, inv_w_v4], tags={"pos_varying"})
 
                     fn.replace_all_uses(n.uid, out_v4)
                     b.nodes[i:i + 1] = seq

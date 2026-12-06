@@ -15,7 +15,7 @@ from __future__ import annotations
 
 import argparse
 from collections import Counter, defaultdict
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor
 from dataclasses import asdict, dataclass, field
 import glob
 import hashlib
@@ -93,14 +93,16 @@ class OracleDumpCache:
             os.utime(path, None)
             with open(path, "r", encoding="utf-8") as f:
                 data = json.load(f)
-            return OracleRunResult(
-                returncode=int(data.get("returncode", 0)),
-                stdout="",
-                stderr="",
-                pass_dumps=[OraclePassDump(**d) for d in data.get("pass_dumps", [])],
-                llvm_ir=data.get("llvm_ir"),
-                newpm_dumps=[],
-            )
+            need_newpm = emit == "all" and stop_at not in (None, "DummyModulePass")
+            if not need_newpm or "newpm_dumps" in data:
+                return OracleRunResult(
+                    returncode=int(data.get("returncode", 0)),
+                    stdout="",
+                    stderr="",
+                    pass_dumps=[OraclePassDump(**d) for d in data.get("pass_dumps", [])],
+                    llvm_ir=data.get("llvm_ir"),
+                    newpm_dumps=[OraclePassDump(**d) for d in data.get("newpm_dumps", [])],
+                )
         res = run_oracle(
             spirv_path,
             stage=stage,
@@ -115,6 +117,7 @@ class OracleDumpCache:
             "returncode": res.returncode,
             "pass_dumps": [asdict(d) for d in res.pass_dumps],
             "llvm_ir": res.llvm_ir,
+            "newpm_dumps": [asdict(d) for d in res.newpm_dumps],
         }
         with open(path, "w", encoding="utf-8") as f:
             json.dump(payload, f)
@@ -323,6 +326,12 @@ class CorpusTriageReport:
     results: list[TriageResult] = field(default_factory=list)
 
 
+def _triage_worker(args: tuple[str, str, Optional[str], int]) -> TriageResult:
+    spirv_path, stop_at, cache_dir, timeout = args
+    cache = OracleDumpCache(cache_dir) if cache_dir else None
+    return triage_shader_lir(spirv_path, stop_at=stop_at, cache=cache, timeout=timeout)
+
+
 def triage_corpus(
     spirv_paths: list[str],
     *,
@@ -334,15 +343,14 @@ def triage_corpus(
 ) -> CorpusTriageReport:
     """Run early-exit LIR triage across a list of SPIR-V files."""
     t0 = time.time()
-    cache = OracleDumpCache(cache_dir) if cache_dir else None
-    workers = max(1, min(max_workers, 2))
-    with ThreadPoolExecutor(max_workers=workers) as ex:
-        results = list(
-            ex.map(
-                lambda p: triage_shader_lir(p, stop_at=stop_at, cache=cache, timeout=timeout),
-                spirv_paths,
-            )
-        )
+    workers = max(1, min(max_workers, os.cpu_count() or 2))
+    if workers == 1:
+        cache = OracleDumpCache(cache_dir) if cache_dir else None
+        results = [triage_shader_lir(p, stop_at=stop_at, cache=cache, timeout=timeout) for p in spirv_paths]
+    else:
+        tasks = [(p, stop_at, cache_dir, timeout) for p in spirv_paths]
+        with ProcessPoolExecutor(max_workers=workers) as ex:
+            results = list(ex.map(_triage_worker, tasks))
     return CorpusTriageReport(
         corpus=corpus_label,
         elapsed_sec=round(time.time() - t0, 2),
