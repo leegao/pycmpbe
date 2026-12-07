@@ -671,7 +671,7 @@ def _cse_function(fn: LIRFunction) -> bool:
                         and node_cse_equal(resolve(n1.args[1]), resolve(n2.args[0]), 0)
                     ):
                         # 0x1d61028..0x1d610c0: (b - a) == NEG(a - b)
-                        neg_node = LIRNode(uid=fn.alloc_uid(), op="op_8", ty=n1.ty, args=[n1.uid])
+                        neg_node = LIRNode(uid=fn.alloc_uid(), op="op_8", ty=n1.ty, args=[n1.uid], tags={"no_fmf"})
                         b.nodes.append(neg_node)
                         uid_to_bb[neg_node.uid] = b
                         uid_to_node[neg_node.uid] = neg_node
@@ -724,7 +724,7 @@ def _cse_function(fn: LIRFunction) -> bool:
                                 alive[j] = False
                                 replace_dict[n2.uid] = prev_rn.args[0]
                             else:
-                                neg_node = LIRNode(uid=fn.alloc_uid(), op="op_8", ty=n1.ty, args=[n1.uid])
+                                neg_node = LIRNode(uid=fn.alloc_uid(), op="op_8", ty=n1.ty, args=[n1.uid], tags={"no_fmf"})
                                 b.nodes.append(neg_node)
                                 uid_to_bb[neg_node.uid] = b
                                 uid_to_node[neg_node.uid] = neg_node

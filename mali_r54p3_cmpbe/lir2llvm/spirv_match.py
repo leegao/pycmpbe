@@ -34,6 +34,7 @@ class SpvIOSig:
     lanes: set[int] = field(default_factory=set)
     sig_consts: set[tuple[str, int]] = field(default_factory=set)
     sig_ubo_offs: set[int] = field(default_factory=set)
+    direct_ubo_offs: set[int] = field(default_factory=set)
     sig_ops: set[str] = field(default_factory=set)
     first_use_pos: int = 10**9
     feed_inputs: set[int] = field(default_factory=set)
@@ -53,6 +54,7 @@ class LirIOSig:
     lanes: set[int] = field(default_factory=set)
     sig_consts: set[tuple[str, int]] = field(default_factory=set)
     sig_ubo_offs: set[int] = field(default_factory=set)
+    direct_ubo_offs: set[int] = field(default_factory=set)
     sig_ops: set[str] = field(default_factory=set)
     first_use_pos: int = 10**9
     feed_inputs: set[int] = field(default_factory=set)
@@ -268,23 +270,70 @@ def extract_spirv_io_signatures(
         else:
             outputs.append(sig)
 
-    # Propagate UBO byte offsets through OpCompositeExtract on vector/matrix UBO loads
+    # Propagate UBO byte offsets and constants through OpCompositeExtract, OpCopyObject,
+    # and single-store Function OpVariables (which mem2reg eliminates in LIR).
     ext_ubo_offsets = dict(ubo_load_offsets)
+    ext_const_bits: dict[int, int] = {}
     for ins in insns:
-        if ins.opname == "OpCompositeExtract" and ins.result_id is not None and len(ins.operands) >= 4:
-            src_id = ins.operands[2].value
-            if isinstance(src_id, int) and src_id in ext_ubo_offsets:
-                base_off = ext_ubo_offsets[src_id]
-                # Determine if src is matrix or vector
-                src_ins = id_to_ins.get(src_id)
-                src_ty = src_ins.operands[0].value if (src_ins and src_ins.operands) else None
-                src_ty_ins = id_to_ins.get(src_ty) if isinstance(src_ty, int) else None
-                idxs = [o.value for o in ins.operands[3:] if isinstance(o.value, int)]
-                if src_ty_ins and src_ty_ins.opname == "OpTypeMatrix" and len(idxs) >= 1:
-                    off_add = idxs[0] * 16 + (idxs[1] * 4 if len(idxs) >= 2 else 0)
-                    ext_ubo_offsets[ins.result_id] = base_off + off_add
-                elif idxs:
-                    ext_ubo_offsets[ins.result_id] = base_off + idxs[0] * 4
+        if ins.result_id is not None:
+            cb = _const_bits_from_spv(ins)
+            if cb is not None:
+                ext_const_bits[ins.result_id] = cb
+    func_vars = {
+        ins.result_id
+        for ins in insns
+        if ins.opname == "OpVariable" and ins.result_id is not None and len(ins.operands) >= 3
+        and str(ins.operands[2].value) in ("Function", "7")
+    }
+    var_stores: dict[int, list[int]] = {}
+    for ins in insns:
+        if ins.opname == "OpStore" and len(ins.operands) >= 2:
+            dst, val = ins.operands[0].value, ins.operands[1].value
+            if isinstance(dst, int) and dst in func_vars and isinstance(val, int):
+                var_stores.setdefault(dst, []).append(val)
+    single_store_val = {dst: vals[0] for dst, vals in var_stores.items() if len(vals) == 1}
+    for _ in range(3):
+        changed_p = False
+        for ins in insns:
+            rid = ins.result_id
+            if rid is None:
+                continue
+            if ins.opname == "OpCompositeExtract" and len(ins.operands) >= 4:
+                src_id = ins.operands[2].value
+                if isinstance(src_id, int) and src_id in ext_ubo_offsets and rid not in ext_ubo_offsets:
+                    base_off = ext_ubo_offsets[src_id]
+                    src_ins = id_to_ins.get(src_id)
+                    src_ty = src_ins.operands[0].value if (src_ins and src_ins.operands) else None
+                    src_ty_ins = id_to_ins.get(src_ty) if isinstance(src_ty, int) else None
+                    idxs = [o.value for o in ins.operands[3:] if isinstance(o.value, int)]
+                    if src_ty_ins and src_ty_ins.opname == "OpTypeMatrix" and len(idxs) >= 1:
+                        off_add = idxs[0] * 16 + (idxs[1] * 4 if len(idxs) >= 2 else 0)
+                        ext_ubo_offsets[rid] = base_off + off_add
+                        changed_p = True
+                    elif idxs:
+                        ext_ubo_offsets[rid] = base_off + idxs[0] * 4
+                        changed_p = True
+            elif ins.opname == "OpCopyObject" and len(ins.operands) >= 3:
+                src_id = ins.operands[2].value
+                if isinstance(src_id, int):
+                    if src_id in ext_ubo_offsets and rid not in ext_ubo_offsets:
+                        ext_ubo_offsets[rid] = ext_ubo_offsets[src_id]
+                        changed_p = True
+                    if src_id in ext_const_bits and rid not in ext_const_bits:
+                        ext_const_bits[rid] = ext_const_bits[src_id]
+                        changed_p = True
+            elif ins.opname == "OpLoad" and len(ins.operands) >= 3:
+                ptr_id = ins.operands[2].value
+                if isinstance(ptr_id, int) and ptr_id in single_store_val:
+                    sv = single_store_val[ptr_id]
+                    if sv in ext_ubo_offsets and rid not in ext_ubo_offsets:
+                        ext_ubo_offsets[rid] = ext_ubo_offsets[sv]
+                        changed_p = True
+                    if sv in ext_const_bits and rid not in ext_const_bits:
+                        ext_const_bits[rid] = ext_const_bits[sv]
+                        changed_p = True
+        if not changed_p:
+            break
     ubo_load_offsets = ext_ubo_offsets
 
     # Map every pointer derived from an Input/Output variable back to (sig, lane_hint)
@@ -329,6 +378,7 @@ def extract_spirv_io_signatures(
                         load_ids.append(u2.result_id)
 
         seen: set[int] = set()
+        spv_ubo_depth: dict[int, int] = {}
         queue: list[tuple[int, int]] = [(lid, 0) for lid in load_ids]
         while queue:
             cur, depth = queue.pop(0)
@@ -348,7 +398,7 @@ def extract_spirv_io_signatures(
                         if dins is not None and dins.opname == "OpVariable":
                             for _, u2 in uses.get(dst, []):
                                 if u2.opname == "OpLoad" and u2.result_id is not None:
-                                    queue.append((u2.result_id, depth + 1))
+                                    queue.append((u2.result_id, depth))
                 elif uop == "OpCompositeExtract" and len(u.operands) >= 4:
                     if depth == 0 and isinstance(u.operands[3].value, int) and 0 <= u.operands[3].value < 4:
                         sig.lanes.add(int(u.operands[3].value))
@@ -367,12 +417,13 @@ def extract_spirv_io_signatures(
                         ov = opnd.value
                         if isinstance(ov, int) and ov != cur:
                             if ov in ubo_load_offsets:
-                                sig.sig_ubo_offs.add(ubo_load_offsets[ov])
-                            oins = id_to_ins.get(ov)
-                            if oins is not None:
-                                cbits = _const_bits_from_spv(oins)
-                                if cbits is not None:
-                                    sig.sig_consts.add((cat, cbits))
+                                _uo = ubo_load_offsets[ov]
+                                sig.sig_ubo_offs.add(_uo)
+                                if _uo not in spv_ubo_depth or depth < spv_ubo_depth[_uo]:
+                                    spv_ubo_depth[_uo] = depth
+                            cbits = ext_const_bits.get(ov)
+                            if cbits is not None:
+                                sig.sig_consts.add((cat, cbits))
                     if uop in _SPV_DISTINCT_OPS:
                         sig.sig_ops.add(_SPV_DISTINCT_OPS[uop])
                     if u.result_id is not None:
@@ -385,6 +436,18 @@ def extract_spirv_io_signatures(
                     gname = str(u.operands[3].value)
                     if gname in _SPV_GLSL_OPS:
                         sig.sig_ops.add(_SPV_GLSL_OPS[gname])
+                    if gname in ("Fma", "50"):
+                        for opnd in u.operands[4:]:
+                            ov = opnd.value
+                            if isinstance(ov, int) and ov != cur:
+                                if ov in ubo_load_offsets:
+                                    _uo = ubo_load_offsets[ov]
+                                    sig.sig_ubo_offs.add(_uo)
+                                    if _uo not in spv_ubo_depth or depth < spv_ubo_depth[_uo]:
+                                        spv_ubo_depth[_uo] = depth
+                                cbits = ext_const_bits.get(ov)
+                                if cbits is not None:
+                                    sig.sig_consts.add(("mul", cbits))
                     if u.result_id is not None:
                         queue.append((u.result_id, depth + 1))
                 elif u.result_id is not None and uop in (
@@ -395,6 +458,9 @@ def extract_spirv_io_signatures(
                     "OpBitcast",
                 ):
                     queue.append((u.result_id, depth + 1))
+        if spv_ubo_depth:
+            _min_d = min(spv_ubo_depth.values())
+            sig.direct_ubo_offs = {o for o, d in spv_ubo_depth.items() if d == _min_d}
 
     # Filter out dead Input OpVariables and builtins that do not create sinp SYMBOLs
     live_inputs = [
@@ -529,10 +595,11 @@ def _collect_lir_io_sigs(
 
         if not is_output:
             seen: set[int] = set()
+            lir_ubo_depth: dict[int, int] = {}
             queue: list[tuple[int, int]] = [(u.uid, 0) for _, u in s_users]
             while queue:
                 cur, depth = queue.pop(0)
-                if cur in seen or depth > 3:
+                if cur in seen or depth > 5:
                     continue
                 seen.add(cur)
                 for _, u in users.get(cur, []):
@@ -563,7 +630,10 @@ def _collect_lir_io_sigs(
                             if a == cur:
                                 continue
                             if a in lir_ubo_offs:
-                                lsig.sig_ubo_offs.add(lir_ubo_offs[a])
+                                _uo = lir_ubo_offs[a]
+                                lsig.sig_ubo_offs.add(_uo)
+                                if _uo not in lir_ubo_depth or depth < lir_ubo_depth[_uo]:
+                                    lir_ubo_depth[_uo] = depth
                             arec = nmap.get(a)
                             if arec is not None:
                                 cb = _const_bits_from_lir(arec[1])
@@ -598,6 +668,9 @@ def _collect_lir_io_sigs(
                             queue.append((sld.uid, depth + 1))
                     elif uop in ("op_66", "FNEG", "op_8", "op_142", "FPEXT", "FPTRUNC", "BITCAST", "BUILD_VEC"):
                         queue.append((u.uid, depth + 1))
+            if lir_ubo_depth:
+                _min_d = min(lir_ubo_depth.values())
+                lsig.direct_ubo_offs = {o for o, d in lir_ubo_depth.items() if d == _min_d}
 
         else:
             seen_b: set[int] = set()
@@ -658,6 +731,7 @@ def _score_pair(lsig: LirIOSig, ssig: SpvIOSig, *, is_output: bool) -> int:
     else:
         score -= 200
 
+    score += 300 * len(lsig.direct_ubo_offs & ssig.direct_ubo_offs)
     score += 100 * len(lsig.sig_ubo_offs & ssig.sig_ubo_offs)
     score += 50 * len(lsig.sig_consts & ssig.sig_consts)
     score += 500 * len(lsig.sig_ops & ssig.sig_ops)
@@ -675,25 +749,72 @@ def _greedy_bipartite_match(
     """Match each LirIOSig.sym.uid to a distinct SpvIOSig using max-score assignment."""
     if not lir_sigs or not spv_sigs:
         return {}
-    # Rank pairs by (score, -abs(order_diff)) descending; resolve ties cleanly
-    pairs: list[tuple[int, int, int, LirIOSig, SpvIOSig]] = []
+    # Exact maximum-weight bipartite matching (Hungarian / Kuhn-Munkres, O(N^3))
+    # so greedy local optima cannot trap high-value pairs (e.g. d0e74f88, d5058f27).
+    n_l = len(lir_sigs)
+    n_s = len(spv_sigs)
+    n_dim = max(n_l, n_s)
+    # Scale primary score above tie-breaker (-abs(li - si)) while keeping costs integer
+    SCALE = 1000
+    INF = 10**12
+    # Cost matrix (minimization): cost[i][j] = -weight(i, j)
+    cost = [[0] * (n_dim + 1) for _ in range(n_dim + 1)]
+    raw_scores: dict[tuple[int, int], int] = {}
     for li, lsig in enumerate(lir_sigs):
         for si, ssig in enumerate(spv_sigs):
             sc = _score_pair(lsig, ssig, is_output=is_output)
+            raw_scores[(li, si)] = sc
             if sc <= -50000:
-                continue
-            # Slight preference for matching relative order when scores tie
-            ord_pen = -abs(li - si)
-            pairs.append((sc, ord_pen, -ssig.decl_idx, lsig, ssig))
-    pairs.sort(key=lambda t: (t[0], t[1], t[2]), reverse=True)
+                cost[li + 1][si + 1] = INF // 100
+            else:
+                w = sc * SCALE - abs(li - si)
+                cost[li + 1][si + 1] = -w
+
+    u = [0] * (n_dim + 1)
+    v = [0] * (n_dim + 1)
+    p = [0] * (n_dim + 1)
+    way = [0] * (n_dim + 1)
+    for i in range(1, n_dim + 1):
+        p[0] = i
+        j0 = 0
+        minv = [INF] * (n_dim + 1)
+        used = [False] * (n_dim + 1)
+        while True:
+            used[j0] = True
+            i0 = p[j0]
+            delta = INF
+            j1 = 0
+            for j in range(1, n_dim + 1):
+                if not used[j]:
+                    cur = cost[i0][j] - u[i0] - v[j]
+                    if cur < minv[j]:
+                        minv[j] = cur
+                        way[j] = j0
+                    if minv[j] < delta:
+                        delta = minv[j]
+                        j1 = j
+            for j in range(n_dim + 1):
+                if used[j]:
+                    u[p[j]] += delta
+                    v[j] -= delta
+                else:
+                    minv[j] -= delta
+            j0 = j1
+            if p[j0] == 0:
+                break
+        while True:
+            j1 = way[j0]
+            p[j0] = p[j1]
+            j0 = j1
+            if j0 == 0:
+                break
 
     matched_lir: dict[int, SpvIOSig] = {}
-    used_spv: set[int] = set()
-    for _, _, _, lsig, ssig in pairs:
-        if lsig.sym.uid in matched_lir or ssig.vid in used_spv:
-            continue
-        matched_lir[lsig.sym.uid] = ssig
-        used_spv.add(ssig.vid)
+    for j in range(1, n_dim + 1):
+        li = p[j] - 1
+        si = j - 1
+        if 0 <= li < n_l and 0 <= si < n_s and raw_scores.get((li, si), -100000) > -50000:
+            matched_lir[lir_sigs[li].sym.uid] = spv_sigs[si]
 
     # Uncross any order inversion (l1.order_idx < l2.order_idx with s1.first_use_pos > s2.first_use_pos)
     # when swapping preserves or improves total _score_pair.

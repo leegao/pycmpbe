@@ -228,7 +228,7 @@ def cmpbep_expand_node(fn: LIRFunction, b: LIRBlock, i: int, cfg: CompilerConfig
                 _sink_before_first_use(b, [n], n.uid)
                 return True
             else:
-                neg_n = LIRNode(uid=fn.alloc_uid(), op="op_8", ty=n.ty, args=[b_u])
+                neg_n = LIRNode(uid=fn.alloc_uid(), op="op_8", ty=n.ty, args=[b_u], tags={"no_fmf"})
                 b.nodes.insert(i, neg_n)
                 n.op, n.args = "FADD", [a_u, neg_n.uid]
                 _sink_before_first_use(b, [neg_n, n], n.uid)
@@ -254,7 +254,24 @@ _SWAP_CMP_PRED = {
     "OpUGreaterThan": "OpULessThan",
     "OpULessThanEqual": "OpUGreaterThanEqual",
     "OpUGreaterThanEqual": "OpULessThanEqual",
+    "OpFOrdNotEqual_0": "OpFOrdNotEqual_1",
+    "OpFOrdNotEqual_1": "OpFOrdNotEqual_0",
 }
+
+
+def _rewrite_cmp_pred_tags(tags: set[str], mapping: dict[str, str]) -> set[str]:
+    """Rewrite both `pred:` and `cse_pred:` comparison tags using `mapping`."""
+    out: set[str] = set()
+    for t in tags:
+        if t.startswith("pred:"):
+            p = t[5:]
+            out.add(f"pred:{mapping.get(p, p)}")
+        elif t.startswith("cse_pred:"):
+            p = t[9:]
+            out.add(f"cse_pred:{mapping.get(p, p)}")
+        else:
+            out.add(t)
+    return out
 
 
 def canonicalize_compare_const_lhs(n: LIRNode, nmap: dict) -> bool:
@@ -263,14 +280,7 @@ def canonicalize_compare_const_lhs(n: LIRNode, nmap: dict) -> bool:
         li, ri = nmap.get(n.args[0]), nmap.get(n.args[1])
         if li and ri and li[1].op == "CONST" and ri[1].op != "CONST":
             n.args = [n.args[1], n.args[0]]
-            new_tags = set()
-            for t in n.tags:
-                if t.startswith("pred:"):
-                    p = t[5:]
-                    new_tags.add(f"pred:{_SWAP_CMP_PRED.get(p, p)}")
-                else:
-                    new_tags.add(t)
-            n.tags = new_tags
+            n.tags = _rewrite_cmp_pred_tags(n.tags, _SWAP_CMP_PRED)
             return True
     return False
 
@@ -527,7 +537,7 @@ def transform_bitwise_not(fn: LIRFunction, b: LIRBlock, n: LIRNode, nmap: dict) 
             old_uid = sn.uid
             n.op = "ICMP"
             n.args = list(sn.args)
-            n.tags = (sn.tags - {f"pred:{pred}"}) | {f"pred:{inv}"}
+            n.tags = _rewrite_cmp_pred_tags(sn.tags, _INVERT_CMP_PRED)
             _remove_if_dead(fn, [old_uid])
             _sink_before_first_use(b, [n], n.uid)
             return True
@@ -796,7 +806,7 @@ def transform_icmp(fn: LIRFunction, b: LIRBlock, n: LIRNode, nmap: dict) -> bool
                 new_pred = _SWAP_CMP_PRED.get(pred, pred)
                 old_uids = [ln.uid, z_r[1].uid]
                 n.args = [ln.args[1], rn.uid]
-                n.tags = (n.tags - {f"pred:{pred}"}) | {f"pred:{new_pred}"}
+                n.tags = _rewrite_cmp_pred_tags(n.tags, _SWAP_CMP_PRED)
                 _remove_if_dead(fn, old_uids)
                 _sink_before_first_use(b, [n], n.uid)
                 return True
@@ -1202,7 +1212,7 @@ def transform_fcmp(fn: LIRFunction, b: LIRBlock, n: LIRNode, nmap: dict, cfg: Co
         if pred in _SWAP_CMP_PRED:
             old_uid = lhs.uid
             n.args = [lhs.args[0], rhs.uid]
-            n.tags = (n.tags - {f"pred:{pred}"}) | {f"pred:{_SWAP_CMP_PRED[pred]}"}
+            n.tags = _rewrite_cmp_pred_tags(n.tags, _SWAP_CMP_PRED)
             _remove_if_dead(fn, [old_uid])
             _sink_before_first_use(b, [n], n.uid)
             return True
@@ -1645,9 +1655,9 @@ def cmpbep_constant_fold_node(fn: LIRFunction, b: LIRBlock, n: LIRNode, nmap: di
             sn = r0[1]
             src_lanes = list(sn.const_lanes) if sn.const_lanes is not None else _parse_const_lane_bits(sn.imm_text, sn.ty)
             if src_lanes:
-                out_lanes = [src_lanes[idx] if 0 <= idx < len(src_lanes) else 0 for idx in n.swizzle]
-                first_valid = next((src_lanes[idx] for idx in n.swizzle if 0 <= idx < len(src_lanes)), None)
-                disp_bits = out_lanes[0] if (n.swizzle[0] >= 0 or first_valid is None) else first_valid
+                first_valid = next((src_lanes[idx] for idx in n.swizzle if 0 <= idx < len(src_lanes)), src_lanes[0])
+                out_lanes = [src_lanes[idx] if 0 <= idx < len(src_lanes) else first_valid for idx in n.swizzle]
+                disp_bits = out_lanes[0]
                 n.op, n.args, n.swizzle = "CONST", [], None
                 n.const_lanes = out_lanes
                 dp_ty = _parse_ty(n.ty)

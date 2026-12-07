@@ -418,7 +418,7 @@ def _get_truncated_node(
                     def_bb.nodes.append(cond_trunc)
                     nmap[cond_trunc.uid] = (def_bb, cond_trunc)
                     cond_uid = cond_trunc.uid
-            mux16 = LIRNode(uid=fn.alloc_uid(), op="op_166", ty=ty16, args=[t0, t1, cond_uid])
+            mux16 = LIRNode(uid=fn.alloc_uid(), op="op_166", ty=ty16, args=[t0, t1, cond_uid], tags=set(cur_n.tags) | {"no_fmf"})
             def_bb.nodes.append(mux16)
             nmap[mux16.uid] = (def_bb, mux16)
             return mux16.uid

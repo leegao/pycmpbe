@@ -248,9 +248,9 @@ def _fold_swizzle_of_const(fn: LIRFunction, n: LIRNode, cn: LIRNode) -> bool:
                 lanes.append(b)
                 if first_valid_bits is None:
                     first_valid_bits = b
-        if not cn.ty.startswith("v") and first_valid_bits is not None:
+        if first_valid_bits is not None:
             lanes = [first_valid_bits if in_l < 0 else b for in_l, b in zip(n.swizzle, lanes)]
-        disp_bits = lanes[0] if (n.swizzle[0] >= 0 or first_valid_bits is None) else first_valid_bits
+        disp_bits = lanes[0]
         n.op = "CONST"
         n.args = []
         n.swizzle = None

@@ -209,8 +209,14 @@ def do_inline_functions(mod: LIRModule, cfg: CompilerConfig) -> bool:
                     if (sn.op == "PHI" and sn.phi_preds is not None)
                     else (list(sn.phi_preds) if sn.phi_preds is not None else None)
                 )
-                nb.nodes.append(LIRNode(uid=nu, op=sn.op, ty=sn.ty, args=new_args,
-                                        imm_text=sn.imm_text, st=sn.st, phi_preds=new_preds))
+                nb.nodes.append(LIRNode(
+                    uid=nu, op=sn.op, ty=sn.ty, args=new_args,
+                    imm_text=sn.imm_text, st=sn.st, phi_preds=new_preds,
+                    tags=set(sn.tags),
+                    swizzle=list(sn.swizzle) if sn.swizzle is not None else None,
+                    combine_mask=list(sn.combine_mask) if sn.combine_mask is not None else None,
+                    const_lanes=list(sn.const_lanes) if sn.const_lanes is not None else None,
+                ))
             cloned_blocks.append(nb)
 
         b.succs = [id_map[callee_entry.bb_id]]

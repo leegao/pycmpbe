@@ -42,7 +42,7 @@
   [MATCH] LIR #42: normalize_before_llvm (occ=1)
   [MATCH] LIR #43: spirv_addr_alloc (occ=1)
   [MATCH] LIR #44: vectorizer (occ=1)
-  [DIFF ] LIR2LLVM: DummyModulePass
+  [MATCH] LIR2LLVM: DummyModulePass
   [DIFF ] NewPM #01: mali-simplifycfg (occ=1)
   [DIFF ] NewPM #02: MaliScalarizer (occ=1)
   [DIFF ] NewPM #03: DCEPass (occ=1)
@@ -71,57 +71,28 @@
   [DIFF ] NewPM #26: DCEPass (occ=2)
   [DIFF ] NewPM #27: MaliSplitSelects (occ=1)
 
---- FIRST DIVERGENCE: LIR2LLVM: DummyModulePass ---
+--- FIRST DIVERGENCE: NewPM #01: mali-simplifycfg (occ=1) ---
 LINE | Python pycmpbe                                             | LINE | Oracle r54p3                                              
 -----------------------------------------------------------------+-----------------------------------------------------------------
- 872   %860 = icmp eq i32 %132, 1                                 |  872   %860 = icmp eq i32 %132, 1                                
- 873   %861 = call float @llvm.bifrost.ld.uniform.f32(i32 %32, i~ |  873   %861 = call float @llvm.bifrost.ld.uniform.f32(i32 %32, i~
- 874   %862 = fcmp nsz contract malinnan oge float %490, %861     |  874   %862 = fcmp nsz contract malinnan oge float %490, %861    
- 875 | %863 = select nsz contract malinnan i1 %862, half 0xH3C00~ |  875 | %863 = select i1 %862, half 0xH3C00, half 0xH0000         
- 876   %864 = icmp eq i32 %132, 0                                 |  876   %864 = icmp eq i32 %132, 0                                
- 877   %865 = select i1 %864, half 0xHBC00, half %863             |  877   %865 = select i1 %864, half 0xHBC00, half %863            
- 878   %866 = select i1 %860, half 0xHBC00, half %865             |  878   %866 = select i1 %860, half 0xHBC00, half %865            
+ 524   %516 = call nsz malinnan float @llvm.bifrost.recip.fast.f~ |  524   %516 = call nsz malinnan float @llvm.bifrost.recip.fast.f~
+ 525   %517 = fmul nsz malinnan float %516, 1.000000e+00          |  525   %517 = fmul nsz malinnan float %516, 1.000000e+00         
+ 526   br i1 %431, label %1797, label %518                        |  526   br i1 %431, label %1797, label %518                       
+ 527 | 518: ; preds = %381, %1797, %1807                          |  527 | 518: ; preds = %1797, %381                                
+ 528 | %519 = phi i32 [ %436, %1797 ], [ %1808, %1807 ], [ %436,~ |  528 | %519 = phi i32 [ %436, %381 ], [ %1808, %1797 ]           
+ 529 | %520 = phi i32 [ %1800, %1797 ], [ %1800, %1807 ], [ %439~ |  529 | %520 = phi i32 [ %439, %381 ], [ %1800, %1797 ]           
+ 530 | %521 = phi i32 [ %1802, %1797 ], [ %1802, %1807 ], [ %442~ |  530 | %521 = phi i32 [ %442, %381 ], [ %1802, %1797 ]           
+ 531 | %522 = phi i32 [ %1804, %1797 ], [ %1804, %1807 ], [ %444~ |  531 | %522 = phi i32 [ %444, %381 ], [ %1804, %1797 ]           
+ 532 | %523 = phi i32 [ %1806, %1797 ], [ %1806, %1807 ], [ %447~ |  532 | %523 = phi i32 [ %447, %381 ], [ %1806, %1797 ]           
+ 533   %524 = bitcast i32 %521 to float                           |  533   %524 = bitcast i32 %521 to float                          
+ 534   %525 = bitcast i32 %523 to float                           |  534   %525 = bitcast i32 %523 to float                          
+ 535   %526 = bitcast i32 %520 to float                           |  535   %526 = bitcast i32 %520 to float                          
  ... | ...                                                        |  ... | ...                                                       
-1028   %1016 = call nsz malinnan float @llvm.bifrost.recip.fast.~ | 1028   %1016 = call nsz malinnan float @llvm.bifrost.recip.fast.~
-1029   %1017 = fmul nsz malinnan float %1016, 1.000000e+00        | 1029   %1017 = fmul nsz malinnan float %1016, 1.000000e+00       
-1030   %1018 = call nsz malinnan float @llvm.fma.f32(float %1017~ | 1030   %1018 = call nsz malinnan float @llvm.fma.f32(float %1017~
-1031 | %1019 = icmp uge i32 %756, 0                               | 1031 | %1019 = icmp ule i32 %756, 0                              
-1032   %1020 = select i1 %1019, i32 -1, i32 0                     | 1032   %1020 = select i1 %1019, i32 -1, i32 0                    
-1033   %1021 = fmul nsz malinnan float %994, %1012                | 1033   %1021 = fmul nsz malinnan float %994, %1012               
-1034   %1022 = call nsz malinnan float @llvm.fma.f32(float %994,~ | 1034   %1022 = call nsz malinnan float @llvm.fma.f32(float %994,~
- ... | ...                                                        |  ... | ...                                                       
-1042   %1030 = call float @llvm.bifrost.ld.uniform.f32(i32 %16, ~ | 1042   %1030 = call float @llvm.bifrost.ld.uniform.f32(i32 %16, ~
-1043   %1031 = call float @llvm.bifrost.ld.uniform.f32(i32 %33, ~ | 1043   %1031 = call float @llvm.bifrost.ld.uniform.f32(i32 %33, ~
-1044   %1032 = call float @llvm.minnum.f32(float %1030, float %1~ | 1044   %1032 = call float @llvm.minnum.f32(float %1030, float %1~
-1045 | %1033 = icmp uge i32 %749, 0                               | 1045 | %1033 = icmp ule i32 %749, 0                              
-1046   %1034 = select i1 %1033, i32 -1, i32 0                     | 1046   %1034 = select i1 %1033, i32 -1, i32 0                    
-1047   %1035 = mul i32 %756, %1020                                | 1047   %1035 = mul i32 %756, %1020                               
-1048   %1036 = fneg nsz contract malinnan float %577              | 1048   %1036 = fneg nsz contract malinnan float %577             
- ... | ...                                                        |  ... | ...                                                       
-1061   %1049 = call float @llvm.bifrost.ld.uniform.f32(i32 %31, ~ | 1061   %1049 = call float @llvm.bifrost.ld.uniform.f32(i32 %31, ~
-1062   %1050 = fmul nsz malinnan float %1048, %1049               | 1062   %1050 = fmul nsz malinnan float %1048, %1049              
-1063   %1051 = call i32 @llvm.abs.i32(i32 %749, i1 false)         | 1063   %1051 = call i32 @llvm.abs.i32(i32 %749, i1 false)        
-1064 | %1052 = icmp uge i32 %1051, 0                              | 1064 | %1052 = icmp ule i32 %1051, 0                             
-1065   %1053 = select i1 %1052, i32 -1, i32 0                     | 1065   %1053 = select i1 %1052, i32 -1, i32 0                    
-1066   %1054 = sub i32 0, %1053                                   | 1066   %1054 = sub i32 0, %1053                                  
-1067   %1055 = call i32 @llvm.abs.i32(i32 %756, i1 false)         | 1067   %1055 = call i32 @llvm.abs.i32(i32 %756, i1 false)        
-1068 | %1056 = icmp uge i32 %1055, 0                              | 1068 | %1056 = icmp ule i32 %1055, 0                             
-1069   %1057 = select i1 %1056, i32 -1, i32 0                     | 1069   %1057 = select i1 %1056, i32 -1, i32 0                    
-1070   %1058 = sub i32 0, %1057                                   | 1070   %1058 = sub i32 0, %1057                                  
-1071   %1059 = mul i32 %749, %1034                                | 1071   %1059 = mul i32 %749, %1034                               
- ... | ...                                                        |  ... | ...                                                       
-1485   %1471 = shufflevector <4 x float> zeroinitializer, <4 x f~ | 1485   %1471 = shufflevector <4 x float> zeroinitializer, <4 x f~
-1486   %1472 = shufflevector <4 x float> %1471, <4 x float> %147~ | 1486   %1472 = shufflevector <4 x float> %1471, <4 x float> %147~
-1487   br label %1473                                             | 1487   br label %1473                                            
-1488 | 1473: ; preds = %1461, %1699, %1846, %1854                 | 1488 | 1473: ; preds = %1854, %1846, %1699, %1461                
-1489   %1474 = phi <4 x float> [ %1436, %1461 ], [ %1436, %1699 ~ | 1489   %1474 = phi <4 x float> [ %1436, %1461 ], [ %1436, %1699 ~
-1490   %1475 = phi <4 x float> [ %1416, %1461 ], [ %1416, %1699 ~ | 1490   %1475 = phi <4 x float> [ %1416, %1461 ], [ %1416, %1699 ~
-1491   %1476 = phi <4 x float> [ %1405, %1461 ], [ %1405, %1699 ~ | 1491   %1476 = phi <4 x float> [ %1405, %1461 ], [ %1405, %1699 ~
- ... | ...                                                        |  ... | ...                                                       
-1632   %1606 = extractelement <3 x i32> %1599, i64 2              | 1632   %1606 = extractelement <3 x i32> %1599, i64 2             
-1633   call void @llvm.bifrost.st.cvt.v4f32.p9v4f32(<4 x float> ~ | 1633   call void @llvm.bifrost.st.cvt.v4f32.p9v4f32(<4 x float> ~
-1634   %1607 = extractelement <4 x float> %1483, i32 3            | 1634   %1607 = extractelement <4 x float> %1483, i32 3           
-1635 | %1608 = fcmp ogt float %1607, 0.000000e+00                 | 1635 | %1608 = fcmp olt float %1607, 0.000000e+00                
-1636   %1609 = extractelement <4 x float> %1483, i32 2            | 1636   %1609 = extractelement <4 x float> %1483, i32 2           
-1637   %1610 = call float @llvm.fabs.f32(float %1609)             | 1637   %1610 = call float @llvm.fabs.f32(float %1609)            
-1638   %1611 = fmul float %1610, 0x3CE4851C00000000               | 1638   %1611 = fmul float %1610, 0x3CE4851C00000000              
+1839   %1804 = select i1 %1798, i32 %1803, i32 %444               | 1839   %1804 = select i1 %1798, i32 %1803, i32 %444              
+1840   %1805 = bitcast float %432 to i32                          | 1840   %1805 = bitcast float %432 to i32                         
+1841   %1806 = select i1 %1798, i32 %1805, i32 %447               | 1841   %1806 = select i1 %1798, i32 %1805, i32 %447              
+1842 | br i1 %1798, label %1807, label %518                       | 1842 | %1807 = bitcast float %434 to i32                         
+1843 | 1807: ; preds = %1797                                      | 1843 | %1808 = select i1 %1798, i32 %1807, i32 %436              
+1844 | %1808 = bitcast float %434 to i32                          |      |                                                           
+1845   br label %518                                              | 1844   br label %518                                             
+1846   1809: ; preds = %307                                       | 1845   1809: ; preds = %307                                      
+1847   %1810 = call float @llvm.bifrost.ld.uniform.f32(i32 %31, ~ | 1846   %1810 = call float @llvm.bifrost.ld.uniform.f32(i32 %31, ~

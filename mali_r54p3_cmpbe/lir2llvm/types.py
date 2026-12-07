@@ -1,6 +1,7 @@
 """Layer 4: Mali Valhall LIR-to-LLVM Type, Address-Space & Constant Lowering."""
 from __future__ import annotations
 
+import math
 import struct
 
 import re
@@ -56,7 +57,7 @@ def format_llvm_float(val: float) -> str:
     try:
         if struct.pack("<d", float(g_s)) == struct.pack("<d", float(f32)):
             # LLVM also uses hex for very small sub-1e-4 powers like 2^-15 (0x38000000)
-            if f32 == 0.0 or abs(f32) >= 1e-4:
+            if math.isfinite(f32) and (f32 == 0.0 or abs(f32) >= 1e-4):
                 return dec_s
     except OverflowError:
         pass

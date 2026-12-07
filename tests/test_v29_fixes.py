@@ -53,7 +53,8 @@ class TestV29Fixes(unittest.TestCase):
         self.assertTrue(p_simplify_nodes_upstream(mod, CompilerConfig()))
         self.assertEqual(swz.op, "CONST")
         self.assertEqual(swz.imm_text, "1 (0x3f800000)")
-        self.assertEqual(swz.const_lanes, [0, 0, 0, 0x3F800000])
+        # 0x1d517d0 (0x1d52064-0x1d52080): undef swizzle lanes (< 0) fill with src[first_valid_idx]
+        self.assertEqual(swz.const_lanes, [0x3F800000, 0x3F800000, 0x3F800000, 0x3F800000])
 
     def test_constant_fold_blocks_preserves_unused_and_b32(self) -> None:
         """0x1d3abf0: constant_fold_function does not sweep unused AND.b32 when no branch folds."""
