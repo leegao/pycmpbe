@@ -201,6 +201,10 @@ def _try_speculatively_execute_bb(
                     k in ins for k in (
                         "@llvm.bifrost.ld.uniform.",
                         "@llvm.fabs.",
+                        "@llvm.maxnum.",
+                        "@llvm.minnum.",
+                        "@llvm.maximum.",
+                        "@llvm.minimum.",
                         "@llvm.bifrost.log2.fast.",
                         "@llvm.bifrost.exp2.fast.",
                         "@llvm.bifrost.recip.fast.",

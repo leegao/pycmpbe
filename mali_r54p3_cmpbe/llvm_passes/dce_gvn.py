@@ -819,6 +819,75 @@ def run_gvn_pass(ir_text: str) -> tuple[str, bool]:
         if not iter_changed:
             break
 
+    # Step 3: Split dead critical edges created by constant-folded conditional branches
+    # (mirrors GVNPass::splitCriticalEdges / processBlock on `br i1 true/false, label %T, label %F`
+    # when the dead successor has multiple predecessors).
+    const_br_re = re.compile(r"^br\s+i1\s+(true|false),\s*label\s+%(\d+),\s*label\s+%(\d+)$")
+    split_counter = 900000
+    # Rebuild current predecessor counts
+    cur_preds: dict[str, list[str]] = {bl: [] for bl, _, _ in blocks}
+    for bl, _, bi in blocks:
+        if not bi:
+            continue
+        term = bi[-1].strip()
+        mu = _UNCOND_BR_RE.match(term)
+        if mu and mu.group(1) in cur_preds and bl not in cur_preds[mu.group(1)]:
+            cur_preds[mu.group(1)].append(bl)
+        mc = _COND_BR_RE.match(term)
+        if mc:
+            for tgt in (mc.group(2), mc.group(3)):
+                if tgt in cur_preds and bl not in cur_preds[tgt]:
+                    cur_preds[tgt].append(bl)
+        mcb = const_br_re.match(term)
+        if mcb:
+            for tgt in (mcb.group(2), mcb.group(3)):
+                if tgt in cur_preds and bl not in cur_preds[tgt]:
+                    cur_preds[tgt].append(bl)
+
+    b_i = 0
+    while b_i < len(blocks):
+        bl, bh, bi = blocks[b_i]
+        if bi:
+            mcb = const_br_re.match(bi[-1].strip())
+            if mcb:
+                cval, t_lbl, f_lbl = mcb.group(1), mcb.group(2), mcb.group(3)
+                dead_lbl = f_lbl if cval == "true" else t_lbl
+                if t_lbl != f_lbl and len(cur_preds.get(dead_lbl, [])) > 1:
+                    # Find dead_lbl block index
+                    dead_idx = next((idx for idx, b in enumerate(blocks) if b[0] == dead_lbl), None)
+                    if dead_idx is not None:
+                        split_lbl = str(split_counter)
+                        split_counter += 1
+                        # Update branch in bl to target split_lbl on dead arm
+                        if cval == "true":
+                            bi[-1] = f"br i1 true, label %{t_lbl}, label %{split_lbl}"
+                        else:
+                            bi[-1] = f"br i1 false, label %{split_lbl}, label %{f_lbl}"
+                        # Update dead_lbl header preds (move split_lbl to front, matching LLVM SplitCriticalEdge)
+                        d_lbl, d_hdr, d_insns = blocks[dead_idx]
+                        if d_hdr:
+                            mp = re.search(r";\s*preds\s*=\s*(.+)$", d_hdr)
+                            if mp:
+                                old_ps = [p.strip() for p in mp.group(1).split(",") if p.strip()]
+                                new_ps = [f"%{split_lbl}"] + [p for p in old_ps if p != f"%{bl}"]
+                                d_hdr = re.sub(r";\s*preds\s*=\s*.+$", "; preds = " + ", ".join(new_ps), d_hdr)
+                        # Replace incoming PHI values from %bl with [ poison, %split_lbl ]
+                        pat_inc = re.compile(rf"\[\s*[^,\]]+?\s*,\s*%{re.escape(bl)}\s*\]")
+                        new_d_insns = []
+                        for ins in d_insns:
+                            if "= phi " in ins:
+                                new_d_insns.append(pat_inc.sub(f"[ poison, %{split_lbl} ]", ins))
+                            else:
+                                new_d_insns.append(ins)
+                        blocks[dead_idx] = (d_lbl, d_hdr, new_d_insns)
+                        # Insert split block right before dead_lbl
+                        split_block = (split_lbl, f"{split_lbl}:                                              ; preds = %{bl}", [f"br label %{dead_lbl}"])
+                        blocks.insert(dead_idx, split_block)
+                        if dead_idx <= b_i:
+                            b_i += 1
+                        changed = True
+        b_i += 1
+
     if not changed:
         return ir_text, False
 
