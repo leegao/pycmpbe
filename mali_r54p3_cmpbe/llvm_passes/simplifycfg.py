@@ -482,6 +482,74 @@ def _try_thread_phi_cond_br(
     return False
 
 
+
+def _try_hoist_then_else_code_to_if(
+    blocks: list[tuple[str, list[str]]],
+    pred_counts: Counter[str],
+    by_lbl: dict[str, int],
+) -> bool:
+    """SimplifyCFGOpt::HoistThenElseCodeToIf (0x2a63af0): hoist identical leading
+    pure instructions from single-predecessor ThenBB and ElseBB into HeadBB.
+    """
+    for h_idx, (h_lbl, h_insns) in enumerate(blocks):
+        if not h_insns:
+            continue
+        mc = _COND_BR_RE.match(h_insns[-1])
+        if not mc:
+            continue
+        t_lbl, f_lbl = mc.group(2), mc.group(3)
+        if t_lbl == f_lbl or t_lbl == h_lbl or f_lbl == h_lbl:
+            continue
+        if pred_counts[t_lbl] != 1 or pred_counts[f_lbl] != 1:
+            continue
+        if t_lbl not in by_lbl or f_lbl not in by_lbl:
+            continue
+        t_idx, f_idx = by_lbl[t_lbl], by_lbl[f_lbl]
+        _, t_insns = blocks[t_idx]
+        _, f_insns = blocks[f_idx]
+        if len(t_insns) < 2 or len(f_insns) < 2:
+            continue
+
+        hoisted: list[str] = []
+        repls: list[tuple[str, str]] = []
+        k = 0
+        while k < len(t_insns) - 1 and k < len(f_insns) - 1:
+            t_cur = t_insns[k]
+            f_cur = f_insns[k]
+            for old_r, new_r in repls:
+                f_cur = re.sub(rf"(?<!\w){re.escape(old_r)}(?!\w)", new_r, f_cur)
+            mt = _DEF_RE.match(t_cur)
+            mf = _DEF_RE.match(f_cur)
+            if not (mt and mf):
+                break
+            op_t, rhs_t = mt.group(2), mt.group(3).strip()
+            op_f, rhs_f = mf.group(2), mf.group(3).strip()
+            if op_t != op_f or rhs_t != rhs_f:
+                break
+            if op_t not in _SPEC_SAFE_OPS:
+                break
+            hoisted.append(t_cur)
+            repls.append((mf.group(1), mt.group(1)))
+            k += 1
+
+        if not hoisted:
+            continue
+
+        blocks[h_idx] = (h_lbl, h_insns[:-1] + hoisted + [h_insns[-1]])
+        blocks[t_idx] = (t_lbl, t_insns[k:])
+        new_f_insns = f_insns[k:]
+        for old_r, new_r in repls:
+            pat = re.compile(rf"(?<!\w){re.escape(old_r)}(?!\w)")
+            for bi, (bl, bins) in enumerate(blocks):
+                if bi == f_idx:
+                    new_f_insns = [pat.sub(new_r, x) for x in new_f_insns]
+                else:
+                    blocks[bi] = (bl, [pat.sub(new_r, x) for x in bins])
+        blocks[f_idx] = (f_lbl, new_f_insns)
+        return True
+    return False
+
+
 def run_mali_simplifycfg(ir_text: str) -> tuple[str, bool]:
     """Run upstream-equivalent SimplifyCFGOpt transformations on @__start."""
     m = re.search(r"(define void @__start\(\)[^{]*\{\n)(.*?)(\n\})", ir_text, re.S)
@@ -520,6 +588,9 @@ def run_mali_simplifycfg(ir_text: str) -> tuple[str, bool]:
             changed = True
             continue
         if _try_simplify_empty_phi_block(blocks, orig_preds, by_lbl):
+            changed = True
+            continue
+        if _try_hoist_then_else_code_to_if(blocks, pred_counts, by_lbl):
             changed = True
             continue
         if _try_thread_phi_cond_br(blocks, orig_preds):

@@ -1128,8 +1128,240 @@ def run_mali_ic(ir_text: str) -> tuple[str, bool]:
                 new_work[idx_f] = f"  {fdst} = fadd{fmf} {fty} {fb}, {fa}"
                 changed = True
 
+    # (g) v51 InstCombine folds:
+    #   1. Chained bitcast: bitcast T2 (bitcast T1 %x to T2) to T3 -> bitcast T1 %x to T3
+    #   2. bitcast(select(c, bitcast(a), bitcast(b))) -> select(c, a, b)
+    #   3. fptoui/fptosi.tz(fround.even(%x)) -> fptoui/fptosi.te(%x), and fptosi/fptoui.tz(trunc(%x)) -> %x
+    #   4. shl(lshr(%x, k), k) -> and %x, -(1 << k) + known-trailing-zero-bits folding
+    bc_defs: dict[str, tuple[str, str, str]] = {}
+    sel_defs: dict[str, tuple[str, str, str, str]] = {}
+    fround_defs: dict[str, str] = {}
+    ftrunc_defs: dict[str, str] = {}
+    lshr_defs: dict[str, tuple[str, int]] = {}
+    tz_bits: dict[str, int] = {}
+
+    for idx_g in range(len(new_work)):
+        sg = new_work[idx_g].strip()
+        # 1. Chained bitcast & bitcast(select(bitcast, bitcast))
+        mbc = re.match(
+            r"^(%[a-zA-Z0-9_.]+)\s*=\s*bitcast\s+(.+?)\s+(%[a-zA-Z0-9_.]+)\s+to\s+(.+)$",
+            sg,
+        )
+        if mbc:
+            bdst, bsty, bsrc, bdty = mbc.group(1), mbc.group(2).strip(), mbc.group(3), mbc.group(4).strip()
+            if bsrc in bc_defs:
+                orig_ty, orig_r, mid_ty = bc_defs[bsrc]
+                if mid_ty == bsty:
+                    if orig_ty == bdty:
+                        new_work = _replace_ssa(new_work, bdst, orig_r)
+                        new_work[idx_g] = ""
+                        changed = True
+                        continue
+                    new_work[idx_g] = f"  {bdst} = bitcast {orig_ty} {orig_r} to {bdty}"
+                    bc_defs[bdst] = (orig_ty, orig_r, bdty)
+                    changed = True
+                    continue
+            if bsrc in sel_defs:
+                scond, sty, sv1, sv2 = sel_defs[bsrc]
+                if sty == bsty and sv1 in bc_defs and sv2 in bc_defs:
+                    t1, r1, m1 = bc_defs[sv1]
+                    t2, r2, m2 = bc_defs[sv2]
+                    if m1 == sty and m2 == sty and t1 == bdty and t2 == bdty:
+                        new_work[idx_g] = f"  {bdst} = select i1 {scond}, {bdty} {r1}, {bdty} {r2}"
+                        changed = True
+                        continue
+            bc_defs[bdst] = (bsty, bsrc, bdty)
+            continue
+
+        msel = re.match(
+            r"^(%[a-zA-Z0-9_.]+)\s*=\s*select\s+i1\s+(%[a-zA-Z0-9_.]+),\s*(\S+)\s+(%[a-zA-Z0-9_.]+),\s*\S+\s+(%[a-zA-Z0-9_.]+)$",
+            sg,
+        )
+        if msel:
+            sel_defs[msel.group(1)] = (msel.group(2), msel.group(3), msel.group(4), msel.group(5))
+            continue
+
+        mfr = re.match(
+            r"^(%[a-zA-Z0-9_.]+)\s*=\s*call(?:\s+(?:nsz|contract|malinnan|nnan|ninf|arcp|afn|reassoc|fast))*\s+float\s+@llvm\.bifrost\.fround\.even\.f32\(float\s+(%[a-zA-Z0-9_.]+)\)$",
+            sg,
+        )
+        if mfr:
+            fround_defs[mfr.group(1)] = mfr.group(2)
+            continue
+
+        mft = re.match(
+            r"^(%[a-zA-Z0-9_.]+)\s*=\s*call(?:\s+(?:nsz|contract|malinnan|nnan|ninf|arcp|afn|reassoc|fast))*\s+float\s+@llvm\.trunc\.f32\(float\s+(%[a-zA-Z0-9_.]+)\)$",
+            sg,
+        )
+        if mft:
+            ftrunc_defs[mft.group(1)] = mft.group(2)
+            continue
+
+        mcv = re.match(
+            r"^(%[a-zA-Z0-9_.]+)\s*=\s*call\s+(i\d+)\s+@llvm\.bifrost\.(fptoui|fptosi)\.tz\.(i\d+)\.f32\(float\s+(%[a-zA-Z0-9_.]+)\)$",
+            sg,
+        )
+        if mcv:
+            cdst, cty, cop, cty2, csrc = mcv.groups()
+            if csrc in fround_defs:
+                new_work[idx_g] = f"  {cdst} = call {cty} @llvm.bifrost.{cop}.te.{cty2}.f32(float {fround_defs[csrc]})"
+                changed = True
+                continue
+            if csrc in ftrunc_defs:
+                new_work[idx_g] = f"  {cdst} = call {cty} @llvm.bifrost.{cop}.tz.{cty2}.f32(float {ftrunc_defs[csrc]})"
+                changed = True
+                continue
+
+        # 4. shl(lshr(x, k), k) -> and x, -(1 << k) + known trailing zeros
+        mmul = re.match(r"^(%[a-zA-Z0-9_.]+)\s*=\s*mul(?:\s+(?:nuw|nsw))*\s+i32\s+(%[a-zA-Z0-9_.]+),\s*(\d+)$", sg)
+        if mmul:
+            c = int(mmul.group(3))
+            if c > 0:
+                tz = (c & -c).bit_length() - 1
+                tz_bits[mmul.group(1)] = min(32, tz + tz_bits.get(mmul.group(2), 0))
+            continue
+
+        mlsh = re.match(r"^(%[a-zA-Z0-9_.]+)\s*=\s*lshr(?:\s+exact)?\s+i32\s+(%[a-zA-Z0-9_.]+),\s*(\d+)$", sg)
+        if mlsh:
+            lshr_defs[mlsh.group(1)] = (mlsh.group(2), int(mlsh.group(3)))
+            continue
+
+        mshl = re.match(r"^(%[a-zA-Z0-9_.]+)\s*=\s*shl(?:\s+(?:nuw|nsw))*\s+i32\s+(%[a-zA-Z0-9_.]+),\s*(\d+)$", sg)
+        if mshl:
+            sdst, ssrc, sk = mshl.group(1), mshl.group(2), int(mshl.group(3))
+            if ssrc in lshr_defs and lshr_defs[ssrc][1] == sk:
+                orig_x = lshr_defs[ssrc][0]
+                if tz_bits.get(orig_x, 0) >= sk:
+                    new_work = _replace_ssa(new_work, sdst, orig_x)
+                    new_work[idx_g] = ""
+                    changed = True
+                    continue
+                mask_neg = -(1 << sk)
+                new_work[idx_g] = f"  {sdst} = and i32 {orig_x}, {mask_neg}"
+                tz_bits[sdst] = max(sk, tz_bits.get(orig_x, 0))
+                changed = True
+                continue
+
+        mand = re.match(r"^(%[a-zA-Z0-9_.]+)\s*=\s*and\s+i32\s+(%[a-zA-Z0-9_.]+),\s*(-?\d+)$", sg)
+        if mand:
+            adst, asrc, amask = mand.group(1), mand.group(2), int(mand.group(3))
+            tz = tz_bits.get(asrc, 0)
+            if tz > 0 and amask >= 0 and (amask & ~((1 << tz) - 1)) == 0:
+                new_work = _replace_ssa(new_work, adst, "0")
+                new_work[idx_g] = ""
+                changed = True
+                continue
+
+        madd0 = re.match(r"^(%[a-zA-Z0-9_.]+)\s*=\s*add(?:\s+(?:nuw|nsw))*\s+i32\s+(%[a-zA-Z0-9_.]+),\s*0$", sg)
+        if madd0:
+            new_work = _replace_ssa(new_work, madd0.group(1), madd0.group(2))
+            new_work[idx_g] = ""
+            changed = True
+            continue
+
+    # 4b. InstCombinerImpl::canonicalizeICmpPredicate:
+    #   sle iN %x, C -> slt iN %x, C+1 (C != SMAX)
+    #   sge iN %x, C -> sgt iN %x, C-1 (C != SMIN and C != 0)
+    #   ule iN %x, C -> ult iN %x, C+1 (C != UMAX)
+    #   uge iN %x, C -> ugt iN %x, C-1 (C != 0)
+    for idx_c in range(len(new_work)):
+        sc = new_work[idx_c].strip()
+        mic_c = re.match(
+            r"^(%[a-zA-Z0-9_.]+)\s*=\s*icmp\s+(sle|sge|ule|uge)\s+i(\d+)\s+(%[a-zA-Z0-9_.]+),\s*(-?\d+)$",
+            sc,
+        )
+        if not mic_c:
+            continue
+        cdst, cpred, cw_s, csrc, cc_s = mic_c.groups()
+        cw = int(cw_s)
+        cc = int(cc_s)
+        smin = -(1 << (cw - 1))
+        smax = (1 << (cw - 1)) - 1
+        umax = (1 << cw) - 1
+        if cpred == "sle" and cc < smax and cc != -1:
+            new_work[idx_c] = f"  {cdst} = icmp slt i{cw} {csrc}, {cc + 1}"
+            changed = True
+        elif cpred == "sge" and cc > smin and cc != 0:
+            new_work[idx_c] = f"  {cdst} = icmp sgt i{cw} {csrc}, {cc - 1}"
+            changed = True
+        elif cpred == "ule" and 0 <= cc < umax:
+            new_work[idx_c] = f"  {cdst} = icmp ult i{cw} {csrc}, {cc + 1}"
+            changed = True
+        elif cpred == "uge" and cc > 0:
+            new_work[idx_c] = f"  {cdst} = icmp ugt i{cw} {csrc}, {cc - 1}"
+            changed = True
+
+    # 5. foldICmpShrConstant:
+    #   icmp eq iN (lshr iN %x, k), 0 -> icmp ult iN %x, (1 << k)
+    #   icmp eq iN (lshr iN %x, k), C -> (%and = and iN %x, -(1 << k)) + icmp eq iN %and, (C << k)
+    lshr_any: dict[str, tuple[str, int, int, int]] = {}
+    for idx_s, ls in enumerate(new_work):
+        ml_any = re.match(
+            r"^\s*(%[a-zA-Z0-9_.]+)\s*=\s*lshr(?:\s+exact)?\s+i(\d+)\s+(%[a-zA-Z0-9_.]+),\s*(\d+)$",
+            ls,
+        )
+        if ml_any:
+            lshr_any[ml_any.group(1)] = (ml_any.group(3), int(ml_any.group(2)), int(ml_any.group(4)), idx_s)
+
+    if lshr_any:
+        inserted_and: dict[str, str] = {}
+        extra_lines: dict[int, list[str]] = {}
+        for idx_s in range(len(new_work)):
+            ss = new_work[idx_s].strip()
+            mic_s = re.match(
+                r"^(%[a-zA-Z0-9_.]+)\s*=\s*icmp\s+(eq|ne)\s+i(\d+)\s+(%[a-zA-Z0-9_.]+),\s*(\d+)$",
+                ss,
+            )
+            if not mic_s:
+                continue
+            idst, ipred, iw_s, isrc, ic_s = mic_s.groups()
+            if isrc not in lshr_any:
+                continue
+            orig_x, lw, lk, _ = lshr_any[isrc]
+            iw = int(iw_s)
+            ic_v = int(ic_s)
+            if lw != iw or lk <= 0 or lk >= iw:
+                continue
+            if ic_v == 0:
+                new_pred = "ult" if ipred == "eq" else "uge"
+                new_work[idx_s] = f"  {idst} = icmp {new_pred} i{iw} {orig_x}, {1 << lk}"
+                changed = True
+            elif (ic_v << lk) < (1 << iw):
+                mask_u = ((1 << iw) - 1) ^ ((1 << lk) - 1)
+                mask_s = mask_u - (1 << iw) if mask_u >= (1 << (iw - 1)) else mask_u
+                key = f"{orig_x}:{iw}:{mask_s}"
+                if key not in inserted_and:
+                    and_reg = f"%_icshr_{idx_s}"
+                    inserted_and[key] = and_reg
+                    extra_lines.setdefault(idx_s, []).append(
+                        f"  {and_reg} = and i{iw} {orig_x}, {mask_s}"
+                    )
+                and_reg = inserted_and[key]
+                new_work[idx_s] = f"  {idst} = icmp {ipred} i{iw} {and_reg}, {ic_v << lk}"
+                changed = True
+        if extra_lines:
+            rebuilt: list[str] = []
+            for idx_s, ls in enumerate(new_work):
+                if idx_s in extra_lines:
+                    rebuilt.extend(extra_lines[idx_s])
+                rebuilt.append(ls)
+            new_work = rebuilt
+
+    new_work = [x for x in new_work if x]
+
     # Sweep dead instructions including shufflevector/insertelement/xor/bitcast left behind
-    _dead_p7 = ("shl ", "lshr ", "add ", "sub ", "mul ", "or ", "xor ", "and ", "zext ", "fneg ", "fadd ", "fmul ", "bitcast ", "shufflevector ")
+    _dead_p7 = (
+        "shl ", "lshr ", "add ", "sub ", "mul ", "or ", "xor ", "and ", "zext ",
+        "fneg ", "fadd ", "fmul ", "bitcast ", "shufflevector ", "icmp ", "fcmp ", "select ",
+    )
+    _dead_pure_calls = (
+        "@llvm.bifrost.sitofp.te.",
+        "@llvm.bifrost.uitofp.te.",
+        "@llvm.bifrost.fround.even.",
+        "@llvm.trunc.",
+        "@llvm.bifrost.get.buffer.of",
+        "@llvm.bifrost.get.attribute.index",
+    )
     _dead_ins1_only = set(ins1_map.keys())
     _pre_len = len(new_work)
     while True:
@@ -1138,7 +1370,11 @@ def run_mali_ic(ir_text: str) -> tuple[str, bool]:
         _dropped = False
         for _l in new_work:
             _md = re.match(r"^\s*(%[a-zA-Z0-9_.]+)\s*=\s*(.+)$", _l)
-            if _md and _u.get(_md.group(1), 0) == 0 and (_md.group(2).startswith(_dead_p7) or _md.group(1) in _dead_ins1_only):
+            if _md and _u.get(_md.group(1), 0) == 0 and (
+                _md.group(2).startswith(_dead_p7)
+                or _md.group(1) in _dead_ins1_only
+                or any(k in _md.group(2) for k in _dead_pure_calls)
+            ):
                 _dropped = True
                 continue
             _kept.append(_l)

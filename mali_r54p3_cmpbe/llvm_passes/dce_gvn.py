@@ -4,11 +4,13 @@ and EarlyCSEPass operating on @__start in Python LLVM-IR text.
 from __future__ import annotations
 
 import re
+import struct
 
 _DEF_RE = re.compile(r"^\s*(%\d+)\s*=\s*(.+)$")
 _REG_USE_RE = re.compile(r"%\d+")
 _BLOCK_HDR_RE = re.compile(r"^\d+:\s*(?:;.*)?$")
 _BITCAST_RE = re.compile(r"^bitcast\s+(.+?)\s+(%\d+)\s+to\s+(.+)$")
+_BITCAST_CONST_RE = re.compile(r"^bitcast\s+(float|i32)\s+([^%\s]+)\s+to\s+(float|i32)$")
 _UNCOND_BR_RE = re.compile(r"^br\s+label\s+%(\d+)$")
 _COND_BR_RE = re.compile(r"^br\s+i1\s+(%\d+),\s*label\s+%(\d+),\s*label\s+%(\d+)$")
 
@@ -33,6 +35,16 @@ _PURE_CALL_PREFIXES = (
     "@llvm.bifrost.ld.sysval.",
     "@llvm.bifrost.ld.push.const.",
     "@llvm.bifrost.ld.shader.arg.",
+    "@llvm.bifrost.isnan.",
+    "@llvm.bifrost.recip.fast.",
+    "@llvm.bifrost.rsqrt.fast.",
+    "@llvm.bifrost.log2.fast.",
+    "@llvm.bifrost.exp2.fast.",
+    "@llvm.bifrost.sitofp.",
+    "@llvm.bifrost.uitofp.",
+    "@llvm.bifrost.fptosi.",
+    "@llvm.bifrost.fptoui.",
+    "@llvm.bifrost.fround.",
     "@llvm.fabs.",
     "@llvm.fma.",
     "@llvm.fmuladd.",
@@ -175,17 +187,51 @@ def run_dce_pass(ir_text: str) -> tuple[str, bool]:
     new_ir = ir_text[: m.start()] + prefix + "\n".join(renumbered) + suffix + ir_text[m.end() :]
     return new_ir, True
 
-
 _BINOP_SIMP_RE = re.compile(
     r"^(add|sub|mul|and|or|xor|shl|lshr|ashr)(?:\s+(?:nuw|nsw|exact))*\s+(i\d+)\s+([^,]+),\s*(.+)$"
+)
+_SELECT_SIMP_RE = re.compile(
+    r"^select\s+(?:(?:nsz|contract|malinnan|nnan|ninf|arcp|afn|reassoc|fast)\s+)*i1\s+([^,]+),\s*(\S+)\s+([^,]+),\s*(\S+)\s+(.+)$"
+)
+_ICMP_SIMP_RE = re.compile(
+    r"^icmp\s+(eq|ne|ugt|uge|ult|ule|sgt|sge|slt|sle)\s+(i\d+)\s+([^,]+),\s*(.+)$"
+)
+_FCMP_SIMP_RE = re.compile(
+    r"^fcmp\s+(?:(?:nsz|contract|malinnan|nnan|ninf|arcp|afn|reassoc|fast)\s+)*(olt|ole|ogt|oge|oeq|one|ult|ule|ugt|uge|ueq|une)\s+(?:float|half|double)\s+([^,]+),\s*(.+)$"
+)
+_FP_BINOP_CONST_RE = re.compile(
+    r"^(fadd|fsub|fmul)\s+(?:(?:nsz|contract|malinnan|nnan|ninf|arcp|afn|reassoc|fast)\s+)*(float)\s+([^%,\s]+),\s*([^%,\s]+)$"
+)
+_FP_MINMAX_CONST_RE = re.compile(
+    r"^call\s+(?:(?:nsz|contract|malinnan|nnan|ninf|arcp|afn|reassoc|fast)\s+)*float\s+@llvm\.(maximum|minimum|maxnum|minnum)\.f32\(float\s+([^%,\s]+),\s*float\s+([^%,\s]+)\)$"
+)
+_FP_FABS_CONST_RE = re.compile(
+    r"^call\s+(?:(?:nsz|contract|malinnan|nnan|ninf|arcp|afn|reassoc|fast)\s+)*float\s+@llvm\.fabs\.f32\(float\s+([^%,\s]+)\)$"
+)
+_FP_FMA_CONST_RE = re.compile(
+    r"^call\s+(?:(?:nsz|contract|malinnan|nnan|ninf|arcp|afn|reassoc|fast)\s+)*float\s+@llvm\.fma\.f32\(float\s+([^%,\s]+),\s*float\s+([^%,\s]+),\s*float\s+([^%,\s]+)\)$"
+)
+_FP_FNEG_CONST_RE = re.compile(
+    r"^fneg\s+(?:(?:nsz|contract|malinnan|nnan|ninf|arcp|afn|reassoc|fast)\s+)*(float)\s+([^%,\s]+)$"
+)
+_INSELT_CONST_RE = re.compile(
+    r"^insertelement\s+<(\d+)\s+x\s+([a-z0-9]+)>\s+(undef|zeroinitializer|<[^>]+>),\s*([a-z0-9]+)\s+([^%,\s]+),\s*i(?:32|64)\s+(\d+)$"
+)
+_ISNAN_CONST_RE = re.compile(
+    r"^call\s+i1\s+@llvm\.bifrost\.isnan\.i1\.(?:f32|f16|f64)\((?:float|half|double)\s+([^%][^)]*)\)$"
 )
 
 
 def _simplify_instruction(
     rhs: str,
     bitcast_map: dict[str, tuple[str, str, str]] | None = None,
+    xor_not_map: dict[str, tuple[str, str]] | None = None,
+    icmp_map: dict[str, tuple[str, str, str, str]] | None = None,
+    non_neg: set[str] | None = None,
+    fp_non_neg: set[str] | None = None,
+    select_const_map: dict[str, tuple[str, str, int, int]] | None = None,
 ) -> str | None:
-    """Fold trivial InstructionSimplify algebraic identities (called inside GVNPass 0x28ce120)."""
+    """Fold InstructionSimplify algebraic identities (called inside GVNPass 0x28ce120)."""
     mbc = _BITCAST_RE.match(rhs)
     if mbc:
         src_ty, src_reg, dst_ty = mbc.group(1).strip(), mbc.group(2).strip(), mbc.group(3).strip()
@@ -195,6 +241,219 @@ def _simplify_instruction(
             orig_ty, orig_reg, mid_ty = bitcast_map[src_reg]
             if orig_ty == dst_ty and mid_ty == src_ty:
                 return orig_reg
+        return None
+
+    mbcc = _BITCAST_CONST_RE.match(rhs)
+    if mbcc:
+        src_ty, val_s, dst_ty = mbcc.group(1), mbcc.group(2).strip(), mbcc.group(3)
+        if src_ty == dst_ty:
+            return val_s
+        if src_ty == "float" and dst_ty == "i32":
+            if val_s == "0.000000e+00":
+                return "0"
+            if val_s == "-0.000000e+00":
+                return "-2147483648"
+            try:
+                if val_s.startswith("0x"):
+                    bits_f64 = int(val_s, 16)
+                    fval = struct.unpack(">d", struct.pack(">Q", bits_f64))[0]
+                else:
+                    fval = float(val_s)
+                u32 = struct.unpack("<I", struct.pack("<f", fval))[0]
+                s32 = u32 - 0x100000000 if u32 >= 0x80000000 else u32
+                return str(s32)
+            except Exception:
+                pass
+        elif src_ty == "i32" and dst_ty == "float" and val_s == "0":
+            return "0.000000e+00"
+        return None
+
+    msel = _SELECT_SIMP_RE.match(rhs)
+    if msel:
+        cond, ty1, v1, ty2, v2 = (
+            msel.group(1).strip(),
+            msel.group(2).strip(),
+            msel.group(3).strip(),
+            msel.group(4).strip(),
+            msel.group(5).strip(),
+        )
+        if cond == "true":
+            return v1
+        if cond == "false":
+            return v2
+        if ty1 == ty2 and v1 == v2:
+            return v1
+        if ty1 == "i1" and ty2 == "i1":
+            if v1 == "true" and v2 == "false":
+                return cond
+        if icmp_map is not None and cond in icmp_map:
+            pred, ity, ilhs, irhs = icmp_map[cond]
+            if ity == ty1 and ty1 == ty2:
+                # select (icmp ugt x, 0), x, 0 -> x
+                if pred in ("ugt", "ne") and irhs == "0" and v1 == ilhs and v2 == "0":
+                    return ilhs
+                # select (icmp eq x, 0), 0, x -> x
+                if pred == "eq" and irhs == "0" and v1 == "0" and v2 == ilhs:
+                    return ilhs
+                # select (icmp eq x, C), C, x -> x
+                if pred == "eq" and v1 == irhs and v2 == ilhs:
+                    return ilhs
+                # select (icmp ne x, C), x, C -> x
+                if pred == "ne" and v1 == ilhs and v2 == irhs:
+                    return ilhs
+        return None
+
+    def _parse_f32_lit(tok: str) -> float | None:
+        try:
+            if tok.startswith("0x"):
+                bits_f64 = int(tok, 16)
+                return struct.unpack(">d", struct.pack(">Q", bits_f64))[0]
+            return float(tok)
+        except Exception:
+            return None
+
+    def _fmt_f32_lit(val: float) -> str:
+        f32 = struct.unpack("<f", struct.pack("<f", val))[0]
+        if f32 == 0.0:
+            return "-0.000000e+00" if struct.pack("<f", f32) == b"\x00\x00\x00\x80" else "0.000000e+00"
+        s = f"{f32:.6e}"
+        if struct.unpack("<f", struct.pack("<f", float(s)))[0] == f32:
+            return s
+        bits_f64 = struct.unpack(">Q", struct.pack(">d", f32))[0]
+        return f"0x{bits_f64:016X}"
+
+    mmm_c = _FP_MINMAX_CONST_RE.match(rhs)
+    if mmm_c:
+        mm_op = mmm_c.group(1)
+        av = _parse_f32_lit(mmm_c.group(2).strip())
+        bv = _parse_f32_lit(mmm_c.group(3).strip())
+        if av is not None and bv is not None:
+            return _fmt_f32_lit(max(av, bv) if mm_op in ("maximum", "maxnum") else min(av, bv))
+
+    mfabs_c = _FP_FABS_CONST_RE.match(rhs)
+    if mfabs_c:
+        av = _parse_f32_lit(mfabs_c.group(1).strip())
+        if av is not None:
+            return _fmt_f32_lit(abs(av))
+
+    mfma_c = _FP_FMA_CONST_RE.match(rhs)
+    if mfma_c:
+        av = _parse_f32_lit(mfma_c.group(1).strip())
+        bv = _parse_f32_lit(mfma_c.group(2).strip())
+        cv = _parse_f32_lit(mfma_c.group(3).strip())
+        if av is not None and bv is not None and cv is not None:
+            return _fmt_f32_lit(av * bv + cv)
+
+    mfneg = _FP_FNEG_CONST_RE.match(rhs)
+    if mfneg:
+        v = _parse_f32_lit(mfneg.group(2).strip())
+        if v is not None:
+            return _fmt_f32_lit(-v)
+
+    mfpb = _FP_BINOP_CONST_RE.match(rhs)
+    if mfpb:
+        fop, _, a_s, b_s = mfpb.group(1), mfpb.group(2), mfpb.group(3).strip(), mfpb.group(4).strip()
+        av, bv = _parse_f32_lit(a_s), _parse_f32_lit(b_s)
+        if av is not None and bv is not None:
+            if fop == "fadd":
+                return _fmt_f32_lit(av + bv)
+            if fop == "fsub":
+                return _fmt_f32_lit(av - bv)
+            if fop == "fmul":
+                return _fmt_f32_lit(av * bv)
+
+    mins = _INSELT_CONST_RE.match(rhs)
+    if mins:
+        n_lanes = int(mins.group(1))
+        elem_ty = mins.group(2)
+        base_vec = mins.group(3).strip()
+        val_ty = mins.group(4)
+        val_s = mins.group(5).strip()
+        idx = int(mins.group(6))
+        if elem_ty == val_ty and 0 <= idx < n_lanes:
+            zero_tok = "0.000000e+00" if elem_ty in ("float", "double") else ("0xH0000" if elem_ty == "half" else "0")
+            if base_vec == "undef":
+                lanes = ["undef"] * n_lanes
+            elif base_vec == "zeroinitializer":
+                lanes = [zero_tok] * n_lanes
+            else:
+                inner = base_vec[1:-1].strip()
+                lanes = []
+                for part in inner.split(","):
+                    toks = part.strip().split()
+                    lanes.append(toks[-1] if toks else "undef")
+            if len(lanes) == n_lanes:
+                lanes[idx] = val_s
+                if all(v == zero_tok for v in lanes):
+                    return "zeroinitializer"
+                if all(v == "undef" for v in lanes):
+                    return "undef"
+                return "<" + ", ".join(f"{elem_ty} {v}" for v in lanes) + ">"
+
+    misnan = _ISNAN_CONST_RE.match(rhs)
+    if misnan:
+        val_s = misnan.group(1).strip()
+        if "nan" not in val_s.lower():
+            return "false"
+
+    mic = _ICMP_SIMP_RE.match(rhs)
+    if mic:
+        pred, ity, ilhs, irhs = mic.group(1), mic.group(2), mic.group(3).strip(), mic.group(4).strip()
+        if select_const_map is not None and ilhs in select_const_map and re.match(r"^-?\d+$", irhs):
+            scond, sty, sc1, sc2 = select_const_map[ilhs]
+            if sty == ity:
+                c3 = int(irhs)
+                w = int(ity[1:])
+                mask = (1 << w) - 1
+                def _eval_ic(a: int, b: int) -> bool:
+                    ua, ub = a & mask, b & mask
+                    return {
+                        "eq": ua == ub, "ne": ua != ub,
+                        "ugt": ua > ub, "uge": ua >= ub, "ult": ua < ub, "ule": ua <= ub,
+                        "sgt": a > b, "sge": a >= b, "slt": a < b, "sle": a <= b,
+                    }[pred]
+                r1, r2 = _eval_ic(sc1, c3), _eval_ic(sc2, c3)
+                if r1 and r2:
+                    return "true"
+                if (not r1) and (not r2):
+                    return "false"
+                if r1 and (not r2):
+                    return scond
+        if non_neg is not None and ilhs in non_neg and re.match(r"^-?\d+$", irhs):
+            c = int(irhs)
+            if pred == "sge" and c <= 0:
+                return "true"
+            if pred == "slt" and c <= 0:
+                return "false"
+        if re.match(r"^-?\d+$", ilhs) and re.match(r"^-?\d+$", irhs):
+            a, b = int(ilhs), int(irhs)
+            w = int(ity[1:])
+            mask = (1 << w) - 1
+            ua, ub = a & mask, b & mask
+            res_map = {
+                "eq": ua == ub, "ne": ua != ub,
+                "ugt": ua > ub, "uge": ua >= ub, "ult": ua < ub, "ule": ua <= ub,
+                "sgt": a > b, "sge": a >= b, "slt": a < b, "sle": a <= b,
+            }
+            return "true" if res_map[pred] else "false"
+        return None
+
+    mfc = _FCMP_SIMP_RE.match(rhs)
+    if mfc:
+        fpred, flhs, frhs = mfc.group(1), mfc.group(2).strip(), mfc.group(3).strip()
+        av = _parse_f32_lit(flhs) if not flhs.startswith("%") else None
+        bv = _parse_f32_lit(frhs) if not frhs.startswith("%") else None
+        if av is not None and bv is not None:
+            fmap = {
+                "olt": av < bv, "ole": av <= bv, "ogt": av > bv, "oge": av >= bv,
+                "oeq": av == bv, "one": av != bv,
+                "ult": av < bv, "ule": av <= bv, "ugt": av > bv, "uge": av >= bv,
+                "ueq": av == bv, "une": av != bv,
+            }
+            return "true" if fmap[fpred] else "false"
+        if fp_non_neg is not None and flhs in fp_non_neg and frhs in ("0.000000e+00", "-0.000000e+00"):
+            if fpred == "olt":
+                return "false"
         return None
 
     mb = _BINOP_SIMP_RE.match(rhs)
@@ -219,23 +478,38 @@ def _simplify_instruction(
         if lhs == r:
             return "0"
     elif op == "or":
-        if lhs == "0":
+        if lhs in ("0", "false"):
             return r
-        if r == "0":
+        if r in ("0", "false"):
+            return lhs
+        if ty == "i1" and (lhs == "true" or r == "true"):
+            return "true"
+        if lhs == r:
             return lhs
     elif op == "xor":
-        if lhs == "0":
+        if lhs in ("0", "false"):
             return r
-        if r == "0":
+        if r in ("0", "false"):
             return lhs
         if lhs == r:
-            return "0"
+            return "false" if ty == "i1" else "0"
+        if xor_not_map is not None:
+            if ty == "i1":
+                if r == "true" and lhs in xor_not_map and xor_not_map[lhs][0] == "i1":
+                    return xor_not_map[lhs][1]
+                if lhs == "true" and r in xor_not_map and xor_not_map[r][0] == "i1":
+                    return xor_not_map[r][1]
+            else:
+                if r == "-1" and lhs in xor_not_map and xor_not_map[lhs][0] == ty:
+                    return xor_not_map[lhs][1]
+                if lhs == "-1" and r in xor_not_map and xor_not_map[r][0] == ty:
+                    return xor_not_map[r][1]
     elif op == "and":
-        if lhs == "0" or r == "0":
-            return "0"
-        if lhs == "-1":
+        if lhs in ("0", "false") or r in ("0", "false"):
+            return "false" if ty == "i1" else "0"
+        if lhs in ("-1", "true"):
             return r
-        if r == "-1":
+        if r in ("-1", "true"):
             return lhs
         if lhs == r:
             return lhs
@@ -329,18 +603,46 @@ def run_gvn_pass(ir_text: str) -> tuple[str, bool]:
     changed = False
 
     # Step 1: Edge-condition propagation into PHI nodes (GVN::propagateEquality)
+    # Also collect `icmp eq/ne iN %x, C` so true/false edges propagate `%x == C` into dominated PHIs
+    icmp_eq_defs: dict[str, tuple[str, str, str]] = {}
+    for _, _, insns in blocks:
+        for ins in insns:
+            md = _DEF_RE.match(ins)
+            if md:
+                mic = _ICMP_SIMP_RE.match(md.group(2).strip())
+                if mic and mic.group(1) in ("eq", "ne") and mic.group(3).strip().startswith("%") and re.match(r"^-?\d+$", mic.group(4).strip()):
+                    icmp_eq_defs[md.group(1)] = (mic.group(1), mic.group(3).strip(), mic.group(4).strip())
+
+    # Build dominated-block equality facts from conditional branches whose target has single pred
+    block_eq_facts: dict[str, list[tuple[str, str]]] = {lbl: [] for lbl in block_order}
+    for (p_lbl, s_lbl), (cond_reg, const_val) in edge_conds.items():
+        if len(preds.get(s_lbl, [])) == 1 and cond_reg in icmp_eq_defs:
+            ipred, x_reg, c_str = icmp_eq_defs[cond_reg]
+            if (ipred == "eq" and const_val == "true") or (ipred == "ne" and const_val == "false"):
+                for b_lbl in block_order:
+                    if s_lbl in dom.get(b_lbl, set()):
+                        block_eq_facts[b_lbl].append((x_reg, c_str))
+
     for b_idx, (lbl, hdr, insns) in enumerate(blocks):
         new_insns: list[str] = []
         for ins in insns:
-            if "= phi i1 " in ins:
+            if "= phi " in ins:
                 updated = ins
-                for (p_lbl, s_lbl), (cond_reg, const_val) in edge_conds.items():
-                    if s_lbl != lbl:
-                        continue
-                    pat = re.compile(rf"\[\s*{re.escape(cond_reg)}\s*,\s*%{re.escape(p_lbl)}\s*\]")
-                    if pat.search(updated):
-                        updated = pat.sub(f"[ {const_val}, %{p_lbl} ]", updated)
-                        changed = True
+                if "= phi i1 " in updated:
+                    for (p_lbl, s_lbl), (cond_reg, const_val) in edge_conds.items():
+                        if s_lbl != lbl:
+                            continue
+                        pat = re.compile(rf"\[\s*{re.escape(cond_reg)}\s*,\s*%{re.escape(p_lbl)}\s*\]")
+                        if pat.search(updated):
+                            updated = pat.sub(f"[ {const_val}, %{p_lbl} ]", updated)
+                            changed = True
+                # Propagate dominated edge equalities `[ %x, %p ] -> [ C, %p ]`
+                for p_lbl in preds.get(lbl, []):
+                    for x_reg, c_str in block_eq_facts.get(p_lbl, ()):
+                        pat = re.compile(rf"\[\s*{re.escape(x_reg)}\s*,\s*%{re.escape(p_lbl)}\s*\]")
+                        if pat.search(updated):
+                            updated = pat.sub(f"[ {c_str}, %{p_lbl} ]", updated)
+                            changed = True
                 new_insns.append(updated)
             else:
                 new_insns.append(ins)
@@ -350,6 +652,11 @@ def run_gvn_pass(ir_text: str) -> tuple[str, bool]:
     # Track per-block defined pure expressions so any dominated block can reuse them.
     block_exprs: dict[str, dict[str, str]] = {lbl: {} for lbl in block_order}
     bitcast_map: dict[str, tuple[str, str, str]] = {}
+    xor_not_map: dict[str, tuple[str, str]] = {}
+    icmp_map: dict[str, tuple[str, str, str, str]] = {}
+    non_neg: set[str] = set()
+    fp_non_neg: set[str] = set()
+    select_const_map: dict[str, tuple[str, str, int, int]] = {}
 
     def lookup_dom_expr(cur_b: str, rhs: str) -> str | None:
         # Check current block first, then dominators in block order
@@ -372,32 +679,145 @@ def run_gvn_pass(ir_text: str) -> tuple[str, bool]:
                 ],
             )
 
-    for b_idx in range(len(blocks)):
-        lbl = blocks[b_idx][0]
-        i = 0
-        while i < len(blocks[b_idx][2]):
-            s = blocks[b_idx][2][i]
-            md = _DEF_RE.match(s)
-            if md:
-                reg, rhs = md.group(1), md.group(2).strip()
-                simp = _simplify_instruction(rhs, bitcast_map)
-                if simp is not None:
-                    replace_all(reg, simp)
-                    blocks[b_idx][2].pop(i)
-                    changed = True
-                    continue
-                mbc = _BITCAST_RE.match(rhs)
-                if mbc:
-                    bitcast_map[reg] = (mbc.group(1).strip(), mbc.group(2).strip(), mbc.group(3).strip())
-                if _is_trivially_dead_rhs(rhs):
-                    prev = lookup_dom_expr(lbl, rhs)
-                    if prev is not None:
-                        replace_all(reg, prev)
+    # Fixed-point loop (mirrors GVNPass::runImpl `while (ShouldContinue)`)
+    for _gvn_iter in range(6):
+        iter_changed = False
+        block_exprs = {lbl: {} for lbl in block_order}
+        bitcast_map.clear()
+        xor_not_map.clear()
+        icmp_map.clear()
+        non_neg.clear()
+        fp_non_neg.clear()
+        select_const_map.clear()
+        for b_idx in range(len(blocks)):
+            lbl = blocks[b_idx][0]
+            i = 0
+            while i < len(blocks[b_idx][2]):
+                s = blocks[b_idx][2][i]
+                md = _DEF_RE.match(s)
+                if md:
+                    reg, rhs = md.group(1), md.group(2).strip()
+                    if rhs.startswith("phi "):
+                        phi_vals = [v.strip() for v in re.findall(r"\[\s*([^,\]]+?)\s*,\s*%\d+\s*\]", rhs)]
+                        non_self = [v for v in phi_vals if v != reg and v != "undef"]
+                        if non_self and all(v == non_self[0] for v in non_self):
+                            replace_all(reg, non_self[0])
+                            blocks[b_idx][2].pop(i)
+                            changed = True
+                            iter_changed = True
+                            continue
+                        prev_phi = block_exprs[lbl].get(rhs)
+                        if prev_phi is not None:
+                            replace_all(reg, prev_phi)
+                            blocks[b_idx][2].pop(i)
+                            changed = True
+                            iter_changed = True
+                            continue
+                        block_exprs[lbl][rhs] = reg
+                        i += 1
+                        continue
+
+                    simp = _simplify_instruction(rhs, bitcast_map, xor_not_map, icmp_map, non_neg, fp_non_neg, select_const_map)
+                    if simp is not None:
+                        replace_all(reg, simp)
                         blocks[b_idx][2].pop(i)
                         changed = True
+                        iter_changed = True
                         continue
-                    block_exprs[lbl][rhs] = reg
-            i += 1
+                    mbc = _BITCAST_RE.match(rhs)
+                    if mbc:
+                        bitcast_map[reg] = (mbc.group(1).strip(), mbc.group(2).strip(), mbc.group(3).strip())
+                    else:
+                        mb_x = _BINOP_SIMP_RE.match(rhs)
+                        if mb_x and mb_x.group(1) == "xor":
+                            xty, xlhs, xrhs = mb_x.group(2), mb_x.group(3).strip(), mb_x.group(4).strip()
+                            if xty == "i1":
+                                if xrhs == "true" and xlhs.startswith("%"):
+                                    xor_not_map[reg] = ("i1", xlhs)
+                                elif xlhs == "true" and xrhs.startswith("%"):
+                                    xor_not_map[reg] = ("i1", xrhs)
+                            else:
+                                if xrhs == "-1" and xlhs.startswith("%"):
+                                    xor_not_map[reg] = (xty, xlhs)
+                                elif xlhs == "-1" and xrhs.startswith("%"):
+                                    xor_not_map[reg] = (xty, xrhs)
+                        if mb_x:
+                            xop, xty, xlhs, xrhs = mb_x.group(1), mb_x.group(2), mb_x.group(3).strip(), mb_x.group(4).strip()
+                            w = int(xty[1:])
+                            sign_bit = 1 << (w - 1)
+                            if xop == "and":
+                                if re.match(r"^-?\d+$", xrhs) and (int(xrhs) & sign_bit) == 0:
+                                    non_neg.add(reg)
+                                elif re.match(r"^-?\d+$", xlhs) and (int(xlhs) & sign_bit) == 0:
+                                    non_neg.add(reg)
+                            elif xop == "lshr" and re.match(r"^\d+$", xrhs) and int(xrhs) >= 1:
+                                non_neg.add(reg)
+                        if re.match(r"^zext\s+i(\d+)\s+\S+\s+to\s+i(\d+)$", rhs):
+                            mz = re.match(r"^zext\s+i(\d+)\s+\S+\s+to\s+i(\d+)$", rhs)
+                            if int(mz.group(1)) < int(mz.group(2)):
+                                non_neg.add(reg)
+                        if any(k in rhs for k in ("@llvm.abs.", "@llvm.ctlz.", "@llvm.cttz.", "@llvm.ctpop.")):
+                            non_neg.add(reg)
+                        if "@llvm.fabs." in rhs:
+                            fp_non_neg.add(reg)
+                        elif "@llvm.maxnum." in rhs:
+                            mmx = re.search(r"@llvm\.maxnum\.[^(]+\((?:float|half|double)\s+([^,]+),\s*(?:float|half|double)\s+([^)]+)\)", rhs)
+                            if mmx:
+                                a_s, b_s = mmx.group(1).strip(), mmx.group(2).strip()
+                                def _is_f_nonneg(tok: str) -> bool:
+                                    if tok in fp_non_neg:
+                                        return True
+                                    try:
+                                        return float(tok) >= 0.0
+                                    except ValueError:
+                                        return False
+                                if _is_f_nonneg(a_s) or _is_f_nonneg(b_s):
+                                    fp_non_neg.add(reg)
+                        elif "@llvm.minnum." in rhs:
+                            mmn = re.search(r"@llvm\.minnum\.[^(]+\((?:float|half|double)\s+([^,]+),\s*(?:float|half|double)\s+([^)]+)\)", rhs)
+                            if mmn:
+                                a_s, b_s = mmn.group(1).strip(), mmn.group(2).strip()
+                                def _is_f_nonneg2(tok: str) -> bool:
+                                    if tok in fp_non_neg:
+                                        return True
+                                    try:
+                                        return float(tok) >= 0.0
+                                    except ValueError:
+                                        return False
+                                if _is_f_nonneg2(a_s) and _is_f_nonneg2(b_s):
+                                    fp_non_neg.add(reg)
+                        msel_c = _SELECT_SIMP_RE.match(rhs)
+                        if msel_c:
+                            sc, st1, sv1, st2, sv2 = (
+                                msel_c.group(1).strip(),
+                                msel_c.group(2).strip(),
+                                msel_c.group(3).strip(),
+                                msel_c.group(4).strip(),
+                                msel_c.group(5).strip(),
+                            )
+                            if st1 == st2 and st1.startswith("i") and re.match(r"^-?\d+$", sv1) and re.match(r"^-?\d+$", sv2):
+                                select_const_map[reg] = (sc, st1, int(sv1), int(sv2))
+                        mic = _ICMP_SIMP_RE.match(rhs)
+                        if mic:
+                            icmp_map[reg] = (
+                                mic.group(1),
+                                mic.group(2),
+                                mic.group(3).strip(),
+                                mic.group(4).strip(),
+                            )
+                    if _is_trivially_dead_rhs(rhs):
+                        prev = lookup_dom_expr(lbl, rhs)
+                        if prev is not None:
+                            replace_all(reg, prev)
+                            blocks[b_idx][2].pop(i)
+                            changed = True
+                            iter_changed = True
+                            continue
+                        block_exprs[lbl][rhs] = reg
+                i += 1
+
+        if not iter_changed:
+            break
 
     if not changed:
         return ir_text, False

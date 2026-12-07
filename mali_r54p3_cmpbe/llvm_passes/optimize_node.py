@@ -27,6 +27,7 @@ def run_mali_optimize_node(ir_text: str) -> tuple[str, bool]:
 
     fneg_of: dict[str, str] = {}
     ins_of: dict[str, tuple[str, str]] = {}
+    conv_f16_i16: dict[str, tuple[str, str]] = {}
     replacements: dict[str, str] = {}
 
     def resolve(tok: str) -> str:
@@ -69,6 +70,43 @@ def run_mali_optimize_node(ir_text: str) -> tuple[str, bool]:
         m_ext = re.match(r"^extractelement\s+<[^>]+>\s+(%\d+),\s*i32\s+(\d+)$", rhs)
         if m_ext and m_ext.group(1) in ins_of and ins_of[m_ext.group(1)][0] == m_ext.group(2):
             replacements[dst] = ins_of[m_ext.group(1)][1]
+            changed = True
+            continue
+
+        m_conv = re.match(
+            r"^call\s+half\s+@llvm\.bifrost\.(si|ui)tofp\.te\.f16\.i16\(i16\s+([^)]+)\)$",
+            rhs,
+        )
+        if m_conv:
+            conv_f16_i16[dst] = (f"{m_conv.group(1)}tofp", m_conv.group(2).strip())
+
+        m_fma = re.match(
+            r"^call((?:\s+(?:nsz|contract|malinnan|nnan|ninf|arcp|afn|reassoc|fast))*)\s+(float|half|double)\s+@llvm\.fma\.(?:f32|f16|f64)\((?:float|half|double)\s+([^,]+),\s*(?:float|half|double)\s+([^,]+),\s*(?:float|half|double)\s+([^)]+)\)$",
+            rhs,
+        )
+        if m_fma:
+            fma_fmf, fma_ty, fa, fb, fc = (
+                m_fma.group(1),
+                m_fma.group(2),
+                m_fma.group(3).strip(),
+                m_fma.group(4).strip(),
+                m_fma.group(5).strip(),
+            )
+            has_nsz = "nsz" in fma_fmf.split()
+            zero_lits = ("0.000000e+00", "-0.000000e+00", "0xH0000", "0xH8000")
+            if has_nsz and (fa in zero_lits or fb in zero_lits):
+                replacements[dst] = fc
+                changed = True
+                continue
+            if has_nsz and fc in zero_lits:
+                new_lines.append(f"  {dst} = fmul{fma_fmf} {fma_ty} {fa}, {fb}")
+                changed = True
+                continue
+
+        m_fpe = re.match(r"^fpext\s+half\s+(%\d+)\s+to\s+float$", rhs)
+        if m_fpe and m_fpe.group(1) in conv_f16_i16:
+            conv_op, src_i16 = conv_f16_i16[m_fpe.group(1)]
+            new_lines.append(f"  {dst} = {conv_op} i16 {src_i16} to float")
             changed = True
             continue
 

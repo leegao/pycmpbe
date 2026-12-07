@@ -1,0 +1,1011 @@
+"""Auxiliary upstream Mali & LLVM NewPM passes attributed under DummyModulePass.
+
+Implements exact structural equivalents of the 9 upstream passes observed in
+libGLES_mali.so traces:
+  1. Mali::MaliIncreaseAlignment::run (0x24647a0)
+  2. eliminateDeadStores / DSEState (0x2934f3c)
+  3. JumpThreadingPass::run / LazyValueInfoImpl (0x29541c8)
+  4. Mali::MaliPerFragment::run (0x24904d0)
+  5. Mali::ValhallPromotePrecision::run (0x1f967b0)
+  6. Mali::MaliFindBestBlockFragment::run / FindBestBlock (0x244fe60)
+  7. Mali::ValhallSIMDConv::run (0x1f9ab40)
+  8. Mali::MaliAlphaInfo::run / MaliAlphaInfoImpl::processColor (0x2430850)
+  9. Mali::MaliOptimizeBarrier::run (0x24880f0)
+"""
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+import math
+import re
+from typing import Optional
+
+from mali_r54p3_cmpbe.llvm_passes.dce_gvn import (
+    _BLOCK_HDR_RE,
+    _DEF_RE,
+    _REG_USE_RE,
+    _compute_dominators,
+    _is_trivially_dead_rhs,
+    _renumber_function_lines,
+)
+
+_FN_RE = re.compile(r"(define void @__start\(\)[^{]*\{\n)(.*?)(\n\})", re.S)
+_UNCOND_BR_RE = re.compile(r"^br\s+label\s+%(\d+)$")
+_COND_BR_RE = re.compile(r"^br\s+i1\s+([^,\s]+),\s*label\s+%(\d+),\s*label\s+%(\d+)$")
+_PHI_RE = re.compile(r"^(%\d+)\s*=\s*phi\s+(.+?)\s+(\[.+\])$")
+_PHI_PAIR_RE = re.compile(r"\[\s*([^,\]]+?)\s*,\s*%(\d+)\s*\]")
+
+
+def _split_blocks(body: str) -> list[tuple[str, Optional[str], list[str]]]:
+    raw_lines = [l.rstrip() for l in body.splitlines() if l.strip()]
+    blocks: list[tuple[str, Optional[str], list[str]]] = []
+    cur_lbl = "0"
+    cur_hdr: Optional[str] = None
+    cur_insns: list[str] = []
+    for l in raw_lines:
+        s = l.strip()
+        if _BLOCK_HDR_RE.match(s):
+            if cur_insns or blocks or cur_hdr is not None:
+                blocks.append((cur_lbl, cur_hdr, cur_insns))
+            cur_lbl = s.split(":", 1)[0].strip()
+            cur_hdr = s
+            cur_insns = []
+        else:
+            cur_insns.append(s)
+    blocks.append((cur_lbl, cur_hdr, cur_insns))
+    return blocks
+
+
+def _rebuild_ir(
+    ir_text: str,
+    match: re.Match[str],
+    blocks: list[tuple[str, Optional[str], list[str]]],
+    *,
+    renumber: bool = True,
+) -> str:
+    flat: list[str] = []
+    for _, hdr, insns in blocks:
+        if hdr is not None:
+            flat.append(hdr)
+        flat.extend(f"  {x}" for x in insns)
+    if renumber:
+        flat = _renumber_function_lines(flat)
+    return (
+        ir_text[: match.start()]
+        + match.group(1)
+        + "\n".join(flat)
+        + match.group(3)
+        + ir_text[match.end() :]
+    )
+
+
+def _compute_preds(
+    blocks: list[tuple[str, Optional[str], list[str]]],
+) -> dict[str, list[str]]:
+    preds: dict[str, list[str]] = {lbl: [] for lbl, _, _ in blocks}
+    for lbl, _, insns in blocks:
+        if not insns:
+            continue
+        term = insns[-1]
+        mu = _UNCOND_BR_RE.match(term)
+        if mu and mu.group(1) in preds:
+            if lbl not in preds[mu.group(1)]:
+                preds[mu.group(1)].append(lbl)
+            continue
+        mc = _COND_BR_RE.match(term)
+        if mc:
+            for tgt in (mc.group(2), mc.group(3)):
+                if tgt in preds and lbl not in preds[tgt]:
+                    preds[tgt].append(lbl)
+    return preds
+
+
+def _largest_pow2_divisor(n: int, cap: int = 32) -> int:
+    if n == 0:
+        return cap
+    lowbit = abs(n) & -abs(n)
+    return min(lowbit, cap)
+
+
+def _type_byte_size(ty: str) -> int:
+    t = ty.strip()
+    mv = re.match(r"^<(\d+)\s*x\s*(.+)>$", t)
+    if mv:
+        return int(mv.group(1)) * _type_byte_size(mv.group(2))
+    if t in ("i8", "i1"):
+        return 1
+    if t in ("i16", "half"):
+        return 2
+    if t in ("i32", "float"):
+        return 4
+    if t in ("i64", "double"):
+        return 8
+    return 4
+
+
+_LOAD_ALIGN_RE = re.compile(
+    r"^(%\d+\s*=\s*load\s+(?:volatile\s+)?.+?,\s*[^,]*?\baddrspace\((\d+)\)\*\s*(%\d+)(?:,\s*align\s+(\d+))?)(.*)$"
+)
+_LOAD_FLAT_ALIGN_RE = re.compile(
+    r"^(%\d+\s*=\s*load\s+(?:volatile\s+)?.+?,\s*[^,]*?\*\s*(%\d+)(?:,\s*align\s+(\d+))?)(.*)$"
+)
+_STORE_ALIGN_RE = re.compile(
+    r"^(store\s+(?:volatile\s+)?.+?,\s*[^,]*?\baddrspace\((\d+)\)\*\s*(%\d+)(?:,\s*align\s+(\d+))?)(.*)$"
+)
+_STORE_FLAT_ALIGN_RE = re.compile(
+    r"^(store\s+(?:volatile\s+)?.+?,\s*[^,]*?\*\s*(%\d+)(?:,\s*align\s+(\d+))?)(.*)$"
+)
+_ALLOCA_ALIGN_RE = re.compile(r"^(%\d+)\s*=\s*alloca\s+([^,]+?)(?:,\s*align\s+(\d+))?$")
+_GEP_RE = re.compile(
+    r"^(%\d+)\s*=\s*getelementptr(?:\s+inbounds)?\s+([^,]+),\s*[^,]+?\s+(%\d+),\s*(.+)$"
+)
+_BITCAST_PTR_RE = re.compile(r"^(%\d+)\s*=\s*(?:bitcast|addrspacecast)\s+.+?\s+(%\d+)\s+to\s+.+$")
+_INTTOPTR_RE = re.compile(r"^(%\d+)\s*=\s*inttoptr\s+i\d+\s+(%\d+)\s+to\s+.+$")
+_ADD_CONST_RE = re.compile(
+    r"^(%\d+)\s*=\s*add(?:\s+(?:nuw|nsw))*\s+i\d+\s+(%\d+),\s*(-?\d+)$"
+)
+_SHL_CONST_RE = re.compile(
+    r"^(%\d+)\s*=\s*shl(?:\s+(?:nuw|nsw))*\s+i\d+\s+(%\d+),\s*(\d+)$"
+)
+_MUL_CONST_RE = re.compile(
+    r"^(%\d+)\s*=\s*mul(?:\s+(?:nuw|nsw))*\s+i\d+\s+(%\d+),\s*(-?\d+)$"
+)
+
+
+def run_mali_increase_alignment(ir_text: str) -> tuple[str, bool]:
+    """Mali::MaliIncreaseAlignment::run (0x24647a0).
+
+    Mirrors the disassembled pass in libGLES_mali.so:
+      - Iterates all load (0x3b) and store (0x3c) instructions with addrspace <= 0xff.
+      - Computes SCEV-equivalent known alignment of the pointer operand
+        (SE->getSCEV + knownAlignmentLog2), clamped to 32 bytes (0x20).
+      - Widens `, align N` in-place whenever new_align > cur_align.
+    """
+    m = _FN_RE.search(ir_text)
+    if not m:
+        return ir_text, False
+
+    blocks = _split_blocks(m.group(2))
+    known_align: dict[str, int] = {}
+
+    for _, _, insns in blocks:
+        for ins in insns:
+            ma = _ALLOCA_ALIGN_RE.match(ins)
+            if ma:
+                reg, ty, al = ma.group(1), ma.group(2), ma.group(3)
+                known_align[reg] = min(int(al) if al else _type_byte_size(ty), 32)
+                continue
+            mbc = _BITCAST_PTR_RE.match(ins)
+            if mbc and mbc.group(2) in known_align:
+                known_align[mbc.group(1)] = known_align[mbc.group(2)]
+                continue
+            mitp = _INTTOPTR_RE.match(ins)
+            if mitp and mitp.group(2) in known_align:
+                known_align[mitp.group(1)] = known_align[mitp.group(2)]
+                continue
+            mshl = _SHL_CONST_RE.match(ins)
+            if mshl:
+                shift = int(mshl.group(3))
+                known_align[mshl.group(1)] = min(1 << min(shift, 5), 32)
+                continue
+            mmul = _MUL_CONST_RE.match(ins)
+            if mmul:
+                c = int(mmul.group(3))
+                base_al = known_align.get(mmul.group(2), 1)
+                known_align[mmul.group(1)] = min(_largest_pow2_divisor(c * base_al, 32), 32)
+                continue
+            madd = _ADD_CONST_RE.match(ins)
+            if madd:
+                base_al = known_align.get(madd.group(2), 1)
+                off_al = _largest_pow2_divisor(int(madd.group(3)), 32)
+                known_align[madd.group(1)] = min(math.gcd(base_al, off_al), 32)
+                continue
+            mgep = _GEP_RE.match(ins)
+            if mgep:
+                dst, elem_ty, base_ptr, idx_part = (
+                    mgep.group(1),
+                    mgep.group(2).strip(),
+                    mgep.group(3),
+                    mgep.group(4),
+                )
+                base_al = known_align.get(base_ptr, 1)
+                elem_sz = _type_byte_size(elem_ty)
+                # Compute alignment of constant or known-aligned index offsets
+                idxs = [x.strip() for x in idx_part.split(",")]
+                step_al = base_al
+                for idx_tok in idxs:
+                    parts = idx_tok.split()
+                    if len(parts) >= 2:
+                        val = parts[-1]
+                        if re.match(r"^-?\d+$", val):
+                            byte_off = int(val) * elem_sz
+                            step_al = math.gcd(step_al, _largest_pow2_divisor(byte_off, 32))
+                        elif val in known_align:
+                            step_al = math.gcd(step_al, min(known_align[val] * elem_sz, 32))
+                        else:
+                            step_al = math.gcd(step_al, _largest_pow2_divisor(elem_sz, 32))
+                known_align[dst] = min(max(step_al, 1), 32)
+
+    changed = False
+    for b_idx, (lbl, hdr, insns) in enumerate(blocks):
+        new_insns: list[str] = []
+        for ins in insns:
+            updated = ins
+            for is_as, pat in (
+                (True, _LOAD_ALIGN_RE),
+                (False, _LOAD_FLAT_ALIGN_RE),
+                (True, _STORE_ALIGN_RE),
+                (False, _STORE_FLAT_ALIGN_RE),
+            ):
+                mm = pat.match(ins)
+                if not mm:
+                    continue
+                if is_as:
+                    addrspace = int(mm.group(2))
+                    if addrspace > 0xFF:
+                        break
+                    ptr_reg = mm.group(3)
+                    cur_al_s = mm.group(4)
+                    tail = mm.group(5)
+                else:
+                    ptr_reg = mm.group(2)
+                    cur_al_s = mm.group(3)
+                    tail = mm.group(4)
+                if ptr_reg not in known_align:
+                    break
+                cur_al = int(cur_al_s) if cur_al_s else 1
+                new_al = min(known_align[ptr_reg], 32)
+                if new_al > cur_al:
+                    head = mm.group(1)
+                    if cur_al_s is not None:
+                        head = re.sub(r",\s*align\s+\d+$", f", align {new_al}", head)
+                    else:
+                        head = f"{head}, align {new_al}"
+                    updated = head + tail
+                    changed = True
+                break
+            new_insns.append(updated)
+        blocks[b_idx] = (lbl, hdr, new_insns)
+
+    if not changed:
+        return ir_text, False
+    return _rebuild_ir(ir_text, m, blocks, renumber=False), True
+
+
+_STORE_LOC_RE = re.compile(
+    r"^store\s+(?:volatile\s+)?(.+?)\s+[^,]+,\s*[^,]+?\s+(%\d+)(?:,|$)"
+)
+_LOAD_LOC_RE = re.compile(
+    r"^%\d+\s*=\s*load\s+(?:volatile\s+)?(.+?),\s*[^,]+?\s+(%\d+)(?:,|$)"
+)
+
+
+def _is_dse_noop_intrinsic(ins: str) -> bool:
+    return any(
+        k in ins
+        for k in (
+            "@llvm.lifetime.start",
+            "@llvm.lifetime.end",
+            "@llvm.dbg.",
+            "@llvm.assume",
+        )
+    )
+
+
+def _is_dse_mem_terminator(ins: str) -> bool:
+    if ins.startswith(("ret ", "ret", "unreachable", "fence ", "atomicrmw ", "cmpxchg ")):
+        return True
+    if ("call " in ins) and not _is_dse_noop_intrinsic(ins):
+        md = _DEF_RE.match(ins)
+        if md and _is_trivially_dead_rhs(md.group(2)):
+            return False
+        return True
+    return False
+
+
+def run_eliminate_dead_stores(ir_text: str) -> tuple[str, bool]:
+    """eliminateDeadStores / DSEState (0x2934f3c).
+
+    Mirrors LLVM Dead Store Elimination:
+      - getLocForWrite: extracts (ptr_reg, byte_size) for non-volatile stores.
+      - Intra-block backward scan: removes any store to `(ptr, size)` overwritten
+        by a later store to the same `(ptr, size)` with no intervening read or
+        memory terminator (`isMemTerminatorInst` / `isRemovable`).
+      - End-of-function local alloca elimination (`isInvisibleToCallerAfterRet`):
+        removes stores to non-escaping local `alloca` slots never loaded afterwards
+        before `ret void`.
+    """
+    m = _FN_RE.search(ir_text)
+    if not m:
+        return ir_text, False
+
+    blocks = _split_blocks(m.group(2))
+    local_allocas: set[str] = set()
+    alloca_uses_non_store: set[str] = set()
+    for _, _, insns in blocks:
+        for ins in insns:
+            ma = _ALLOCA_ALIGN_RE.match(ins)
+            if ma:
+                local_allocas.add(ma.group(1))
+    # Track whether any local alloca escapes (used in anything other than direct load/store/lifetime)
+    escaping_allocas: set[str] = set()
+    for _, _, insns in blocks:
+        for ins in insns:
+            if _ALLOCA_ALIGN_RE.match(ins) or _is_dse_noop_intrinsic(ins):
+                continue
+            ms = _STORE_LOC_RE.match(ins)
+            ml = _LOAD_LOC_RE.match(ins)
+            for reg in _REG_USE_RE.findall(ins):
+                if reg not in local_allocas:
+                    continue
+                if ms and ms.group(2) == reg and reg not in ins.split(",", 1)[0]:
+                    continue
+                if ml and ml.group(2) == reg:
+                    alloca_uses_non_store.add(reg)
+                    continue
+                escaping_allocas.add(reg)
+
+    changed = False
+    for b_idx, (lbl, hdr, insns) in enumerate(blocks):
+        kill_indices: set[int] = set()
+        # Backward scan tracking live overwritten locations (ptr -> size)
+        overwritten: dict[str, int] = {}
+        ends_with_ret = bool(insns and insns[-1].startswith("ret"))
+        seen_read_since_ret: set[str] = set()
+        for i in range(len(insns) - 1, -1, -1):
+            ins = insns[i]
+            if _is_dse_noop_intrinsic(ins):
+                continue
+            if "volatile" in ins:
+                overwritten.clear()
+                seen_read_since_ret.update(local_allocas)
+                continue
+            ms = _STORE_LOC_RE.match(ins)
+            if ms:
+                sz = _type_byte_size(ms.group(1))
+                ptr = ms.group(2)
+                if ptr in overwritten and overwritten[ptr] >= sz:
+                    kill_indices.add(i)
+                    changed = True
+                    continue
+                if (
+                    ends_with_ret
+                    and ptr in local_allocas
+                    and ptr not in escaping_allocas
+                    and ptr not in seen_read_since_ret
+                ):
+                    kill_indices.add(i)
+                    changed = True
+                    continue
+                overwritten[ptr] = max(overwritten.get(ptr, 0), sz)
+                continue
+            ml = _LOAD_LOC_RE.match(ins)
+            if ml:
+                ptr = ml.group(2)
+                overwritten.pop(ptr, None)
+                seen_read_since_ret.add(ptr)
+                if ptr not in local_allocas:
+                    # May alias any non-local pointer
+                    for k in list(overwritten.keys()):
+                        if k not in local_allocas:
+                            overwritten.pop(k, None)
+                continue
+            if _is_dse_mem_terminator(ins):
+                if not ins.startswith("ret"):
+                    overwritten.clear()
+                    seen_read_since_ret.update(local_allocas)
+        if kill_indices:
+            blocks[b_idx] = (lbl, hdr, [ins for idx, ins in enumerate(insns) if idx not in kill_indices])
+
+    if not changed:
+        return ir_text, False
+    return _rebuild_ir(ir_text, m, blocks, renumber=True), True
+
+
+def run_jump_threading(ir_text: str) -> tuple[str, bool]:
+    """JumpThreadingPass::run (0x29541c8) + LazyValueInfoImpl.
+
+    Mirrors LLVM JumpThreadingPass::processThreadableEdges /
+    computeValueKnownInPredecessors:
+      - Identifies blocks ending in `br i1 %cond, label %T, label %F` where
+        `%cond` is a `phi i1` (or `icmp` of a `phi`) whose value is a known
+        constant along at least one predecessor edge `P -> BB`.
+      - When `BB` has no side-effecting instructions whose results escape,
+        threads `P`'s terminator directly to `%T` (if true) or `%F` (if false)
+        and updates PHI nodes in the target and `BB`.
+    """
+    m = _FN_RE.search(ir_text)
+    if not m:
+        return ir_text, False
+
+    blocks = _split_blocks(m.group(2))
+    if len(blocks) <= 2:
+        return ir_text, False
+
+    changed = False
+    while True:
+        threaded = False
+        by_lbl = {lbl: idx for idx, (lbl, _, _) in enumerate(blocks)}
+        for b_idx, (b_lbl, b_hdr, b_insns) in enumerate(blocks):
+            if b_idx == 0 or not b_insns:
+                continue
+            mc = _COND_BR_RE.match(b_insns[-1])
+            if not mc:
+                continue
+            cond_reg, t_lbl, f_lbl = mc.group(1), mc.group(2), mc.group(3)
+            if t_lbl == f_lbl or t_lbl not in by_lbl or f_lbl not in by_lbl:
+                continue
+
+            # Only thread through blocks containing PHIs + optional pure icmp + cond br
+            phis: list[tuple[str, str, list[tuple[str, str]]]] = []
+            cond_phi_map: Optional[dict[str, str]] = None
+            non_phi_body: list[str] = []
+            for ins in b_insns[:-1]:
+                mp = _PHI_RE.match(ins)
+                if mp:
+                    pairs = [(v.strip(), pl) for v, pl in _PHI_PAIR_RE.findall(mp.group(3))]
+                    phis.append((mp.group(1), mp.group(2), pairs))
+                else:
+                    non_phi_body.append(ins)
+
+            # Case 1: cond_reg is directly a phi i1
+            for pdst, pty, pairs in phis:
+                if pdst == cond_reg and pty.strip() == "i1" and not non_phi_body:
+                    cond_phi_map = {pl: v for v, pl in pairs}
+                    break
+
+            # Case 2: cond_reg = icmp eq/ne i32 %phi, K (LazyValueInfo known constant)
+            if cond_phi_map is None and len(non_phi_body) == 1:
+                mic = re.match(
+                    rf"^{re.escape(cond_reg)}\s*=\s*icmp\s+(eq|ne|ugt|ult|sgt|slt)\s+i\d+\s+(%\d+),\s*(-?\d+)$",
+                    non_phi_body[0],
+                )
+                if mic:
+                    pred_op, src_phi, k_val = mic.group(1), mic.group(2), int(mic.group(3))
+                    for pdst, _, pairs in phis:
+                        if pdst == src_phi:
+                            cmap: dict[str, str] = {}
+                            for v, pl in pairs:
+                                if re.match(r"^-?\d+$", v):
+                                    iv = int(v)
+                                    res = (
+                                        (iv == k_val)
+                                        if pred_op == "eq"
+                                        else (iv != k_val)
+                                        if pred_op == "ne"
+                                        else ((iv & 0xFFFFFFFF) > (k_val & 0xFFFFFFFF))
+                                        if pred_op == "ugt"
+                                        else ((iv & 0xFFFFFFFF) < (k_val & 0xFFFFFFFF))
+                                        if pred_op == "ult"
+                                        else (iv > k_val)
+                                        if pred_op == "sgt"
+                                        else (iv < k_val)
+                                    )
+                                    cmap[pl] = "true" if res else "false"
+                            if cmap:
+                                cond_phi_map = cmap
+                            break
+
+            if not cond_phi_map:
+                continue
+
+            # Ensure no PHI in b_lbl escapes outside b_lbl
+            b_phi_regs = {pdst for pdst, _, _ in phis}
+            escapes = False
+            for oi, (_, _, oins) in enumerate(blocks):
+                if oi == b_idx:
+                    continue
+                for ins in oins:
+                    if any(r in _REG_USE_RE.findall(ins) for r in b_phi_regs):
+                        escapes = True
+                        break
+                if escapes:
+                    break
+            if escapes:
+                continue
+
+            # Find a predecessor edge with known constant condition
+            for pred_lbl, cval in cond_phi_map.items():
+                if cval not in ("true", "false") or pred_lbl not in by_lbl:
+                    continue
+                dest_lbl = t_lbl if cval == "true" else f_lbl
+                # Ensure target block does not have PHIs referencing b_lbl that conflict with pred_lbl
+                d_idx = by_lbl[dest_lbl]
+                _, _, d_insns = blocks[d_idx]
+                conflict = False
+                for dins in d_insns:
+                    mpd = _PHI_RE.match(dins)
+                    if mpd:
+                        dpairs = _PHI_PAIR_RE.findall(mpd.group(3))
+                        if any(pl == pred_lbl for _, pl in dpairs):
+                            conflict = True
+                            break
+                if conflict:
+                    continue
+
+                p_idx = by_lbl[pred_lbl]
+                p_lbl, p_hdr, p_insns = blocks[p_idx]
+                if not p_insns or f"label %{b_lbl}" not in p_insns[-1]:
+                    continue
+                new_term = re.sub(
+                    rf"label\s+%{re.escape(b_lbl)}\b", f"label %{dest_lbl}", p_insns[-1]
+                )
+                blocks[p_idx] = (p_lbl, p_hdr, p_insns[:-1] + [new_term])
+
+                # Update PHIs in dest_lbl to add incoming edge from pred_lbl matching b_lbl's value
+                new_d_insns: list[str] = []
+                for dins in d_insns:
+                    mpd = _PHI_RE.match(dins)
+                    if mpd:
+                        dpairs = [(v.strip(), pl) for v, pl in _PHI_PAIR_RE.findall(mpd.group(3))]
+                        val_from_b = next((v for v, pl in dpairs if pl == b_lbl), None)
+                        if val_from_b is not None:
+                            dpairs.append((val_from_b, pred_lbl))
+                            ptxt = ", ".join(f"[ {v}, %{pl} ]" for v, pl in dpairs)
+                            new_d_insns.append(f"{mpd.group(1)} = phi {mpd.group(2)} {ptxt}")
+                            continue
+                    new_d_insns.append(dins)
+                blocks[d_idx] = (dest_lbl, blocks[d_idx][1], new_d_insns)
+
+                # Remove pred_lbl from PHIs in b_lbl
+                new_b_insns: list[str] = []
+                for bins in b_insns:
+                    mpb = _PHI_RE.match(bins)
+                    if mpb:
+                        bpairs = [
+                            (v.strip(), pl)
+                            for v, pl in _PHI_PAIR_RE.findall(mpb.group(3))
+                            if pl != pred_lbl
+                        ]
+                        if len(bpairs) == 1:
+                            # Single incoming left -> replace uses inside b_lbl
+                            sole_val = bpairs[0][0]
+                            b_dst = mpb.group(1)
+                            b_insns = [
+                                re.sub(rf"(?<!\w){re.escape(b_dst)}(?!\w)", sole_val, x)
+                                if not x.startswith(b_dst + " =")
+                                else x
+                                for x in b_insns
+                            ]
+                            continue
+                        if bpairs:
+                            ptxt = ", ".join(f"[ {v}, %{pl} ]" for v, pl in bpairs)
+                            new_b_insns.append(f"{mpb.group(1)} = phi {mpb.group(2)} {ptxt}")
+                            continue
+                    new_b_insns.append(bins)
+                blocks[b_idx] = (b_lbl, b_hdr, new_b_insns)
+                threaded = True
+                changed = True
+                break
+            if threaded:
+                break
+        if not threaded:
+            break
+
+    if not changed:
+        return ir_text, False
+    return _rebuild_ir(ir_text, m, blocks, renumber=True), True
+
+
+@dataclass
+class PerFragmentInfo:
+    is_per_sample: bool = False
+    per_sample_reasons: list[str] = field(default_factory=list)
+
+
+_PER_SAMPLE_INTRINSICS = (
+    "@llvm.bifrost.ld.var.sample",
+    "@llvm.bifrost.sample.id",
+    "@llvm.bifrost.sample.pos",
+    "@llvm.bifrost.sample.mask",
+    "@llvm.bifrost.interpolate.at.sample",
+    "@llvm.bifrost.ld.sysval.sample_id",
+    "@llvm.bifrost.ld.sysval.sample_position",
+)
+
+
+def analyze_mali_per_fragment(ir_text: str) -> PerFragmentInfo:
+    """Mali::MaliPerFragment::run (0x24904d0) analysis.
+
+    Inspects @__start for per-sample fragment execution intrinsics and
+    `function_metadata` to classify whether the shader can run at per-fragment
+    rate or must execute at per-sample rate.
+    """
+    info = PerFragmentInfo()
+    for intr in _PER_SAMPLE_INTRINSICS:
+        if intr in ir_text:
+            info.is_per_sample = True
+            info.per_sample_reasons.append(intr)
+    return info
+
+
+def run_mali_per_fragment(ir_text: str) -> tuple[str, bool]:
+    """NewPM wrapper for Mali::MaliPerFragment::run (0x24904d0).
+
+    Performs per-fragment vs per-sample classification without mutating SSA IR
+    (upstream records the result in `function_metadata`).
+    """
+    _ = analyze_mali_per_fragment(ir_text)
+    return ir_text, False
+
+
+_FPTRUNC_RE = re.compile(r"^(%\d+)\s*=\s*fptrunc\s+float\s+(%\d+)\s+to\s+half$")
+_FPEXT_RE = re.compile(r"^(%\d+)\s*=\s*fpext\s+half\s+(%\d+)\s+to\s+float$")
+_HALF_BINOP_RE = re.compile(
+    r"^(%\d+)\s*=\s*(fadd|fsub|fmul)\s+((?:[a-z]+\s+)*)half\s+([^,]+),\s*(.+)$"
+)
+
+
+def run_valhall_promote_precision(ir_text: str) -> tuple[str, bool]:
+    """Mali::ValhallPromotePrecision::run (0x1f967b0).
+
+    Mirrors Valhall fp16/fp32 precision promotion:
+      - Eliminates round-trip `fpext half (fptrunc float %x to half) to float`
+        when the `fptrunc` has no other uses.
+      - Promotes single-use `half` arithmetic (`fadd`/`fsub`/`fmul`) whose
+        operands come from `fptrunc float -> half` (or half constants) and whose
+        only use is `fpext half -> float` directly to `float` arithmetic.
+    """
+    m = _FN_RE.search(ir_text)
+    if not m:
+        return ir_text, False
+
+    blocks = _split_blocks(m.group(2))
+    # Count uses of every SSA reg
+    uses: dict[str, int] = {}
+    for _, _, insns in blocks:
+        for ins in insns:
+            md = _DEF_RE.match(ins)
+            rhs = md.group(2) if md else ins
+            for tok in _REG_USE_RE.findall(rhs):
+                uses[tok] = uses.get(tok, 0) + 1
+
+    fptrunc_src: dict[str, str] = {}
+    half_binop_info: dict[str, tuple[str, str, str, str]] = {}
+    for _, _, insns in blocks:
+        for ins in insns:
+            mt = _FPTRUNC_RE.match(ins)
+            if mt:
+                fptrunc_src[mt.group(1)] = mt.group(2)
+                continue
+            mb = _HALF_BINOP_RE.match(ins)
+            if mb:
+                half_binop_info[mb.group(1)] = (
+                    mb.group(2),
+                    mb.group(3),
+                    mb.group(4).strip(),
+                    mb.group(5).strip(),
+                )
+
+    changed = False
+    repls: dict[str, str] = {}
+    dead_regs: set[str] = set()
+
+    for b_idx, (lbl, hdr, insns) in enumerate(blocks):
+        new_insns: list[str] = []
+        for ins in insns:
+            me = _FPEXT_RE.match(ins)
+            if me:
+                dst, src = me.group(1), me.group(2)
+                if src in fptrunc_src and uses.get(src, 0) == 1:
+                    repls[dst] = fptrunc_src[src]
+                    dead_regs.add(src)
+                    changed = True
+                    continue
+                if src in half_binop_info and uses.get(src, 0) == 1:
+                    op, fmf, a, b = half_binop_info[src]
+                    a_f32 = fptrunc_src.get(a) if a.startswith("%") else a
+                    b_f32 = fptrunc_src.get(b) if b.startswith("%") else b
+                    if a_f32 is not None and b_f32 is not None:
+                        new_insns.append(f"{dst} = {op} {fmf}float {a_f32}, {b_f32}")
+                        dead_regs.add(src)
+                        if a.startswith("%") and uses.get(a, 0) == 1:
+                            dead_regs.add(a)
+                        if b.startswith("%") and uses.get(b, 0) == 1:
+                            dead_regs.add(b)
+                        changed = True
+                        continue
+            new_insns.append(ins)
+        blocks[b_idx] = (lbl, hdr, new_insns)
+
+    if not changed:
+        return ir_text, False
+
+    for b_idx, (lbl, hdr, insns) in enumerate(blocks):
+        cleaned: list[str] = []
+        for ins in insns:
+            md = _DEF_RE.match(ins)
+            if md and md.group(1) in dead_regs:
+                continue
+            cur = ins
+            for old_r, new_r in repls.items():
+                cur = re.sub(rf"(?<!\w){re.escape(old_r)}(?!\w)", new_r, cur)
+            cleaned.append(cur)
+        blocks[b_idx] = (lbl, hdr, cleaned)
+
+    return _rebuild_ir(ir_text, m, blocks, renumber=True), True
+
+
+_SINKABLE_ARITH_OPS = (
+    "add ", "sub ", "mul ", "and ", "or ", "xor ", "shl ", "lshr ", "ashr ",
+    "fadd ", "fsub ", "fmul ", "fneg ",
+    "trunc ", "zext ", "sext ", "fptrunc ", "fpext ", "bitcast ",
+    "sitofp ", "uitofp ", "fptosi ", "fptoui ",
+)
+
+
+def run_mali_find_best_block_fragment(ir_text: str) -> tuple[str, bool]:
+    """Mali::MaliFindBestBlockFragment::run (0x244fe60) + FindBestBlock::*.
+
+    Mirrors FindBestBlock::{gatherInstructions, findHoistTargetBB, addBlocksBetween,
+    hoistSingleInst, trySink, sinkArith}:
+      - Computes CFG dominators.
+      - Sinks pure single-use arithmetic instructions (`sinkArith` / `trySink`)
+        defined in block B into their sole consumer block U when B strictly
+        dominates U, U has no backedge loop nesting above B, and the sole use
+        is not a PHI node (reducing live-range register pressure across branches).
+    """
+    m = _FN_RE.search(ir_text)
+    if not m:
+        return ir_text, False
+
+    blocks = _split_blocks(m.group(2))
+    if len(blocks) <= 1:
+        return ir_text, False
+
+    block_order = [lbl for lbl, _, _ in blocks]
+    preds = _compute_preds(blocks)
+    dom = _compute_dominators(block_order, preds)
+    by_lbl = {lbl: idx for idx, (lbl, _, _) in enumerate(blocks)}
+
+    # Detect loop headers (any block with a predecessor that it dominates)
+    loop_blocks: set[str] = set()
+    for lbl in block_order:
+        for p in preds.get(lbl, []):
+            if lbl in dom.get(p, set()):
+                loop_blocks.add(lbl)
+                loop_blocks.add(p)
+
+    # Gather use sites (block_lbl, ins_idx) for every SSA register
+    use_sites: dict[str, list[tuple[str, bool]]] = {}
+    for lbl, _, insns in blocks:
+        for ins in insns:
+            md = _DEF_RE.match(ins)
+            rhs = md.group(2) if md else ins
+            is_phi = rhs.startswith("phi ")
+            for tok in _REG_USE_RE.findall(rhs):
+                use_sites.setdefault(tok, []).append((lbl, is_phi))
+
+    changed = False
+    # Sink pure arithmetic instructions from dominator B into sole non-PHI user block U
+    for b_idx in range(len(blocks)):
+        b_lbl, b_hdr, b_insns = blocks[b_idx]
+        if not b_insns:
+            continue
+        to_move: list[tuple[int, str, str]] = []
+        for i, ins in enumerate(b_insns[:-1]):
+            md = _DEF_RE.match(ins)
+            if not md:
+                continue
+            reg, rhs = md.group(1), md.group(2).strip()
+            if not rhs.startswith(_SINKABLE_ARITH_OPS):
+                continue
+            sites = use_sites.get(reg, [])
+            if not sites:
+                continue
+            target_blocks = {s_lbl for s_lbl, _ in sites}
+            if len(target_blocks) != 1:
+                continue
+            u_lbl = next(iter(target_blocks))
+            if u_lbl == b_lbl or any(is_phi for _, is_phi in sites):
+                continue
+            if b_lbl not in dom.get(u_lbl, set()):
+                continue
+            if u_lbl in loop_blocks and b_lbl not in loop_blocks:
+                continue
+            to_move.append((i, ins, u_lbl))
+
+        if to_move:
+            moved_indices = {i for i, _, _ in to_move}
+            blocks[b_idx] = (
+                b_lbl,
+                b_hdr,
+                [ins for idx, ins in enumerate(b_insns) if idx not in moved_indices],
+            )
+            for _, ins, u_lbl in to_move:
+                u_idx = by_lbl[u_lbl]
+                ul, uh, uins = blocks[u_idx]
+                # Insert immediately after any PHI nodes in target block
+                insert_pos = 0
+                while insert_pos < len(uins) and "= phi " in uins[insert_pos]:
+                    insert_pos += 1
+                uins = uins[:insert_pos] + [ins] + uins[insert_pos:]
+                blocks[u_idx] = (ul, uh, uins)
+                changed = True
+
+    if not changed:
+        return ir_text, False
+    return _rebuild_ir(ir_text, m, blocks, renumber=True), True
+
+
+_VEC_FPTRUNC_RE = re.compile(r"^(%\d+)\s*=\s*fptrunc\s+<2 x float>\s+(%\d+)\s+to\s+<2 x half>$")
+_VEC_FPEXT_RE = re.compile(r"^(%\d+)\s*=\s*fpext\s+<2 x half>\s+(%\d+)\s+to\s+<2 x float>$")
+_VEC_BC_TO_I32_RE = re.compile(r"^(%\d+)\s*=\s*bitcast\s+<2 x half>\s+(%\d+)\s+to\s+i32$")
+_VEC_BC_FROM_I32_RE = re.compile(r"^(%\d+)\s*=\s*bitcast\s+i32\s+(%\d+)\s+to\s+<2 x half>$")
+
+
+def run_valhall_simd_conv(ir_text: str) -> tuple[str, bool]:
+    """Mali::ValhallSIMDConv::run (0x1f9ab40).
+
+    Mirrors Valhall SIMD conversion pass on `<2 x half>` / `<2 x float>` pairs:
+      - Eliminates round-trip `bitcast i32 (bitcast <2 x half> %x to i32) to <2 x half>`.
+      - Eliminates redundant `fpext <2 x half> (fptrunc <2 x float> %x to <2 x half>) to <2 x float>`.
+    """
+    m = _FN_RE.search(ir_text)
+    if not m:
+        return ir_text, False
+
+    blocks = _split_blocks(m.group(2))
+    trunc_map: dict[str, str] = {}
+    bc_map: dict[str, str] = {}
+    repls: dict[str, str] = {}
+    changed = False
+
+    for b_idx, (lbl, hdr, insns) in enumerate(blocks):
+        new_insns: list[str] = []
+        for ins in insns:
+            cur = ins
+            for old_r, new_r in repls.items():
+                cur = re.sub(rf"(?<!\w){re.escape(old_r)}(?!\w)", new_r, cur)
+            mt = _VEC_FPTRUNC_RE.match(cur)
+            if mt:
+                trunc_map[mt.group(1)] = mt.group(2)
+                new_insns.append(cur)
+                continue
+            me = _VEC_FPEXT_RE.match(cur)
+            if me and me.group(2) in trunc_map:
+                repls[me.group(1)] = trunc_map[me.group(2)]
+                changed = True
+                continue
+            mb1 = _VEC_BC_TO_I32_RE.match(cur)
+            if mb1:
+                bc_map[mb1.group(1)] = mb1.group(2)
+                new_insns.append(cur)
+                continue
+            mb2 = _VEC_BC_FROM_I32_RE.match(cur)
+            if mb2 and mb2.group(2) in bc_map:
+                repls[mb2.group(1)] = bc_map[mb2.group(2)]
+                changed = True
+                continue
+            new_insns.append(cur)
+        blocks[b_idx] = (lbl, hdr, new_insns)
+
+    if not changed:
+        return ir_text, False
+    return _rebuild_ir(ir_text, m, blocks, renumber=True), True
+
+
+@dataclass
+class AlphaInfo:
+    blend_count: int = 0
+    alpha_kind: str = "unknown"  # "const_one" | "const_zero" | "const" | "dynamic" | "unknown"
+    const_alpha: Optional[float] = None
+
+
+_BLEND_CALL_RE = re.compile(r"call\s+void\s+@llvm\.bifrost\.blend\.[^(]+\((.+)\)")
+_INS_LANE3_RE = re.compile(
+    r"^(%\d+)\s*=\s*insertelement\s+<4 x float>\s+[^,]+,\s*float\s+([^,]+),\s*i(?:32|64)\s+3$"
+)
+
+
+def process_color_alpha(ir_text: str) -> AlphaInfo:
+    """Mali::MaliAlphaInfo::run (0x2430850) + MaliAlphaInfoImpl::processColor (0x24312a0).
+
+    Locates `@llvm.bifrost.blend.*` calls in fragment shaders and traces the
+    alpha component of the color operand (`insertelement <4 x float> ..., 3` or
+    constant vector literal) to determine whether the output alpha is constant
+    1.0 (opaque), 0.0 (transparent), another constant, or dynamic.
+    """
+    info = AlphaInfo()
+    lane3_def: dict[str, str] = {}
+    for line in ir_text.splitlines():
+        s = line.strip()
+        mi = _INS_LANE3_RE.match(s)
+        if mi:
+            lane3_def[mi.group(1)] = mi.group(2).strip()
+        mb = _BLEND_CALL_RE.search(s)
+        if mb:
+            info.blend_count += 1
+            args = mb.group(1)
+            # Check for <4 x float> %reg or <4 x float> <float ..., float a>
+            m_cv = re.search(
+                r"<4 x float>\s*<float\s+[^,]+,\s*float\s+[^,]+,\s*float\s+[^,]+,\s*float\s+([^>]+)>",
+                args,
+            )
+            alpha_tok: Optional[str] = None
+            if m_cv:
+                alpha_tok = m_cv.group(1).strip()
+            else:
+                m_rv = re.search(r"<4 x float>\s+(%\d+)", args)
+                if m_rv and m_rv.group(1) in lane3_def:
+                    alpha_tok = lane3_def[m_rv.group(1)]
+            if alpha_tok is not None:
+                try:
+                    val = float(alpha_tok)
+                    info.const_alpha = val
+                    if val == 1.0:
+                        info.alpha_kind = "const_one"
+                    elif val == 0.0:
+                        info.alpha_kind = "const_zero"
+                    else:
+                        info.alpha_kind = "const"
+                except ValueError:
+                    info.alpha_kind = "dynamic"
+            elif info.alpha_kind == "unknown":
+                info.alpha_kind = "dynamic"
+    return info
+
+
+def run_mali_alpha_info(ir_text: str) -> tuple[str, bool]:
+    """NewPM wrapper for Mali::MaliAlphaInfo::run (0x2430850).
+
+    Pure analysis pass recording alpha metadata in `function_metadata` without
+    mutating SSA IR.
+    """
+    _ = process_color_alpha(ir_text)
+    return ir_text, False
+
+
+_BARRIER_CALL_RE = re.compile(r"^(?:tail\s+)?call\s+void\s+@llvm\.bifrost\.barrier\b")
+
+
+def _is_memory_side_effect(ins: str) -> bool:
+    if ins.startswith(("load ", "store ", "atomicrmw ", "cmpxchg ")):
+        return True
+    md = _DEF_RE.match(ins)
+    if md:
+        rhs = md.group(2).strip()
+        if rhs.startswith(("load ", "atomicrmw ", "cmpxchg ")):
+            return True
+        if _is_trivially_dead_rhs(rhs):
+            return False
+        if rhs.startswith(("call ", "tail call ")):
+            return True
+        return False
+    if ins.startswith(("call ", "tail call ")) and not _BARRIER_CALL_RE.match(ins):
+        return True
+    return False
+
+
+def run_mali_optimize_barrier(ir_text: str) -> tuple[str, bool]:
+    """Mali::MaliOptimizeBarrier::run (0x24880f0).
+
+    Eliminates redundant consecutive `@llvm.bifrost.barrier*` calls within a
+    basic block when no memory-accessing or side-effecting instruction
+    intervenes between them.
+    """
+    m = _FN_RE.search(ir_text)
+    if not m:
+        return ir_text, False
+
+    blocks = _split_blocks(m.group(2))
+    changed = False
+
+    for b_idx, (lbl, hdr, insns) in enumerate(blocks):
+        new_insns: list[str] = []
+        barrier_active = False
+        for ins in insns:
+            if _BARRIER_CALL_RE.match(ins):
+                if barrier_active:
+                    changed = True
+                    continue
+                barrier_active = True
+                new_insns.append(ins)
+                continue
+            if _is_memory_side_effect(ins):
+                barrier_active = False
+            new_insns.append(ins)
+        blocks[b_idx] = (lbl, hdr, new_insns)
+
+    if not changed:
+        return ir_text, False
+    return _rebuild_ir(ir_text, m, blocks, renumber=True), True

@@ -13,6 +13,17 @@ from mali_r54p3_cmpbe.llvm_passes.optimize_node import run_mali_optimize_node
 from mali_r54p3_cmpbe.llvm_passes.pilot_shader import run_mali_pilot_shader
 from mali_r54p3_cmpbe.llvm_passes.scalarizer import run_mali_scalarizer
 from mali_r54p3_cmpbe.llvm_passes.simplifycfg import run_mali_simplifycfg
+from mali_r54p3_cmpbe.llvm_passes.mali_aux_passes import (
+    run_eliminate_dead_stores,
+    run_jump_threading,
+    run_mali_alpha_info,
+    run_mali_find_best_block_fragment,
+    run_mali_increase_alignment,
+    run_mali_optimize_barrier,
+    run_mali_per_fragment,
+    run_valhall_promote_precision,
+    run_valhall_simd_conv,
+)
 
 NewPMPassFn = Callable[[str], tuple[str, bool]]
 
@@ -111,6 +122,15 @@ NEWPM_PASS_REGISTRY: dict[str, NewPMPassFn] = {
     "MaliLoadStoreVectorizer": run_mali_load_store_vectorizer,
     "MaliSplitSelects": _noop_pass,
     "SLPVectorizerPass": _noop_pass,
+    "MaliIncreaseAlignment": run_mali_increase_alignment,
+    "DSEPass": run_eliminate_dead_stores,
+    "JumpThreadingPass": run_jump_threading,
+    "MaliPerFragment": run_mali_per_fragment,
+    "ValhallPromotePrecision": run_valhall_promote_precision,
+    "MaliFindBestBlockFragment": run_mali_find_best_block_fragment,
+    "ValhallSIMDConv": run_valhall_simd_conv,
+    "MaliAlphaInfo": run_mali_alpha_info,
+    "MaliOptimizeBarrier": run_mali_optimize_barrier,
 }
 
 
