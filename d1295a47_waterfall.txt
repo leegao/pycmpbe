@@ -74,60 +74,6 @@
 --- FIRST DIVERGENCE: LIR2LLVM: DummyModulePass ---
 LINE | Python pycmpbe                                             | LINE | Oracle r54p3                                              
 -----------------------------------------------------------------+-----------------------------------------------------------------
-  34   %33 = call i32 @llvm.bifrost.get.buffer.of(metadata !30, ~ |   34   %33 = call i32 @llvm.bifrost.get.buffer.of(metadata !30, ~
-  35   %34 = call i32 @llvm.bifrost.get.buffer.of(metadata !31, ~ |   35   %34 = call i32 @llvm.bifrost.get.buffer.of(metadata !31, ~
-  36   %35 = call i32 @llvm.bifrost.get.buffer.of(metadata !32, ~ |   36   %35 = call i32 @llvm.bifrost.get.buffer.of(metadata !32, ~
-  37 | %36 = call i32 @llvm.bifrost.get.attribute.index(metadata~ |   37 | %36 = call i32 @llvm.bifrost.get.attribute.index(metadata~
-  38   %37 = call i32 @llvm.bifrost.get.vertex.index()            |   38   %37 = call i32 @llvm.bifrost.get.vertex.index()           
-  39   %38 = call i32 @llvm.bifrost.get.instance.index()          |   39   %38 = call i32 @llvm.bifrost.get.instance.index()         
-  40   %39 = call i32 @llvm.bifrost.ld.uniform.i32(i32 2, i32 80~ |   40   %39 = call i32 @llvm.bifrost.ld.uniform.i32(i32 2, i32 80~
-  41   %40 = add i32 %38, %39                                     |   41   %40 = add i32 %38, %39                                    
-  42   %41 = call <4 x float> @llvm.bifrost.ld.attr.v4f32(i32 %3~ |   42   %41 = call <4 x float> @llvm.bifrost.ld.attr.v4f32(i32 %3~
-  43 | %42 = call i32 @llvm.bifrost.get.attribute.index(metadata~ |   43 | %42 = call i32 @llvm.bifrost.get.attribute.index(metadata~
-  44   %43 = call i32 @llvm.bifrost.get.vertex.index()            |   44   %43 = call i32 @llvm.bifrost.get.vertex.index()           
-  45   %44 = call i32 @llvm.bifrost.get.instance.index()          |   45   %44 = call i32 @llvm.bifrost.get.instance.index()         
-  46   %45 = call i32 @llvm.bifrost.ld.uniform.i32(i32 2, i32 80~ |   46   %45 = call i32 @llvm.bifrost.ld.uniform.i32(i32 2, i32 80~
-  47   %46 = add i32 %44, %45                                     |   47   %46 = add i32 %44, %45                                    
-  48   %47 = call <4 x float> @llvm.bifrost.ld.attr.v4f32(i32 %4~ |   48   %47 = call <4 x float> @llvm.bifrost.ld.attr.v4f32(i32 %4~
-  49 | %48 = call i32 @llvm.bifrost.get.attribute.index(metadata~ |   49 | %48 = call i32 @llvm.bifrost.get.attribute.index(metadata~
-  50   %49 = call i32 @llvm.bifrost.get.vertex.index()            |   50   %49 = call i32 @llvm.bifrost.get.vertex.index()           
-  51   %50 = call i32 @llvm.bifrost.get.instance.index()          |   51   %50 = call i32 @llvm.bifrost.get.instance.index()         
-  52   %51 = call i32 @llvm.bifrost.ld.uniform.i32(i32 2, i32 80~ |   52   %51 = call i32 @llvm.bifrost.ld.uniform.i32(i32 2, i32 80~
-  53   %52 = add i32 %50, %51                                     |   53   %52 = add i32 %50, %51                                    
-  54   %53 = call <4 x float> @llvm.bifrost.ld.attr.v4f32(i32 %4~ |   54   %53 = call <4 x float> @llvm.bifrost.ld.attr.v4f32(i32 %4~
-  55 | %54 = call i32 @llvm.bifrost.get.attribute.index(metadata~ |   55 | %54 = call i32 @llvm.bifrost.get.attribute.index(metadata~
-  56   %55 = call i32 @llvm.bifrost.get.vertex.index()            |   56   %55 = call i32 @llvm.bifrost.get.vertex.index()           
-  57   %56 = call i32 @llvm.bifrost.get.instance.index()          |   57   %56 = call i32 @llvm.bifrost.get.instance.index()         
-  58   %57 = call i32 @llvm.bifrost.ld.uniform.i32(i32 2, i32 80~ |   58   %57 = call i32 @llvm.bifrost.ld.uniform.i32(i32 2, i32 80~
-  59   %58 = add i32 %56, %57                                     |   59   %58 = add i32 %56, %57                                    
-  60   %59 = call <4 x float> @llvm.bifrost.ld.attr.v4f32(i32 %5~ |   60   %59 = call <4 x float> @llvm.bifrost.ld.attr.v4f32(i32 %5~
-  61 | %60 = call i32 @llvm.bifrost.get.attribute.index(metadata~ |   61 | %60 = call i32 @llvm.bifrost.get.attribute.index(metadata~
-  62   %61 = call i32 @llvm.bifrost.get.vertex.index()            |   62   %61 = call i32 @llvm.bifrost.get.vertex.index()           
-  63   %62 = call i32 @llvm.bifrost.get.instance.index()          |   63   %62 = call i32 @llvm.bifrost.get.instance.index()         
-  64   %63 = call i32 @llvm.bifrost.ld.uniform.i32(i32 2, i32 80~ |   64   %63 = call i32 @llvm.bifrost.ld.uniform.i32(i32 2, i32 80~
-  65   %64 = add i32 %62, %63                                     |   65   %64 = add i32 %62, %63                                    
-  66   %65 = call <4 x float> @llvm.bifrost.ld.attr.v4f32(i32 %6~ |   66   %65 = call <4 x float> @llvm.bifrost.ld.attr.v4f32(i32 %6~
-  67 | %66 = call i32 @llvm.bifrost.get.attribute.index(metadata~ |   67 | %66 = call i32 @llvm.bifrost.get.attribute.index(metadata~
-  68   br i1 %13, label %1854, label %67                          |   68   br i1 %13, label %1854, label %67                         
-  69   67: ; preds = %1                                           |   69   67: ; preds = %1                                          
-  70   %68 = call float @llvm.bifrost.ld.uniform.f32(i32 %31, i3~ |   70   %68 = call float @llvm.bifrost.ld.uniform.f32(i32 %31, i3~
- ... | ...                                                        |  ... | ...                                                       
-  93   %91 = shufflevector <1 x i1> %90, <1 x i1> undef, <4 x i3~ |   93   %91 = shufflevector <1 x i1> %90, <1 x i1> undef, <4 x i3~
-  94   %92 = shufflevector <4 x float> zeroinitializer, <4 x flo~ |   94   %92 = shufflevector <4 x float> zeroinitializer, <4 x flo~
-  95   %93 = select i1 %74, <4 x float> %92, <4 x float> %27      |   95   %93 = select i1 %74, <4 x float> %92, <4 x float> %27     
-  96 | %94 = shufflevector <4 x float> %93, <4 x float> zeroinit~ |   96 | %94 = shufflevector <4 x float> %93, <4 x float> zeroinit~
-  97   %95 = select i1 %74, <4 x float> %94, <4 x float> %93      |   97   %95 = select i1 %74, <4 x float> %94, <4 x float> %93     
-  98   %96 = shufflevector <4 x float> %95, <4 x float> %87, <4 ~ |   98   %96 = shufflevector <4 x float> %95, <4 x float> %87, <4 ~
-  99   %97 = select i1 %74, <4 x float> %96, <4 x float> %95      |   99   %97 = select i1 %74, <4 x float> %96, <4 x float> %95     
- ... | ...                                                        |  ... | ...                                                       
- 148   %145 = call float @llvm.bifrost.ld.uniform.f32(i32 %32, i~ |  148   %145 = call float @llvm.bifrost.ld.uniform.f32(i32 %32, i~
- 149   %146 = extractelement <4 x float> %47, i32 0               |  149   %146 = extractelement <4 x float> %47, i32 0              
- 150   %147 = extractelement <4 x float> %53, i32 0               |  150   %147 = extractelement <4 x float> %53, i32 0              
- 151 | %148 = fcmp nsz contract malinnan olt float %145, 0.00000~ |  151 | %148 = fcmp nsz contract malinnan ogt float %145, 0.00000~
- 152   br i1 %148, label %1834, label %149                        |  152   br i1 %148, label %1834, label %149                       
- 153   149: ; preds = %102                                        |  153   149: ; preds = %102                                       
- 154   %150 = call nsz malinnan float @llvm.bifrost.recip.fast.f~ |  154   %150 = call nsz malinnan float @llvm.bifrost.recip.fast.f~
- ... | ...                                                        |  ... | ...                                                       
  157   %153 = bitcast float %152 to i32                           |  157   %153 = bitcast float %152 to i32                          
  158   br label %154                                              |  158   br label %154                                             
  159   154: ; preds = %1834, %149                                 |  159   154: ; preds = %1834, %149                                
@@ -136,14 +82,6 @@ LINE | Python pycmpbe                                             | LINE | Oracl
  162   %157 = fneg nsz contract malinnan float %156               |  162   %157 = fneg nsz contract malinnan float %156              
  163   %158 = bitcast i32 %155 to float                           |  163   %158 = bitcast i32 %155 to float                          
  ... | ...                                                        |  ... | ...                                                       
- 304   %299 = fmul nsz malinnan float %147, %297                  |  304   %299 = fmul nsz malinnan float %147, %297                 
- 305   %300 = extractelement <4 x float> %53, i32 1               |  305   %300 = extractelement <4 x float> %53, i32 1              
- 306   %301 = fmul nsz malinnan float %298, %300                  |  306   %301 = fmul nsz malinnan float %298, %300                 
- 307 | %302 = fcmp nsz contract malinnan olt float %290, 0.00000~ |  307 | %302 = fcmp nsz contract malinnan ogt float %290, 0.00000~
- 308   br i1 %302, label %1822, label %303                        |  308   br i1 %302, label %1822, label %303                       
- 309   303: ; preds = %154                                        |  309   303: ; preds = %154                                       
- 310   %304 = call nsz malinnan float @llvm.bifrost.recip.fast.f~ |  310   %304 = call nsz malinnan float @llvm.bifrost.recip.fast.f~
- ... | ...                                                        |  ... | ...                                                       
  313   %307 = bitcast float %306 to i32                           |  313   %307 = bitcast float %306 to i32                          
  314   br label %308                                              |  314   br label %308                                             
  315   308: ; preds = %1822, %303                                 |  315   308: ; preds = %1822, %303                                
@@ -151,14 +89,6 @@ LINE | Python pycmpbe                                             | LINE | Oracl
  317   %310 = bitcast i32 %309 to float                           |  317   %310 = bitcast i32 %309 to float                          
  318   %311 = call float @llvm.bifrost.ld.uniform.f32(i32 %32, i~ |  318   %311 = call float @llvm.bifrost.ld.uniform.f32(i32 %32, i~
  319   %312 = fcmp nsz contract malinnan oge float %310, %311     |  319   %312 = fcmp nsz contract malinnan oge float %310, %311    
- ... | ...                                                        |  ... | ...                                                       
- 369   %362 = fmul nsz malinnan float %357, %358                  |  369   %362 = fmul nsz malinnan float %357, %358                 
- 370   %363 = call float @llvm.bifrost.ld.uniform.f32(i32 %31, i~ |  370   %363 = call float @llvm.bifrost.ld.uniform.f32(i32 %31, i~
- 371   %364 = fmul nsz malinnan float %360, %363                  |  371   %364 = fmul nsz malinnan float %360, %363                 
- 372 | %365 = fcmp nsz contract malinnan olt float %333, 0.00000~ |  372 | %365 = fcmp nsz contract malinnan ogt float %333, 0.00000~
- 373   %366 = insertelement <1 x float> undef, float %359, i32 0  |  373   %366 = insertelement <1 x float> undef, float %359, i32 0 
- 374   %367 = shufflevector <1 x float> %366, <1 x float> undef,~ |  374   %367 = shufflevector <1 x float> %366, <1 x float> undef,~
- 375   %368 = insertelement <1 x float> undef, float %361, i32 0  |  375   %368 = insertelement <1 x float> undef, float %361, i32 0 
  ... | ...                                                        |  ... | ...                                                       
  497   %488 = call nsz contract malinnan float @llvm.bifrost.sqr~ |  497   %488 = call nsz contract malinnan float @llvm.bifrost.sqr~
  498   %489 = fcmp nsz contract malinnan ogt float %488, 0.00000~ |  498   %489 = fcmp nsz contract malinnan ogt float %488, 0.00000~
@@ -179,6 +109,14 @@ LINE | Python pycmpbe                                             | LINE | Oracl
  535   %525 = bitcast i32 %522 to float                           |  535   %525 = bitcast i32 %522 to float                          
  536   %526 = bitcast i32 %524 to float                           |  536   %526 = bitcast i32 %524 to float                          
  537   %527 = bitcast i32 %521 to float                           |  537   %527 = bitcast i32 %521 to float                          
+ ... | ...                                                        |  ... | ...                                                       
+ 561   %550 = call float @llvm.bifrost.ld.uniform.f32(i32 %33, i~ |  561   %550 = call float @llvm.bifrost.ld.uniform.f32(i32 %33, i~
+ 562   %551 = call i1 @llvm.bifrost.isnan.i1.f32(float %550)      |  562   %551 = call i1 @llvm.bifrost.isnan.i1.f32(float %550)     
+ 563   %552 = call i1 @llvm.bifrost.isnan.i1.f32(float 0.000000e~ |  563   %552 = call i1 @llvm.bifrost.isnan.i1.f32(float 0.000000e~
+ 564 | %553 = fcmp nsz contract malinnan ogt float %550, 0.00000~ |  564 | %553 = fcmp nsz contract malinnan olt float %550, 0.00000~
+ 565   %554 = fcmp nsz contract malinnan ogt float %550, 0.00000~ |  565   %554 = fcmp nsz contract malinnan ogt float %550, 0.00000~
+ 566   %555 = or i1 %554, %553                                    |  566   %555 = or i1 %554, %553                                   
+ 567   %556 = or i1 %555, %552                                    |  567   %556 = or i1 %555, %552                                   
  ... | ...                                                        |  ... | ...                                                       
  740   %729 = call nsz malinnan float @llvm.fma.f32(float %581, ~ |  740   %729 = call nsz malinnan float @llvm.fma.f32(float %581, ~
  741   br i1 %557, label %1742, label %730                        |  741   br i1 %557, label %1742, label %730                       
@@ -361,99 +299,9 @@ LINE | Python pycmpbe                                             | LINE | Oracl
 1498 | %1483 = phi <4 x float> [ %1861, %1854 ], [ %1853, %1846 ~ | 1498 | %1483 = phi <4 x float> [ %1472, %1461 ], [ %1712, %1699 ~
 1499 | %1484 = phi <4 x float> [ zeroinitializer, %1461 ], [ zer~ | 1499 | %1484 = phi <4 x float> [ %1456, %1461 ], [ %1456, %1699 ~
 1500 | %1485 = phi <4 x float> [ zeroinitializer, %1461 ], [ zer~ | 1500 | %1485 = phi <4 x float> [ %1445, %1461 ], [ %1445, %1699 ~
-1501 | %1486 = call i32 @llvm.bifrost.get.attribute.index(metada~ | 1501 | %1486 = call i32 @llvm.bifrost.get.attribute.index(metada~
+1501   %1486 = call i32 @llvm.bifrost.get.attribute.index(metada~ | 1501   %1486 = call i32 @llvm.bifrost.get.attribute.index(metada~
 1502   %1487 = call i32 @llvm.bifrost.get.internal.vertex.id()    | 1502   %1487 = call i32 @llvm.bifrost.get.internal.vertex.id()   
 1503   %1488 = call <3 x i32> @llvm.bifrost.lea.attr.f32(i32 %14~ | 1503   %1488 = call <3 x i32> @llvm.bifrost.lea.attr.f32(i32 %14~
-1504   %1489 = extractelement <3 x i32> %1488, i64 0              | 1504   %1489 = extractelement <3 x i32> %1488, i64 0             
- ... | ...                                                        |  ... | ...                                                       
-1509   %1494 = inttoptr i64 %1493 to <4 x float> addrspace(9)*    | 1509   %1494 = inttoptr i64 %1493 to <4 x float> addrspace(9)*   
-1510   %1495 = extractelement <3 x i32> %1488, i64 2              | 1510   %1495 = extractelement <3 x i32> %1488, i64 2             
-1511   call void @llvm.bifrost.st.cvt.v4f32.p9v4f32(<4 x float> ~ | 1511   call void @llvm.bifrost.st.cvt.v4f32.p9v4f32(<4 x float> ~
-1512 | %1496 = call i32 @llvm.bifrost.get.attribute.index(metada~ | 1512 | %1496 = call i32 @llvm.bifrost.get.attribute.index(metada~
-1513   %1497 = call i32 @llvm.bifrost.get.internal.vertex.id()    | 1513   %1497 = call i32 @llvm.bifrost.get.internal.vertex.id()   
-1514   %1498 = call <3 x i32> @llvm.bifrost.lea.attr.f32(i32 %14~ | 1514   %1498 = call <3 x i32> @llvm.bifrost.lea.attr.f32(i32 %14~
-1515   %1499 = extractelement <3 x i32> %1498, i64 0              | 1515   %1499 = extractelement <3 x i32> %1498, i64 0             
- ... | ...                                                        |  ... | ...                                                       
-1520   %1504 = inttoptr i64 %1503 to <4 x float> addrspace(9)*    | 1520   %1504 = inttoptr i64 %1503 to <4 x float> addrspace(9)*   
-1521   %1505 = extractelement <3 x i32> %1498, i64 2              | 1521   %1505 = extractelement <3 x i32> %1498, i64 2             
-1522   call void @llvm.bifrost.st.cvt.v4f32.p9v4f32(<4 x float> ~ | 1522   call void @llvm.bifrost.st.cvt.v4f32.p9v4f32(<4 x float> ~
-1523 | %1506 = call i32 @llvm.bifrost.get.attribute.index(metada~ | 1523 | %1506 = call i32 @llvm.bifrost.get.attribute.index(metada~
-1524   %1507 = call i32 @llvm.bifrost.get.internal.vertex.id()    | 1524   %1507 = call i32 @llvm.bifrost.get.internal.vertex.id()   
-1525   %1508 = call <3 x i32> @llvm.bifrost.lea.attr.f32(i32 %15~ | 1525   %1508 = call <3 x i32> @llvm.bifrost.lea.attr.f32(i32 %15~
-1526   %1509 = extractelement <3 x i32> %1508, i64 0              | 1526   %1509 = extractelement <3 x i32> %1508, i64 0             
- ... | ...                                                        |  ... | ...                                                       
-1531   %1514 = inttoptr i64 %1513 to <4 x float> addrspace(9)*    | 1531   %1514 = inttoptr i64 %1513 to <4 x float> addrspace(9)*   
-1532   %1515 = extractelement <3 x i32> %1508, i64 2              | 1532   %1515 = extractelement <3 x i32> %1508, i64 2             
-1533   call void @llvm.bifrost.st.cvt.v4f32.p9v4f32(<4 x float> ~ | 1533   call void @llvm.bifrost.st.cvt.v4f32.p9v4f32(<4 x float> ~
-1534 | %1516 = call i32 @llvm.bifrost.get.attribute.index(metada~ | 1534 | %1516 = call i32 @llvm.bifrost.get.attribute.index(metada~
-1535   %1517 = call i32 @llvm.bifrost.get.internal.vertex.id()    | 1535   %1517 = call i32 @llvm.bifrost.get.internal.vertex.id()   
-1536   %1518 = call <3 x i32> @llvm.bifrost.lea.attr.f32(i32 %15~ | 1536   %1518 = call <3 x i32> @llvm.bifrost.lea.attr.f32(i32 %15~
-1537   %1519 = extractelement <3 x i32> %1518, i64 0              | 1537   %1519 = extractelement <3 x i32> %1518, i64 0             
- ... | ...                                                        |  ... | ...                                                       
-1542   %1524 = inttoptr i64 %1523 to <4 x float> addrspace(9)*    | 1542   %1524 = inttoptr i64 %1523 to <4 x float> addrspace(9)*   
-1543   %1525 = extractelement <3 x i32> %1518, i64 2              | 1543   %1525 = extractelement <3 x i32> %1518, i64 2             
-1544   call void @llvm.bifrost.st.cvt.v4f32.p9v4f32(<4 x float> ~ | 1544   call void @llvm.bifrost.st.cvt.v4f32.p9v4f32(<4 x float> ~
-1545 | %1526 = call i32 @llvm.bifrost.get.attribute.index(metada~ | 1545 | %1526 = call i32 @llvm.bifrost.get.attribute.index(metada~
-1546   %1527 = call i32 @llvm.bifrost.get.internal.vertex.id()    | 1546   %1527 = call i32 @llvm.bifrost.get.internal.vertex.id()   
-1547   %1528 = call <3 x i32> @llvm.bifrost.lea.attr.f32(i32 %15~ | 1547   %1528 = call <3 x i32> @llvm.bifrost.lea.attr.f32(i32 %15~
-1548   %1529 = extractelement <3 x i32> %1528, i64 0              | 1548   %1529 = extractelement <3 x i32> %1528, i64 0             
- ... | ...                                                        |  ... | ...                                                       
-1553   %1534 = inttoptr i64 %1533 to <4 x float> addrspace(9)*    | 1553   %1534 = inttoptr i64 %1533 to <4 x float> addrspace(9)*   
-1554   %1535 = extractelement <3 x i32> %1528, i64 2              | 1554   %1535 = extractelement <3 x i32> %1528, i64 2             
-1555   call void @llvm.bifrost.st.cvt.v4f32.p9v4f32(<4 x float> ~ | 1555   call void @llvm.bifrost.st.cvt.v4f32.p9v4f32(<4 x float> ~
-1556 | %1536 = call i32 @llvm.bifrost.get.attribute.index(metada~ | 1556 | %1536 = call i32 @llvm.bifrost.get.attribute.index(metada~
-1557   %1537 = call i32 @llvm.bifrost.get.internal.vertex.id()    | 1557   %1537 = call i32 @llvm.bifrost.get.internal.vertex.id()   
-1558   %1538 = call <3 x i32> @llvm.bifrost.lea.attr.f32(i32 %15~ | 1558   %1538 = call <3 x i32> @llvm.bifrost.lea.attr.f32(i32 %15~
-1559   %1539 = extractelement <3 x i32> %1538, i64 0              | 1559   %1539 = extractelement <3 x i32> %1538, i64 0             
- ... | ...                                                        |  ... | ...                                                       
-1564   %1544 = inttoptr i64 %1543 to <4 x float> addrspace(9)*    | 1564   %1544 = inttoptr i64 %1543 to <4 x float> addrspace(9)*   
-1565   %1545 = extractelement <3 x i32> %1538, i64 2              | 1565   %1545 = extractelement <3 x i32> %1538, i64 2             
-1566   call void @llvm.bifrost.st.cvt.v4f32.p9v4f32(<4 x float> ~ | 1566   call void @llvm.bifrost.st.cvt.v4f32.p9v4f32(<4 x float> ~
-1567 | %1546 = call i32 @llvm.bifrost.get.attribute.index(metada~ | 1567 | %1546 = call i32 @llvm.bifrost.get.attribute.index(metada~
-1568   %1547 = call i32 @llvm.bifrost.get.internal.vertex.id()    | 1568   %1547 = call i32 @llvm.bifrost.get.internal.vertex.id()   
-1569   %1548 = call <3 x i32> @llvm.bifrost.lea.attr.f32(i32 %15~ | 1569   %1548 = call <3 x i32> @llvm.bifrost.lea.attr.f32(i32 %15~
-1570   %1549 = extractelement <3 x i32> %1548, i64 0              | 1570   %1549 = extractelement <3 x i32> %1548, i64 0             
- ... | ...                                                        |  ... | ...                                                       
-1575   %1554 = inttoptr i64 %1553 to <4 x float> addrspace(9)*    | 1575   %1554 = inttoptr i64 %1553 to <4 x float> addrspace(9)*   
-1576   %1555 = extractelement <3 x i32> %1548, i64 2              | 1576   %1555 = extractelement <3 x i32> %1548, i64 2             
-1577   call void @llvm.bifrost.st.cvt.v4f32.p9v4f32(<4 x float> ~ | 1577   call void @llvm.bifrost.st.cvt.v4f32.p9v4f32(<4 x float> ~
-1578 | %1556 = call i32 @llvm.bifrost.get.attribute.index(metada~ | 1578 | %1556 = call i32 @llvm.bifrost.get.attribute.index(metada~
-1579   %1557 = call i32 @llvm.bifrost.get.internal.vertex.id()    | 1579   %1557 = call i32 @llvm.bifrost.get.internal.vertex.id()   
-1580   %1558 = call <3 x i32> @llvm.bifrost.lea.attr.f32(i32 %15~ | 1580   %1558 = call <3 x i32> @llvm.bifrost.lea.attr.f32(i32 %15~
-1581   %1559 = extractelement <3 x i32> %1558, i64 0              | 1581   %1559 = extractelement <3 x i32> %1558, i64 0             
- ... | ...                                                        |  ... | ...                                                       
-1586   %1564 = inttoptr i64 %1563 to <4 x float> addrspace(9)*    | 1586   %1564 = inttoptr i64 %1563 to <4 x float> addrspace(9)*   
-1587   %1565 = extractelement <3 x i32> %1558, i64 2              | 1587   %1565 = extractelement <3 x i32> %1558, i64 2             
-1588   call void @llvm.bifrost.st.cvt.v4f32.p9v4f32(<4 x float> ~ | 1588   call void @llvm.bifrost.st.cvt.v4f32.p9v4f32(<4 x float> ~
-1589 | %1566 = call i32 @llvm.bifrost.get.attribute.index(metada~ | 1589 | %1566 = call i32 @llvm.bifrost.get.attribute.index(metada~
-1590   %1567 = call i32 @llvm.bifrost.get.internal.vertex.id()    | 1590   %1567 = call i32 @llvm.bifrost.get.internal.vertex.id()   
-1591   %1568 = call <3 x i32> @llvm.bifrost.lea.attr.f32(i32 %15~ | 1591   %1568 = call <3 x i32> @llvm.bifrost.lea.attr.f32(i32 %15~
-1592   %1569 = extractelement <3 x i32> %1568, i64 0              | 1592   %1569 = extractelement <3 x i32> %1568, i64 0             
- ... | ...                                                        |  ... | ...                                                       
-1597   %1574 = inttoptr i64 %1573 to <4 x float> addrspace(9)*    | 1597   %1574 = inttoptr i64 %1573 to <4 x float> addrspace(9)*   
-1598   %1575 = extractelement <3 x i32> %1568, i64 2              | 1598   %1575 = extractelement <3 x i32> %1568, i64 2             
-1599   call void @llvm.bifrost.st.cvt.v4f32.p9v4f32(<4 x float> ~ | 1599   call void @llvm.bifrost.st.cvt.v4f32.p9v4f32(<4 x float> ~
-1600 | %1576 = call i32 @llvm.bifrost.get.attribute.index(metada~ | 1600 | %1576 = call i32 @llvm.bifrost.get.attribute.index(metada~
-1601   %1577 = call i32 @llvm.bifrost.get.internal.vertex.id()    | 1601   %1577 = call i32 @llvm.bifrost.get.internal.vertex.id()   
-1602   %1578 = call <3 x i32> @llvm.bifrost.lea.attr.f32(i32 %15~ | 1602   %1578 = call <3 x i32> @llvm.bifrost.lea.attr.f32(i32 %15~
-1603   %1579 = extractelement <3 x i32> %1578, i64 0              | 1603   %1579 = extractelement <3 x i32> %1578, i64 0             
- ... | ...                                                        |  ... | ...                                                       
-1608   %1584 = inttoptr i64 %1583 to <4 x float> addrspace(9)*    | 1608   %1584 = inttoptr i64 %1583 to <4 x float> addrspace(9)*   
-1609   %1585 = extractelement <3 x i32> %1578, i64 2              | 1609   %1585 = extractelement <3 x i32> %1578, i64 2             
-1610   call void @llvm.bifrost.st.cvt.v4f32.p9v4f32(<4 x float> ~ | 1610   call void @llvm.bifrost.st.cvt.v4f32.p9v4f32(<4 x float> ~
-1611 | %1586 = call i32 @llvm.bifrost.get.attribute.index(metada~ | 1611 | %1586 = call i32 @llvm.bifrost.get.attribute.index(metada~
-1612   %1587 = call i32 @llvm.bifrost.get.internal.vertex.id()    | 1612   %1587 = call i32 @llvm.bifrost.get.internal.vertex.id()   
-1613   %1588 = call <3 x i32> @llvm.bifrost.lea.attr.f32(i32 %15~ | 1613   %1588 = call <3 x i32> @llvm.bifrost.lea.attr.f32(i32 %15~
-1614   %1589 = extractelement <3 x i32> %1588, i64 0              | 1614   %1589 = extractelement <3 x i32> %1588, i64 0             
- ... | ...                                                        |  ... | ...                                                       
-1619   %1594 = inttoptr i64 %1593 to <4 x float> addrspace(9)*    | 1619   %1594 = inttoptr i64 %1593 to <4 x float> addrspace(9)*   
-1620   %1595 = extractelement <3 x i32> %1588, i64 2              | 1620   %1595 = extractelement <3 x i32> %1588, i64 2             
-1621   call void @llvm.bifrost.st.cvt.v4f32.p9v4f32(<4 x float> ~ | 1621   call void @llvm.bifrost.st.cvt.v4f32.p9v4f32(<4 x float> ~
-1622 | %1596 = call i32 @llvm.bifrost.get.attribute.index(metada~ | 1622 | %1596 = call i32 @llvm.bifrost.get.attribute.index(metada~
-1623 | %1597 = call i32 @llvm.bifrost.get.attribute.index(metada~ | 1623 | %1597 = call i32 @llvm.bifrost.get.attribute.index(metada~
-1624   %1598 = call i32 @llvm.bifrost.get.internal.vertex.id()    | 1624   %1598 = call i32 @llvm.bifrost.get.internal.vertex.id()   
-1625   %1599 = call <3 x i32> @llvm.bifrost.lea.attr.f32(i32 %15~ | 1625   %1599 = call <3 x i32> @llvm.bifrost.lea.attr.f32(i32 %15~
-1626   %1600 = extractelement <3 x i32> %1599, i64 0              | 1626   %1600 = extractelement <3 x i32> %1599, i64 0             
  ... | ...                                                        |  ... | ...                                                       
 1632   %1606 = extractelement <3 x i32> %1599, i64 2              | 1632   %1606 = extractelement <3 x i32> %1599, i64 2             
 1633   call void @llvm.bifrost.st.cvt.v4f32.p9v4f32(<4 x float> ~ | 1633   call void @llvm.bifrost.st.cvt.v4f32.p9v4f32(<4 x float> ~
@@ -518,14 +366,6 @@ LINE | Python pycmpbe                                             | LINE | Oracl
 1692   %1665 = insertelement <1 x float> undef, float %1664, i32~ | 1692   %1665 = insertelement <1 x float> undef, float %1664, i32~
 1693   %1666 = shufflevector <1 x float> %1665, <1 x float> unde~ | 1693   %1666 = shufflevector <1 x float> %1665, <1 x float> unde~
 1694   %1667 = shufflevector <3 x float> %1666, <3 x float> %166~ | 1694   %1667 = shufflevector <3 x float> %1666, <3 x float> %166~
- ... | ...                                                        |  ... | ...                                                       
-1705   %1678 = inttoptr i64 %1677 to <4 x float> addrspace(10)*   | 1705   %1678 = inttoptr i64 %1677 to <4 x float> addrspace(10)*  
-1706   %1679 = extractelement <3 x i32> %1672, i64 2              | 1706   %1679 = extractelement <3 x i32> %1672, i64 2             
-1707   call void @llvm.bifrost.st.cvt.v4f32.p10v4f32(<4 x float>~ | 1707   call void @llvm.bifrost.st.cvt.v4f32.p10v4f32(<4 x float>~
-1708 | %1680 = call i32 @llvm.bifrost.get.attribute.index(metada~ | 1708 | %1680 = call i32 @llvm.bifrost.get.attribute.index(metada~
-1709   %1681 = call i32 @llvm.bifrost.get.internal.vertex.id()    | 1709   %1681 = call i32 @llvm.bifrost.get.internal.vertex.id()   
-1710   %1682 = call <3 x i32> @llvm.bifrost.lea.attr.u32(i32 %16~ | 1710   %1682 = call <3 x i32> @llvm.bifrost.lea.attr.u32(i32 %16~
-1711   %1683 = extractelement <3 x i32> %1682, i64 0              | 1711   %1683 = extractelement <3 x i32> %1682, i64 0             
  ... | ...                                                        |  ... | ...                                                       
 1715   %1687 = bitcast <2 x i32> %1686 to i64                     | 1715   %1687 = bitcast <2 x i32> %1686 to i64                    
 1716   %1688 = inttoptr i64 %1687 to <4 x i32> addrspace(11)*     | 1716   %1688 = inttoptr i64 %1687 to <4 x i32> addrspace(11)*    

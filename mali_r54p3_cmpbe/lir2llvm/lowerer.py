@@ -9,6 +9,7 @@ from typing import Optional
 from mali_r54p3_cmpbe.config import CompilerConfig
 from mali_r54p3_cmpbe.ir import LIRBlock, LIRModule
 from mali_r54p3_cmpbe.llvm_ir import LLVMModule, build_module_from_ir_lines
+from mali_r54p3_cmpbe.lir2llvm.spirv_match import extract_spirv_io_signatures, order_io_symbols_from_spirv
 from mali_r54p3_cmpbe.lir2llvm.types import (
     TARGET_DATALAYOUT,
     TARGET_TRIPLE,
@@ -93,6 +94,17 @@ def annotate_lir_from_spirv(mod: LIRModule, spv_mod: object) -> None:
     scalar_int_types: set[int] = set()
     workgroup_var: Optional[tuple[str, int]] = None
 
+    _spv_const_vals: dict[int, object] = {}
+    for _ci in insns:
+        if _ci.opname == "OpConstant" and _ci.result_id is not None and len(_ci.operands) >= 3:
+            _spv_const_vals[_ci.result_id] = _ci.operands[2].value
+        elif _ci.opname == "OpConstantNull" and _ci.result_id is not None:
+            _spv_const_vals[_ci.result_id] = 0.0
+    _spv_const_ids: set[int] = set(_spv_const_vals)
+    _isnan_insns = [i for i, ins in enumerate(insns) if ins.opname == "OpIsNan"]
+    _fcmp_preds_zero: list[str] = []
+    _fcmp_preds_nonconst: list[str] = []
+    _FCMP_FLIP = {"olt": "ogt", "ogt": "olt", "ole": "oge", "oge": "ole", "ult": "ugt", "ugt": "ult", "ule": "uge", "uge": "ule"}
     for ins in insns:
         op = ins.opname
         if op == "OpImageGather":
@@ -103,7 +115,19 @@ def annotate_lir_from_spirv(mod: LIRModule, spv_mod: object) -> None:
                     if _o.extra_operands[0].value in ("PointSize", 1):
                         has_point_size_builtin = True
         if op in _SPV_FCMP_PRED:
-            fcmp_preds.append(_SPV_FCMP_PRED[op])
+            _pred = _SPV_FCMP_PRED[op]
+            _op2 = ins.operands[2].value if len(ins.operands) >= 4 else None
+            _op3 = ins.operands[3].value if len(ins.operands) >= 4 else None
+            _c2 = _spv_const_vals.get(_op2)
+            _c3 = _spv_const_vals.get(_op3)
+            if _op2 in _spv_const_ids and _op3 not in _spv_const_ids:
+                _pred = _FCMP_FLIP.get(_pred, _pred)
+                _c3 = _c2
+            fcmp_preds.append(_pred)
+            if _c3 == 0.0:
+                _fcmp_preds_zero.append(_pred)
+            elif _op2 not in _spv_const_ids and _op3 not in _spv_const_ids:
+                _fcmp_preds_nonconst.append(_pred)
         elif op in _SPV_ICMP_PRED:
             icmp_preds.append(_SPV_ICMP_PRED[op])
         elif op == "OpDecorate" and len(ins.operands) >= 2:
@@ -147,6 +171,11 @@ def annotate_lir_from_spirv(mod: LIRModule, spv_mod: object) -> None:
             sc = ins.operands[2].value
             if sc in ("StorageBuffer", 12):
                 ssbo_vars.add(ins.result_id)
+            elif sc in ("Uniform", 2):
+                _ptee_u = ptr_pointee.get(ins.operands[0].value)
+                _spv_decs_u = getattr(spv_mod, "decorations", {}) or {}
+                if _ptee_u is not None and any(d[0] in ("BufferBlock", 3) for d in _spv_decs_u.get(_ptee_u, [])):
+                    ssbo_vars.add(ins.result_id)
             elif sc in ("Input", 1):
                 input_vars[ins.result_id] = ins.operands[0].value
             elif sc in ("Workgroup", 4) and workgroup_var is None:
@@ -257,6 +286,38 @@ def annotate_lir_from_spirv(mod: LIRModule, spv_mod: object) -> None:
         for ins in insns
     ):
         mod.metadata["has_no_contraction"] = True
+        _nc_ids = {
+            ins.operands[0].value for ins in insns
+            if ins.opname == "OpDecorate" and any(getattr(o, "value", None) in (42, "NoContraction") for o in ins.operands)
+        }
+        _nc_const_ops: set[tuple[str, int]] = set()
+        _nc_ops: set[str] = set()
+        _nc_consts_map: dict[int, int] = {}
+        for _ci in insns:
+            if _ci.opname == "OpConstant" and _ci.result_id is not None and len(_ci.operands) >= 3:
+                _cv = _ci.operands[2].value
+                if isinstance(_cv, float):
+                    try:
+                        _nc_consts_map[_ci.result_id] = struct.unpack("<I", struct.pack("<f", _cv))[0]
+                    except OverflowError:
+                        pass
+                elif isinstance(_cv, int):
+                    _nc_consts_map[_ci.result_id] = _cv & 0xFFFFFFFF
+        for _ni in insns:
+            if _ni.result_id in _nc_ids:
+                if _ni.opname in ("OpFMul", "OpVectorTimesScalar"):
+                    for _o in _ni.operands[1:]:
+                        if _o.value in _nc_consts_map:
+                            _nc_const_ops.add(("mul", _nc_consts_map[_o.value]))
+                elif _ni.opname in ("OpFAdd", "OpFSub"):
+                    for _o in _ni.operands[1:]:
+                        if _o.value in _nc_consts_map:
+                            _nc_const_ops.add(("add", _nc_consts_map[_o.value]))
+                elif _ni.opname == "OpExtInst" and len(_ni.operands) >= 4:
+                    if str(_ni.operands[3].value) in ("9", "Ceil"):
+                        _nc_ops.add("ceil")
+        mod.metadata["nc_const_ops"] = _nc_const_ops
+        mod.metadata["nc_ops"] = _nc_ops
     # Match each LIR op_52.p10.ptr32 to its SPIR-V Uniform (Block) (DescriptorSet, Binding)
     # using constant byte offsets accessed via OpAccessChain/OpLoad vs LIR LD_BUF_BASE/LD_BUF.
     spv_ubo_info: dict[int, tuple[tuple[int, int], set[int], int]] = {}
@@ -322,6 +383,7 @@ def annotate_lir_from_spirv(mod: LIRModule, spv_mod: object) -> None:
             _spv_ds_b[_tid] = (_ds or 0, _b)
 
     _ubo_ptr_state: dict[int, tuple[int, Optional[int], int]] = {}
+    _ubo_load_offsets: dict[int, int] = {}
     ubo_vars = []
     for _ins in insns:
         if _ins.opname == "OpVariable" and _ins.result_id is not None and len(_ins.operands) > 2 and str(_ins.operands[2].value) in ("Uniform", "2"):
@@ -372,6 +434,8 @@ def annotate_lir_from_spirv(mod: LIRModule, spv_mod: object) -> None:
             _p = _ins.operands[2].value
             if _p in _ubo_ptr_state:
                 _vid, _ty, _off = _ubo_ptr_state[_p]
+                if _ins.result_id is not None:
+                    _ubo_load_offsets[_ins.result_id] = _off
                 _ds_b, _offs, _cnt = spv_ubo_info[_vid]
                 _sz = _spv_tsizes.get(_ty, 4) if _ty is not None else 4
                 for _k in range(0, _sz, 4):
@@ -419,8 +483,10 @@ def annotate_lir_from_spirv(mod: LIRModule, spv_mod: object) -> None:
             if _op52_ds_b:
                 mod.metadata["op52_ds_binding"] = _op52_ds_b
 
+    mod.metadata["_spv_io_sigs"] = extract_spirv_io_signatures(spv_mod, insns, _ubo_load_offsets)
     if ubo_vars:
         mod.metadata["ubo_var_count"] = len(ubo_vars)
+        mod.metadata["ubo_ds_bindings"] = sorted({spv_ubo_info[v][0] for v in ubo_vars})
     if has_image_gather:
         mod.metadata["has_image_gather"] = True
     _fc_vars = {
@@ -448,6 +514,10 @@ def annotate_lir_from_spirv(mod: LIRModule, spv_mod: object) -> None:
             mod.metadata["op85_w_only"] = True
     if fcmp_preds:
         mod.metadata["fcmp_preds"] = fcmp_preds
+    if _fcmp_preds_zero:
+        mod.metadata["fcmp_preds_zero"] = _fcmp_preds_zero
+    if _fcmp_preds_nonconst:
+        mod.metadata["fcmp_preds_nonconst"] = _fcmp_preds_nonconst
     spv_consts: dict[int, int] = {}
     not_inputs: set[int] = set()
     for ins in insns:
@@ -605,6 +675,13 @@ def annotate_lir_from_spirv(mod: LIRModule, spv_mod: object) -> None:
         mod.metadata["p11_bindings"] = referenced_bindings
     if p11_uid_binding:
         mod.metadata["p11_uid_binding"] = p11_uid_binding
+        _spv_decs_chk = getattr(spv_mod, "decorations", {}) or {}
+        if any(
+            ins.opname == "OpVariable" and len(ins.operands) >= 3 and ins.operands[2].value in ("Uniform", 2)
+            and any(d[0] in ("BufferBlock", 3) for d in _spv_decs_chk.get(ptr_pointee.get(ins.operands[0].value), []))
+            for ins in insns
+        ):
+            mod.metadata["has_buffer_block_ssbo"] = True
 
     # Store live SPIR-V Input Locations for vertex Input SYMBOL.ptr32 resolution in Lir2LlvmLowerer
     if input_vars:
@@ -734,6 +811,8 @@ class Lir2LlvmLowerer:
         self._p11_uid_binding: dict[int, int] = dict(mod.metadata.get('p11_uid_binding', {}))
         self._fcmp_preds: list[str] = list(mod.metadata.get('fcmp_preds', []))
         self._fcmp_idx: int = 0
+        self._fcmp_preds_nonconst: list[str] = list(mod.metadata.get('fcmp_preds_nonconst', []))
+        self._fcmp_nc_idx: int = 0
         self._icmp_preds: list[str] = list(mod.metadata.get('icmp_preds', []))
         self._icmp_idx: int = 0
         wg = mod.metadata.get('workgroup_var')
@@ -811,6 +890,12 @@ class Lir2LlvmLowerer:
         if n.op == "IMUL" and len(n.args) == 2:
             a, b = self._eval_const_i32(n.args[0]), self._eval_const_i32(n.args[1])
             if a is not None and b is not None:
+                if b == 8 and self.mod.metadata.get("has_buffer_block_ssbo"):
+                    n0 = self.nmap.get(n.args[0])
+                    if n0 and n0[1].op == "BITCAST" and n0[1].args:
+                        n0 = self.nmap.get(n0[1].args[0])
+                    if n0 and n0[1].op == "SYMBOL" and n0[1].ty == "p11.ptr32":
+                        return a * 32
                 return a * b
         if n.op == "IADD" and len(n.args) == 2:
             a, b = self._eval_const_i32(n.args[0]), self._eval_const_i32(n.args[1])
@@ -919,6 +1004,10 @@ class Lir2LlvmLowerer:
             _us = [_u for _b in self.fn.blocks for _u in _b.nodes if _u.st != 2 and _suid in _u.args]
             return bool(_us) and all(_u.op == "op_233" and _u.ty == "b32" for _u in _us)
 
+        _prim_flags_syms = [
+            _n for _b in ordered_bbs for _n in _b.nodes
+            if _n.st != 2 and _n.op == "SYMBOL" and _n.ty in ("p1.ptr32", "ptr32") and _is_prim_flags_sym(_n.uid)
+        ]
         all_attr_syms = [
             _n for _b in ordered_bbs for _n in _b.nodes
             if _n.st != 2 and _n.op == "SYMBOL" and _n.ty in ("p1.ptr32", "ptr32") and not _is_prim_flags_sym(_n.uid)
@@ -931,6 +1020,21 @@ class Lir2LlvmLowerer:
             out_syms = []
 
         attr_in_loc: dict[int, int] = dict(self.mod.metadata.get("attr_in_loc", {}))
+        _io_sigs = self.mod.metadata.get("_spv_io_sigs")
+        _used_spv_match = False
+        if _io_sigs and (len(inp_syms) >= 4 or len(out_syms) > 2):
+            _op52_zero = {
+                _n.uid: 0 for _b in ordered_bbs for _n in _b.nodes
+                if _n.st != 2 and _n.op == "op_52"
+            }
+            inp_syms, _loc_upd, out_syms = order_io_symbols_from_spirv(
+                self.fn, ordered_bbs, self.cfg.stage, inp_syms, out_syms, _io_sigs, _op52_zero
+            )
+            for _suid, _sloc in _loc_upd.items():
+                attr_in_loc.setdefault(_suid, _sloc)
+            _used_spv_match = True
+            all_attr_syms = inp_syms + out_syms
+
         spv_in_locs = self.mod.metadata.get("_spv_input_locs")
         if self.cfg.stage == "vertex" and spv_in_locs and inp_syms:
             arr_in, int_in, vec_in, all_in = spv_in_locs
@@ -939,6 +1043,10 @@ class Lir2LlvmLowerer:
                 if _sym.uid in attr_in_loc:
                     used_locs.add(attr_in_loc[_sym.uid])
                     continue
+                if _used_spv_match:
+                    _uops = {_u.op for _b in ordered_bbs for _u in _b.nodes if _u.st != 2 and _sym.uid in _u.args}
+                    if "op_226" in _uops:
+                        continue
                 _uops = {_u.op for _b in ordered_bbs for _u in _b.nodes if _u.st != 2 and _sym.uid in _u.args}
                 _pool = int_in if ("op_234" in _uops) else (arr_in if ("op_55" in _uops) else vec_in)
                 _picked = next((loc for loc in _pool if loc not in used_locs), None)
@@ -953,7 +1061,7 @@ class Lir2LlvmLowerer:
         sout_slot_counts: dict[int, int] = {}
 
         inp_md_ids = [self.sinp_next + i for i in range(len(inp_syms))]
-        if len(inp_syms) >= 3:
+        if not _used_spv_match and len(inp_syms) >= 3:
             def _sym_users(suid: int) -> set[str]:
                 return {_u.op for _b in ordered_bbs for _u in _b.nodes if _u.st != 2 and suid in _u.args}
             u1 = _sym_users(inp_syms[1].uid)
@@ -983,7 +1091,7 @@ class Lir2LlvmLowerer:
             if _n.st != 2 and _n.op == "SYMBOL" and _n.ty == "p11.ptr32"
         ]
         simg_idx_map = {_s.uid: _i + 1 for _i, _s in enumerate(simg_syms)}
-        suni_base_md = self.sinp_next + len(attr_syms) + len(simg_syms) + len(s3bo_syms)
+        suni_base_md = self.sinp_next + len(attr_syms) + len(_prim_flags_syms) + len(simg_syms) + len(s3bo_syms)
         _ubo_cnt_pre = int(self.mod.metadata.get("ubo_var_count", 0))
         if _ubo_cnt_pre >= 2:
             _non_sysval_op52 = (
@@ -1012,6 +1120,7 @@ class Lir2LlvmLowerer:
             if _ubo_cnt_md >= 2 and not _is_vp_sys:
                 _non_sys_op52.append((_idx52, _n52.uid))
         op52_md_map: dict[int, int] = {}
+        _all_ubo_ds_b = list(self.mod.metadata.get("ubo_ds_bindings", []))
         if _op52_ds_b_map and _non_sys_op52:
             _sorted_op52 = sorted(
                 _non_sys_op52,
@@ -1021,7 +1130,7 @@ class Lir2LlvmLowerer:
                 op52_md_map[_uid52] = suni_base_md + _rank
         bb_labels: dict[int, str] = {}
         # Track line indices needing label / forward-value backpatching
-        phi_patches: list[tuple[int, str, str, list[tuple[int, int]]]] = []
+        phi_patches: list[tuple[int, int, str, str, list[tuple[int, int]]]] = []
         br_patches: list[tuple[int, Optional[str], list[int]]] = []
         pred_hdr_patches: list[tuple[int, int, str]] = []
 
@@ -1064,15 +1173,14 @@ class Lir2LlvmLowerer:
                             chosen = rem[0] if rem else (pb_list[0] if pb_list else b.bb_id)
                             pairs.append((arg_u, chosen))
                             used_p.add(chosen)
-                    # Order by pred appearance in oracle (ascending bb_label for entry/cond, descending for merge)
+
                     if len(pairs) == 2 and pairs[0][1] != pairs[1][1]:
-                        # Match oracle: if one pred is entry (bb_labels already assigned & smaller), put earlier pred first
                         p0_def, p1_def = pairs[0][1], pairs[1][1]
                         if p1_def in bb_labels and (p0_def not in bb_labels or int(bb_labels[p1_def]) < int(bb_labels[p0_def])):
                             pairs = [pairs[1], pairs[0]]
                     phi_idx = len(lines)
                     lines.append(f"  {r} = phi {lty} ...")
-                    phi_patches.append((phi_idx, r, lty, pairs))
+                    phi_patches.append((phi_idx, b.bb_id, r, lty, pairs))
                 elif op == "SYMBOL" and ty in ("p1.ptr32", "ptr32"):
                     sym_users = [u for _b in self.fn.blocks for u in _b.nodes if u.st != 2 and n.uid in u.args]
                     if sym_users and all(u.op in ("op_225", "op_226", "op_227") or (self.cfg.stage == "fragment" and u.op == "op_233" and u.ty == "b32") for u in sym_users):
@@ -1221,8 +1329,12 @@ class Lir2LlvmLowerer:
                     a_ty = lir_ty_to_llvm(self.nmap[n.args[0]][1].ty)
                     is_disc = any(x.op == "DISCARD" and n.uid in x.args for bb in self.fn.blocks for x in bb.nodes)
                     rhs_n = self.nmap.get(n.args[1])
-                    rhs_zero = (rhs_n is not None and rhs_n[1].op == "CONST" and rhs_n[1].imm_text == "0 (0x0)")
-                    if self._fcmp_idx < len(self._fcmp_preds):
+                    rhs_is_const = (rhs_n is not None and rhs_n[1].op == "CONST")
+                    rhs_zero = (rhs_is_const and rhs_n[1].imm_text == "0 (0x0)")
+                    if not rhs_is_const and self._fcmp_nc_idx < len(self._fcmp_preds_nonconst):
+                        pred = self._fcmp_preds_nonconst[self._fcmp_nc_idx]
+                        self._fcmp_nc_idx += 1
+                    elif self._fcmp_idx < len(self._fcmp_preds):
                         pred = self._fcmp_preds[self._fcmp_idx]
                         self._fcmp_idx += 1
                     else:
@@ -1252,7 +1364,13 @@ class Lir2LlvmLowerer:
                         inner_rec = self.nmap.get(cond_rec[1].args[0])
                         if inner_rec is not None and not inner_rec[1].ty.startswith("v"):
                             cond_uid = inner_rec[1].uid
-                    sel_fmf = self._fmf_sp() if ("f" in ty and "no_fmf" not in n.tags) else ""
+                    _cn_chk = self.nmap.get(cond_uid)
+                    _is_prim_cond = False
+                    if _cn_chk and _cn_chk[1].op == "ICMP" and _cn_chk[1].args:
+                        _ca0 = self.nmap.get(_cn_chk[1].args[0])
+                        if _ca0 and _ca0[1].op == "op_233" and _ca0[1].ty == "b32":
+                            _is_prim_cond = True
+                    sel_fmf = "" if _is_prim_cond else (self._fmf_sp() if ("f" in ty and "no_fmf" not in n.tags) else "")
                     _cn_sel = self.nmap.get(cond_uid)
                     _cond_lty = f"<{_cn_sel[1].ty[1]} x i1>" if (_cn_sel and _cn_sel[1].ty.startswith("v")) else "i1"
                     lines.append(f"  {r} = select{sel_fmf} {_cond_lty} {self._get_val(cond_uid)}, {lty} {self._get_val(n.args[0])}, {lty} {self._get_val(n.args[1])}")
@@ -1388,7 +1506,7 @@ class Lir2LlvmLowerer:
                                 mask = "<i32 0, i32 1, i32 0, i32 0>" if used_by_tex else "<i32 0, i32 1, i32 undef, i32 undef>"
                         elif d_lanes == 4 and s_lanes == 3:
                             used_by_tex = any(x.st != 2 and x.op in ("op_189", "op_191", "op_192", "op_193") and n.uid in x.args for x in b.nodes)
-                            mask = "<i32 0, i32 1, i32 0, i32 0>" if used_by_tex else "<i32 0, i32 1, i32 2, i32 undef>"
+                            mask = ("<i32 0, i32 1, i32 0, i32 0>" if src_n.op == "op_183" else "<i32 0, i32 1, i32 2, i32 2>") if used_by_tex else "<i32 0, i32 1, i32 2, i32 undef>"
                         elif d_lanes == 2 and s_lanes == 2 and src_n.ty == "v2i16":
                             mask = "<i32 1, i32 0>"
                         elif d_lanes == 2 and s_lanes == 4:
@@ -1443,12 +1561,31 @@ class Lir2LlvmLowerer:
                         elif (a0n and a0n[1].op == "EXTRACT_0" and a0n[1].swizzle
                                 and len(a0n[1].swizzle) == nlanes and any(s < 0 for s in a0n[1].swizzle)):
                             mask_e = [f"i32 {j}" if a0n[1].swizzle[j] >= 0 else f"i32 {nlanes + j}" for j in range(nlanes)]
+                        elif (a0n and a0n[1].op in ("SELECT", "op_166") and a1n and a1n[1].op == "CONST"
+                              and any(self.nmap.get(sa) and self.nmap[sa][1].op == "op_66"
+                                      and self.nmap[sa][1].args
+                                      and self.nmap.get(self.nmap[sa][1].args[0])
+                                      and self.nmap[self.nmap[sa][1].args[0]][1].op == "CONST"
+                                      for sa in a0n[1].args[:2])):
+                            mask_e = [f"i32 {nlanes + 1}" if j == 1 else f"i32 {j}" for j in range(nlanes)]
                         else:
                             w0 = 1
                             if a0n and a0n[1].op == "EXTRACT_0" and a0n[1].args:
                                 sn = self.nmap.get(a0n[1].args[0])
                                 if sn and sn[1].ty.startswith("v"):
                                     w0 = int(sn[1].ty[1])
+                            elif a0n and a0n[1].op == "op_66":
+                                def _filled_op66(nd: LIRNode, depth: int = 0) -> int:
+                                    if depth > 4 or not nd.args:
+                                        return 1
+                                    a0 = self.nmap.get(nd.args[0])
+                                    base_w = _filled_op66(a0[1], depth + 1) if (a0 and a0[1].op == "op_66") else 1
+                                    if a0 and a0[1].op == "EXTRACT_0" and a0[1].args:
+                                        s0 = self.nmap.get(a0[1].args[0])
+                                        if s0 and s0[1].ty.startswith("v"):
+                                            base_w = int(s0[1].ty[1])
+                                    return min(nlanes, base_w + max(0, len(nd.args) - 1))
+                                w0 = min(nlanes - 1, _filled_op66(a0n[1]))
                             mask_e = [f"i32 {j}" if j < w0 else f"i32 {nlanes + j}" for j in range(nlanes)]
                         lines.append(f"  {r} = shufflevector {lty} {self._get_val(n.args[0])}, {lty} {self._get_val(n.args[1])}, <{nlanes} x i32> <{', '.join(mask_e)}>")
                     else:
@@ -1582,7 +1719,8 @@ class Lir2LlvmLowerer:
                     sty = lir_ty_to_llvm(src_lir_ty)
                     sm = lir_ty_mangled(src_lir_ty)
                     dm = lir_ty_mangled(ty)
-                    iname = f"llvm.bifrost.{'fptosi' if op == 'op_38' else 'fptoui'}.tz.{dm}.{sm}"
+                    _rnd = "down" if (op == "op_39" and src_i is not None and src_i[1].op == "op_145") else "tz"
+                    iname = f"llvm.bifrost.{'fptosi' if op == 'op_38' else 'fptoui'}.{_rnd}.{dm}.{sm}"
                     r = self._alloc()
                     self.val_map[n.uid] = r
                     self._decl(iname, f"declare {lty} @{iname}({sty}) #1")
@@ -1597,6 +1735,13 @@ class Lir2LlvmLowerer:
                         sty = lir_ty_to_llvm(src_i[1].ty) if src_i else "i32"
                         cast_op = "sext" if op == "op_33" else "trunc"
                         lines.append(f"  {r} = {cast_op} {sty} {self._get_val(n.args[0])} to {lty}")
+                elif op == "op_131":  # SMAX(a, b)
+                    t0 = self._alloc()
+                    cond_ty = f"<{ty[1]} x i1>" if ty.startswith("v") else "i1"
+                    lines.append(f"  {t0} = icmp sgt {lty} {self._get_val(n.args[0])}, {self._get_val(n.args[1])}")
+                    r = self._alloc()
+                    self.val_map[n.uid] = r
+                    lines.append(f"  {r} = select {cond_ty} {t0}, {lty} {self._get_val(n.args[0])}, {lty} {self._get_val(n.args[1])}")
                 elif op == "op_133":  # UCLAMP(x, lo, hi)
                     t0 = self._alloc()
                     lines.append(f"  {t0} = icmp ugt {lty} {self._get_val(n.args[0])}, {self._get_val(n.args[1])}")
@@ -1694,7 +1839,7 @@ class Lir2LlvmLowerer:
                     elif op == "op_152":
                         iname = f"llvm.ceil.{m_ty}"
                         self._decl(iname, f"declare {lty} @{iname}({lty}) #1")
-                        m_fmf = self._fmf_arith_sp() if iname.startswith("llvm.bifrost.") else self._fmf_sp()
+                        m_fmf = "" if "ceil" in (self.mod.metadata.get("nc_ops") or ()) else (self._fmf_arith_sp() if iname.startswith("llvm.bifrost.") else self._fmf_sp())
                         lines.append(f"  {r} = call{m_fmf} {lty} @{iname}({lty} {self._get_val(n.args[0])})")
                     elif op == "op_158":
                         iname = f"llvm.floor.{m_ty}"
@@ -2013,7 +2158,7 @@ class Lir2LlvmLowerer:
                     is_int = (op == "op_193")
                     cty = "i32" if is_int else "float"
                     # Recover scalar coords (u, v) from op_66(EXTRACT_0(u), EXTRACT_0(v)) or extractelement
-                    u_v = v_v = face_v = None
+                    u_v = v_v = w_v = face_v = None
                     if coord_n.op == "EXTRACT_0" and coord_n.args:
                         inner = self.nmap[coord_n.args[0]][1]
                         if inner.op == "op_66" and len(inner.args) == 2:
@@ -2035,6 +2180,8 @@ class Lir2LlvmLowerer:
                             _cv = coord_n.swizzle[1] if (coord_n.swizzle and len(coord_n.swizzle) >= 2 and coord_n.swizzle[1] >= 0) else 1
                             u_v = self._alloc(); lines.append(f"  {u_v} = extractelement {ilty} {iv}, i32 {_cu}")
                             v_v = self._alloc(); lines.append(f"  {v_v} = extractelement {ilty} {iv}, i32 {_cv}")
+                            if inner.ty == "v3f32" and op in ("op_189", "op_192"):
+                                w_v = self._alloc(); lines.append(f"  {w_v} = extractelement {ilty} {iv}, i32 2")
                     if u_v is None:
                         cv = self._get_val(n.args[2])
                         u_v = self._alloc(); lines.append(f"  {u_v} = extractelement <4 x {cty}> {cv}, i32 0")
@@ -2064,7 +2211,10 @@ class Lir2LlvmLowerer:
                         elif self.mod.metadata.get("has_image_gather"):
                             lines.append(f"  {r} = call <4 x float> (float, float, i64, i32, i32, ...) @{iname}(float {u_v}, float {v_v}, i64 71852288, i32 5, i32 {samp}, float 0.000000e+00)")
                         else:
-                            lines.append(f"  {r} = call <4 x float> (float, float, i64, i32, i32, ...) @{iname}(float {u_v}, float {v_v}, i64 73953536, i32 5, i32 {samp})")
+                            if w_v is not None:
+                                lines.append(f"  {r} = call <4 x float> (float, float, i64, i32, i32, ...) @{iname}(float {u_v}, float {v_v}, i64 74084608, i32 5, i32 {samp}, float {w_v})")
+                            else:
+                                lines.append(f"  {r} = call <4 x float> (float, float, i64, i32, i32, ...) @{iname}(float {u_v}, float {v_v}, i64 73953536, i32 5, i32 {samp})")
                     elif face_v is not None:
                         iname = "llvm.bifrost.texture.conv.v4f32.f32"
                         self._decl(iname, f"declare <4 x float> @{iname}(float, float, i64 immarg, i32, i32, ...) #1")
@@ -2083,7 +2233,10 @@ class Lir2LlvmLowerer:
                         iname = "llvm.bifrost.texture.conv.v4f32.f32"
                         self._decl(iname, f"declare <4 x float> @{iname}(float, float, i64 immarg, i32, i32, ...) #1")
                         _conv_samp = 0 if (self._total_op52 == 0 and len(s3bo_syms) == 0) else simg_idx_map.get(n.args[0], 1)
-                        lines.append(f"  {r} = call <4 x float> (float, float, i64, i32, i32, ...) @{iname}(float {u_v}, float {v_v}, i64 75002112, i32 5, i32 {_conv_samp})")
+                        if w_v is not None:
+                            lines.append(f"  {r} = call <4 x float> (float, float, i64, i32, i32, ...) @{iname}(float {u_v}, float {v_v}, i64 75133184, i32 5, i32 {_conv_samp}, float {w_v})")
+                        else:
+                            lines.append(f"  {r} = call <4 x float> (float, float, i64, i32, i32, ...) @{iname}(float {u_v}, float {v_v}, i64 75002112, i32 5, i32 {_conv_samp})")
                     else:
                         iname = "llvm.bifrost.texture.v4f32.f32"
                         self._decl(iname, f"declare <4 x float> @{iname}(float, float, i64 immarg, i32, i32, ...) #1")
@@ -2274,11 +2427,13 @@ class Lir2LlvmLowerer:
                 br_patches.append((br_idx, _br_cond or last_cond_reg or "%0", [b.succs[1], b.succs[0]]))
 
         # Backpatch block predecessor comments
+        final_preds_order: dict[int, list[int]] = {}
         for hdr_idx, bid, lbl in pred_hdr_patches:
             if bid == ordered_bbs[0].bb_id:
                 p_str = "%0"
             else:
-                p_lbls = [f"%{bb_labels[p]}" for p in pred_bbs[bid] if p in bb_labels]
+                p_bids = [p for p in pred_bbs[bid] if p in bb_labels]
+                p_lbls = [f"%{bb_labels[p]}" for p in p_bids]
                 # Match oracle: merge block with forward-defined pred lists later pred first when both exist
                 b_obj = self.fn.block_by_id(bid)
                 has_phi = b_obj is not None and any(n.op == "PHI" and n.st != 2 for n in b_obj.nodes)
@@ -2287,12 +2442,14 @@ class Lir2LlvmLowerer:
                     p1_bb = self.fn.block_by_id(pred_bbs[bid][1])
                     if p0_bb is not None and p1_bb is not None and len(p0_bb.succs) == 1 and len(p1_bb.succs) == 1:
                         p_lbls = list(reversed(p_lbls))
+                        p_bids = list(reversed(p_bids))
+                final_preds_order[bid] = p_bids
                 p_str = ", ".join(p_lbls)
             lines[hdr_idx] = f"{lbl}:{' ' * max(1, 49 - len(lbl))}; preds = {p_str}"
 
         # Backpatch PHI nodes (resolving forward-defined SSA registers & block labels)
-        for phi_idx, r, lty, pairs in phi_patches:
-            if len(pairs) == 2 and int(bb_labels[pairs[1][1]]) > int(bb_labels[pairs[0][1]]) and int(bb_labels[pairs[1][1]]) > int(r[1:]):
+        for phi_idx, phi_bid, r, lty, pairs in phi_patches:
+            if self.cfg.stage == "compute" and len(pairs) == 2 and int(bb_labels[pairs[1][1]]) > int(bb_labels[pairs[0][1]]) and int(bb_labels[pairs[1][1]]) > int(r[1:]):
                 pairs = [pairs[1], pairs[0]]
             entries = [f"[ {self._get_val(u)}, %{bb_labels[pbid]} ]" for u, pbid in pairs]
             lines[phi_idx] = f"  {r} = phi {lty} {', '.join(entries)}"

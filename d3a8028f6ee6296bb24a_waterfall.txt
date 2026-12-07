@@ -78,10 +78,7 @@
 --- FIRST DIVERGENCE: LIR2LLVM: DummyModulePass ---
 LINE | Python pycmpbe                                             | LINE | Oracle r54p3                                              
 -----------------------------------------------------------------+-----------------------------------------------------------------
-  16   %15 = extractelement <4 x float> %14, i32 1                |   16   %15 = extractelement <4 x float> %14, i32 1               
-  17   %16 = fcmp nsz contract malinnan ogt float %15, 0.000000e~ |   17   %16 = fcmp nsz contract malinnan ogt float %15, 0.000000e~
-  18   %17 = extractelement <4 x float> %14, i32 0                |   18   %17 = extractelement <4 x float> %14, i32 0               
-  19 | %18 = call i32 @llvm.bifrost.get.attribute.index(metadata~ |   19 | %18 = call i32 @llvm.bifrost.get.attribute.index(metadata~
+  19   %18 = call i32 @llvm.bifrost.get.attribute.index(metadata~ |   19   %18 = call i32 @llvm.bifrost.get.attribute.index(metadata~
   20   %19 = call i32 @llvm.bifrost.get.sample.centroid.id()      |   20   %19 = call i32 @llvm.bifrost.get.sample.centroid.id()     
   21   %20 = call <4 x float> @llvm.bifrost.ld.var.v4f32(i64 2, ~ |   21   %20 = call <4 x float> @llvm.bifrost.ld.var.v4f32(i64 2, ~
   22 | %21 = call i32 @llvm.bifrost.get.attribute.index(metadata~ |   22 | %21 = call i32 @llvm.bifrost.get.attribute.index(metadata~
