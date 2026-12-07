@@ -78,36 +78,19 @@
 --- FIRST DIVERGENCE: LIR2LLVM: DummyModulePass ---
 LINE | Python pycmpbe                                             | LINE | Oracle r54p3                                              
 -----------------------------------------------------------------+-----------------------------------------------------------------
-  57   %56 = extractelement <4 x float> %50, i32 2                |   57   %56 = extractelement <4 x float> %50, i32 2               
-  58   %57 = call float @llvm.bifrost.ld.uniform.f32(i32 %28, i3~ |   58   %57 = call float @llvm.bifrost.ld.uniform.f32(i32 %28, i3~
-  59   %58 = call float @llvm.maxnum.f32(float %57, float 0.0000~ |   59   %58 = call float @llvm.maxnum.f32(float %57, float 0.0000~
-  60 | %59 = call i32 @llvm.bifrost.fptoui.tz.i32.f32(float %58)  |   60 | %59 = call i32 @llvm.bifrost.fptoui.down.i32.f32(float %5~
-  61   %60 = icmp ugt i32 %59, 0                                  |   61   %60 = icmp ugt i32 %59, 0                                 
-  62   %61 = select i1 %60, i32 %59, i32 0                        |   62   %61 = select i1 %60, i32 %59, i32 0                       
-  63   %62 = icmp ult i32 %61, 65535                              |   63   %62 = icmp ult i32 %61, 65535                             
- ... | ...                                                        |  ... | ...                                                       
-  94   %93 = call i32 @llvm.bifrost.get.attribute.index(metadata~ |   94   %93 = call i32 @llvm.bifrost.get.attribute.index(metadata~
-  95   %94 = call i32 @llvm.bifrost.get.sample.centroid.id()      |   95   %94 = call i32 @llvm.bifrost.get.sample.centroid.id()     
-  96   %95 = call <4 x float> @llvm.bifrost.ld.var.v4f32(i64 2, ~ |   96   %95 = call <4 x float> @llvm.bifrost.ld.var.v4f32(i64 2, ~
-  97 | %96 = call i32 @llvm.bifrost.get.attribute.index(metadata~ |   97 | %96 = call i32 @llvm.bifrost.get.attribute.index(metadata~
-  98   %97 = call i32 @llvm.bifrost.get.sample.centroid.id()      |   98   %97 = call i32 @llvm.bifrost.get.sample.centroid.id()     
-  99   %98 = call <4 x float> @llvm.bifrost.ld.var.v4f32(i64 2, ~ |   99   %98 = call <4 x float> @llvm.bifrost.ld.var.v4f32(i64 2, ~
- 100   %99 = call i32 @llvm.bifrost.get.attribute.index(metadata~ |  100   %99 = call i32 @llvm.bifrost.get.attribute.index(metadata~
- 101   %100 = call i32 @llvm.bifrost.get.sample.centroid.id()     |  101   %100 = call i32 @llvm.bifrost.get.sample.centroid.id()    
- 102   %101 = call <4 x float> @llvm.bifrost.ld.var.v4f32(i64 2,~ |  102   %101 = call <4 x float> @llvm.bifrost.ld.var.v4f32(i64 2,~
- 103 | %102 = call i32 @llvm.bifrost.get.attribute.index(metadat~ |  103 | %102 = call i32 @llvm.bifrost.get.attribute.index(metadat~
+ 103   %102 = call i32 @llvm.bifrost.get.attribute.index(metadat~ |  103   %102 = call i32 @llvm.bifrost.get.attribute.index(metadat~
  104   %103 = call i32 @llvm.bifrost.get.sample.centroid.id()     |  104   %103 = call i32 @llvm.bifrost.get.sample.centroid.id()    
  105   %104 = call <4 x float> @llvm.bifrost.ld.var.v4f32(i64 2,~ |  105   %104 = call <4 x float> @llvm.bifrost.ld.var.v4f32(i64 2,~
  106 | br i1 %68, label %1435, label %105                         |  106 | br i1 %68, label %1460, label %105                        
  107 | 105: ; preds = %1, %1435                                   |  107 | 105: ; preds = %1, %1460                                  
- 108 | %106 = phi float [ %1450, %1435 ], [ 0.000000e+00, %1 ]    |  108 | %106 = phi float [ %1476, %1460 ], [ 0.000000e+00, %1 ]   
- 109 | %107 = phi float [ %1449, %1435 ], [ 0.000000e+00, %1 ]    |  109 | %107 = phi float [ %1475, %1460 ], [ 0.000000e+00, %1 ]   
- 110 | %108 = phi float [ %1448, %1435 ], [ 0.000000e+00, %1 ]    |  110 | %108 = phi float [ %1474, %1460 ], [ 0.000000e+00, %1 ]   
+ 108 | %106 = phi float [ 0.000000e+00, %1 ], [ %1450, %1435 ]    |  108 | %106 = phi float [ %1476, %1460 ], [ 0.000000e+00, %1 ]   
+ 109 | %107 = phi float [ 0.000000e+00, %1 ], [ %1449, %1435 ]    |  109 | %107 = phi float [ %1475, %1460 ], [ 0.000000e+00, %1 ]   
+ 110 | %108 = phi float [ 0.000000e+00, %1 ], [ %1448, %1435 ]    |  110 | %108 = phi float [ %1474, %1460 ], [ 0.000000e+00, %1 ]   
  111   %109 = bitcast float %107 to i32                           |  111   %109 = bitcast float %107 to i32                          
  112   %110 = xor i1 %76, true                                    |  112   %110 = xor i1 %76, true                                   
  113 | br i1 %110, label %1422, label %111                        |  113 | br i1 %110, label %1447, label %111                       
  114 | 111: ; preds = %105, %1422                                 |  114 | 111: ; preds = %105, %1447                                
- 115 | %112 = phi float [ %1434, %1422 ], [ 1.000000e+00, %105 ]  |  115 | %112 = phi float [ 1.000000e+00, %105 ], [ %1459, %1447 ] 
+ 115 | %112 = phi float [ 1.000000e+00, %105 ], [ %1434, %1422 ]  |  115 | %112 = phi float [ 1.000000e+00, %105 ], [ %1459, %1447 ] 
  116   %113 = call float @llvm.bifrost.ld.uniform.f32(i32 %28, i~ |  116   %113 = call float @llvm.bifrost.ld.uniform.f32(i32 %28, i~
  117   %114 = fmul nsz malinnan float %113, 2.550000e+02          |  117   %114 = fmul nsz malinnan float %113, 2.550000e+02         
  118   %115 = call float @llvm.maxnum.f32(float %114, float 0.00~ |  118   %115 = call float @llvm.maxnum.f32(float %114, float 0.00~
@@ -124,25 +107,25 @@ LINE | Python pycmpbe                                             | LINE | Oracl
  301   %297 = select i1 %294, float %296, float %290              |  301   %297 = select i1 %294, float %296, float %290             
  302 | br i1 %295, label %1237, label %298                        |  302 | br i1 %295, label %1260, label %298                       
  303 | 298: ; preds = %292, %1238                                 |  303 | 298: ; preds = %292, %1261                                
- 304 | %299 = phi float [ %1239, %1238 ], [ 0.000000e+00, %292 ]  |  304 | %299 = phi float [ %1262, %1261 ], [ 0.000000e+00, %292 ] 
- 305 | %300 = phi float [ %1240, %1238 ], [ %297, %292 ]          |  305 | %300 = phi float [ %1263, %1261 ], [ %297, %292 ]         
- 306 | %301 = phi float [ %1241, %1238 ], [ 0.000000e+00, %292 ]  |  306 | %301 = phi float [ %1264, %1261 ], [ 0.000000e+00, %292 ] 
- 307 | %302 = phi float [ %1242, %1238 ], [ 0.000000e+00, %292 ]  |  307 | %302 = phi float [ %1265, %1261 ], [ 0.000000e+00, %292 ] 
- 308 | %303 = phi float [ %1243, %1238 ], [ 0.000000e+00, %292 ]  |  308 | %303 = phi float [ %1266, %1261 ], [ 0.000000e+00, %292 ] 
- 309 | %304 = phi i32 [ %1244, %1238 ], [ %233, %292 ]            |  309 | %304 = phi i32 [ %1267, %1261 ], [ %233, %292 ]           
- 310 | %305 = phi i32 [ %1245, %1238 ], [ %254, %292 ]            |  310 | %305 = phi i32 [ %1268, %1261 ], [ %254, %292 ]           
- 311 | %306 = phi i32 [ %1246, %1238 ], [ %273, %292 ]            |  311 | %306 = phi i32 [ %1269, %1261 ], [ %273, %292 ]           
+ 304 | %299 = phi float [ 0.000000e+00, %292 ], [ %1239, %1238 ]  |  304 | %299 = phi float [ %1262, %1261 ], [ 0.000000e+00, %292 ] 
+ 305 | %300 = phi float [ %297, %292 ], [ %1240, %1238 ]          |  305 | %300 = phi float [ %1263, %1261 ], [ %297, %292 ]         
+ 306 | %301 = phi float [ 0.000000e+00, %292 ], [ %1241, %1238 ]  |  306 | %301 = phi float [ %1264, %1261 ], [ 0.000000e+00, %292 ] 
+ 307 | %302 = phi float [ 0.000000e+00, %292 ], [ %1242, %1238 ]  |  307 | %302 = phi float [ %1265, %1261 ], [ 0.000000e+00, %292 ] 
+ 308 | %303 = phi float [ 0.000000e+00, %292 ], [ %1243, %1238 ]  |  308 | %303 = phi float [ %1266, %1261 ], [ 0.000000e+00, %292 ] 
+ 309 | %304 = phi i32 [ %233, %292 ], [ %1244, %1238 ]            |  309 | %304 = phi i32 [ %1267, %1261 ], [ %233, %292 ]           
+ 310 | %305 = phi i32 [ %254, %292 ], [ %1245, %1238 ]            |  310 | %305 = phi i32 [ %1268, %1261 ], [ %254, %292 ]           
+ 311 | %306 = phi i32 [ %273, %292 ], [ %1246, %1238 ]            |  311 | %306 = phi i32 [ %1269, %1261 ], [ %273, %292 ]           
  312   br label %307                                              |  312   br label %307                                             
  313 | 307: ; preds = %1348, %298                                 |  313 | 307: ; preds = %1371, %298                                
- 314 | %308 = phi float [ 1.000000e+00, %1348 ], [ %299, %298 ]   |  314 | %308 = phi float [ %299, %298 ], [ 1.000000e+00, %1371 ]  
- 315 | %309 = phi float [ 0x3FD3333340000000, %1348 ], [ 0.00000~ |  315 | %309 = phi float [ 0.000000e+00, %298 ], [ 0x3FD333334000~
- 316 | %310 = phi float [ 1.000000e+00, %1348 ], [ %300, %298 ]   |  316 | %310 = phi float [ %300, %298 ], [ 1.000000e+00, %1371 ]  
- 317 | %311 = phi float [ %301, %1348 ], [ 0.000000e+00, %298 ]   |  317 | %311 = phi float [ %301, %298 ], [ 0.000000e+00, %1371 ]  
- 318 | %312 = phi float [ %302, %1348 ], [ 0.000000e+00, %298 ]   |  318 | %312 = phi float [ %302, %298 ], [ 0.000000e+00, %1371 ]  
- 319 | %313 = phi float [ %303, %1348 ], [ 0.000000e+00, %298 ]   |  319 | %313 = phi float [ %303, %298 ], [ 0.000000e+00, %1371 ]  
- 320 | %314 = phi i32 [ %1421, %1348 ], [ %304, %298 ]            |  320 | %314 = phi i32 [ %304, %298 ], [ %1446, %1371 ]           
- 321 | %315 = phi i32 [ %1420, %1348 ], [ %305, %298 ]            |  321 | %315 = phi i32 [ %305, %298 ], [ %1445, %1371 ]           
- 322 | %316 = phi i32 [ %1419, %1348 ], [ %306, %298 ]            |  322 | %316 = phi i32 [ %306, %298 ], [ %1444, %1371 ]           
+ 314 | %308 = phi float [ %299, %298 ], [ 1.000000e+00, %1348 ]   |  314 | %308 = phi float [ %299, %298 ], [ 1.000000e+00, %1371 ]  
+ 315 | %309 = phi float [ 0.000000e+00, %298 ], [ 0x3FD333334000~ |  315 | %309 = phi float [ 0.000000e+00, %298 ], [ 0x3FD333334000~
+ 316 | %310 = phi float [ %300, %298 ], [ 1.000000e+00, %1348 ]   |  316 | %310 = phi float [ %300, %298 ], [ 1.000000e+00, %1371 ]  
+ 317 | %311 = phi float [ 0.000000e+00, %298 ], [ %301, %1348 ]   |  317 | %311 = phi float [ %301, %298 ], [ 0.000000e+00, %1371 ]  
+ 318 | %312 = phi float [ 0.000000e+00, %298 ], [ %302, %1348 ]   |  318 | %312 = phi float [ %302, %298 ], [ 0.000000e+00, %1371 ]  
+ 319 | %313 = phi float [ 0.000000e+00, %298 ], [ %303, %1348 ]   |  319 | %313 = phi float [ %303, %298 ], [ 0.000000e+00, %1371 ]  
+ 320 | %314 = phi i32 [ %304, %298 ], [ %1421, %1348 ]            |  320 | %314 = phi i32 [ %304, %298 ], [ %1446, %1371 ]           
+ 321 | %315 = phi i32 [ %305, %298 ], [ %1420, %1348 ]            |  321 | %315 = phi i32 [ %305, %298 ], [ %1445, %1371 ]           
+ 322 | %316 = phi i32 [ %306, %298 ], [ %1419, %1348 ]            |  322 | %316 = phi i32 [ %306, %298 ], [ %1444, %1371 ]           
  323   %317 = bitcast i32 %316 to float                           |  323   %317 = bitcast i32 %316 to float                          
  324   %318 = bitcast i32 %315 to float                           |  324   %318 = bitcast i32 %315 to float                          
  325   %319 = bitcast i32 %314 to float                           |  325   %319 = bitcast i32 %314 to float                          
@@ -152,12 +135,12 @@ LINE | Python pycmpbe                                             | LINE | Oracl
  331   %325 = fcmp nsz contract malinnan ogt float %320, 0.00000~ |  331   %325 = fcmp nsz contract malinnan ogt float %320, 0.00000~
  332 | br i1 %325, label %1169, label %326                        |  332 | br i1 %325, label %1188, label %326                       
  333 | 326: ; preds = %307, %1169                                 |  333 | 326: ; preds = %307, %1188                                
- 334 | %327 = phi i32 [ %1236, %1169 ], [ %314, %307 ]            |  334 | %327 = phi i32 [ %1259, %1188 ], [ %314, %307 ]           
- 335 | %328 = phi i32 [ %1235, %1169 ], [ %315, %307 ]            |  335 | %328 = phi i32 [ %1258, %1188 ], [ %315, %307 ]           
- 336 | %329 = phi i32 [ %1234, %1169 ], [ %316, %307 ]            |  336 | %329 = phi i32 [ %1257, %1188 ], [ %316, %307 ]           
- 337 | %330 = phi i32 [ %1233, %1169 ], [ %324, %307 ]            |  337 | %330 = phi i32 [ %1256, %1188 ], [ %324, %307 ]           
- 338 | %331 = phi i32 [ %1232, %1169 ], [ %323, %307 ]            |  338 | %331 = phi i32 [ %1255, %1188 ], [ %323, %307 ]           
- 339 | %332 = phi i32 [ %1231, %1169 ], [ %322, %307 ]            |  339 | %332 = phi i32 [ %1254, %1188 ], [ %322, %307 ]           
+ 334 | %327 = phi i32 [ %314, %307 ], [ %1236, %1169 ]            |  334 | %327 = phi i32 [ %1259, %1188 ], [ %314, %307 ]           
+ 335 | %328 = phi i32 [ %315, %307 ], [ %1235, %1169 ]            |  335 | %328 = phi i32 [ %1258, %1188 ], [ %315, %307 ]           
+ 336 | %329 = phi i32 [ %316, %307 ], [ %1234, %1169 ]            |  336 | %329 = phi i32 [ %1257, %1188 ], [ %316, %307 ]           
+ 337 | %330 = phi i32 [ %324, %307 ], [ %1233, %1169 ]            |  337 | %330 = phi i32 [ %1256, %1188 ], [ %324, %307 ]           
+ 338 | %331 = phi i32 [ %323, %307 ], [ %1232, %1169 ]            |  338 | %331 = phi i32 [ %1255, %1188 ], [ %323, %307 ]           
+ 339 | %332 = phi i32 [ %322, %307 ], [ %1231, %1169 ]            |  339 | %332 = phi i32 [ %1254, %1188 ], [ %322, %307 ]           
  340   %333 = bitcast i32 %332 to float                           |  340   %333 = bitcast i32 %332 to float                          
  341   %334 = bitcast i32 %331 to float                           |  341   %334 = bitcast i32 %331 to float                          
  342   %335 = bitcast i32 %330 to float                           |  342   %335 = bitcast i32 %330 to float                          
@@ -185,44 +168,44 @@ LINE | Python pycmpbe                                             | LINE | Oracl
  398   %388 = or i1 %386, %387                                    |  398   %388 = or i1 %386, %387                                   
  399 | br i1 %388, label %889, label %389                         |  399 | br i1 %388, label %898, label %389                        
  400 | 389: ; preds = %380, %889                                  |  400 | 389: ; preds = %380, %898                                 
- 401 | %390 = phi i1 [ %910, %889 ], [ 0, %380 ]                  |  401 | %390 = phi i1 [ %919, %898 ], [ false, %380 ]             
+ 401 | %390 = phi i1 [ 0, %380 ], [ %910, %889 ]                  |  401 | %390 = phi i1 [ %919, %898 ], [ false, %380 ]             
  402   %391 = xor i1 %390, true                                   |  402   %391 = xor i1 %390, true                                  
  403 | br i1 %391, label %651, label %392                         |  403 | br i1 %391, label %654, label %392                        
  404 | 392: ; preds = %389, %668                                  |  404 | 392: ; preds = %389, %671                                 
- 405 | %393 = phi i32 [ %669, %668 ], [ %373, %389 ]              |  405 | %393 = phi i32 [ %672, %671 ], [ %373, %389 ]             
- 406 | %394 = phi i32 [ %670, %668 ], [ %372, %389 ]              |  406 | %394 = phi i32 [ %673, %671 ], [ %372, %389 ]             
- 407 | %395 = phi i32 [ %671, %668 ], [ %371, %389 ]              |  407 | %395 = phi i32 [ %674, %671 ], [ %371, %389 ]             
- 408 | %396 = phi i32 [ %672, %668 ], [ %370, %389 ]              |  408 | %396 = phi i32 [ %675, %671 ], [ %370, %389 ]             
- 409 | %397 = phi i32 [ %673, %668 ], [ %369, %389 ]              |  409 | %397 = phi i32 [ %676, %671 ], [ %369, %389 ]             
- 410 | %398 = phi i32 [ %674, %668 ], [ %368, %389 ]              |  410 | %398 = phi i32 [ %677, %671 ], [ %368, %389 ]             
- 411 | %399 = phi i32 [ %675, %668 ], [ %291, %389 ]              |  411 | %399 = phi i32 [ %678, %671 ], [ %291, %389 ]             
+ 405 | %393 = phi i32 [ %373, %389 ], [ %669, %668 ]              |  405 | %393 = phi i32 [ %672, %671 ], [ %373, %389 ]             
+ 406 | %394 = phi i32 [ %372, %389 ], [ %670, %668 ]              |  406 | %394 = phi i32 [ %673, %671 ], [ %372, %389 ]             
+ 407 | %395 = phi i32 [ %371, %389 ], [ %671, %668 ]              |  407 | %395 = phi i32 [ %674, %671 ], [ %371, %389 ]             
+ 408 | %396 = phi i32 [ %370, %389 ], [ %672, %668 ]              |  408 | %396 = phi i32 [ %675, %671 ], [ %370, %389 ]             
+ 409 | %397 = phi i32 [ %369, %389 ], [ %673, %668 ]              |  409 | %397 = phi i32 [ %676, %671 ], [ %369, %389 ]             
+ 410 | %398 = phi i32 [ %368, %389 ], [ %674, %668 ]              |  410 | %398 = phi i32 [ %677, %671 ], [ %368, %389 ]             
+ 411 | %399 = phi i32 [ %291, %389 ], [ %675, %668 ]              |  411 | %399 = phi i32 [ %678, %671 ], [ %291, %389 ]             
  412   br label %400                                              |  412   br label %400                                             
  413 | 400: ; preds = %942, %392                                  |  413 | 400: ; preds = %953, %392                                 
- 414 | %401 = phi i32 [ %954, %942 ], [ %393, %392 ]              |  414 | %401 = phi i32 [ %393, %392 ], [ %965, %953 ]             
- 415 | %402 = phi i32 [ %953, %942 ], [ %394, %392 ]              |  415 | %402 = phi i32 [ %394, %392 ], [ %964, %953 ]             
- 416 | %403 = phi i32 [ %952, %942 ], [ %395, %392 ]              |  416 | %403 = phi i32 [ %395, %392 ], [ %963, %953 ]             
- 417 | %404 = phi i32 [ %396, %942 ], [ %370, %392 ]              |  417 | %404 = phi i32 [ %396, %392 ], [ %370, %953 ]             
- 418 | %405 = phi i32 [ %397, %942 ], [ %369, %392 ]              |  418 | %405 = phi i32 [ %397, %392 ], [ %369, %953 ]             
- 419 | %406 = phi i32 [ %398, %942 ], [ %368, %392 ]              |  419 | %406 = phi i32 [ %398, %392 ], [ %368, %953 ]             
- 420 | %407 = phi i32 [ %399, %942 ], [ %291, %392 ]              |  420 | %407 = phi i32 [ %399, %392 ], [ %291, %953 ]             
+ 414 | %401 = phi i32 [ %393, %392 ], [ %954, %942 ]              |  414 | %401 = phi i32 [ %393, %392 ], [ %965, %953 ]             
+ 415 | %402 = phi i32 [ %394, %392 ], [ %953, %942 ]              |  415 | %402 = phi i32 [ %394, %392 ], [ %964, %953 ]             
+ 416 | %403 = phi i32 [ %395, %392 ], [ %952, %942 ]              |  416 | %403 = phi i32 [ %395, %392 ], [ %963, %953 ]             
+ 417 | %404 = phi i32 [ %370, %392 ], [ %396, %942 ]              |  417 | %404 = phi i32 [ %396, %392 ], [ %370, %953 ]             
+ 418 | %405 = phi i32 [ %369, %392 ], [ %397, %942 ]              |  418 | %405 = phi i32 [ %397, %392 ], [ %369, %953 ]             
+ 419 | %406 = phi i32 [ %368, %392 ], [ %398, %942 ]              |  419 | %406 = phi i32 [ %398, %392 ], [ %368, %953 ]             
+ 420 | %407 = phi i32 [ %291, %392 ], [ %399, %942 ]              |  420 | %407 = phi i32 [ %399, %392 ], [ %291, %953 ]             
  421   br label %408                                              |  421   br label %408                                             
  422 | 408: ; preds = %1067, %400                                 |  422 | 408: ; preds = %1082, %400                                
- 423 | %409 = phi i32 [ %1095, %1067 ], [ %401, %400 ]            |  423 | %409 = phi i32 [ %401, %400 ], [ %1110, %1082 ]           
- 424 | %410 = phi i32 [ %1094, %1067 ], [ %402, %400 ]            |  424 | %410 = phi i32 [ %402, %400 ], [ %1109, %1082 ]           
- 425 | %411 = phi i32 [ %1093, %1067 ], [ %403, %400 ]            |  425 | %411 = phi i32 [ %403, %400 ], [ %1108, %1082 ]           
- 426 | %412 = phi i32 [ %404, %1067 ], [ %370, %400 ]             |  426 | %412 = phi i32 [ %404, %400 ], [ %370, %1082 ]            
- 427 | %413 = phi i32 [ %405, %1067 ], [ %369, %400 ]             |  427 | %413 = phi i32 [ %405, %400 ], [ %369, %1082 ]            
- 428 | %414 = phi i32 [ %406, %1067 ], [ %368, %400 ]             |  428 | %414 = phi i32 [ %406, %400 ], [ %368, %1082 ]            
- 429 | %415 = phi i32 [ %407, %1067 ], [ %1064, %400 ]            |  429 | %415 = phi i32 [ %407, %400 ], [ %1079, %1082 ]           
+ 423 | %409 = phi i32 [ %401, %400 ], [ %1095, %1067 ]            |  423 | %409 = phi i32 [ %401, %400 ], [ %1110, %1082 ]           
+ 424 | %410 = phi i32 [ %402, %400 ], [ %1094, %1067 ]            |  424 | %410 = phi i32 [ %402, %400 ], [ %1109, %1082 ]           
+ 425 | %411 = phi i32 [ %403, %400 ], [ %1093, %1067 ]            |  425 | %411 = phi i32 [ %403, %400 ], [ %1108, %1082 ]           
+ 426 | %412 = phi i32 [ %370, %400 ], [ %404, %1067 ]             |  426 | %412 = phi i32 [ %404, %400 ], [ %370, %1082 ]            
+ 427 | %413 = phi i32 [ %369, %400 ], [ %405, %1067 ]             |  427 | %413 = phi i32 [ %405, %400 ], [ %369, %1082 ]            
+ 428 | %414 = phi i32 [ %368, %400 ], [ %406, %1067 ]             |  428 | %414 = phi i32 [ %406, %400 ], [ %368, %1082 ]            
+ 429 | %415 = phi i32 [ %1064, %400 ], [ %407, %1067 ]            |  429 | %415 = phi i32 [ %407, %400 ], [ %1079, %1082 ]           
  430   br label %416                                              |  430   br label %416                                             
  431 | 416: ; preds = %1152, %408                                 |  431 | 416: ; preds = %1171, %408                                
- 432 | %417 = phi i32 [ %1165, %1152 ], [ %415, %408 ]            |  432 | %417 = phi i32 [ %1184, %1171 ], [ %415, %408 ]           
- 433 | %418 = phi i32 [ %368, %1152 ], [ %414, %408 ]             |  433 | %418 = phi i32 [ %368, %1171 ], [ %414, %408 ]            
- 434 | %419 = phi i32 [ %369, %1152 ], [ %413, %408 ]             |  434 | %419 = phi i32 [ %369, %1171 ], [ %413, %408 ]            
- 435 | %420 = phi i32 [ %370, %1152 ], [ %412, %408 ]             |  435 | %420 = phi i32 [ %370, %1171 ], [ %412, %408 ]            
- 436 | %421 = phi i32 [ %1166, %1152 ], [ %411, %408 ]            |  436 | %421 = phi i32 [ %1185, %1171 ], [ %411, %408 ]           
- 437 | %422 = phi i32 [ %1167, %1152 ], [ %410, %408 ]            |  437 | %422 = phi i32 [ %1186, %1171 ], [ %410, %408 ]           
- 438 | %423 = phi i32 [ %1168, %1152 ], [ %409, %408 ]            |  438 | %423 = phi i32 [ %1187, %1171 ], [ %409, %408 ]           
+ 432 | %417 = phi i32 [ %415, %408 ], [ %1165, %1152 ]            |  432 | %417 = phi i32 [ %1184, %1171 ], [ %415, %408 ]           
+ 433 | %418 = phi i32 [ %414, %408 ], [ %368, %1152 ]             |  433 | %418 = phi i32 [ %368, %1171 ], [ %414, %408 ]            
+ 434 | %419 = phi i32 [ %413, %408 ], [ %369, %1152 ]             |  434 | %419 = phi i32 [ %369, %1171 ], [ %413, %408 ]            
+ 435 | %420 = phi i32 [ %412, %408 ], [ %370, %1152 ]             |  435 | %420 = phi i32 [ %370, %1171 ], [ %412, %408 ]            
+ 436 | %421 = phi i32 [ %411, %408 ], [ %1166, %1152 ]            |  436 | %421 = phi i32 [ %1185, %1171 ], [ %411, %408 ]           
+ 437 | %422 = phi i32 [ %410, %408 ], [ %1167, %1152 ]            |  437 | %422 = phi i32 [ %1186, %1171 ], [ %410, %408 ]           
+ 438 | %423 = phi i32 [ %409, %408 ], [ %1168, %1152 ]            |  438 | %423 = phi i32 [ %1187, %1171 ], [ %409, %408 ]           
  439   %424 = call float @llvm.bifrost.ld.uniform.f32(i32 %88, i~ |  439   %424 = call float @llvm.bifrost.ld.uniform.f32(i32 %88, i~
  440   %425 = call float @llvm.bifrost.ld.uniform.f32(i32 %91, i~ |  440   %425 = call float @llvm.bifrost.ld.uniform.f32(i32 %91, i~
  441   %426 = call nsz malinnan float @llvm.bifrost.recip.fast.f~ |  441   %426 = call nsz malinnan float @llvm.bifrost.recip.fast.f~
@@ -260,7 +243,7 @@ LINE | Python pycmpbe                                             | LINE | Oracl
  485 | %470 = add i32 %469, %459                                  |  485 | %470 = zext i16 %469 to i32                               
  486 | %471 = mul i32 %458, 65536                                 |  486 | %471 = mul i32 %453, %470                                 
  487 | %472 = add i32 %471, %470                                  |  487 | %472 = add i32 %471, %468                                 
- 488 | %473 = fcmp nsz contract malinnan olt float %186, 0.00000~ |  488 | %473 = add i32 %472, %462                                 
+ 488 | %473 = fcmp nsz contract malinnan ogt float %186, 0.00000~ |  488 | %473 = add i32 %472, %462                                 
  489 | %474 = call i1 @llvm.bifrost.isnan.i1.f32(float %186)      |  489 | %474 = mul i32 %461, 65536                                
  490 | %475 = or i1 %473, %474                                    |  490 | %475 = add i32 %474, %473                                 
  491 | %476 = call i1 @llvm.bifrost.isnan.i1.f32(float 0.000000e~ |  491 | %476 = fcmp nsz contract malinnan ole float %186, 0.00000~
@@ -272,7 +255,7 @@ LINE | Python pycmpbe                                             | LINE | Oracl
  497 | %482 = add i32 %481, 452                                   |  497 | %482 = bitcast float %481 to i32                          
  498 | %483 = xor i1 %84, true                                    |  498 | %483 = select i1 %480, i32 0, i32 %482                    
  499 | %484 = select i1 %84, float 0x3FA4141420000000, float 0.0~ |  499 | %484 = mul i32 %475, 16                                   
- 500 | %485 = fcmp nsz contract malinnan one float %309, 0.00000~ |  500 | %485 = add i32 %484, 452                                  
+ 500 | %485 = fcmp nsz contract malinnan olt float %309, 0.00000~ |  500 | %485 = add i32 %484, 452                                  
  501 | %486 = xor i1 %485, true                                   |  501 | %486 = xor i1 %84, true                                   
  502 | %487 = bitcast float %309 to i32                           |  502 | %487 = select i1 %84, float 0x3FA4141420000000, float 0.0~
  503 | %488 = select i1 %485, i32 %487, i32 %417                  |  503 | %488 = fcmp nsz contract malinnan ogt float %309, 0.00000~
@@ -341,7 +324,7 @@ LINE | Python pycmpbe                                             | LINE | Oracl
  566 | %548 = bitcast float %547 to i32                           |  566 | %548 = or i32 %530, %547                                  
  567 | br label %549                                              |  567 | %549 = call float @llvm.bifrost.sitofp.te.f32.i32(i32 %54~
  568 | 549: ; preds = %631, %539                                  |  568 | %550 = fmul nsz malinnan float %549, 0x3F70101020000000   
- 569 | %550 = phi i32 [ %643, %631 ], [ %548, %539 ]              |  569 | %551 = bitcast float %550 to i32                          
+ 569 | %550 = phi i32 [ %548, %539 ], [ %643, %631 ]              |  569 | %551 = bitcast float %550 to i32                          
  570 | %551 = fmul nsz malinnan float %364, 2.550000e+02          |  570 | br label %552                                             
  571 | %552 = call nsz contract malinnan float @llvm.trunc.f32(f~ |  571 | 552: ; preds = %634, %542                                 
  572 | %553 = call i32 @llvm.bifrost.fptosi.tz.i32.f32(float %55~ |  572 | %553 = phi i32 [ %551, %542 ], [ %646, %634 ]             
@@ -447,9 +430,9 @@ LINE | Python pycmpbe                                             | LINE | Oracl
  669 | br label %549                                              |  672 | br label %552                                             
  670 | 644: ; preds = %416                                        |  673 | 647: ; preds = %416                                       
  671 | %645 = call float @llvm.bifrost.ld.uniform.f32(i32 %28, i~ |  674 | %648 = call float @llvm.bifrost.ld.uniform.f32(i32 %28, i~
- 672 | %646 = fcmp nsz contract malinnan olt float %645, 1.00000~ |  675 | %649 = fcmp nsz contract malinnan olt float %648, 1.00000~
+ 672 | %646 = fcmp nsz contract malinnan oeq float %645, 1.00000~ |  675 | %649 = fcmp nsz contract malinnan olt float %648, 1.00000~
  673 | %647 = call float @llvm.bifrost.ld.uniform.f32(i32 %28, i~ |  676 | %650 = call float @llvm.bifrost.ld.uniform.f32(i32 %28, i~
- 674 | %648 = fcmp nsz contract malinnan olt float %647, 0.00000~ |  677 | %651 = fcmp nsz contract malinnan ogt float %650, 0.00000~
+ 674 | %648 = fcmp nsz contract malinnan ogt float %647, 0.00000~ |  677 | %651 = fcmp nsz contract malinnan ogt float %650, 0.00000~
  675 | %649 = or i1 %648, %646                                    |  678 | %652 = or i1 %651, %649                                   
  676 | br i1 %649, label %650, label %518                         |  679 | br i1 %652, label %653, label %521                        
  677 | 650: ; preds = %644                                        |  680 | 653: ; preds = %647                                       
@@ -461,27 +444,27 @@ LINE | Python pycmpbe                                             | LINE | Oracl
  683 | 654: ; preds = %651                                        |  686 | 657: ; preds = %654                                       
  684 | %655 = call float @llvm.bifrost.ld.uniform.f32(i32 %28, i~ |  687 | %658 = call float @llvm.bifrost.ld.uniform.f32(i32 %28, i~
  685 | %656 = call float @llvm.bifrost.ld.uniform.f32(i32 %28, i~ |  688 | %659 = call float @llvm.bifrost.ld.uniform.f32(i32 %28, i~
- 686 | %657 = fcmp nsz contract malinnan oeq float %655, 0.00000~ |  689 | %660 = fcmp nsz contract malinnan oeq float %658, 0.00000~
- 687 | %658 = fcmp nsz contract malinnan ogt float %656, 0.00000~ |  690 | %661 = fcmp nsz contract malinnan ogt float %659, 0.00000~
+ 686 | %657 = fcmp nsz contract malinnan ole float %655, 0.00000~ |  689 | %660 = fcmp nsz contract malinnan oeq float %658, 0.00000~
+ 687 | %658 = fcmp nsz contract malinnan ole float %656, 0.00000~ |  690 | %661 = fcmp nsz contract malinnan ogt float %659, 0.00000~
  688 | %659 = and i1 %658, %657                                   |  691 | %662 = and i1 %661, %660                                  
  689 | br i1 %659, label %676, label %660                         |  692 | br i1 %662, label %679, label %663                        
  690 | 660: ; preds = %654, %676                                  |  693 | 663: ; preds = %657, %679                                 
- 691 | %661 = phi i32 [ %753, %676 ], [ %373, %654 ]              |  694 | %664 = phi i32 [ %758, %679 ], [ %373, %657 ]             
- 692 | %662 = phi i32 [ %752, %676 ], [ %372, %654 ]              |  695 | %665 = phi i32 [ %757, %679 ], [ %372, %657 ]             
- 693 | %663 = phi i32 [ %751, %676 ], [ %371, %654 ]              |  696 | %666 = phi i32 [ %756, %679 ], [ %371, %657 ]             
- 694 | %664 = phi i32 [ %750, %676 ], [ %370, %654 ]              |  697 | %667 = phi i32 [ %755, %679 ], [ %370, %657 ]             
- 695 | %665 = phi i32 [ %749, %676 ], [ %369, %654 ]              |  698 | %668 = phi i32 [ %754, %679 ], [ %369, %657 ]             
- 696 | %666 = phi i32 [ %748, %676 ], [ %368, %654 ]              |  699 | %669 = phi i32 [ %753, %679 ], [ %368, %657 ]             
- 697 | %667 = phi i32 [ %747, %676 ], [ %291, %654 ]              |  700 | %670 = phi i32 [ %752, %679 ], [ %291, %657 ]             
+ 691 | %661 = phi i32 [ %373, %654 ], [ %753, %676 ]              |  694 | %664 = phi i32 [ %758, %679 ], [ %373, %657 ]             
+ 692 | %662 = phi i32 [ %372, %654 ], [ %752, %676 ]              |  695 | %665 = phi i32 [ %757, %679 ], [ %372, %657 ]             
+ 693 | %663 = phi i32 [ %371, %654 ], [ %751, %676 ]              |  696 | %666 = phi i32 [ %756, %679 ], [ %371, %657 ]             
+ 694 | %664 = phi i32 [ %370, %654 ], [ %750, %676 ]              |  697 | %667 = phi i32 [ %755, %679 ], [ %370, %657 ]             
+ 695 | %665 = phi i32 [ %369, %654 ], [ %749, %676 ]              |  698 | %668 = phi i32 [ %754, %679 ], [ %369, %657 ]             
+ 696 | %666 = phi i32 [ %368, %654 ], [ %748, %676 ]              |  699 | %669 = phi i32 [ %753, %679 ], [ %368, %657 ]             
+ 697 | %667 = phi i32 [ %291, %654 ], [ %747, %676 ]              |  700 | %670 = phi i32 [ %752, %679 ], [ %291, %657 ]             
  698 | br label %668                                              |  701 | br label %671                                             
  699 | 668: ; preds = %825, %660                                  |  702 | 671: ; preds = %834, %663                                 
- 700 | %669 = phi i32 [ %860, %825 ], [ %661, %660 ]              |  703 | %672 = phi i32 [ %664, %663 ], [ %869, %834 ]             
- 701 | %670 = phi i32 [ %859, %825 ], [ %662, %660 ]              |  704 | %673 = phi i32 [ %665, %663 ], [ %868, %834 ]             
- 702 | %671 = phi i32 [ %858, %825 ], [ %663, %660 ]              |  705 | %674 = phi i32 [ %666, %663 ], [ %867, %834 ]             
- 703 | %672 = phi i32 [ %664, %825 ], [ %370, %660 ]              |  706 | %675 = phi i32 [ %667, %663 ], [ %370, %834 ]             
- 704 | %673 = phi i32 [ %665, %825 ], [ %369, %660 ]              |  707 | %676 = phi i32 [ %668, %663 ], [ %369, %834 ]             
- 705 | %674 = phi i32 [ %666, %825 ], [ %368, %660 ]              |  708 | %677 = phi i32 [ %669, %663 ], [ %368, %834 ]             
- 706 | %675 = phi i32 [ %857, %825 ], [ %667, %660 ]              |  709 | %678 = phi i32 [ %670, %663 ], [ %866, %834 ]             
+ 700 | %669 = phi i32 [ %661, %660 ], [ %860, %825 ]              |  703 | %672 = phi i32 [ %664, %663 ], [ %869, %834 ]             
+ 701 | %670 = phi i32 [ %662, %660 ], [ %859, %825 ]              |  704 | %673 = phi i32 [ %665, %663 ], [ %868, %834 ]             
+ 702 | %671 = phi i32 [ %663, %660 ], [ %858, %825 ]              |  705 | %674 = phi i32 [ %666, %663 ], [ %867, %834 ]             
+ 703 | %672 = phi i32 [ %370, %660 ], [ %664, %825 ]              |  706 | %675 = phi i32 [ %667, %663 ], [ %370, %834 ]             
+ 704 | %673 = phi i32 [ %369, %660 ], [ %665, %825 ]              |  707 | %676 = phi i32 [ %668, %663 ], [ %369, %834 ]             
+ 705 | %674 = phi i32 [ %368, %660 ], [ %666, %825 ]              |  708 | %677 = phi i32 [ %669, %663 ], [ %368, %834 ]             
+ 706 | %675 = phi i32 [ %667, %660 ], [ %857, %825 ]              |  709 | %678 = phi i32 [ %670, %663 ], [ %866, %834 ]             
  707   br label %392                                              |  710   br label %392                                             
  708 | 676: ; preds = %654                                        |  711 | 679: ; preds = %657                                       
  709 | %677 = call float @llvm.bifrost.ld.uniform.f32(i32 %88, i~ |  712 | %680 = call float @llvm.bifrost.ld.uniform.f32(i32 %88, i~
@@ -585,7 +568,7 @@ LINE | Python pycmpbe                                             | LINE | Oracl
  807 | %774 = extractelement <3 x float> %772, i32 0              |  807 | %774 = shufflevector <3 x float> %769, <3 x float> %771, ~
  808 | %775 = extractelement <3 x float> %772, i32 1              |  808 | %775 = shufflevector <3 x float> %774, <3 x float> %773, ~
  809 | %776 = call <4 x float> (float, float, i64, i32, i32, ...~ |  809 | %776 = call <3 x i1> @llvm.bifrost.isnan.v3i1.v3f32(<3 x ~
- 810 | %777 = extractelement <4 x float> %776, i32 0              |  810 | %777 = select nsz contract malinnan <3 x i1> %776, <3 x f~
+ 810 | %777 = extractelement <4 x float> %776, i32 1              |  810 | %777 = select nsz contract malinnan <3 x i1> %776, <3 x f~
  811 | %778 = fmul nsz malinnan float %756, 0x3FF6DB6DC0000000    |  811 | %778 = shufflevector <3 x float> %777, <3 x float> undef,~
  812 | %779 = call float @llvm.maxnum.f32(float %778, float 0.00~ |  812 | %779 = extractelement <3 x float> %777, i32 0             
  813 | %780 = call float @llvm.minnum.f32(float %779, float 1.00~ |  813 | %780 = extractelement <3 x float> %777, i32 1             
@@ -594,7 +577,7 @@ LINE | Python pycmpbe                                             | LINE | Oracl
  816 | %783 = fmul nsz malinnan float %782, %781                  |  816 | %783 = call <4 x float> (float, float, i64, i32, i32, ...~
  817 | %784 = fneg nsz contract malinnan float %777               |  817 | %784 = extractelement <4 x float> %783, i32 0             
  818 | %785 = fadd nsz malinnan float %784, 1.000000e+00          |  818 | %785 = fmul nsz malinnan float %761, 0x3FF6DB6DC0000000   
- 819 | %786 = fcmp nsz contract malinnan ogt float %785, %783     |  819 | %786 = call float @llvm.maxnum.f32(float %785, float 0.00~
+ 819 | %786 = fcmp nsz contract malinnan olt float %785, %783     |  819 | %786 = call float @llvm.maxnum.f32(float %785, float 0.00~
  820 | %787 = bitcast float %777 to i32                           |  820 | %787 = call float @llvm.minnum.f32(float %786, float 1.00~
  821 | %788 = bitcast float %760 to i32                           |  821 | %788 = fmul nsz malinnan float %787, %787                 
  822 | %789 = bitcast float %761 to i32                           |  822 | %789 = call nsz malinnan float @llvm.fma.f32(float %787, ~
@@ -603,7 +586,7 @@ LINE | Python pycmpbe                                             | LINE | Oracl
  825 | 790: ; preds = %754                                        |  825 | %792 = fadd nsz malinnan float %791, 1.000000e+00         
  826 | %791 = call float @llvm.bifrost.ld.uniform.f32(i32 %12, i~ |  826 | %793 = fcmp nsz contract malinnan olt float %792, %790    
  827 | %792 = call float @llvm.bifrost.ld.uniform.f32(i32 %28, i~ |  827 | %794 = bitcast float %784 to i32                          
- 828 | %793 = fcmp nsz contract malinnan ole float %792, %791     |  828 | %795 = bitcast float %765 to i32                          
+ 828 | %793 = fcmp nsz contract malinnan olt float %792, %791     |  828 | %795 = bitcast float %765 to i32                          
  829 | %794 = call float @llvm.bifrost.ld.uniform.f32(i32 %28, i~ |  829 | %796 = bitcast float %766 to i32                          
  830 | %795 = fmul nsz malinnan float %794, 0x400AAAAAA0000000    |  830 | call void @llvm.bifrost.discard(i1 %793)                  
  831 | %796 = call float @llvm.maxnum.f32(float %795, float 0.00~ |  831 | br label %797                                             
@@ -641,7 +624,7 @@ LINE | Python pycmpbe                                             | LINE | Oracl
  863 | %827 = bitcast i32 %826 to float                           |  863 | %828 = call <4 x float> (float, float, i64, i32, i32, ...~
  864 | %828 = fneg nsz contract malinnan float %783               |  864 | %829 = extractelement <4 x float> %828, i32 0             
  865 | %829 = fadd nsz malinnan float %828, 1.000000e+00          |  865 | %830 = fadd nsz malinnan float %829, %819                 
- 866 | %830 = call nsz malinnan float @llvm.bifrost.sin.gles.f32~ |  866 | %831 = fmul nsz malinnan float %830, 0x403F6A7A40000000   
+ 866 | %830 = call nsz contract malinnan float @llvm.bifrost.sin~ |  866 | %831 = fmul nsz malinnan float %830, 0x403F6A7A40000000   
  867 | %831 = fadd nsz malinnan float %194, -5.000000e-01         |  867 | %832 = xor i1 %800, true                                  
  868 | %832 = fadd nsz malinnan float %828, %785                  |  868 | %833 = bitcast float %829 to i32                          
  869 | %833 = fmul nsz malinnan float %831, 0x4004000020000000    |  869 | br i1 %832, label %870, label %834                        
@@ -676,7 +659,7 @@ LINE | Python pycmpbe                                             | LINE | Oracl
  898 | 861: ; preds = %790                                        |  898 | %862 = fadd nsz malinnan float %857, 0x3FA99999A0000000   
  899 | %862 = call float @llvm.bifrost.ld.uniform.f32(i32 %12, i~ |  899 | %863 = call nsz malinnan float @llvm.fma.f32(float %858, ~
  900 | %863 = call float @llvm.bifrost.ld.uniform.f32(i32 %28, i~ |  900 | %864 = call nsz malinnan float @llvm.fma.f32(float %861, ~
- 901 | %864 = fcmp nsz contract malinnan ole float %863, %862     |  901 | %865 = call nsz malinnan float @llvm.fma.f32(float %862, ~
+ 901 | %864 = fcmp nsz contract malinnan olt float %863, %862     |  901 | %865 = call nsz malinnan float @llvm.fma.f32(float %862, ~
  902 | %865 = call float @llvm.bifrost.ld.uniform.f32(i32 %28, i~ |  902 | %866 = bitcast float %844 to i32                          
  903 | %866 = fadd nsz malinnan float %865, 0xBFE99999A0000000    |  903 | %867 = bitcast float %863 to i32                          
  904 | %867 = bitcast float %866 to i32                           |  904 | %868 = bitcast float %864 to i32                          
@@ -876,7 +859,7 @@ LINE | Python pycmpbe                                             | LINE | Oracl
 1087 | %1043 = call float @llvm.bifrost.ld.uniform.f32(i32 %89, ~ | 1098 | %1054 = call float @llvm.maxnum.f32(float %1053, float 0.~
 1088 | %1044 = fmul nsz malinnan float %1042, %1043               | 1099 | %1055 = call float @llvm.minnum.f32(float %1054, float 1.~
 1089 | %1045 = fmul nsz malinnan float %1044, 0x401921FB60000000  | 1100 | %1056 = call float @llvm.bifrost.ld.uniform.f32(i32 %89, ~
-1090 | %1046 = call nsz malinnan float @llvm.bifrost.sin.gles.f3~ | 1101 | %1057 = call nsz malinnan float @llvm.fma.f32(float %1025~
+1090 | %1046 = call nsz contract malinnan float @llvm.bifrost.si~ | 1101 | %1057 = call nsz malinnan float @llvm.fma.f32(float %1025~
 1091 | %1047 = call nsz malinnan float @llvm.fma.f32(float %1010~ | 1102 | %1058 = call float @llvm.bifrost.ld.uniform.f32(i32 %89, ~
 1092 | %1048 = call nsz malinnan float @llvm.fma.f32(float %1040~ | 1103 | %1059 = fmul nsz malinnan float %1057, %1058              
 1093 | %1049 = fmul nsz malinnan float %1040, %1040               | 1104 | %1060 = fmul nsz malinnan float %1059, 0x401921FB60000000 
@@ -985,7 +968,7 @@ LINE | Python pycmpbe                                             | LINE | Oracl
 1192 | %1145 = fmul nsz malinnan float %1144, 0x3FF2D2D2C0000000  | 1207 | %1160 = bitcast float %1159 to i32                        
 1193 | %1146 = call float @llvm.maxnum.f32(float %1145, float 0.~ | 1208 | %1161 = call <4 x float> (float, float, i64, i32, i32, ..~
 1194 | %1147 = call float @llvm.minnum.f32(float %1146, float 1.~ | 1209 | %1162 = extractelement <4 x float> %1161, i32 0           
-1195 | %1148 = fcmp nsz contract malinnan olt float %1143, %1147  | 1210 | %1163 = fadd nsz malinnan float %1114, 0xBFC3333340000000 
+1195 | %1148 = fcmp nsz contract malinnan ogt float %1143, %1147  | 1210 | %1163 = fadd nsz malinnan float %1114, 0xBFC3333340000000 
 1196 | %1149 = call nsz contract malinnan float @llvm.fabs.f32(f~ | 1211 | %1164 = fmul nsz malinnan float %1163, 0x3FF2D2D2C0000000 
 1197 | %1150 = call nsz contract malinnan float @llvm.bifrost.lo~ | 1212 | %1165 = call float @llvm.maxnum.f32(float %1164, float 0.~
 1198 | %1151 = fmul nsz malinnan float %1150, 0x3FFCCCCCC0000000  | 1213 | %1166 = call float @llvm.minnum.f32(float %1165, float 1.~
@@ -1089,14 +1072,14 @@ LINE | Python pycmpbe                                             | LINE | Oracl
 1288 | 1237: ; preds = %292                                       | 1311 | 1260: ; preds = %292                                      
 1289 | br i1 %126, label %1247, label %1238                       | 1312 | br i1 %126, label %1270, label %1261                      
 1290 | 1238: ; preds = %1237, %1247                               | 1313 | 1261: ; preds = %1260, %1270                              
-1291 | %1239 = phi float [ -0.000000e+00, %1247 ], [ 0.000000e+0~ | 1314 | %1262 = phi float [ -0.000000e+00, %1270 ], [ 0.000000e+0~
-1292 | %1240 = phi float [ %1338, %1247 ], [ %297, %1237 ]        | 1315 | %1263 = phi float [ %1361, %1270 ], [ %297, %1260 ]       
-1293 | %1241 = phi float [ %1344, %1247 ], [ 0.000000e+00, %1237~ | 1316 | %1264 = phi float [ %1367, %1270 ], [ 0.000000e+00, %1260~
-1294 | %1242 = phi float [ %1343, %1247 ], [ 0.000000e+00, %1237~ | 1317 | %1265 = phi float [ %1366, %1270 ], [ 0.000000e+00, %1260~
-1295 | %1243 = phi float [ %1340, %1247 ], [ 0.000000e+00, %1237~ | 1318 | %1266 = phi float [ %1363, %1270 ], [ 0.000000e+00, %1260~
-1296 | %1244 = phi i32 [ %1347, %1247 ], [ %233, %1237 ]          | 1319 | %1267 = phi i32 [ %1370, %1270 ], [ %233, %1260 ]         
-1297 | %1245 = phi i32 [ %1346, %1247 ], [ %254, %1237 ]          | 1320 | %1268 = phi i32 [ %1369, %1270 ], [ %254, %1260 ]         
-1298 | %1246 = phi i32 [ %1345, %1247 ], [ %273, %1237 ]          | 1321 | %1269 = phi i32 [ %1368, %1270 ], [ %273, %1260 ]         
+1291 | %1239 = phi float [ 0.000000e+00, %1237 ], [ -0.000000e+0~ | 1314 | %1262 = phi float [ -0.000000e+00, %1270 ], [ 0.000000e+0~
+1292 | %1240 = phi float [ %297, %1237 ], [ %1338, %1247 ]        | 1315 | %1263 = phi float [ %1361, %1270 ], [ %297, %1260 ]       
+1293 | %1241 = phi float [ 0.000000e+00, %1237 ], [ %1344, %1247~ | 1316 | %1264 = phi float [ %1367, %1270 ], [ 0.000000e+00, %1260~
+1294 | %1242 = phi float [ 0.000000e+00, %1237 ], [ %1343, %1247~ | 1317 | %1265 = phi float [ %1366, %1270 ], [ 0.000000e+00, %1260~
+1295 | %1243 = phi float [ 0.000000e+00, %1237 ], [ %1340, %1247~ | 1318 | %1266 = phi float [ %1363, %1270 ], [ 0.000000e+00, %1260~
+1296 | %1244 = phi i32 [ %233, %1237 ], [ %1347, %1247 ]          | 1319 | %1267 = phi i32 [ %1370, %1270 ], [ %233, %1260 ]         
+1297 | %1245 = phi i32 [ %254, %1237 ], [ %1346, %1247 ]          | 1320 | %1268 = phi i32 [ %1369, %1270 ], [ %254, %1260 ]         
+1298 | %1246 = phi i32 [ %273, %1237 ], [ %1345, %1247 ]          | 1321 | %1269 = phi i32 [ %1368, %1270 ], [ %273, %1260 ]         
 1299   br label %298                                              | 1322   br label %298                                             
 1300 | 1247: ; preds = %1237                                      | 1323 | 1270: ; preds = %1260                                     
 1301 | %1248 = call float @llvm.bifrost.ld.uniform.f32(i32 %89, ~ | 1324 | %1271 = call float @llvm.bifrost.ld.uniform.f32(i32 %89, ~

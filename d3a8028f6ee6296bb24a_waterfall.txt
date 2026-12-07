@@ -89,20 +89,13 @@ LINE | Python pycmpbe                                             | LINE | Oracl
   27   %26 = call <4 x float> @llvm.bifrost.ld.var.v4f32(i64 2, ~ |   27   %26 = call <4 x float> @llvm.bifrost.ld.var.v4f32(i64 2, ~
   28   br i1 %16, label %822, label %27                           |   28   br i1 %16, label %822, label %27                          
   29   27: ; preds = %1, %1050                                    |   29   27: ; preds = %1, %1050                                   
-  30   %28 = phi i32 [ %1129, %1050 ], [ 0, %1 ]                  |   30   %28 = phi i32 [ %1129, %1050 ], [ 0, %1 ]                 
-  31   %29 = phi i32 [ %1127, %1050 ], [ 0, %1 ]                  |   31   %29 = phi i32 [ %1127, %1050 ], [ 0, %1 ]                 
-  32 | %30 = fcmp nsz contract malinnan one float %17, 0.000000e~ |   32 | %30 = fcmp nsz contract malinnan ogt float %17, 0.000000e~
+  30 | %28 = phi i32 [ 0, %1 ], [ %1129, %1050 ]                  |   30 | %28 = phi i32 [ %1129, %1050 ], [ 0, %1 ]                 
+  31 | %29 = phi i32 [ 0, %1 ], [ %1127, %1050 ]                  |   31 | %29 = phi i32 [ %1127, %1050 ], [ 0, %1 ]                 
+  32 | %30 = fcmp nsz contract malinnan olt float %17, 0.000000e~ |   32 | %30 = fcmp nsz contract malinnan ogt float %17, 0.000000e~
   33   %31 = xor i1 %30, true                                     |   33   %31 = xor i1 %30, true                                    
   34   br i1 %31, label %813, label %32                           |   34   br i1 %31, label %813, label %32                          
   35   32: ; preds = %27                                          |   35   32: ; preds = %27                                         
  ... | ...                                                        |  ... | ...                                                       
-  43   %40 = call <4 x float> (float, float, i64, i32, i32, ...)~ |   43   %40 = call <4 x float> (float, float, i64, i32, i32, ...)~
-  44   %41 = extractelement <4 x float> %40, i32 1                |   44   %41 = extractelement <4 x float> %40, i32 1               
-  45   %42 = call i1 @llvm.bifrost.isnan.i1.f32(float %41)        |   45   %42 = call i1 @llvm.bifrost.isnan.i1.f32(float %41)       
-  46 | %43 = fcmp nsz contract malinnan olt float %41, 0.000000e~ |   46 | %43 = fcmp nsz contract malinnan ogt float %41, 0.000000e~
-  47 | %44 = fcmp nsz contract malinnan one float %41, 0.000000e~ |   47 | %44 = fcmp nsz contract malinnan olt float %41, 0.000000e~
-  48   %45 = or i1 %44, %43                                       |   48   %45 = or i1 %44, %43                                      
-  49   %46 = or i1 %45, %42                                       |   49   %46 = or i1 %45, %42                                      
   50   %47 = or i1 %46, %33                                       |   50   %47 = or i1 %46, %33                                      
   51   %48 = call float @llvm.bifrost.ld.uniform.f32(i32 %4, i32~ |   51   %48 = call float @llvm.bifrost.ld.uniform.f32(i32 %4, i32~
   52   %49 = extractelement <4 x float> %40, i32 0                |   52   %49 = extractelement <4 x float> %40, i32 0               
@@ -111,18 +104,24 @@ LINE | Python pycmpbe                                             | LINE | Oracl
   55   %52 = select i1 %51, i32 1, i32 0                          |   55   %52 = select i1 %51, i32 1, i32 0                         
   56   %53 = icmp eq i32 %52, 0                                   |   56   %53 = icmp eq i32 %52, 0                                  
  ... | ...                                                        |  ... | ...                                                       
+  63   %60 = bitcast float %57 to i32                             |   63   %60 = bitcast float %57 to i32                            
+  64   br i1 %54, label %795, label %61                           |   64   br i1 %54, label %795, label %61                          
+  65   61: ; preds = %32, %795                                    |   65   61: ; preds = %32, %795                                   
+  66 | %62 = phi i32 [ %60, %32 ], [ %812, %795 ]                 |   66 | %62 = phi i32 [ %812, %795 ], [ %60, %32 ]                
+  67 | %63 = phi i32 [ %59, %32 ], [ %811, %795 ]                 |   67 | %63 = phi i32 [ %811, %795 ], [ %59, %32 ]                
+  68 | %64 = phi i32 [ %58, %32 ], [ %809, %795 ]                 |   68 | %64 = phi i32 [ %809, %795 ], [ %58, %32 ]                
+  69   %65 = bitcast i32 %64 to float                             |   69   %65 = bitcast i32 %64 to float                            
+  70   %66 = bitcast i32 %63 to float                             |   70   %66 = bitcast i32 %63 to float                            
   71   %67 = bitcast i32 %62 to float                             |   71   %67 = bitcast i32 %62 to float                            
-  72   br i1 %53, label %718, label %68                           |   72   br i1 %53, label %718, label %68                          
-  73   68: ; preds = %61, %741                                    |   73   68: ; preds = %61, %741                                   
-  74 | %69 = phi i32 [ %745, %741 ], [ %52, %61 ]                 |   74 | %69 = phi i32 [ %52, %61 ], [ %745, %741 ]                
-  75 | %70 = phi i32 [ %744, %741 ], [ %64, %61 ]                 |   75 | %70 = phi i32 [ %64, %61 ], [ %744, %741 ]                
-  76 | %71 = phi i32 [ %743, %741 ], [ %63, %61 ]                 |   76 | %71 = phi i32 [ %63, %61 ], [ %743, %741 ]                
-  77 | %72 = phi i32 [ %742, %741 ], [ %62, %61 ]                 |   77 | %72 = phi i32 [ %62, %61 ], [ %742, %741 ]                
-  78 | %73 = phi i32 [ 0, %741 ], [ %729, %61 ]                   |   78 | %73 = phi i32 [ 0, %61 ], [ %729, %741 ]                  
-  79 | %74 = phi i32 [ 0, %741 ], [ %735, %61 ]                   |   79 | %74 = phi i32 [ 0, %61 ], [ %735, %741 ]                  
-  80 | %75 = phi i32 [ 0, %741 ], [ %734, %61 ]                   |   80 | %75 = phi i32 [ 0, %61 ], [ %734, %741 ]                  
-  81 | %76 = phi i32 [ 0, %741 ], [ %733, %61 ]                   |   81 | %76 = phi i32 [ 0, %61 ], [ %733, %741 ]                  
-  82 | %77 = phi i1 [ 0, %741 ], [ %739, %61 ]                    |   82 | %77 = phi i1 [ false, %61 ], [ %739, %741 ]               
+ ... | ...                                                        |  ... | ...                                                       
+  75   %70 = phi i32 [ %64, %61 ], [ %744, %741 ]                 |   75   %70 = phi i32 [ %64, %61 ], [ %744, %741 ]                
+  76   %71 = phi i32 [ %63, %61 ], [ %743, %741 ]                 |   76   %71 = phi i32 [ %63, %61 ], [ %743, %741 ]                
+  77   %72 = phi i32 [ %62, %61 ], [ %742, %741 ]                 |   77   %72 = phi i32 [ %62, %61 ], [ %742, %741 ]                
+  78 | %73 = phi i32 [ %729, %61 ], [ 0, %741 ]                   |   78 | %73 = phi i32 [ 0, %61 ], [ %729, %741 ]                  
+  79 | %74 = phi i32 [ %735, %61 ], [ 0, %741 ]                   |   79 | %74 = phi i32 [ 0, %61 ], [ %735, %741 ]                  
+  80 | %75 = phi i32 [ %734, %61 ], [ 0, %741 ]                   |   80 | %75 = phi i32 [ 0, %61 ], [ %734, %741 ]                  
+  81 | %76 = phi i32 [ %733, %61 ], [ 0, %741 ]                   |   81 | %76 = phi i32 [ 0, %61 ], [ %733, %741 ]                  
+  82 | %77 = phi i1 [ %739, %61 ], [ 0, %741 ]                    |   82 | %77 = phi i1 [ false, %61 ], [ %739, %741 ]               
   83   %78 = xor i1 %77, true                                     |   83   %78 = xor i1 %77, true                                    
   84   %79 = icmp eq i32 %69, 0                                   |   84   %79 = icmp eq i32 %69, 0                                  
   85 | %80 = select i1 %78, i1 %79, i1 0                          |   85 | %80 = select i1 %78, i1 %79, i1 false                     
@@ -133,15 +132,26 @@ LINE | Python pycmpbe                                             | LINE | Oracl
   99   %94 = select i1 %78, i32 %70, i32 %74                      |   99   %94 = select i1 %78, i32 %70, i32 %74                     
  100   br i1 %81, label %638, label %95                           |  100   br i1 %81, label %638, label %95                          
  101   95: ; preds = %68, %651                                    |  101   95: ; preds = %68, %651                                   
- 102 | %96 = phi i1 [ %649, %651 ], [ 0, %68 ]                    |  102 | %96 = phi i1 [ %649, %651 ], [ false, %68 ]               
- 103   %97 = phi i32 [ %641, %651 ], [ 0, %68 ]                   |  103   %97 = phi i32 [ %641, %651 ], [ 0, %68 ]                  
- 104   %98 = phi i32 [ %644, %651 ], [ 0, %68 ]                   |  104   %98 = phi i32 [ %644, %651 ], [ 0, %68 ]                  
- 105   %99 = phi i32 [ %642, %651 ], [ 0, %68 ]                   |  105   %99 = phi i32 [ %642, %651 ], [ 0, %68 ]                  
- ... | ...                                                        |  ... | ...                                                       
+ 102 | %96 = phi i1 [ 0, %68 ], [ %649, %651 ]                    |  102 | %96 = phi i1 [ %649, %651 ], [ false, %68 ]               
+ 103 | %97 = phi i32 [ 0, %68 ], [ %641, %651 ]                   |  103 | %97 = phi i32 [ %641, %651 ], [ 0, %68 ]                  
+ 104 | %98 = phi i32 [ 0, %68 ], [ %644, %651 ]                   |  104 | %98 = phi i32 [ %644, %651 ], [ 0, %68 ]                  
+ 105 | %99 = phi i32 [ 0, %68 ], [ %642, %651 ]                   |  105 | %99 = phi i32 [ %642, %651 ], [ 0, %68 ]                  
+ 106 | %100 = phi i32 [ 0, %68 ], [ %643, %651 ]                  |  106 | %100 = phi i32 [ %643, %651 ], [ 0, %68 ]                 
+ 107 | %101 = phi i32 [ %82, %68 ], [ %652, %651 ]                |  107 | %101 = phi i32 [ %652, %651 ], [ %82, %68 ]               
+ 108 | %102 = phi i32 [ %83, %68 ], [ %653, %651 ]                |  108 | %102 = phi i32 [ %653, %651 ], [ %83, %68 ]               
+ 109 | %103 = phi i32 [ %84, %68 ], [ %654, %651 ]                |  109 | %103 = phi i32 [ %654, %651 ], [ %84, %68 ]               
+ 110 | %104 = phi i32 [ %85, %68 ], [ %655, %651 ]                |  110 | %104 = phi i32 [ %655, %651 ], [ %85, %68 ]               
+ 111   %105 = xor i1 %96, true                                    |  111   %105 = xor i1 %96, true                                   
+ 112   br i1 %105, label %597, label %106                         |  112   br i1 %105, label %597, label %106                        
+ 113   106: ; preds = %95, %602                                   |  113   106: ; preds = %95, %602                                  
+ 114 | %107 = phi i32 [ %97, %95 ], [ %603, %602 ]                |  114 | %107 = phi i32 [ %603, %602 ], [ %97, %95 ]               
+ 115 | %108 = phi i32 [ %98, %95 ], [ %604, %602 ]                |  115 | %108 = phi i32 [ %604, %602 ], [ %98, %95 ]               
+ 116 | %109 = phi i32 [ %99, %95 ], [ %605, %602 ]                |  116 | %109 = phi i32 [ %605, %602 ], [ %99, %95 ]               
+ 117 | %110 = phi i32 [ %100, %95 ], [ %606, %602 ]               |  117 | %110 = phi i32 [ %606, %602 ], [ %100, %95 ]              
  118   %111 = bitcast i32 %110 to float                           |  118   %111 = bitcast i32 %110 to float                          
  119   %112 = bitcast i32 %109 to float                           |  119   %112 = bitcast i32 %109 to float                          
  120   %113 = bitcast i32 %107 to float                           |  120   %113 = bitcast i32 %107 to float                          
- 121 | %114 = fcmp nsz contract malinnan one float %111, 0.00000~ |  121 | %114 = fcmp nsz contract malinnan olt float %111, 0.00000~
+ 121 | %114 = fcmp nsz contract malinnan ogt float %111, 0.00000~ |  121 | %114 = fcmp nsz contract malinnan olt float %111, 0.00000~
  122 | %115 = fcmp nsz contract malinnan olt float %111, 0.00000~ |  122 | %115 = fcmp nsz contract malinnan ogt float %111, 0.00000~
  123   %116 = or i1 %114, %115                                    |  123   %116 = or i1 %114, %115                                   
  124   %117 = call i1 @llvm.bifrost.isnan.i1.f32(float %111)      |  124   %117 = call i1 @llvm.bifrost.isnan.i1.f32(float %111)     
@@ -149,17 +159,26 @@ LINE | Python pycmpbe                                             | LINE | Oracl
  126   %119 = call i1 @llvm.bifrost.isnan.i1.f32(float 0.000000e~ |  126   %119 = call i1 @llvm.bifrost.isnan.i1.f32(float 0.000000e~
  127   %120 = or i1 %118, %119                                    |  127   %120 = or i1 %118, %119                                   
  128   %121 = call float @llvm.bifrost.ld.uniform.f32(i32 %4, i3~ |  128   %121 = call float @llvm.bifrost.ld.uniform.f32(i32 %4, i3~
- 129 | %122 = fcmp nsz contract malinnan one float %112, %121     |  129 | %122 = fcmp nsz contract malinnan ole float %112, %121    
+ 129 | %122 = fcmp nsz contract malinnan olt float %112, %121     |  129 | %122 = fcmp nsz contract malinnan ole float %112, %121    
  130   %123 = or i1 %122, %120                                    |  130   %123 = or i1 %122, %120                                   
  131 | %124 = icmp eq i32 %108, 0                                 |  131 | %124 = icmp ne i32 %108, 0                                
  132   %125 = or i1 %124, %123                                    |  132   %125 = or i1 %124, %123                                   
  133   %126 = xor i1 %125, true                                   |  133   %126 = xor i1 %125, true                                  
  134   %127 = extractelement <4 x float> %26, i32 3               |  134   %127 = extractelement <4 x float> %26, i32 3              
+ 135   br i1 %126, label %579, label %128                         |  135   br i1 %126, label %579, label %128                        
+ 136   128: ; preds = %106, %579                                  |  136   128: ; preds = %106, %579                                 
+ 137 | %129 = phi i32 [ %107, %106 ], [ %596, %579 ]              |  137 | %129 = phi i32 [ %596, %579 ], [ %107, %106 ]             
+ 138 | %130 = phi i32 [ %110, %106 ], [ %595, %579 ]              |  138 | %130 = phi i32 [ %595, %579 ], [ %110, %106 ]             
+ 139 | %131 = phi i32 [ %109, %106 ], [ %593, %579 ]              |  139 | %131 = phi i32 [ %593, %579 ], [ %109, %106 ]             
+ 140   %132 = bitcast i32 %131 to float                           |  140   %132 = bitcast i32 %131 to float                          
+ 141   %133 = bitcast i32 %130 to float                           |  141   %133 = bitcast i32 %130 to float                          
+ 142   %134 = bitcast i32 %129 to float                           |  142   %134 = bitcast i32 %129 to float                          
  ... | ...                                                        |  ... | ...                                                       
+ 164   %156 = call float @llvm.bifrost.ld.uniform.f32(i32 %3, i3~ |  164   %156 = call float @llvm.bifrost.ld.uniform.f32(i32 %3, i3~
  165   %157 = call nsz malinnan float @llvm.fma.f32(float %156, ~ |  165   %157 = call nsz malinnan float @llvm.fma.f32(float %156, ~
  166   %158 = extractelement <4 x float> %143, i32 1              |  166   %158 = extractelement <4 x float> %143, i32 1             
- 167   %159 = fcmp nsz contract malinnan olt float %158, 0.00000~ |  167   %159 = fcmp nsz contract malinnan olt float %158, 0.00000~
- 168 | %160 = fcmp nsz contract malinnan one float %158, 0.00000~ |  168 | %160 = fcmp nsz contract malinnan ogt float %158, 0.00000~
+ 167 | %159 = fcmp nsz contract malinnan ogt float %158, 0.00000~ |  167 | %159 = fcmp nsz contract malinnan olt float %158, 0.00000~
+ 168 | %160 = fcmp nsz contract malinnan olt float %158, 0.00000~ |  168 | %160 = fcmp nsz contract malinnan ogt float %158, 0.00000~
  169   %161 = or i1 %159, %160                                    |  169   %161 = or i1 %159, %160                                   
  170   %162 = call i1 @llvm.bifrost.isnan.i1.f32(float %158)      |  170   %162 = call i1 @llvm.bifrost.isnan.i1.f32(float %158)     
  171   %163 = or i1 %161, %162                                    |  171   %163 = or i1 %161, %162                                   
@@ -171,14 +190,6 @@ LINE | Python pycmpbe                                             | LINE | Oracl
  180   %172 = or i1 %171, %165                                    |  180   %172 = or i1 %171, %165                                   
  181   %173 = bitcast float %158 to i32                           |  181   %173 = bitcast float %158 to i32                          
  182   %174 = bitcast float %170 to i32                           |  182   %174 = bitcast float %170 to i32                          
- 183   %175 = xor i1 %172, true                                   |  183   %175 = xor i1 %172, true                                  
- 184   br i1 %175, label %564, label %176                         |  184   br i1 %175, label %564, label %176                        
- 185   176: ; preds = %128, %564                                  |  185   176: ; preds = %128, %564                                 
- 186 | %177 = phi i32 [ %576, %564 ], [ %173, %128 ]              |  186 | %177 = phi i32 [ %173, %128 ], [ %576, %564 ]             
- 187 | %178 = phi i32 [ %578, %564 ], [ %174, %128 ]              |  187 | %178 = phi i32 [ %174, %128 ], [ %578, %564 ]             
- 188   %179 = bitcast float %157 to i32                           |  188   %179 = bitcast float %157 to i32                          
- 189   %180 = xor i1 %172, true                                   |  189   %180 = xor i1 %172, true                                  
- 190   %181 = call float @llvm.bifrost.ld.uniform.f32(i32 %3, i3~ |  190   %181 = call float @llvm.bifrost.ld.uniform.f32(i32 %3, i3~
  ... | ...                                                        |  ... | ...                                                       
  198   %189 = bitcast i32 %178 to float                           |  198   %189 = bitcast i32 %178 to float                          
  199   %190 = insertelement <1 x float> undef, float %168, i32 0  |  199   %190 = insertelement <1 x float> undef, float %168, i32 0 
@@ -188,18 +199,14 @@ LINE | Python pycmpbe                                             | LINE | Oracl
  203   %194 = call <2 x i1> @llvm.bifrost.isnan.v2i1.v2f32(<2 x ~ |  203   %194 = call <2 x i1> @llvm.bifrost.isnan.v2i1.v2f32(<2 x ~
  204   %195 = select nsz contract malinnan <2 x i1> %194, <2 x f~ |  204   %195 = select nsz contract malinnan <2 x i1> %194, <2 x f~
  ... | ...                                                        |  ... | ...                                                       
- 209   %200 = extractelement <4 x float> %199, i32 1              |  209   %200 = extractelement <4 x float> %199, i32 1             
- 210   br i1 %187, label %487, label %201                         |  210   br i1 %187, label %487, label %201                        
- 211   201: ; preds = %176, %510                                  |  211   201: ; preds = %176, %510                                 
- 212 | %202 = phi i32 [ %514, %510 ], [ %177, %176 ]              |  212 | %202 = phi i32 [ %177, %176 ], [ %514, %510 ]             
- 213 | %203 = phi i32 [ %513, %510 ], [ %178, %176 ]              |  213 | %203 = phi i32 [ %178, %176 ], [ %513, %510 ]             
- 214 | %204 = phi i32 [ %512, %510 ], [ %186, %176 ]              |  214 | %204 = phi i32 [ %186, %176 ], [ %512, %510 ]             
- 215 | %205 = phi i32 [ %511, %510 ], [ %184, %176 ]              |  215 | %205 = phi i32 [ %184, %176 ], [ %511, %510 ]             
- 216 | %206 = phi i32 [ 0, %510 ], [ %498, %176 ]                 |  216 | %206 = phi i32 [ 0, %176 ], [ %498, %510 ]                
- 217 | %207 = phi i32 [ 0, %510 ], [ %504, %176 ]                 |  217 | %207 = phi i32 [ 0, %176 ], [ %504, %510 ]                
- 218 | %208 = phi i32 [ 0, %510 ], [ %503, %176 ]                 |  218 | %208 = phi i32 [ 0, %176 ], [ %503, %510 ]                
- 219 | %209 = phi i32 [ 0, %510 ], [ %502, %176 ]                 |  219 | %209 = phi i32 [ 0, %176 ], [ %502, %510 ]                
- 220 | %210 = phi i1 [ 0, %510 ], [ %508, %176 ]                  |  220 | %210 = phi i1 [ false, %176 ], [ %508, %510 ]             
+ 213   %203 = phi i32 [ %178, %176 ], [ %513, %510 ]              |  213   %203 = phi i32 [ %178, %176 ], [ %513, %510 ]             
+ 214   %204 = phi i32 [ %186, %176 ], [ %512, %510 ]              |  214   %204 = phi i32 [ %186, %176 ], [ %512, %510 ]             
+ 215   %205 = phi i32 [ %184, %176 ], [ %511, %510 ]              |  215   %205 = phi i32 [ %184, %176 ], [ %511, %510 ]             
+ 216 | %206 = phi i32 [ %498, %176 ], [ 0, %510 ]                 |  216 | %206 = phi i32 [ 0, %176 ], [ %498, %510 ]                
+ 217 | %207 = phi i32 [ %504, %176 ], [ 0, %510 ]                 |  217 | %207 = phi i32 [ 0, %176 ], [ %504, %510 ]                
+ 218 | %208 = phi i32 [ %503, %176 ], [ 0, %510 ]                 |  218 | %208 = phi i32 [ 0, %176 ], [ %503, %510 ]                
+ 219 | %209 = phi i32 [ %502, %176 ], [ 0, %510 ]                 |  219 | %209 = phi i32 [ 0, %176 ], [ %502, %510 ]                
+ 220 | %210 = phi i1 [ %508, %176 ], [ 0, %510 ]                  |  220 | %210 = phi i1 [ false, %176 ], [ %508, %510 ]             
  221   %211 = xor i1 %210, true                                   |  221   %211 = xor i1 %210, true                                  
  222   %212 = icmp eq i32 %204, 0                                 |  222   %212 = icmp eq i32 %204, 0                                
  223 | %213 = select i1 %211, i1 %212, i1 0                       |  223 | %213 = select i1 %211, i1 %212, i1 false                  
@@ -210,15 +217,26 @@ LINE | Python pycmpbe                                             | LINE | Oracl
  237   %227 = select i1 %211, i32 %202, i32 %207                  |  237   %227 = select i1 %211, i32 %202, i32 %207                 
  238   br i1 %214, label %407, label %228                         |  238   br i1 %214, label %407, label %228                        
  239   228: ; preds = %201, %420                                  |  239   228: ; preds = %201, %420                                 
- 240 | %229 = phi i1 [ %418, %420 ], [ 0, %201 ]                  |  240 | %229 = phi i1 [ %418, %420 ], [ false, %201 ]             
- 241   %230 = phi i32 [ %410, %420 ], [ 0, %201 ]                 |  241   %230 = phi i32 [ %410, %420 ], [ 0, %201 ]                
- 242   %231 = phi i32 [ %413, %420 ], [ 0, %201 ]                 |  242   %231 = phi i32 [ %413, %420 ], [ 0, %201 ]                
- 243   %232 = phi i32 [ %411, %420 ], [ 0, %201 ]                 |  243   %232 = phi i32 [ %411, %420 ], [ 0, %201 ]                
- ... | ...                                                        |  ... | ...                                                       
+ 240 | %229 = phi i1 [ 0, %201 ], [ %418, %420 ]                  |  240 | %229 = phi i1 [ %418, %420 ], [ false, %201 ]             
+ 241 | %230 = phi i32 [ 0, %201 ], [ %410, %420 ]                 |  241 | %230 = phi i32 [ %410, %420 ], [ 0, %201 ]                
+ 242 | %231 = phi i32 [ 0, %201 ], [ %413, %420 ]                 |  242 | %231 = phi i32 [ %413, %420 ], [ 0, %201 ]                
+ 243 | %232 = phi i32 [ 0, %201 ], [ %411, %420 ]                 |  243 | %232 = phi i32 [ %411, %420 ], [ 0, %201 ]                
+ 244 | %233 = phi i32 [ 0, %201 ], [ %412, %420 ]                 |  244 | %233 = phi i32 [ %412, %420 ], [ 0, %201 ]                
+ 245 | %234 = phi i32 [ %215, %201 ], [ %421, %420 ]              |  245 | %234 = phi i32 [ %421, %420 ], [ %215, %201 ]             
+ 246 | %235 = phi i32 [ %216, %201 ], [ %422, %420 ]              |  246 | %235 = phi i32 [ %422, %420 ], [ %216, %201 ]             
+ 247 | %236 = phi i32 [ %217, %201 ], [ %423, %420 ]              |  247 | %236 = phi i32 [ %423, %420 ], [ %217, %201 ]             
+ 248 | %237 = phi i32 [ %218, %201 ], [ %424, %420 ]              |  248 | %237 = phi i32 [ %424, %420 ], [ %218, %201 ]             
+ 249   %238 = xor i1 %229, true                                   |  249   %238 = xor i1 %229, true                                  
+ 250   br i1 %238, label %366, label %239                         |  250   br i1 %238, label %366, label %239                        
+ 251   239: ; preds = %228, %371                                  |  251   239: ; preds = %228, %371                                 
+ 252 | %240 = phi i32 [ %230, %228 ], [ %372, %371 ]              |  252 | %240 = phi i32 [ %372, %371 ], [ %230, %228 ]             
+ 253 | %241 = phi i32 [ %231, %228 ], [ %373, %371 ]              |  253 | %241 = phi i32 [ %373, %371 ], [ %231, %228 ]             
+ 254 | %242 = phi i32 [ %232, %228 ], [ %374, %371 ]              |  254 | %242 = phi i32 [ %374, %371 ], [ %232, %228 ]             
+ 255 | %243 = phi i32 [ %233, %228 ], [ %375, %371 ]              |  255 | %243 = phi i32 [ %375, %371 ], [ %233, %228 ]             
  256   %244 = bitcast i32 %243 to float                           |  256   %244 = bitcast i32 %243 to float                          
  257   %245 = bitcast i32 %242 to float                           |  257   %245 = bitcast i32 %242 to float                          
  258   %246 = bitcast i32 %240 to float                           |  258   %246 = bitcast i32 %240 to float                          
- 259 | %247 = fcmp nsz contract malinnan one float %244, 0.00000~ |  259 | %247 = fcmp nsz contract malinnan olt float %244, 0.00000~
+ 259 | %247 = fcmp nsz contract malinnan ogt float %244, 0.00000~ |  259 | %247 = fcmp nsz contract malinnan olt float %244, 0.00000~
  260 | %248 = fcmp nsz contract malinnan olt float %244, 0.00000~ |  260 | %248 = fcmp nsz contract malinnan ogt float %244, 0.00000~
  261   %249 = or i1 %247, %248                                    |  261   %249 = or i1 %247, %248                                   
  262   %250 = call i1 @llvm.bifrost.isnan.i1.f32(float %244)      |  262   %250 = call i1 @llvm.bifrost.isnan.i1.f32(float %244)     
@@ -226,11 +244,17 @@ LINE | Python pycmpbe                                             | LINE | Oracl
  264   %252 = call i1 @llvm.bifrost.isnan.i1.f32(float 0.000000e~ |  264   %252 = call i1 @llvm.bifrost.isnan.i1.f32(float 0.000000e~
  265   %253 = or i1 %251, %252                                    |  265   %253 = or i1 %251, %252                                   
  266   %254 = call float @llvm.bifrost.ld.uniform.f32(i32 %4, i3~ |  266   %254 = call float @llvm.bifrost.ld.uniform.f32(i32 %4, i3~
- 267 | %255 = fcmp nsz contract malinnan one float %245, %254     |  267 | %255 = fcmp nsz contract malinnan ole float %245, %254    
+ 267 | %255 = fcmp nsz contract malinnan olt float %245, %254     |  267 | %255 = fcmp nsz contract malinnan ole float %245, %254    
  268   %256 = or i1 %255, %253                                    |  268   %256 = or i1 %255, %253                                   
  269   %257 = icmp ne i32 %241, 0                                 |  269   %257 = icmp ne i32 %241, 0                                
  270   %258 = or i1 %257, %256                                    |  270   %258 = or i1 %257, %256                                   
- ... | ...                                                        |  ... | ...                                                       
+ 271   %259 = xor i1 %258, true                                   |  271   %259 = xor i1 %258, true                                  
+ 272   br i1 %259, label %348, label %260                         |  272   br i1 %259, label %348, label %260                        
+ 273   260: ; preds = %239, %348                                  |  273   260: ; preds = %239, %348                                 
+ 274 | %261 = phi i32 [ %240, %239 ], [ %365, %348 ]              |  274 | %261 = phi i32 [ %365, %348 ], [ %240, %239 ]             
+ 275 | %262 = phi i32 [ %243, %239 ], [ %364, %348 ]              |  275 | %262 = phi i32 [ %364, %348 ], [ %243, %239 ]             
+ 276 | %263 = phi i32 [ %242, %239 ], [ %362, %348 ]              |  276 | %263 = phi i32 [ %362, %348 ], [ %242, %239 ]             
+ 277   %264 = bitcast i32 %263 to float                           |  277   %264 = bitcast i32 %263 to float                          
  278   %265 = bitcast i32 %262 to float                           |  278   %265 = bitcast i32 %262 to float                          
  279   %266 = bitcast i32 %261 to float                           |  279   %266 = bitcast i32 %261 to float                          
  280   %267 = call nsz malinnan float @llvm.fma.f32(float %264, ~ |  280   %267 = call nsz malinnan float @llvm.fma.f32(float %264, ~
@@ -254,13 +278,6 @@ LINE | Python pycmpbe                                             | LINE | Oracl
  310   %297 = fmul nsz malinnan float %200, 4.000000e+00          |  310   %297 = fmul nsz malinnan float %200, 4.000000e+00         
  311   %298 = call nsz contract malinnan float @llvm.bifrost.fro~ |  311   %298 = call nsz contract malinnan float @llvm.bifrost.fro~
  ... | ...                                                        |  ... | ...                                                       
- 357   %344 = shufflevector <4 x float> %343, <4 x float> %342, ~ |  357   %344 = shufflevector <4 x float> %343, <4 x float> %342, ~
- 358   br label %345                                              |  358   br label %345                                             
- 359   345: ; preds = %813, %260                                  |  359   345: ; preds = %813, %260                                 
- 360 | %346 = phi <4 x float> [ %821, %813 ], [ %344, %260 ]      |  360 | %346 = phi <4 x float> [ %344, %260 ], [ %821, %813 ]     
- 361   %347 = call i64 @llvm.bifrost.get.internal.blend.descript~ |  361   %347 = call i64 @llvm.bifrost.get.internal.blend.descript~
- 362   call void @llvm.bifrost.blend.v4f32(<4 x float> %346, i64~ |  362   call void @llvm.bifrost.blend.v4f32(<4 x float> %346, i64~
- 363   ret void                                                   |  363   ret void                                                  
  364   348: ; preds = %239                                        |  364   348: ; preds = %239                                       
  365   %349 = insertelement <1 x float> undef, float %246, i32 0  |  365   %349 = insertelement <1 x float> undef, float %246, i32 0 
  366   %350 = shufflevector <1 x float> %349, <1 x float> undef,~ |  366   %350 = shufflevector <1 x float> %349, <1 x float> undef,~
@@ -279,12 +296,14 @@ LINE | Python pycmpbe                                             | LINE | Oracl
  394   br label %239                                              |  394   br label %239                                             
  395   376: ; preds = %366                                        |  395   376: ; preds = %366                                       
  396   %377 = call i1 @llvm.bifrost.isnan.i1.f32(float 0.000000e~ |  396   %377 = call i1 @llvm.bifrost.isnan.i1.f32(float 0.000000e~
- 397   %378 = call i1 @llvm.bifrost.isnan.i1.f32(float %367)      |  397   %378 = call i1 @llvm.bifrost.isnan.i1.f32(float %367)     
- 398 | %379 = fcmp nsz contract malinnan olt float %367, 0.00000~ |  398 | %379 = fcmp nsz contract malinnan ogt float %367, 0.00000~
- 399 | %380 = fcmp nsz contract malinnan one float %367, 0.00000~ |  399 | %380 = fcmp nsz contract malinnan olt float %367, 0.00000~
- 400   %381 = or i1 %380, %379                                    |  400   %381 = or i1 %380, %379                                   
+ ... | ...                                                        |  ... | ...                                                       
  401   %382 = or i1 %381, %378                                    |  401   %382 = or i1 %381, %378                                   
  402   %383 = or i1 %382, %377                                    |  402   %383 = or i1 %382, %377                                   
+ 403   %384 = call float @llvm.bifrost.ld.uniform.f32(i32 %4, i3~ |  403   %384 = call float @llvm.bifrost.ld.uniform.f32(i32 %4, i3~
+ 404 | %385 = fcmp nsz contract malinnan olt float %368, %384     |  404 | %385 = fcmp nsz contract malinnan ole float %368, %384    
+ 405   %386 = or i1 %385, %383                                    |  405   %386 = or i1 %385, %383                                   
+ 406   %387 = xor i1 %386, true                                   |  406   %387 = xor i1 %386, true                                  
+ 407   %388 = select i1 %386, i32 1, i32 %237                     |  407   %388 = select i1 %386, i32 1, i32 %237                    
  ... | ...                                                        |  ... | ...                                                       
  409   389: ; preds = %376                                        |  409   389: ; preds = %376                                       
  410   %390 = insertelement <1 x float> undef, float %369, i32 0  |  410   %390 = insertelement <1 x float> undef, float %369, i32 0 
@@ -315,14 +334,11 @@ LINE | Python pycmpbe                                             | LINE | Oracl
  448   br label %228                                              |  448   br label %228                                             
  449   425: ; preds = %409                                        |  449   425: ; preds = %409                                       
  450   %426 = call i1 @llvm.bifrost.isnan.i1.f32(float 0.000000e~ |  450   %426 = call i1 @llvm.bifrost.isnan.i1.f32(float 0.000000e~
- 451   %427 = call i1 @llvm.bifrost.isnan.i1.f32(float %414)      |  451   %427 = call i1 @llvm.bifrost.isnan.i1.f32(float %414)     
- 452 | %428 = fcmp nsz contract malinnan one float %414, 0.00000~ |  452 | %428 = fcmp nsz contract malinnan ogt float %414, 0.00000~
- 453 | %429 = fcmp nsz contract malinnan ole float %414, 0.00000~ |  453 | %429 = fcmp nsz contract malinnan olt float %414, 0.00000~
- 454   %430 = or i1 %429, %428                                    |  454   %430 = or i1 %429, %428                                   
+ ... | ...                                                        |  ... | ...                                                       
  455   %431 = or i1 %430, %427                                    |  455   %431 = or i1 %430, %427                                   
  456   %432 = or i1 %431, %426                                    |  456   %432 = or i1 %431, %426                                   
  457   %433 = call float @llvm.bifrost.ld.uniform.f32(i32 %4, i3~ |  457   %433 = call float @llvm.bifrost.ld.uniform.f32(i32 %4, i3~
- 458 | %434 = fcmp nsz contract malinnan one float %415, %433     |  458 | %434 = fcmp nsz contract malinnan ole float %415, %433    
+ 458 | %434 = fcmp nsz contract malinnan olt float %415, %433     |  458 | %434 = fcmp nsz contract malinnan ole float %415, %433    
  459   %435 = or i1 %434, %432                                    |  459   %435 = or i1 %434, %432                                   
  460   %436 = xor i1 %435, true                                   |  460   %436 = xor i1 %435, true                                  
  461   %437 = select i1 %435, i32 1, i32 %413                     |  461   %437 = select i1 %435, i32 1, i32 %413                    
@@ -335,14 +351,13 @@ LINE | Python pycmpbe                                             | LINE | Oracl
  468   %443 = call <2 x i1> @llvm.bifrost.isnan.v2i1.v2f32(<2 x ~ |  468   %443 = call <2 x i1> @llvm.bifrost.isnan.v2i1.v2f32(<2 x ~
  469   %444 = select nsz contract malinnan <2 x i1> %443, <2 x f~ |  469   %444 = select nsz contract malinnan <2 x i1> %443, <2 x f~
  ... | ...                                                        |  ... | ...                                                       
- 482   456: ; preds = %407                                        |  482   456: ; preds = %407                                       
- 483   %457 = call i1 @llvm.bifrost.isnan.i1.f32(float 0.000000e~ |  483   %457 = call i1 @llvm.bifrost.isnan.i1.f32(float 0.000000e~
- 484   %458 = call i1 @llvm.bifrost.isnan.i1.f32(float %224)      |  484   %458 = call i1 @llvm.bifrost.isnan.i1.f32(float %224)     
- 485 | %459 = fcmp nsz contract malinnan ole float %224, 0.00000~ |  485 | %459 = fcmp nsz contract malinnan ogt float %224, 0.00000~
- 486 | %460 = fcmp nsz contract malinnan one float %224, 0.00000~ |  486 | %460 = fcmp nsz contract malinnan olt float %224, 0.00000~
- 487   %461 = or i1 %460, %459                                    |  487   %461 = or i1 %460, %459                                   
  488   %462 = or i1 %461, %458                                    |  488   %462 = or i1 %461, %458                                   
  489   %463 = or i1 %462, %457                                    |  489   %463 = or i1 %462, %457                                   
+ 490   %464 = call float @llvm.bifrost.ld.uniform.f32(i32 %4, i3~ |  490   %464 = call float @llvm.bifrost.ld.uniform.f32(i32 %4, i3~
+ 491 | %465 = fcmp nsz contract malinnan olt float %222, %464     |  491 | %465 = fcmp nsz contract malinnan ole float %222, %464    
+ 492   %466 = or i1 %465, %463                                    |  492   %466 = or i1 %465, %463                                   
+ 493   %467 = xor i1 %466, true                                   |  493   %467 = xor i1 %466, true                                  
+ 494   %468 = select i1 %466, i32 1, i32 %218                     |  494   %468 = select i1 %466, i32 1, i32 %218                    
  ... | ...                                                        |  ... | ...                                                       
  496   469: ; preds = %456                                        |  496   469: ; preds = %456                                       
  497   %470 = insertelement <1 x float> undef, float %220, i32 0  |  497   %470 = insertelement <1 x float> undef, float %220, i32 0 
@@ -352,19 +367,15 @@ LINE | Python pycmpbe                                             | LINE | Oracl
  501   %474 = call <2 x i1> @llvm.bifrost.isnan.v2i1.v2f32(<2 x ~ |  501   %474 = call <2 x i1> @llvm.bifrost.isnan.v2i1.v2f32(<2 x ~
  502   %475 = select nsz contract malinnan <2 x i1> %474, <2 x f~ |  502   %475 = select nsz contract malinnan <2 x i1> %474, <2 x f~
  ... | ...                                                        |  ... | ...                                                       
- 515   487: ; preds = %176                                        |  515   487: ; preds = %176                                       
- 516   %488 = call i1 @llvm.bifrost.isnan.i1.f32(float 0.000000e~ |  516   %488 = call i1 @llvm.bifrost.isnan.i1.f32(float 0.000000e~
- 517   %489 = call i1 @llvm.bifrost.isnan.i1.f32(float %188)      |  517   %489 = call i1 @llvm.bifrost.isnan.i1.f32(float %188)     
- 518 | %490 = fcmp nsz contract malinnan one float %188, 0.00000~ |  518 | %490 = fcmp nsz contract malinnan ogt float %188, 0.00000~
- 519 | %491 = fcmp nsz contract malinnan ole float %188, 0.00000~ |  519 | %491 = fcmp nsz contract malinnan olt float %188, 0.00000~
- 520   %492 = or i1 %491, %490                                    |  520   %492 = or i1 %491, %490                                   
- 521   %493 = or i1 %492, %489                                    |  521   %493 = or i1 %492, %489                                   
- 522   %494 = or i1 %493, %488                                    |  522   %494 = or i1 %493, %488                                   
- 523   %495 = call float @llvm.bifrost.ld.uniform.f32(i32 %4, i3~ |  523   %495 = call float @llvm.bifrost.ld.uniform.f32(i32 %4, i3~
- 524 | %496 = fcmp nsz contract malinnan one float %189, %495     |  524 | %496 = fcmp nsz contract malinnan ole float %189, %495    
- 525   %497 = or i1 %496, %494                                    |  525   %497 = or i1 %496, %494                                   
- 526   %498 = select i1 %497, i32 1, i32 %186                     |  526   %498 = select i1 %497, i32 1, i32 %186                    
- 527   %499 = icmp eq i32 %498, 0                                 |  527   %499 = icmp eq i32 %498, 0                                
+ 528   %500 = xor i1 %497, true                                   |  528   %500 = xor i1 %497, true                                  
+ 529   br i1 %500, label %546, label %501                         |  529   br i1 %500, label %546, label %501                        
+ 530   501: ; preds = %487, %546                                  |  530   501: ; preds = %487, %546                                 
+ 531 | %502 = phi i32 [ %184, %487 ], [ %563, %546 ]              |  531 | %502 = phi i32 [ %563, %546 ], [ %184, %487 ]             
+ 532 | %503 = phi i32 [ %178, %487 ], [ %562, %546 ]              |  532 | %503 = phi i32 [ %562, %546 ], [ %178, %487 ]             
+ 533 | %504 = phi i32 [ %177, %487 ], [ %560, %546 ]              |  533 | %504 = phi i32 [ %560, %546 ], [ %177, %487 ]             
+ 534   %505 = bitcast i32 %504 to float                           |  534   %505 = bitcast i32 %504 to float                          
+ 535   %506 = bitcast i32 %503 to float                           |  535   %506 = bitcast i32 %503 to float                          
+ 536   %507 = bitcast i32 %502 to float                           |  536   %507 = bitcast i32 %502 to float                          
  ... | ...                                                        |  ... | ...                                                       
  538   %509 = xor i1 %508, true                                   |  538   %509 = xor i1 %508, true                                  
  539   br i1 %509, label %515, label %510                         |  539   br i1 %509, label %515, label %510                        
@@ -376,12 +387,6 @@ LINE | Python pycmpbe                                             | LINE | Oracl
  545   br label %201                                              |  545   br label %201                                             
  546   515: ; preds = %501                                        |  546   515: ; preds = %501                                       
  547   %516 = call i1 @llvm.bifrost.isnan.i1.f32(float 0.000000e~ |  547   %516 = call i1 @llvm.bifrost.isnan.i1.f32(float 0.000000e~
- 548   %517 = call i1 @llvm.bifrost.isnan.i1.f32(float %505)      |  548   %517 = call i1 @llvm.bifrost.isnan.i1.f32(float %505)     
- 549 | %518 = fcmp nsz contract malinnan ole float %505, 0.00000~ |  549 | %518 = fcmp nsz contract malinnan ogt float %505, 0.00000~
- 550 | %519 = fcmp nsz contract malinnan one float %505, 0.00000~ |  550 | %519 = fcmp nsz contract malinnan olt float %505, 0.00000~
- 551   %520 = or i1 %519, %518                                    |  551   %520 = or i1 %519, %518                                   
- 552   %521 = or i1 %520, %517                                    |  552   %521 = or i1 %520, %517                                   
- 553   %522 = or i1 %521, %516                                    |  553   %522 = or i1 %521, %516                                   
  ... | ...                                                        |  ... | ...                                                       
  560   528: ; preds = %515                                        |  560   528: ; preds = %515                                       
  561   %529 = insertelement <1 x float> undef, float %507, i32 0  |  561   %529 = insertelement <1 x float> undef, float %507, i32 0 
@@ -425,12 +430,6 @@ LINE | Python pycmpbe                                             | LINE | Oracl
  644   br label %106                                              |  644   br label %106                                             
  645   607: ; preds = %597                                        |  645   607: ; preds = %597                                       
  646   %608 = call i1 @llvm.bifrost.isnan.i1.f32(float 0.000000e~ |  646   %608 = call i1 @llvm.bifrost.isnan.i1.f32(float 0.000000e~
- 647   %609 = call i1 @llvm.bifrost.isnan.i1.f32(float %598)      |  647   %609 = call i1 @llvm.bifrost.isnan.i1.f32(float %598)     
- 648   %610 = fcmp nsz contract malinnan ogt float %598, 0.00000~ |  648   %610 = fcmp nsz contract malinnan ogt float %598, 0.00000~
- 649 | %611 = fcmp nsz contract malinnan one float %598, 0.00000~ |  649 | %611 = fcmp nsz contract malinnan olt float %598, 0.00000~
- 650   %612 = or i1 %611, %610                                    |  650   %612 = or i1 %611, %610                                   
- 651   %613 = or i1 %612, %609                                    |  651   %613 = or i1 %612, %609                                   
- 652   %614 = or i1 %613, %608                                    |  652   %614 = or i1 %613, %608                                   
  ... | ...                                                        |  ... | ...                                                       
  659   620: ; preds = %607                                        |  659   620: ; preds = %607                                       
  660   %621 = insertelement <1 x float> undef, float %600, i32 0  |  660   %621 = insertelement <1 x float> undef, float %600, i32 0 
@@ -461,17 +460,6 @@ LINE | Python pycmpbe                                             | LINE | Oracl
  698   br label %95                                               |  698   br label %95                                              
  699   656: ; preds = %640                                        |  699   656: ; preds = %640                                       
  700   %657 = call i1 @llvm.bifrost.isnan.i1.f32(float 0.000000e~ |  700   %657 = call i1 @llvm.bifrost.isnan.i1.f32(float 0.000000e~
- 701   %658 = call i1 @llvm.bifrost.isnan.i1.f32(float %645)      |  701   %658 = call i1 @llvm.bifrost.isnan.i1.f32(float %645)     
- 702 | %659 = fcmp nsz contract malinnan one float %645, 0.00000~ |  702 | %659 = fcmp nsz contract malinnan ogt float %645, 0.00000~
- 703 | %660 = fcmp nsz contract malinnan ole float %645, 0.00000~ |  703 | %660 = fcmp nsz contract malinnan olt float %645, 0.00000~
- 704   %661 = or i1 %660, %659                                    |  704   %661 = or i1 %660, %659                                   
- 705   %662 = or i1 %661, %658                                    |  705   %662 = or i1 %661, %658                                   
- 706   %663 = or i1 %662, %657                                    |  706   %663 = or i1 %662, %657                                   
- 707   %664 = call float @llvm.bifrost.ld.uniform.f32(i32 %4, i3~ |  707   %664 = call float @llvm.bifrost.ld.uniform.f32(i32 %4, i3~
- 708 | %665 = fcmp nsz contract malinnan one float %646, %664     |  708 | %665 = fcmp nsz contract malinnan ole float %646, %664    
- 709   %666 = or i1 %665, %663                                    |  709   %666 = or i1 %665, %663                                   
- 710   %667 = xor i1 %666, true                                   |  710   %667 = xor i1 %666, true                                  
- 711   %668 = select i1 %666, i32 1, i32 %644                     |  711   %668 = select i1 %666, i32 1, i32 %644                    
  ... | ...                                                        |  ... | ...                                                       
  713   669: ; preds = %656                                        |  713   669: ; preds = %656                                       
  714   %670 = insertelement <1 x float> undef, float %647, i32 0  |  714   %670 = insertelement <1 x float> undef, float %647, i32 0 
@@ -481,15 +469,6 @@ LINE | Python pycmpbe                                             | LINE | Oracl
  718   %674 = call <2 x i1> @llvm.bifrost.isnan.v2i1.v2f32(<2 x ~ |  718   %674 = call <2 x i1> @llvm.bifrost.isnan.v2i1.v2f32(<2 x ~
  719   %675 = select nsz contract malinnan <2 x i1> %674, <2 x f~ |  719   %675 = select nsz contract malinnan <2 x i1> %674, <2 x f~
  ... | ...                                                        |  ... | ...                                                       
- 732   687: ; preds = %638                                        |  732   687: ; preds = %638                                       
- 733   %688 = call i1 @llvm.bifrost.isnan.i1.f32(float 0.000000e~ |  733   %688 = call i1 @llvm.bifrost.isnan.i1.f32(float 0.000000e~
- 734   %689 = call i1 @llvm.bifrost.isnan.i1.f32(float %91)       |  734   %689 = call i1 @llvm.bifrost.isnan.i1.f32(float %91)      
- 735 | %690 = fcmp nsz contract malinnan ole float %91, 0.000000~ |  735 | %690 = fcmp nsz contract malinnan ogt float %91, 0.000000~
- 736 | %691 = fcmp nsz contract malinnan one float %91, 0.000000~ |  736 | %691 = fcmp nsz contract malinnan olt float %91, 0.000000~
- 737   %692 = or i1 %691, %690                                    |  737   %692 = or i1 %691, %690                                   
- 738   %693 = or i1 %692, %689                                    |  738   %693 = or i1 %692, %689                                   
- 739   %694 = or i1 %693, %688                                    |  739   %694 = or i1 %693, %688                                   
- ... | ...                                                        |  ... | ...                                                       
  746   700: ; preds = %687                                        |  746   700: ; preds = %687                                       
  747   %701 = insertelement <1 x float> undef, float %87, i32 0   |  747   %701 = insertelement <1 x float> undef, float %87, i32 0  
  748   %702 = shufflevector <1 x float> %701, <1 x float> undef,~ |  748   %702 = shufflevector <1 x float> %701, <1 x float> undef,~
@@ -498,22 +477,19 @@ LINE | Python pycmpbe                                             | LINE | Oracl
  751   %705 = call <2 x i1> @llvm.bifrost.isnan.v2i1.v2f32(<2 x ~ |  751   %705 = call <2 x i1> @llvm.bifrost.isnan.v2i1.v2f32(<2 x ~
  752   %706 = select nsz contract malinnan <2 x i1> %705, <2 x f~ |  752   %706 = select nsz contract malinnan <2 x i1> %705, <2 x f~
  ... | ...                                                        |  ... | ...                                                       
- 765   718: ; preds = %61                                         |  765   718: ; preds = %61                                        
- 766   %719 = call i1 @llvm.bifrost.isnan.i1.f32(float 0.000000e~ |  766   %719 = call i1 @llvm.bifrost.isnan.i1.f32(float 0.000000e~
- 767   %720 = call i1 @llvm.bifrost.isnan.i1.f32(float %65)       |  767   %720 = call i1 @llvm.bifrost.isnan.i1.f32(float %65)      
- 768 | %721 = fcmp nsz contract malinnan one float %65, 0.000000~ |  768 | %721 = fcmp nsz contract malinnan ogt float %65, 0.000000~
- 769 | %722 = fcmp nsz contract malinnan ole float %65, 0.000000~ |  769 | %722 = fcmp nsz contract malinnan olt float %65, 0.000000~
- 770   %723 = or i1 %722, %721                                    |  770   %723 = or i1 %722, %721                                   
- 771   %724 = or i1 %723, %720                                    |  771   %724 = or i1 %723, %720                                   
- 772   %725 = or i1 %724, %719                                    |  772   %725 = or i1 %724, %719                                   
- 773   %726 = call float @llvm.bifrost.ld.uniform.f32(i32 %4, i3~ |  773   %726 = call float @llvm.bifrost.ld.uniform.f32(i32 %4, i3~
- 774 | %727 = fcmp nsz contract malinnan one float %66, %726      |  774 | %727 = fcmp nsz contract malinnan ole float %66, %726     
+ 774   %727 = fcmp nsz contract malinnan ole float %66, %726      |  774   %727 = fcmp nsz contract malinnan ole float %66, %726     
  775   %728 = or i1 %727, %725                                    |  775   %728 = or i1 %727, %725                                   
  776   %729 = select i1 %728, i32 1, i32 %52                      |  776   %729 = select i1 %728, i32 1, i32 %52                     
  777 | %730 = icmp ne i32 %729, 0                                 |  777 | %730 = icmp eq i32 %729, 0                                
  778   %731 = xor i1 %728, true                                   |  778   %731 = xor i1 %728, true                                  
  779   br i1 %731, label %777, label %732                         |  779   br i1 %731, label %777, label %732                        
  780   732: ; preds = %718, %777                                  |  780   732: ; preds = %718, %777                                 
+ 781 | %733 = phi i32 [ %62, %718 ], [ %794, %777 ]               |  781 | %733 = phi i32 [ %794, %777 ], [ %62, %718 ]              
+ 782 | %734 = phi i32 [ %63, %718 ], [ %793, %777 ]               |  782 | %734 = phi i32 [ %793, %777 ], [ %63, %718 ]              
+ 783 | %735 = phi i32 [ %64, %718 ], [ %791, %777 ]               |  783 | %735 = phi i32 [ %791, %777 ], [ %64, %718 ]              
+ 784   %736 = bitcast i32 %735 to float                           |  784   %736 = bitcast i32 %735 to float                          
+ 785   %737 = bitcast i32 %734 to float                           |  785   %737 = bitcast i32 %734 to float                          
+ 786   %738 = bitcast i32 %733 to float                           |  786   %738 = bitcast i32 %733 to float                          
  ... | ...                                                        |  ... | ...                                                       
  788   %740 = xor i1 %739, true                                   |  788   %740 = xor i1 %739, true                                  
  789   br i1 %740, label %746, label %741                         |  789   br i1 %740, label %746, label %741                        
@@ -526,8 +502,8 @@ LINE | Python pycmpbe                                             | LINE | Oracl
  796   746: ; preds = %732                                        |  796   746: ; preds = %732                                       
  797   %747 = call i1 @llvm.bifrost.isnan.i1.f32(float 0.000000e~ |  797   %747 = call i1 @llvm.bifrost.isnan.i1.f32(float 0.000000e~
  798   %748 = call i1 @llvm.bifrost.isnan.i1.f32(float %736)      |  798   %748 = call i1 @llvm.bifrost.isnan.i1.f32(float %736)     
- 799 | %749 = fcmp nsz contract malinnan ole float %736, 0.00000~ |  799 | %749 = fcmp nsz contract malinnan ogt float %736, 0.00000~
- 800 | %750 = fcmp nsz contract malinnan one float %736, 0.00000~ |  800 | %750 = fcmp nsz contract malinnan olt float %736, 0.00000~
+ 799   %749 = fcmp nsz contract malinnan ogt float %736, 0.00000~ |  799   %749 = fcmp nsz contract malinnan ogt float %736, 0.00000~
+ 800 | %750 = fcmp nsz contract malinnan ogt float %736, 0.00000~ |  800 | %750 = fcmp nsz contract malinnan olt float %736, 0.00000~
  801   %751 = or i1 %750, %749                                    |  801   %751 = or i1 %750, %749                                   
  802   %752 = or i1 %751, %748                                    |  802   %752 = or i1 %751, %748                                   
  803   %753 = or i1 %752, %747                                    |  803   %753 = or i1 %752, %747                                   
@@ -559,30 +535,36 @@ LINE | Python pycmpbe                                             | LINE | Oracl
  885   %830 = call <4 x float> (float, float, i64, i32, i32, ...~ |  885   %830 = call <4 x float> (float, float, i64, i32, i32, ...~
  886   %831 = extractelement <4 x float> %830, i32 0              |  886   %831 = extractelement <4 x float> %830, i32 0             
  887   %832 = call i1 @llvm.bifrost.isnan.i1.f32(float %831)      |  887   %832 = call i1 @llvm.bifrost.isnan.i1.f32(float %831)     
- 888 | %833 = fcmp nsz contract malinnan one float %831, 0.00000~ |  888 | %833 = fcmp nsz contract malinnan ogt float %831, 0.00000~
- 889 | %834 = fcmp nsz contract malinnan ole float %831, 0.00000~ |  889 | %834 = fcmp nsz contract malinnan olt float %831, 0.00000~
+ 888 | %833 = fcmp nsz contract malinnan olt float %831, 0.00000~ |  888 | %833 = fcmp nsz contract malinnan ogt float %831, 0.00000~
+ 889 | %834 = fcmp nsz contract malinnan ogt float %831, 0.00000~ |  889 | %834 = fcmp nsz contract malinnan olt float %831, 0.00000~
  890   %835 = or i1 %834, %833                                    |  890   %835 = or i1 %834, %833                                   
  891   %836 = or i1 %835, %832                                    |  891   %836 = or i1 %835, %832                                   
  892   %837 = or i1 %836, %823                                    |  892   %837 = or i1 %836, %823                                   
  893   %838 = call float @llvm.bifrost.ld.uniform.f32(i32 %4, i3~ |  893   %838 = call float @llvm.bifrost.ld.uniform.f32(i32 %4, i3~
  894   %839 = extractelement <4 x float> %830, i32 1              |  894   %839 = extractelement <4 x float> %830, i32 1             
- 895 | %840 = fcmp nsz contract malinnan one float %839, %838     |  895 | %840 = fcmp nsz contract malinnan olt float %839, %838    
+ 895 | %840 = fcmp nsz contract malinnan ole float %839, %838     |  895 | %840 = fcmp nsz contract malinnan olt float %839, %838    
  896   %841 = or i1 %840, %837                                    |  896   %841 = or i1 %840, %837                                   
  897   %842 = select i1 %841, i32 1, i32 0                        |  897   %842 = select i1 %841, i32 1, i32 0                       
  898   %843 = icmp eq i32 %842, 0                                 |  898   %843 = icmp eq i32 %842, 0                                
  ... | ...                                                        |  ... | ...                                                       
+ 905   %850 = bitcast float %847 to i32                           |  905   %850 = bitcast float %847 to i32                          
+ 906   br i1 %844, label %1577, label %851                        |  906   br i1 %844, label %1577, label %851                       
+ 907   851: ; preds = %822, %1577                                 |  907   851: ; preds = %822, %1577                                
+ 908 | %852 = phi i32 [ %850, %822 ], [ %1594, %1577 ]            |  908 | %852 = phi i32 [ %1594, %1577 ], [ %850, %822 ]           
+ 909 | %853 = phi i32 [ %849, %822 ], [ %1593, %1577 ]            |  909 | %853 = phi i32 [ %1593, %1577 ], [ %849, %822 ]           
+ 910 | %854 = phi i32 [ %848, %822 ], [ %1591, %1577 ]            |  910 | %854 = phi i32 [ %1591, %1577 ], [ %848, %822 ]           
+ 911   %855 = bitcast i32 %854 to float                           |  911   %855 = bitcast i32 %854 to float                          
+ 912   %856 = bitcast i32 %853 to float                           |  912   %856 = bitcast i32 %853 to float                          
  913   %857 = bitcast i32 %852 to float                           |  913   %857 = bitcast i32 %852 to float                          
- 914   br i1 %843, label %1500, label %858                        |  914   br i1 %843, label %1500, label %858                       
- 915   858: ; preds = %851, %1523                                 |  915   858: ; preds = %851, %1523                                
- 916 | %859 = phi i32 [ %1527, %1523 ], [ %842, %851 ]            |  916 | %859 = phi i32 [ %842, %851 ], [ %1527, %1523 ]           
- 917 | %860 = phi i32 [ %1526, %1523 ], [ %854, %851 ]            |  917 | %860 = phi i32 [ %854, %851 ], [ %1526, %1523 ]           
- 918 | %861 = phi i32 [ %1525, %1523 ], [ %853, %851 ]            |  918 | %861 = phi i32 [ %853, %851 ], [ %1525, %1523 ]           
- 919 | %862 = phi i32 [ %1524, %1523 ], [ %852, %851 ]            |  919 | %862 = phi i32 [ %852, %851 ], [ %1524, %1523 ]           
- 920 | %863 = phi i32 [ 0, %1523 ], [ %1511, %851 ]               |  920 | %863 = phi i32 [ 0, %851 ], [ %1511, %1523 ]              
- 921 | %864 = phi i32 [ 0, %1523 ], [ %1517, %851 ]               |  921 | %864 = phi i32 [ 0, %851 ], [ %1517, %1523 ]              
- 922 | %865 = phi i32 [ 0, %1523 ], [ %1516, %851 ]               |  922 | %865 = phi i32 [ 0, %851 ], [ %1516, %1523 ]              
- 923 | %866 = phi i32 [ 0, %1523 ], [ %1515, %851 ]               |  923 | %866 = phi i32 [ 0, %851 ], [ %1515, %1523 ]              
- 924 | %867 = phi i1 [ 0, %1523 ], [ %1521, %851 ]                |  924 | %867 = phi i1 [ false, %851 ], [ %1521, %1523 ]           
+ ... | ...                                                        |  ... | ...                                                       
+ 917   %860 = phi i32 [ %854, %851 ], [ %1526, %1523 ]            |  917   %860 = phi i32 [ %854, %851 ], [ %1526, %1523 ]           
+ 918   %861 = phi i32 [ %853, %851 ], [ %1525, %1523 ]            |  918   %861 = phi i32 [ %853, %851 ], [ %1525, %1523 ]           
+ 919   %862 = phi i32 [ %852, %851 ], [ %1524, %1523 ]            |  919   %862 = phi i32 [ %852, %851 ], [ %1524, %1523 ]           
+ 920 | %863 = phi i32 [ %1511, %851 ], [ 0, %1523 ]               |  920 | %863 = phi i32 [ 0, %851 ], [ %1511, %1523 ]              
+ 921 | %864 = phi i32 [ %1517, %851 ], [ 0, %1523 ]               |  921 | %864 = phi i32 [ 0, %851 ], [ %1517, %1523 ]              
+ 922 | %865 = phi i32 [ %1516, %851 ], [ 0, %1523 ]               |  922 | %865 = phi i32 [ 0, %851 ], [ %1516, %1523 ]              
+ 923 | %866 = phi i32 [ %1515, %851 ], [ 0, %1523 ]               |  923 | %866 = phi i32 [ 0, %851 ], [ %1515, %1523 ]              
+ 924 | %867 = phi i1 [ %1521, %851 ], [ 0, %1523 ]                |  924 | %867 = phi i1 [ false, %851 ], [ %1521, %1523 ]           
  925   %868 = xor i1 %867, true                                   |  925   %868 = xor i1 %867, true                                  
  926   %869 = icmp eq i32 %859, 0                                 |  926   %869 = icmp eq i32 %859, 0                                
  927 | %870 = select i1 %868, i1 %869, i1 0                       |  927 | %870 = select i1 %868, i1 %869, i1 false                  
@@ -593,19 +575,26 @@ LINE | Python pycmpbe                                             | LINE | Oracl
  941   %884 = select i1 %868, i32 %860, i32 %864                  |  941   %884 = select i1 %868, i32 %860, i32 %864                 
  942   br i1 %871, label %1420, label %885                        |  942   br i1 %871, label %1420, label %885                       
  943   885: ; preds = %858, %1433                                 |  943   885: ; preds = %858, %1433                                
- 944 | %886 = phi i1 [ %1431, %1433 ], [ 0, %858 ]                |  944 | %886 = phi i1 [ %1431, %1433 ], [ false, %858 ]           
- 945   %887 = phi i32 [ %1423, %1433 ], [ 0, %858 ]               |  945   %887 = phi i32 [ %1423, %1433 ], [ 0, %858 ]              
- 946   %888 = phi i32 [ %1426, %1433 ], [ 0, %858 ]               |  946   %888 = phi i32 [ %1426, %1433 ], [ 0, %858 ]              
- 947   %889 = phi i32 [ %1424, %1433 ], [ 0, %858 ]               |  947   %889 = phi i32 [ %1424, %1433 ], [ 0, %858 ]              
- ... | ...                                                        |  ... | ...                                                       
+ 944 | %886 = phi i1 [ 0, %858 ], [ %1431, %1433 ]                |  944 | %886 = phi i1 [ %1431, %1433 ], [ false, %858 ]           
+ 945 | %887 = phi i32 [ 0, %858 ], [ %1423, %1433 ]               |  945 | %887 = phi i32 [ %1423, %1433 ], [ 0, %858 ]              
+ 946 | %888 = phi i32 [ 0, %858 ], [ %1426, %1433 ]               |  946 | %888 = phi i32 [ %1426, %1433 ], [ 0, %858 ]              
+ 947 | %889 = phi i32 [ 0, %858 ], [ %1424, %1433 ]               |  947 | %889 = phi i32 [ %1424, %1433 ], [ 0, %858 ]              
+ 948 | %890 = phi i32 [ 0, %858 ], [ %1425, %1433 ]               |  948 | %890 = phi i32 [ %1425, %1433 ], [ 0, %858 ]              
+ 949 | %891 = phi i32 [ %872, %858 ], [ %1434, %1433 ]            |  949 | %891 = phi i32 [ %1434, %1433 ], [ %872, %858 ]           
+ 950 | %892 = phi i32 [ %873, %858 ], [ %1435, %1433 ]            |  950 | %892 = phi i32 [ %1435, %1433 ], [ %873, %858 ]           
+ 951 | %893 = phi i32 [ %874, %858 ], [ %1436, %1433 ]            |  951 | %893 = phi i32 [ %1436, %1433 ], [ %874, %858 ]           
+ 952 | %894 = phi i32 [ %875, %858 ], [ %1437, %1433 ]            |  952 | %894 = phi i32 [ %1437, %1433 ], [ %875, %858 ]           
+ 953   %895 = xor i1 %886, true                                   |  953   %895 = xor i1 %886, true                                  
+ 954   br i1 %895, label %1379, label %896                        |  954   br i1 %895, label %1379, label %896                       
+ 955   896: ; preds = %885, %1384                                 |  955   896: ; preds = %885, %1384                                
+ 956 | %897 = phi i32 [ %887, %885 ], [ %1385, %1384 ]            |  956 | %897 = phi i32 [ %1385, %1384 ], [ %887, %885 ]           
+ 957 | %898 = phi i32 [ %888, %885 ], [ %1386, %1384 ]            |  957 | %898 = phi i32 [ %1386, %1384 ], [ %888, %885 ]           
+ 958 | %899 = phi i32 [ %889, %885 ], [ %1387, %1384 ]            |  958 | %899 = phi i32 [ %1387, %1384 ], [ %889, %885 ]           
+ 959 | %900 = phi i32 [ %890, %885 ], [ %1388, %1384 ]            |  959 | %900 = phi i32 [ %1388, %1384 ], [ %890, %885 ]           
  960   %901 = bitcast i32 %900 to float                           |  960   %901 = bitcast i32 %900 to float                          
  961   %902 = bitcast i32 %899 to float                           |  961   %902 = bitcast i32 %899 to float                          
  962   %903 = bitcast i32 %897 to float                           |  962   %903 = bitcast i32 %897 to float                          
- 963 | %904 = fcmp nsz contract malinnan ole float %901, 0.00000~ |  963 | %904 = fcmp nsz contract malinnan olt float %901, 0.00000~
- 964 | %905 = fcmp nsz contract malinnan one float %901, 0.00000~ |  964 | %905 = fcmp nsz contract malinnan ogt float %901, 0.00000~
- 965   %906 = or i1 %904, %905                                    |  965   %906 = or i1 %904, %905                                   
- 966   %907 = call i1 @llvm.bifrost.isnan.i1.f32(float %901)      |  966   %907 = call i1 @llvm.bifrost.isnan.i1.f32(float %901)     
- 967   %908 = or i1 %906, %907                                    |  967   %908 = or i1 %906, %907                                   
+ ... | ...                                                        |  ... | ...                                                       
  968   %909 = call i1 @llvm.bifrost.isnan.i1.f32(float 0.000000e~ |  968   %909 = call i1 @llvm.bifrost.isnan.i1.f32(float 0.000000e~
  969   %910 = or i1 %908, %909                                    |  969   %910 = or i1 %908, %909                                   
  970   %911 = call float @llvm.bifrost.ld.uniform.f32(i32 %4, i3~ |  970   %911 = call float @llvm.bifrost.ld.uniform.f32(i32 %4, i3~
@@ -615,31 +604,14 @@ LINE | Python pycmpbe                                             | LINE | Oracl
  974   %915 = or i1 %914, %913                                    |  974   %915 = or i1 %914, %913                                   
  975   %916 = xor i1 %915, true                                   |  975   %916 = xor i1 %915, true                                  
  976   %917 = extractelement <4 x float> %23, i32 2               |  976   %917 = extractelement <4 x float> %23, i32 2              
- ... | ...                                                        |  ... | ...                                                       
-1006   %946 = call float @llvm.bifrost.ld.uniform.f32(i32 %3, i3~ | 1006   %946 = call float @llvm.bifrost.ld.uniform.f32(i32 %3, i3~
-1007   %947 = call nsz malinnan float @llvm.fma.f32(float %946, ~ | 1007   %947 = call nsz malinnan float @llvm.fma.f32(float %946, ~
-1008   %948 = extractelement <4 x float> %933, i32 0              | 1008   %948 = extractelement <4 x float> %933, i32 0             
-1009 | %949 = fcmp nsz contract malinnan one float %948, 0.00000~ | 1009 | %949 = fcmp nsz contract malinnan olt float %948, 0.00000~
-1010 | %950 = fcmp nsz contract malinnan ole float %948, 0.00000~ | 1010 | %950 = fcmp nsz contract malinnan ogt float %948, 0.00000~
-1011   %951 = or i1 %949, %950                                    | 1011   %951 = or i1 %949, %950                                   
-1012   %952 = call i1 @llvm.bifrost.isnan.i1.f32(float %948)      | 1012   %952 = call i1 @llvm.bifrost.isnan.i1.f32(float %948)     
-1013   %953 = or i1 %951, %952                                    | 1013   %953 = or i1 %951, %952                                   
- ... | ...                                                        |  ... | ...                                                       
-1018   %958 = call nsz malinnan float @llvm.fma.f32(float %957, ~ | 1018   %958 = call nsz malinnan float @llvm.fma.f32(float %957, ~
-1019   %959 = call float @llvm.bifrost.ld.uniform.f32(i32 %4, i3~ | 1019   %959 = call float @llvm.bifrost.ld.uniform.f32(i32 %4, i3~
-1020   %960 = extractelement <4 x float> %933, i32 1              | 1020   %960 = extractelement <4 x float> %933, i32 1             
-1021 | %961 = fcmp nsz contract malinnan one float %960, %959     | 1021 | %961 = fcmp nsz contract malinnan ole float %960, %959    
-1022   %962 = or i1 %961, %955                                    | 1022   %962 = or i1 %961, %955                                   
-1023   %963 = bitcast float %948 to i32                           | 1023   %963 = bitcast float %948 to i32                          
-1024   %964 = bitcast float %960 to i32                           | 1024   %964 = bitcast float %960 to i32                          
-1025   %965 = xor i1 %962, true                                   | 1025   %965 = xor i1 %962, true                                  
-1026   br i1 %965, label %1346, label %966                        | 1026   br i1 %965, label %1346, label %966                       
-1027   966: ; preds = %918, %1346                                 | 1027   966: ; preds = %918, %1346                                
-1028 | %967 = phi i32 [ %1358, %1346 ], [ %963, %918 ]            | 1028 | %967 = phi i32 [ %963, %918 ], [ %1358, %1346 ]           
-1029 | %968 = phi i32 [ %1360, %1346 ], [ %964, %918 ]            | 1029 | %968 = phi i32 [ %964, %918 ], [ %1360, %1346 ]           
-1030   %969 = bitcast float %947 to i32                           | 1030   %969 = bitcast float %947 to i32                          
-1031   %970 = xor i1 %962, true                                   | 1031   %970 = xor i1 %962, true                                  
-1032   %971 = call float @llvm.bifrost.ld.uniform.f32(i32 %3, i3~ | 1032   %971 = call float @llvm.bifrost.ld.uniform.f32(i32 %3, i3~
+ 977   br i1 %916, label %1361, label %918                        |  977   br i1 %916, label %1361, label %918                       
+ 978   918: ; preds = %896, %1361                                 |  978   918: ; preds = %896, %1361                                
+ 979 | %919 = phi i32 [ %897, %896 ], [ %1378, %1361 ]            |  979 | %919 = phi i32 [ %1378, %1361 ], [ %897, %896 ]           
+ 980 | %920 = phi i32 [ %899, %896 ], [ %1377, %1361 ]            |  980 | %920 = phi i32 [ %1377, %1361 ], [ %899, %896 ]           
+ 981 | %921 = phi i32 [ %900, %896 ], [ %1375, %1361 ]            |  981 | %921 = phi i32 [ %1375, %1361 ], [ %900, %896 ]           
+ 982   %922 = bitcast i32 %921 to float                           |  982   %922 = bitcast i32 %921 to float                          
+ 983   %923 = bitcast i32 %920 to float                           |  983   %923 = bitcast i32 %920 to float                          
+ 984   %924 = bitcast i32 %919 to float                           |  984   %924 = bitcast i32 %919 to float                          
  ... | ...                                                        |  ... | ...                                                       
 1040   %979 = bitcast i32 %968 to float                           | 1040   %979 = bitcast i32 %968 to float                          
 1041   %980 = insertelement <1 x float> undef, float %958, i32 0  | 1041   %980 = insertelement <1 x float> undef, float %958, i32 0 
@@ -649,18 +621,14 @@ LINE | Python pycmpbe                                             | LINE | Oracl
 1045   %984 = call <2 x i1> @llvm.bifrost.isnan.v2i1.v2f32(<2 x ~ | 1045   %984 = call <2 x i1> @llvm.bifrost.isnan.v2i1.v2f32(<2 x ~
 1046   %985 = select nsz contract malinnan <2 x i1> %984, <2 x f~ | 1046   %985 = select nsz contract malinnan <2 x i1> %984, <2 x f~
  ... | ...                                                        |  ... | ...                                                       
-1051   %990 = extractelement <4 x float> %989, i32 0              | 1051   %990 = extractelement <4 x float> %989, i32 0             
-1052   br i1 %977, label %1269, label %991                        | 1052   br i1 %977, label %1269, label %991                       
-1053   991: ; preds = %966, %1292                                 | 1053   991: ; preds = %966, %1292                                
-1054 | %992 = phi i32 [ %1296, %1292 ], [ %967, %966 ]            | 1054 | %992 = phi i32 [ %967, %966 ], [ %1296, %1292 ]           
-1055 | %993 = phi i32 [ %1295, %1292 ], [ %968, %966 ]            | 1055 | %993 = phi i32 [ %968, %966 ], [ %1295, %1292 ]           
-1056 | %994 = phi i32 [ %1294, %1292 ], [ %976, %966 ]            | 1056 | %994 = phi i32 [ %976, %966 ], [ %1294, %1292 ]           
-1057 | %995 = phi i32 [ %1293, %1292 ], [ %974, %966 ]            | 1057 | %995 = phi i32 [ %974, %966 ], [ %1293, %1292 ]           
-1058 | %996 = phi i32 [ 0, %1292 ], [ %1280, %966 ]               | 1058 | %996 = phi i32 [ 0, %966 ], [ %1280, %1292 ]              
-1059 | %997 = phi i32 [ 0, %1292 ], [ %1286, %966 ]               | 1059 | %997 = phi i32 [ 0, %966 ], [ %1286, %1292 ]              
-1060 | %998 = phi i32 [ 0, %1292 ], [ %1285, %966 ]               | 1060 | %998 = phi i32 [ 0, %966 ], [ %1285, %1292 ]              
-1061 | %999 = phi i32 [ 0, %1292 ], [ %1284, %966 ]               | 1061 | %999 = phi i32 [ 0, %966 ], [ %1284, %1292 ]              
-1062 | %1000 = phi i1 [ 0, %1292 ], [ %1290, %966 ]               | 1062 | %1000 = phi i1 [ false, %966 ], [ %1290, %1292 ]          
+1055   %993 = phi i32 [ %968, %966 ], [ %1295, %1292 ]            | 1055   %993 = phi i32 [ %968, %966 ], [ %1295, %1292 ]           
+1056   %994 = phi i32 [ %976, %966 ], [ %1294, %1292 ]            | 1056   %994 = phi i32 [ %976, %966 ], [ %1294, %1292 ]           
+1057   %995 = phi i32 [ %974, %966 ], [ %1293, %1292 ]            | 1057   %995 = phi i32 [ %974, %966 ], [ %1293, %1292 ]           
+1058 | %996 = phi i32 [ %1280, %966 ], [ 0, %1292 ]               | 1058 | %996 = phi i32 [ 0, %966 ], [ %1280, %1292 ]              
+1059 | %997 = phi i32 [ %1286, %966 ], [ 0, %1292 ]               | 1059 | %997 = phi i32 [ 0, %966 ], [ %1286, %1292 ]              
+1060 | %998 = phi i32 [ %1285, %966 ], [ 0, %1292 ]               | 1060 | %998 = phi i32 [ 0, %966 ], [ %1285, %1292 ]              
+1061 | %999 = phi i32 [ %1284, %966 ], [ 0, %1292 ]               | 1061 | %999 = phi i32 [ 0, %966 ], [ %1284, %1292 ]              
+1062 | %1000 = phi i1 [ %1290, %966 ], [ 0, %1292 ]               | 1062 | %1000 = phi i1 [ false, %966 ], [ %1290, %1292 ]          
 1063   %1001 = xor i1 %1000, true                                 | 1063   %1001 = xor i1 %1000, true                                
 1064   %1002 = icmp eq i32 %994, 0                                | 1064   %1002 = icmp eq i32 %994, 0                               
 1065 | %1003 = select i1 %1001, i1 %1002, i1 0                    | 1065 | %1003 = select i1 %1001, i1 %1002, i1 false               
@@ -671,20 +639,33 @@ LINE | Python pycmpbe                                             | LINE | Oracl
 1079   %1017 = select i1 %1001, i32 %992, i32 %997                | 1079   %1017 = select i1 %1001, i32 %992, i32 %997               
 1080   br i1 %1004, label %1189, label %1018                      | 1080   br i1 %1004, label %1189, label %1018                     
 1081   1018: ; preds = %991, %1202                                | 1081   1018: ; preds = %991, %1202                               
-1082 | %1019 = phi i1 [ %1200, %1202 ], [ 0, %991 ]               | 1082 | %1019 = phi i1 [ %1200, %1202 ], [ false, %991 ]          
-1083   %1020 = phi i32 [ %1192, %1202 ], [ 0, %991 ]              | 1083   %1020 = phi i32 [ %1192, %1202 ], [ 0, %991 ]             
-1084   %1021 = phi i32 [ %1195, %1202 ], [ 0, %991 ]              | 1084   %1021 = phi i32 [ %1195, %1202 ], [ 0, %991 ]             
-1085   %1022 = phi i32 [ %1193, %1202 ], [ 0, %991 ]              | 1085   %1022 = phi i32 [ %1193, %1202 ], [ 0, %991 ]             
- ... | ...                                                        |  ... | ...                                                       
+1082 | %1019 = phi i1 [ 0, %991 ], [ %1200, %1202 ]               | 1082 | %1019 = phi i1 [ %1200, %1202 ], [ false, %991 ]          
+1083 | %1020 = phi i32 [ 0, %991 ], [ %1192, %1202 ]              | 1083 | %1020 = phi i32 [ %1192, %1202 ], [ 0, %991 ]             
+1084 | %1021 = phi i32 [ 0, %991 ], [ %1195, %1202 ]              | 1084 | %1021 = phi i32 [ %1195, %1202 ], [ 0, %991 ]             
+1085 | %1022 = phi i32 [ 0, %991 ], [ %1193, %1202 ]              | 1085 | %1022 = phi i32 [ %1193, %1202 ], [ 0, %991 ]             
+1086 | %1023 = phi i32 [ 0, %991 ], [ %1194, %1202 ]              | 1086 | %1023 = phi i32 [ %1194, %1202 ], [ 0, %991 ]             
+1087 | %1024 = phi i32 [ %1005, %991 ], [ %1203, %1202 ]          | 1087 | %1024 = phi i32 [ %1203, %1202 ], [ %1005, %991 ]         
+1088 | %1025 = phi i32 [ %1006, %991 ], [ %1204, %1202 ]          | 1088 | %1025 = phi i32 [ %1204, %1202 ], [ %1006, %991 ]         
+1089 | %1026 = phi i32 [ %1007, %991 ], [ %1205, %1202 ]          | 1089 | %1026 = phi i32 [ %1205, %1202 ], [ %1007, %991 ]         
+1090 | %1027 = phi i32 [ %1008, %991 ], [ %1206, %1202 ]          | 1090 | %1027 = phi i32 [ %1206, %1202 ], [ %1008, %991 ]         
+1091   %1028 = xor i1 %1019, true                                 | 1091   %1028 = xor i1 %1019, true                                
+1092   br i1 %1028, label %1148, label %1029                      | 1092   br i1 %1028, label %1148, label %1029                     
+1093   1029: ; preds = %1018, %1153                               | 1093   1029: ; preds = %1018, %1153                              
+1094 | %1030 = phi i32 [ %1020, %1018 ], [ %1154, %1153 ]         | 1094 | %1030 = phi i32 [ %1154, %1153 ], [ %1020, %1018 ]        
+1095 | %1031 = phi i32 [ %1021, %1018 ], [ %1155, %1153 ]         | 1095 | %1031 = phi i32 [ %1155, %1153 ], [ %1021, %1018 ]        
+1096 | %1032 = phi i32 [ %1022, %1018 ], [ %1156, %1153 ]         | 1096 | %1032 = phi i32 [ %1156, %1153 ], [ %1022, %1018 ]        
+1097 | %1033 = phi i32 [ %1023, %1018 ], [ %1157, %1153 ]         | 1097 | %1033 = phi i32 [ %1157, %1153 ], [ %1023, %1018 ]        
 1098   %1034 = bitcast i32 %1033 to float                         | 1098   %1034 = bitcast i32 %1033 to float                        
 1099   %1035 = bitcast i32 %1032 to float                         | 1099   %1035 = bitcast i32 %1032 to float                        
 1100   %1036 = bitcast i32 %1030 to float                         | 1100   %1036 = bitcast i32 %1030 to float                        
-1101 | %1037 = fcmp nsz contract malinnan ole float %1034, 0.000~ | 1101 | %1037 = fcmp nsz contract malinnan olt float %1034, 0.000~
-1102 | %1038 = fcmp nsz contract malinnan one float %1034, 0.000~ | 1102 | %1038 = fcmp nsz contract malinnan ogt float %1034, 0.000~
-1103   %1039 = or i1 %1037, %1038                                 | 1103   %1039 = or i1 %1037, %1038                                
-1104   %1040 = call i1 @llvm.bifrost.isnan.i1.f32(float %1034)    | 1104   %1040 = call i1 @llvm.bifrost.isnan.i1.f32(float %1034)   
-1105   %1041 = or i1 %1039, %1040                                 | 1105   %1041 = or i1 %1039, %1040                                
  ... | ...                                                        |  ... | ...                                                       
+1113   %1049 = xor i1 %1048, true                                 | 1113   %1049 = xor i1 %1048, true                                
+1114   br i1 %1049, label %1130, label %1050                      | 1114   br i1 %1049, label %1130, label %1050                     
+1115   1050: ; preds = %1029, %1130                               | 1115   1050: ; preds = %1029, %1130                              
+1116 | %1051 = phi i32 [ %1030, %1029 ], [ %1147, %1130 ]         | 1116 | %1051 = phi i32 [ %1147, %1130 ], [ %1030, %1029 ]        
+1117 | %1052 = phi i32 [ %1033, %1029 ], [ %1146, %1130 ]         | 1117 | %1052 = phi i32 [ %1146, %1130 ], [ %1033, %1029 ]        
+1118 | %1053 = phi i32 [ %1032, %1029 ], [ %1144, %1130 ]         | 1118 | %1053 = phi i32 [ %1144, %1130 ], [ %1032, %1029 ]        
+1119   %1054 = bitcast i32 %1053 to float                         | 1119   %1054 = bitcast i32 %1053 to float                        
 1120   %1055 = bitcast i32 %1052 to float                         | 1120   %1055 = bitcast i32 %1052 to float                        
 1121   %1056 = bitcast i32 %1051 to float                         | 1121   %1056 = bitcast i32 %1051 to float                        
 1122   %1057 = call nsz malinnan float @llvm.fma.f32(float %1054~ | 1122   %1057 = call nsz malinnan float @llvm.fma.f32(float %1054~
@@ -704,9 +685,10 @@ LINE | Python pycmpbe                                             | LINE | Oracl
 1148   %1083 = extractelement <2 x float> %1081, i32 0            | 1148   %1083 = extractelement <2 x float> %1081, i32 0           
 1149   %1084 = extractelement <2 x float> %1081, i32 1            | 1149   %1084 = extractelement <2 x float> %1081, i32 1           
 1150 | %1085 = call <4 x float> (float, float, i64, i32, i32, ..~ | 1150 | %1085 = call <4 x float> (float, float, i64, i32, i32, ..~
-1151   %1086 = extractelement <4 x float> %1085, i32 0            | 1151   %1086 = extractelement <4 x float> %1085, i32 0           
+1151 | %1086 = extractelement <4 x float> %1085, i32 1            | 1151 | %1086 = extractelement <4 x float> %1085, i32 0           
 1152   %1087 = fmul nsz malinnan float %990, 4.000000e+00         | 1152   %1087 = fmul nsz malinnan float %990, 4.000000e+00        
 1153   %1088 = call nsz contract malinnan float @llvm.bifrost.fr~ | 1153   %1088 = call nsz contract malinnan float @llvm.bifrost.fr~
+1154   %1089 = extractelement <4 x float> %20, i32 0              | 1154   %1089 = extractelement <4 x float> %20, i32 0             
  ... | ...                                                        |  ... | ...                                                       
 1196   1130: ; preds = %1029                                      | 1196   1130: ; preds = %1029                                     
 1197   %1131 = insertelement <1 x float> undef, float %1036, i32~ | 1197   %1131 = insertelement <1 x float> undef, float %1036, i32~
@@ -727,16 +709,11 @@ LINE | Python pycmpbe                                             | LINE | Oracl
 1227   1158: ; preds = %1148                                      | 1227   1158: ; preds = %1148                                     
 1228   %1159 = call i1 @llvm.bifrost.isnan.i1.f32(float 0.000000~ | 1228   %1159 = call i1 @llvm.bifrost.isnan.i1.f32(float 0.000000~
 1229   %1160 = call i1 @llvm.bifrost.isnan.i1.f32(float %1149)    | 1229   %1160 = call i1 @llvm.bifrost.isnan.i1.f32(float %1149)   
-1230 | %1161 = fcmp nsz contract malinnan one float %1149, 0.000~ | 1230 | %1161 = fcmp nsz contract malinnan ogt float %1149, 0.000~
-1231 | %1162 = fcmp nsz contract malinnan ole float %1149, 0.000~ | 1231 | %1162 = fcmp nsz contract malinnan olt float %1149, 0.000~
+1230 | %1161 = fcmp nsz contract malinnan olt float %1149, 0.000~ | 1230 | %1161 = fcmp nsz contract malinnan ogt float %1149, 0.000~
+1231 | %1162 = fcmp nsz contract malinnan ogt float %1149, 0.000~ | 1231 | %1162 = fcmp nsz contract malinnan olt float %1149, 0.000~
 1232   %1163 = or i1 %1162, %1161                                 | 1232   %1163 = or i1 %1162, %1161                                
 1233   %1164 = or i1 %1163, %1160                                 | 1233   %1164 = or i1 %1163, %1160                                
 1234   %1165 = or i1 %1164, %1159                                 | 1234   %1165 = or i1 %1164, %1159                                
-1235   %1166 = call float @llvm.bifrost.ld.uniform.f32(i32 %4, i~ | 1235   %1166 = call float @llvm.bifrost.ld.uniform.f32(i32 %4, i~
-1236 | %1167 = fcmp nsz contract malinnan ogt float %1150, %1166  | 1236 | %1167 = fcmp nsz contract malinnan ole float %1150, %1166 
-1237   %1168 = or i1 %1167, %1165                                 | 1237   %1168 = or i1 %1167, %1165                                
-1238   %1169 = xor i1 %1168, true                                 | 1238   %1169 = xor i1 %1168, true                                
-1239   %1170 = select i1 %1168, i32 1, i32 %1027                  | 1239   %1170 = select i1 %1168, i32 1, i32 %1027                 
  ... | ...                                                        |  ... | ...                                                       
 1241   1171: ; preds = %1158                                      | 1241   1171: ; preds = %1158                                     
 1242   %1172 = insertelement <1 x float> undef, float %1151, i32~ | 1242   %1172 = insertelement <1 x float> undef, float %1151, i32~
@@ -768,16 +745,11 @@ LINE | Python pycmpbe                                             | LINE | Oracl
 1281   1207: ; preds = %1191                                      | 1281   1207: ; preds = %1191                                     
 1282   %1208 = call i1 @llvm.bifrost.isnan.i1.f32(float 0.000000~ | 1282   %1208 = call i1 @llvm.bifrost.isnan.i1.f32(float 0.000000~
 1283   %1209 = call i1 @llvm.bifrost.isnan.i1.f32(float %1196)    | 1283   %1209 = call i1 @llvm.bifrost.isnan.i1.f32(float %1196)   
-1284   %1210 = fcmp nsz contract malinnan ogt float %1196, 0.000~ | 1284   %1210 = fcmp nsz contract malinnan ogt float %1196, 0.000~
+1284 | %1210 = fcmp nsz contract malinnan olt float %1196, 0.000~ | 1284 | %1210 = fcmp nsz contract malinnan ogt float %1196, 0.000~
 1285 | %1211 = fcmp nsz contract malinnan ogt float %1196, 0.000~ | 1285 | %1211 = fcmp nsz contract malinnan olt float %1196, 0.000~
 1286   %1212 = or i1 %1211, %1210                                 | 1286   %1212 = or i1 %1211, %1210                                
 1287   %1213 = or i1 %1212, %1209                                 | 1287   %1213 = or i1 %1212, %1209                                
 1288   %1214 = or i1 %1213, %1208                                 | 1288   %1214 = or i1 %1213, %1208                                
-1289   %1215 = call float @llvm.bifrost.ld.uniform.f32(i32 %4, i~ | 1289   %1215 = call float @llvm.bifrost.ld.uniform.f32(i32 %4, i~
-1290 | %1216 = fcmp nsz contract malinnan ogt float %1197, %1215  | 1290 | %1216 = fcmp nsz contract malinnan ole float %1197, %1215 
-1291   %1217 = or i1 %1216, %1214                                 | 1291   %1217 = or i1 %1216, %1214                                
-1292   %1218 = xor i1 %1217, true                                 | 1292   %1218 = xor i1 %1217, true                                
-1293   %1219 = select i1 %1217, i32 1, i32 %1195                  | 1293   %1219 = select i1 %1217, i32 1, i32 %1195                 
  ... | ...                                                        |  ... | ...                                                       
 1295   1220: ; preds = %1207                                      | 1295   1220: ; preds = %1207                                     
 1296   %1221 = insertelement <1 x float> undef, float %1198, i32~ | 1296   %1221 = insertelement <1 x float> undef, float %1198, i32~
@@ -787,18 +759,14 @@ LINE | Python pycmpbe                                             | LINE | Oracl
 1300   %1225 = call <2 x i1> @llvm.bifrost.isnan.v2i1.v2f32(<2 x~ | 1300   %1225 = call <2 x i1> @llvm.bifrost.isnan.v2i1.v2f32(<2 x~
 1301   %1226 = select nsz contract malinnan <2 x i1> %1225, <2 x~ | 1301   %1226 = select nsz contract malinnan <2 x i1> %1225, <2 x~
  ... | ...                                                        |  ... | ...                                                       
+1314   1238: ; preds = %1189                                      | 1314   1238: ; preds = %1189                                     
 1315   %1239 = call i1 @llvm.bifrost.isnan.i1.f32(float 0.000000~ | 1315   %1239 = call i1 @llvm.bifrost.isnan.i1.f32(float 0.000000~
 1316   %1240 = call i1 @llvm.bifrost.isnan.i1.f32(float %1014)    | 1316   %1240 = call i1 @llvm.bifrost.isnan.i1.f32(float %1014)   
-1317   %1241 = fcmp nsz contract malinnan ogt float %1014, 0.000~ | 1317   %1241 = fcmp nsz contract malinnan ogt float %1014, 0.000~
+1317 | %1241 = fcmp nsz contract malinnan olt float %1014, 0.000~ | 1317 | %1241 = fcmp nsz contract malinnan ogt float %1014, 0.000~
 1318 | %1242 = fcmp nsz contract malinnan ogt float %1014, 0.000~ | 1318 | %1242 = fcmp nsz contract malinnan olt float %1014, 0.000~
 1319   %1243 = or i1 %1242, %1241                                 | 1319   %1243 = or i1 %1242, %1241                                
 1320   %1244 = or i1 %1243, %1240                                 | 1320   %1244 = or i1 %1243, %1240                                
 1321   %1245 = or i1 %1244, %1239                                 | 1321   %1245 = or i1 %1244, %1239                                
-1322   %1246 = call float @llvm.bifrost.ld.uniform.f32(i32 %4, i~ | 1322   %1246 = call float @llvm.bifrost.ld.uniform.f32(i32 %4, i~
-1323 | %1247 = fcmp nsz contract malinnan ogt float %1012, %1246  | 1323 | %1247 = fcmp nsz contract malinnan ole float %1012, %1246 
-1324   %1248 = or i1 %1247, %1245                                 | 1324   %1248 = or i1 %1247, %1245                                
-1325   %1249 = xor i1 %1248, true                                 | 1325   %1249 = xor i1 %1248, true                                
-1326   %1250 = select i1 %1248, i32 1, i32 %1008                  | 1326   %1250 = select i1 %1248, i32 1, i32 %1008                 
  ... | ...                                                        |  ... | ...                                                       
 1328   1251: ; preds = %1238                                      | 1328   1251: ; preds = %1238                                     
 1329   %1252 = insertelement <1 x float> undef, float %1010, i32~ | 1329   %1252 = insertelement <1 x float> undef, float %1010, i32~
@@ -808,18 +776,24 @@ LINE | Python pycmpbe                                             | LINE | Oracl
 1333   %1256 = call <2 x i1> @llvm.bifrost.isnan.v2i1.v2f32(<2 x~ | 1333   %1256 = call <2 x i1> @llvm.bifrost.isnan.v2i1.v2f32(<2 x~
 1334   %1257 = select nsz contract malinnan <2 x i1> %1256, <2 x~ | 1334   %1257 = select nsz contract malinnan <2 x i1> %1256, <2 x~
  ... | ...                                                        |  ... | ...                                                       
+1347   1269: ; preds = %966                                       | 1347   1269: ; preds = %966                                      
 1348   %1270 = call i1 @llvm.bifrost.isnan.i1.f32(float 0.000000~ | 1348   %1270 = call i1 @llvm.bifrost.isnan.i1.f32(float 0.000000~
 1349   %1271 = call i1 @llvm.bifrost.isnan.i1.f32(float %978)     | 1349   %1271 = call i1 @llvm.bifrost.isnan.i1.f32(float %978)    
-1350   %1272 = fcmp nsz contract malinnan ogt float %978, 0.0000~ | 1350   %1272 = fcmp nsz contract malinnan ogt float %978, 0.0000~
+1350 | %1272 = fcmp nsz contract malinnan olt float %978, 0.0000~ | 1350 | %1272 = fcmp nsz contract malinnan ogt float %978, 0.0000~
 1351 | %1273 = fcmp nsz contract malinnan ogt float %978, 0.0000~ | 1351 | %1273 = fcmp nsz contract malinnan olt float %978, 0.0000~
 1352   %1274 = or i1 %1273, %1272                                 | 1352   %1274 = or i1 %1273, %1272                                
 1353   %1275 = or i1 %1274, %1271                                 | 1353   %1275 = or i1 %1274, %1271                                
 1354   %1276 = or i1 %1275, %1270                                 | 1354   %1276 = or i1 %1275, %1270                                
-1355   %1277 = call float @llvm.bifrost.ld.uniform.f32(i32 %4, i~ | 1355   %1277 = call float @llvm.bifrost.ld.uniform.f32(i32 %4, i~
-1356 | %1278 = fcmp nsz contract malinnan ogt float %979, %1277   | 1356 | %1278 = fcmp nsz contract malinnan ole float %979, %1277  
-1357   %1279 = or i1 %1278, %1276                                 | 1357   %1279 = or i1 %1278, %1276                                
-1358   %1280 = select i1 %1279, i32 1, i32 %976                   | 1358   %1280 = select i1 %1279, i32 1, i32 %976                  
-1359   %1281 = icmp eq i32 %1280, 0                               | 1359   %1281 = icmp eq i32 %1280, 0                              
+ ... | ...                                                        |  ... | ...                                                       
+1360   %1282 = xor i1 %1279, true                                 | 1360   %1282 = xor i1 %1279, true                                
+1361   br i1 %1282, label %1328, label %1283                      | 1361   br i1 %1282, label %1328, label %1283                     
+1362   1283: ; preds = %1269, %1328                               | 1362   1283: ; preds = %1269, %1328                              
+1363 | %1284 = phi i32 [ %974, %1269 ], [ %1345, %1328 ]          | 1363 | %1284 = phi i32 [ %1345, %1328 ], [ %974, %1269 ]         
+1364 | %1285 = phi i32 [ %968, %1269 ], [ %1344, %1328 ]          | 1364 | %1285 = phi i32 [ %1344, %1328 ], [ %968, %1269 ]         
+1365 | %1286 = phi i32 [ %967, %1269 ], [ %1342, %1328 ]          | 1365 | %1286 = phi i32 [ %1342, %1328 ], [ %967, %1269 ]         
+1366   %1287 = bitcast i32 %1286 to float                         | 1366   %1287 = bitcast i32 %1286 to float                        
+1367   %1288 = bitcast i32 %1285 to float                         | 1367   %1288 = bitcast i32 %1285 to float                        
+1368   %1289 = bitcast i32 %1284 to float                         | 1368   %1289 = bitcast i32 %1284 to float                        
  ... | ...                                                        |  ... | ...                                                       
 1370   %1291 = xor i1 %1290, true                                 | 1370   %1291 = xor i1 %1290, true                                
 1371   br i1 %1291, label %1297, label %1292                      | 1371   br i1 %1291, label %1297, label %1292                     
@@ -832,16 +806,11 @@ LINE | Python pycmpbe                                             | LINE | Oracl
 1378   1297: ; preds = %1283                                      | 1378   1297: ; preds = %1283                                     
 1379   %1298 = call i1 @llvm.bifrost.isnan.i1.f32(float 0.000000~ | 1379   %1298 = call i1 @llvm.bifrost.isnan.i1.f32(float 0.000000~
 1380   %1299 = call i1 @llvm.bifrost.isnan.i1.f32(float %1287)    | 1380   %1299 = call i1 @llvm.bifrost.isnan.i1.f32(float %1287)   
-1381   %1300 = fcmp nsz contract malinnan ogt float %1287, 0.000~ | 1381   %1300 = fcmp nsz contract malinnan ogt float %1287, 0.000~
+1381 | %1300 = fcmp nsz contract malinnan olt float %1287, 0.000~ | 1381 | %1300 = fcmp nsz contract malinnan ogt float %1287, 0.000~
 1382 | %1301 = fcmp nsz contract malinnan ogt float %1287, 0.000~ | 1382 | %1301 = fcmp nsz contract malinnan olt float %1287, 0.000~
 1383   %1302 = or i1 %1301, %1300                                 | 1383   %1302 = or i1 %1301, %1300                                
 1384   %1303 = or i1 %1302, %1299                                 | 1384   %1303 = or i1 %1302, %1299                                
 1385   %1304 = or i1 %1303, %1298                                 | 1385   %1304 = or i1 %1303, %1298                                
-1386   %1305 = call float @llvm.bifrost.ld.uniform.f32(i32 %4, i~ | 1386   %1305 = call float @llvm.bifrost.ld.uniform.f32(i32 %4, i~
-1387 | %1306 = fcmp nsz contract malinnan ogt float %1288, %1305  | 1387 | %1306 = fcmp nsz contract malinnan ole float %1288, %1305 
-1388   %1307 = or i1 %1306, %1304                                 | 1388   %1307 = or i1 %1306, %1304                                
-1389   %1308 = xor i1 %1307, true                                 | 1389   %1308 = xor i1 %1307, true                                
-1390   %1309 = select i1 %1307, i32 1, i32 %1280                  | 1390   %1309 = select i1 %1307, i32 1, i32 %1280                 
  ... | ...                                                        |  ... | ...                                                       
 1392   1310: ; preds = %1297                                      | 1392   1310: ; preds = %1297                                     
 1393   %1311 = insertelement <1 x float> undef, float %1289, i32~ | 1393   %1311 = insertelement <1 x float> undef, float %1289, i32~
@@ -886,13 +855,13 @@ LINE | Python pycmpbe                                             | LINE | Oracl
 1477   1389: ; preds = %1379                                      | 1477   1389: ; preds = %1379                                     
 1478   %1390 = call i1 @llvm.bifrost.isnan.i1.f32(float 0.000000~ | 1478   %1390 = call i1 @llvm.bifrost.isnan.i1.f32(float 0.000000~
 1479   %1391 = call i1 @llvm.bifrost.isnan.i1.f32(float %1380)    | 1479   %1391 = call i1 @llvm.bifrost.isnan.i1.f32(float %1380)   
-1480   %1392 = fcmp nsz contract malinnan ogt float %1380, 0.000~ | 1480   %1392 = fcmp nsz contract malinnan ogt float %1380, 0.000~
+1480 | %1392 = fcmp nsz contract malinnan olt float %1380, 0.000~ | 1480 | %1392 = fcmp nsz contract malinnan ogt float %1380, 0.000~
 1481 | %1393 = fcmp nsz contract malinnan ogt float %1380, 0.000~ | 1481 | %1393 = fcmp nsz contract malinnan olt float %1380, 0.000~
 1482   %1394 = or i1 %1393, %1392                                 | 1482   %1394 = or i1 %1393, %1392                                
 1483   %1395 = or i1 %1394, %1391                                 | 1483   %1395 = or i1 %1394, %1391                                
 1484   %1396 = or i1 %1395, %1390                                 | 1484   %1396 = or i1 %1395, %1390                                
 1485   %1397 = call float @llvm.bifrost.ld.uniform.f32(i32 %4, i~ | 1485   %1397 = call float @llvm.bifrost.ld.uniform.f32(i32 %4, i~
-1486 | %1398 = fcmp nsz contract malinnan ogt float %1381, %1397  | 1486 | %1398 = fcmp nsz contract malinnan olt float %1381, %1397 
+1486 | %1398 = fcmp nsz contract malinnan ole float %1381, %1397  | 1486 | %1398 = fcmp nsz contract malinnan olt float %1381, %1397 
 1487   %1399 = or i1 %1398, %1396                                 | 1487   %1399 = or i1 %1398, %1396                                
 1488   %1400 = xor i1 %1399, true                                 | 1488   %1400 = xor i1 %1399, true                                
 1489   %1401 = select i1 %1399, i32 1, i32 %894                   | 1489   %1401 = select i1 %1399, i32 1, i32 %894                  
@@ -927,13 +896,13 @@ LINE | Python pycmpbe                                             | LINE | Oracl
 1531   1438: ; preds = %1422                                      | 1531   1438: ; preds = %1422                                     
 1532   %1439 = call i1 @llvm.bifrost.isnan.i1.f32(float 0.000000~ | 1532   %1439 = call i1 @llvm.bifrost.isnan.i1.f32(float 0.000000~
 1533   %1440 = call i1 @llvm.bifrost.isnan.i1.f32(float %1427)    | 1533   %1440 = call i1 @llvm.bifrost.isnan.i1.f32(float %1427)   
-1534   %1441 = fcmp nsz contract malinnan ogt float %1427, 0.000~ | 1534   %1441 = fcmp nsz contract malinnan ogt float %1427, 0.000~
+1534 | %1441 = fcmp nsz contract malinnan olt float %1427, 0.000~ | 1534 | %1441 = fcmp nsz contract malinnan ogt float %1427, 0.000~
 1535 | %1442 = fcmp nsz contract malinnan ogt float %1427, 0.000~ | 1535 | %1442 = fcmp nsz contract malinnan olt float %1427, 0.000~
 1536   %1443 = or i1 %1442, %1441                                 | 1536   %1443 = or i1 %1442, %1441                                
 1537   %1444 = or i1 %1443, %1440                                 | 1537   %1444 = or i1 %1443, %1440                                
 1538   %1445 = or i1 %1444, %1439                                 | 1538   %1445 = or i1 %1444, %1439                                
 1539   %1446 = call float @llvm.bifrost.ld.uniform.f32(i32 %4, i~ | 1539   %1446 = call float @llvm.bifrost.ld.uniform.f32(i32 %4, i~
-1540 | %1447 = fcmp nsz contract malinnan ogt float %1428, %1446  | 1540 | %1447 = fcmp nsz contract malinnan olt float %1428, %1446 
+1540 | %1447 = fcmp nsz contract malinnan ole float %1428, %1446  | 1540 | %1447 = fcmp nsz contract malinnan olt float %1428, %1446 
 1541   %1448 = or i1 %1447, %1445                                 | 1541   %1448 = or i1 %1447, %1445                                
 1542   %1449 = xor i1 %1448, true                                 | 1542   %1449 = xor i1 %1448, true                                
 1543   %1450 = select i1 %1448, i32 1, i32 %1426                  | 1543   %1450 = select i1 %1448, i32 1, i32 %1426                 
@@ -946,15 +915,16 @@ LINE | Python pycmpbe                                             | LINE | Oracl
 1550   %1456 = call <2 x i1> @llvm.bifrost.isnan.v2i1.v2f32(<2 x~ | 1550   %1456 = call <2 x i1> @llvm.bifrost.isnan.v2i1.v2f32(<2 x~
 1551   %1457 = select nsz contract malinnan <2 x i1> %1456, <2 x~ | 1551   %1457 = select nsz contract malinnan <2 x i1> %1456, <2 x~
  ... | ...                                                        |  ... | ...                                                       
+1564   1469: ; preds = %1420                                      | 1564   1469: ; preds = %1420                                     
 1565   %1470 = call i1 @llvm.bifrost.isnan.i1.f32(float 0.000000~ | 1565   %1470 = call i1 @llvm.bifrost.isnan.i1.f32(float 0.000000~
 1566   %1471 = call i1 @llvm.bifrost.isnan.i1.f32(float %881)     | 1566   %1471 = call i1 @llvm.bifrost.isnan.i1.f32(float %881)    
-1567   %1472 = fcmp nsz contract malinnan ogt float %881, 0.0000~ | 1567   %1472 = fcmp nsz contract malinnan ogt float %881, 0.0000~
+1567 | %1472 = fcmp nsz contract malinnan olt float %881, 0.0000~ | 1567 | %1472 = fcmp nsz contract malinnan ogt float %881, 0.0000~
 1568 | %1473 = fcmp nsz contract malinnan ogt float %881, 0.0000~ | 1568 | %1473 = fcmp nsz contract malinnan olt float %881, 0.0000~
 1569   %1474 = or i1 %1473, %1472                                 | 1569   %1474 = or i1 %1473, %1472                                
 1570   %1475 = or i1 %1474, %1471                                 | 1570   %1475 = or i1 %1474, %1471                                
 1571   %1476 = or i1 %1475, %1470                                 | 1571   %1476 = or i1 %1475, %1470                                
 1572   %1477 = call float @llvm.bifrost.ld.uniform.f32(i32 %4, i~ | 1572   %1477 = call float @llvm.bifrost.ld.uniform.f32(i32 %4, i~
-1573 | %1478 = fcmp nsz contract malinnan ogt float %879, %1477   | 1573 | %1478 = fcmp nsz contract malinnan olt float %879, %1477  
+1573 | %1478 = fcmp nsz contract malinnan ole float %879, %1477   | 1573 | %1478 = fcmp nsz contract malinnan olt float %879, %1477  
 1574   %1479 = or i1 %1478, %1476                                 | 1574   %1479 = or i1 %1478, %1476                                
 1575   %1480 = xor i1 %1479, true                                 | 1575   %1480 = xor i1 %1479, true                                
 1576   %1481 = select i1 %1479, i32 1, i32 %875                   | 1576   %1481 = select i1 %1479, i32 1, i32 %875                  
@@ -967,21 +937,28 @@ LINE | Python pycmpbe                                             | LINE | Oracl
 1583   %1487 = call <2 x i1> @llvm.bifrost.isnan.v2i1.v2f32(<2 x~ | 1583   %1487 = call <2 x i1> @llvm.bifrost.isnan.v2i1.v2f32(<2 x~
 1584   %1488 = select nsz contract malinnan <2 x i1> %1487, <2 x~ | 1584   %1488 = select nsz contract malinnan <2 x i1> %1487, <2 x~
  ... | ...                                                        |  ... | ...                                                       
+1597   1500: ; preds = %851                                       | 1597   1500: ; preds = %851                                      
 1598   %1501 = call i1 @llvm.bifrost.isnan.i1.f32(float 0.000000~ | 1598   %1501 = call i1 @llvm.bifrost.isnan.i1.f32(float 0.000000~
 1599   %1502 = call i1 @llvm.bifrost.isnan.i1.f32(float %855)     | 1599   %1502 = call i1 @llvm.bifrost.isnan.i1.f32(float %855)    
-1600   %1503 = fcmp nsz contract malinnan ogt float %855, 0.0000~ | 1600   %1503 = fcmp nsz contract malinnan ogt float %855, 0.0000~
+1600 | %1503 = fcmp nsz contract malinnan olt float %855, 0.0000~ | 1600 | %1503 = fcmp nsz contract malinnan ogt float %855, 0.0000~
 1601 | %1504 = fcmp nsz contract malinnan ogt float %855, 0.0000~ | 1601 | %1504 = fcmp nsz contract malinnan olt float %855, 0.0000~
 1602   %1505 = or i1 %1504, %1503                                 | 1602   %1505 = or i1 %1504, %1503                                
 1603   %1506 = or i1 %1505, %1502                                 | 1603   %1506 = or i1 %1505, %1502                                
 1604   %1507 = or i1 %1506, %1501                                 | 1604   %1507 = or i1 %1506, %1501                                
 1605   %1508 = call float @llvm.bifrost.ld.uniform.f32(i32 %4, i~ | 1605   %1508 = call float @llvm.bifrost.ld.uniform.f32(i32 %4, i~
-1606 | %1509 = fcmp nsz contract malinnan ogt float %856, %1508   | 1606 | %1509 = fcmp nsz contract malinnan olt float %856, %1508  
+1606 | %1509 = fcmp nsz contract malinnan ole float %856, %1508   | 1606 | %1509 = fcmp nsz contract malinnan olt float %856, %1508  
 1607   %1510 = or i1 %1509, %1507                                 | 1607   %1510 = or i1 %1509, %1507                                
 1608   %1511 = select i1 %1510, i32 1, i32 %842                   | 1608   %1511 = select i1 %1510, i32 1, i32 %842                  
 1609 | %1512 = icmp ne i32 %1511, 0                               | 1609 | %1512 = icmp eq i32 %1511, 0                              
 1610   %1513 = xor i1 %1510, true                                 | 1610   %1513 = xor i1 %1510, true                                
 1611   br i1 %1513, label %1559, label %1514                      | 1611   br i1 %1513, label %1559, label %1514                     
 1612   1514: ; preds = %1500, %1559                               | 1612   1514: ; preds = %1500, %1559                              
+1613 | %1515 = phi i32 [ %852, %1500 ], [ %1576, %1559 ]          | 1613 | %1515 = phi i32 [ %1576, %1559 ], [ %852, %1500 ]         
+1614 | %1516 = phi i32 [ %853, %1500 ], [ %1575, %1559 ]          | 1614 | %1516 = phi i32 [ %1575, %1559 ], [ %853, %1500 ]         
+1615 | %1517 = phi i32 [ %854, %1500 ], [ %1573, %1559 ]          | 1615 | %1517 = phi i32 [ %1573, %1559 ], [ %854, %1500 ]         
+1616   %1518 = bitcast i32 %1517 to float                         | 1616   %1518 = bitcast i32 %1517 to float                        
+1617   %1519 = bitcast i32 %1516 to float                         | 1617   %1519 = bitcast i32 %1516 to float                        
+1618   %1520 = bitcast i32 %1515 to float                         | 1618   %1520 = bitcast i32 %1515 to float                        
  ... | ...                                                        |  ... | ...                                                       
 1620   %1522 = xor i1 %1521, true                                 | 1620   %1522 = xor i1 %1521, true                                
 1621   br i1 %1522, label %1528, label %1523                      | 1621   br i1 %1522, label %1528, label %1523                     
@@ -994,13 +971,13 @@ LINE | Python pycmpbe                                             | LINE | Oracl
 1628   1528: ; preds = %1514                                      | 1628   1528: ; preds = %1514                                     
 1629   %1529 = call i1 @llvm.bifrost.isnan.i1.f32(float 0.000000~ | 1629   %1529 = call i1 @llvm.bifrost.isnan.i1.f32(float 0.000000~
 1630   %1530 = call i1 @llvm.bifrost.isnan.i1.f32(float %1518)    | 1630   %1530 = call i1 @llvm.bifrost.isnan.i1.f32(float %1518)   
-1631   %1531 = fcmp nsz contract malinnan ogt float %1518, 0.000~ | 1631   %1531 = fcmp nsz contract malinnan ogt float %1518, 0.000~
+1631 | %1531 = fcmp nsz contract malinnan olt float %1518, 0.000~ | 1631 | %1531 = fcmp nsz contract malinnan ogt float %1518, 0.000~
 1632 | %1532 = fcmp nsz contract malinnan ogt float %1518, 0.000~ | 1632 | %1532 = fcmp nsz contract malinnan olt float %1518, 0.000~
 1633   %1533 = or i1 %1532, %1531                                 | 1633   %1533 = or i1 %1532, %1531                                
 1634   %1534 = or i1 %1533, %1530                                 | 1634   %1534 = or i1 %1533, %1530                                
 1635   %1535 = or i1 %1534, %1529                                 | 1635   %1535 = or i1 %1534, %1529                                
 1636   %1536 = call float @llvm.bifrost.ld.uniform.f32(i32 %4, i~ | 1636   %1536 = call float @llvm.bifrost.ld.uniform.f32(i32 %4, i~
-1637 | %1537 = fcmp nsz contract malinnan ogt float %1519, %1536  | 1637 | %1537 = fcmp nsz contract malinnan olt float %1519, %1536 
+1637 | %1537 = fcmp nsz contract malinnan ole float %1519, %1536  | 1637 | %1537 = fcmp nsz contract malinnan olt float %1519, %1536 
 1638   %1538 = or i1 %1537, %1535                                 | 1638   %1538 = or i1 %1537, %1535                                
 1639   %1539 = xor i1 %1538, true                                 | 1639   %1539 = xor i1 %1538, true                                
 1640   %1540 = select i1 %1538, i32 1, i32 %1511                  | 1640   %1540 = select i1 %1538, i32 1, i32 %1511                 

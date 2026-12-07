@@ -461,6 +461,7 @@ def _collect_lir_io_sigs(
     nmap = fn.node_map()
     pos_map: dict[int, int] = {}
     users: dict[int, list[tuple[int, LIRNode]]] = {}
+    stack_loads: dict[int, list[LIRNode]] = {}
     pos = 0
     for bb in ordered_bbs:
         for nd in bb.nodes:
@@ -469,6 +470,8 @@ def _collect_lir_io_sigs(
             pos_map[nd.uid] = pos
             for a in nd.args:
                 users.setdefault(a, []).append((pos, nd))
+            if nd.op == "LD_BUF" and nd.args:
+                stack_loads.setdefault(nd.args[0], []).append(nd)
             pos += 1
 
     # Precompute node -> UBO byte offset from LD_BUF(op_52, off)
@@ -534,14 +537,19 @@ def _collect_lir_io_sigs(
                 seen.add(cur)
                 for _, u in users.get(cur, []):
                     uop = u.op
-                    if uop == "EXTRACT_0" and depth == 0:
-                        if u.swizzle:
-                            for sw in u.swizzle:
-                                if 0 <= sw < 4:
+                    if uop in ("EXTRACT_0", "EXTRACT"):
+                        if depth == 0:
+                            if u.swizzle:
+                                for sw in u.swizzle:
+                                    if 0 <= sw < 4:
+                                        lsig.lanes.add(sw)
+                            elif uop == "EXTRACT" and len(u.args) >= 2 and u.args[1] in nmap:
+                                cb = _const_bits_from_lir(nmap[u.args[1]][1])
+                                if cb is not None and 0 <= cb < 4:
+                                    lsig.lanes.add(cb)
+                            elif len(u.ty) >= 2 and u.ty[0] == "v" and u.ty[1].isdigit():
+                                for sw in range(min(4, int(u.ty[1]))):
                                     lsig.lanes.add(sw)
-                        elif len(u.ty) >= 2 and u.ty[0] == "v" and u.ty[1].isdigit():
-                            for sw in range(min(4, int(u.ty[1]))):
-                                lsig.lanes.add(sw)
                         queue.append((u.uid, depth + 1))
                     elif uop == "SHUFFLE" and depth == 0:
                         if u.swizzle:
@@ -565,8 +573,11 @@ def _collect_lir_io_sigs(
                     elif uop in ("FTRUNC", "op_173"):
                         lsig.sig_ops.add("trunc")
                         queue.append((u.uid, depth + 1))
-                    elif uop == "FPTOSI":
+                    elif uop in ("FPTOSI", "op_38"):
                         lsig.sig_ops.add("ftos")
+                        queue.append((u.uid, depth + 1))
+                    elif uop == "op_39":
+                        lsig.sig_ops.add("ftou")
                         queue.append((u.uid, depth + 1))
                     elif uop == "op_48":
                         lsig.sig_ops.add("stof")
@@ -582,6 +593,9 @@ def _collect_lir_io_sigs(
                     elif uop == "op_144":
                         lsig.sig_ops.add("clamp")
                         queue.append((u.uid, depth + 1))
+                    elif uop == "ST_BUF" and len(u.args) >= 2 and u.args[1] == cur:
+                        for sld in stack_loads.get(u.args[0], ()):
+                            queue.append((sld.uid, depth + 1))
                     elif uop in ("op_66", "FNEG", "op_8", "op_142", "FPEXT", "FPTRUNC", "BITCAST", "BUILD_VEC"):
                         queue.append((u.uid, depth + 1))
 
