@@ -1366,6 +1366,7 @@ def cmpbep_constant_fold_node(fn: LIRFunction, b: LIRBlock, n: LIRNode, nmap: di
                     old_sel_uids = [sel.uid, sel.args[0], sel.args[1]]
                     n.op = "op_166"
                     n.args = [c0.uid, c1.uid, sel.args[2]]
+                    n.tags.add("no_fmf")
                     pos = b.nodes.index(n)
                     b.nodes.insert(pos, c0)
                     b.nodes.insert(pos + 1, c1)

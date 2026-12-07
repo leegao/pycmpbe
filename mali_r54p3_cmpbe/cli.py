@@ -175,6 +175,7 @@ IMPLEMENTED_NEWPM_PASSES: set[str] = {
     "EarlyCSEPass",
     "MaliOptimizeNode",
     "MaliIC",
+    "SLPVectorizerPass",
 }
 UNIMPLEMENTED_PASS_STAGE: dict[str, str] = {
     name: stage

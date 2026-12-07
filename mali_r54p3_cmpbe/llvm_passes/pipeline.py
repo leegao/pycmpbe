@@ -83,6 +83,7 @@ DEFAULT_NEWPM_PASS_ORDER: tuple[str, ...] = (
     "mali-latesimplifycfg",
     "DCEPass",
     "MaliSplitSelects",
+    "SLPVectorizerPass",
 )
 
 NEWPM_PASS_REGISTRY: dict[str, NewPMPassFn] = {
@@ -109,6 +110,7 @@ NEWPM_PASS_REGISTRY: dict[str, NewPMPassFn] = {
     "MaliUniformAllocation": _noop_pass,
     "MaliLoadStoreVectorizer": run_mali_load_store_vectorizer,
     "MaliSplitSelects": _noop_pass,
+    "SLPVectorizerPass": _noop_pass,
 }
 
 

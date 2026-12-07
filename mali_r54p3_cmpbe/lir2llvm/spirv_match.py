@@ -599,7 +599,7 @@ def _collect_lir_io_sigs(
             queue: list[tuple[int, int]] = [(u.uid, 0) for _, u in s_users]
             while queue:
                 cur, depth = queue.pop(0)
-                if cur in seen or depth > 5:
+                if cur in seen or depth > 7:
                     continue
                 seen.add(cur)
                 for _, u in users.get(cur, []):
@@ -655,8 +655,11 @@ def _collect_lir_io_sigs(
                     elif uop == "op_49":
                         lsig.sig_ops.add("utof")
                         queue.append((u.uid, depth + 1))
-                    elif uop == "op_119":
+                    elif uop in ("op_119", "op_121"):
                         lsig.sig_ops.add("rsqrt")
+                        queue.append((u.uid, depth + 1))
+                    elif uop == "op_123":
+                        lsig.sig_ops.add("sqrt")
                         queue.append((u.uid, depth + 1))
                     elif uop == "op_192":
                         lsig.sig_ops.add("tex")
@@ -666,7 +669,21 @@ def _collect_lir_io_sigs(
                     elif uop == "ST_BUF" and len(u.args) >= 2 and u.args[1] == cur:
                         for sld in stack_loads.get(u.args[0], ()):
                             queue.append((sld.uid, depth + 1))
-                    elif uop in ("op_66", "FNEG", "op_8", "op_142", "FPEXT", "FPTRUNC", "BITCAST", "BUILD_VEC"):
+                    elif uop == "op_214":
+                        queue.append((u.uid, depth))
+                    elif uop == "op_66":
+                        if depth == 0 and len(u.ty) >= 2 and u.ty[0] == "v" and u.ty[1].isdigit():
+                            _nl = min(4, int(u.ty[1]))
+                            if u.combine_mask and len(u.combine_mask) == _nl:
+                                _cidx = u.args.index(cur) if cur in u.args else -1
+                                for _li in range(_nl):
+                                    if u.combine_mask[_li] == _cidx:
+                                        lsig.lanes.add(_li)
+                            else:
+                                for _li in range(_nl):
+                                    lsig.lanes.add(_li)
+                        queue.append((u.uid, depth + 1))
+                    elif uop in ("FNEG", "op_8", "op_142", "FPEXT", "FPTRUNC", "BITCAST", "BUILD_VEC"):
                         queue.append((u.uid, depth + 1))
             if lir_ubo_depth:
                 _min_d = min(lir_ubo_depth.values())
@@ -816,9 +833,13 @@ def _greedy_bipartite_match(
         if 0 <= li < n_l and 0 <= si < n_s and raw_scores.get((li, si), -100000) > -50000:
             matched_lir[lir_sigs[li].sym.uid] = spv_sigs[si]
 
-    # Uncross any order inversion (l1.order_idx < l2.order_idx with s1.first_use_pos > s2.first_use_pos)
-    # when swapping preserves or improves total _score_pair.
+    # Uncross order inversions when swapping preserves or improves total _score_pair.
+    # For fragment inputs (p2.ptr32), libGLES_mali.so allocates SYMBOL UIDs in SPIR-V
+    # declaration order (decl_idx), so tie-break by (sym.uid vs decl_idx).
+    _use_uid_order = (not is_output) and all(ls.sym.ty == "p1.ptr32" for ls in lir_sigs)
     matched_list = [ls for ls in lir_sigs if ls.sym.uid in matched_lir]
+    if _use_uid_order:
+        matched_list.sort(key=lambda ls: ls.sym.uid)
     changed = True
     while changed:
         changed = False
@@ -826,7 +847,8 @@ def _greedy_bipartite_match(
             for j in range(i + 1, len(matched_list)):
                 l1, l2 = matched_list[i], matched_list[j]
                 s1, s2 = matched_lir[l1.sym.uid], matched_lir[l2.sym.uid]
-                if s1.first_use_pos > s2.first_use_pos:
+                inverted = (s1.decl_idx > s2.decl_idx) if _use_uid_order else (s1.first_use_pos > s2.first_use_pos)
+                if inverted:
                     cur_sc = _score_pair(l1, s1, is_output=is_output) + _score_pair(l2, s2, is_output=is_output)
                     swp_sc = _score_pair(l1, s2, is_output=is_output) + _score_pair(l2, s1, is_output=is_output)
                     if swp_sc >= cur_sc and _score_pair(l1, s2, is_output=is_output) > -50000 and _score_pair(l2, s1, is_output=is_output) > -50000:

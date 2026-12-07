@@ -341,12 +341,32 @@ def simplify_swizzle_node(
         if src.op == "EXTRACT_0" and len(src.args) == 1:
             inner = src
             src_uid = inner.args[0]
+            if (
+                n.swizzle is None
+                and _vec_len(n.ty) == 1
+                and inner.swizzle is not None
+                and len(inner.swizzle) > 1
+                and "spv_tex_swiz" in inner.tags
+            ):
+                _sib_exts = sorted(
+                    [
+                        _u for _blk in fn.blocks for _u in _blk.nodes
+                        if _u.st != 2 and _u.op == "EXTRACT_0" and _vec_len(_u.ty) == 1
+                        and _u.args and _u.args[0] == inner.uid and _u.swizzle is None
+                    ],
+                    key=lambda _x: _x.uid,
+                )
+                if 1 <= len(_sib_exts) <= len(inner.swizzle):
+                    for _si, _su in enumerate(_sib_exts):
+                        _su.swizzle = [_si]
             if n.swizzle is not None and inner.swizzle is not None:
                 composed = [
                     inner.swizzle[l] if 0 <= l < len(inner.swizzle) else -1
                     for l in n.swizzle
                 ]
                 n.swizzle = composed
+                if "spv_tex_swiz" in inner.tags:
+                    n.tags.add("spv_tex_swiz")
             elif n.swizzle is None:
                 # Preserve inner swizzle only if output width matches
                 if inner.swizzle is not None and len(inner.swizzle) == _vec_len(n.ty):
@@ -473,13 +493,14 @@ def transform_vector_combine_upstream(
                 if first_c_lane_val is None:
                     first_c_lane_val = bits
         if ok_merge:
-            _valid_c = [merged_bits[l] for ci in const_entry_indices for l in entries[ci][1] if 0 <= l < len(merged_bits)]
-            if not all_const and _valid_c and len(set(_valid_c)) == 1:
-                _splat_b = _valid_c[0]
-                _used_c = {l for ci in const_entry_indices for l in entries[ci][1]}
+            if not all_const and first_c_lane_val is not None:
+                _used_c = {
+                    lane for lane in range(n_lanes)
+                    if new_mask[lane] != 0x7F and entries[new_mask[lane]][0] is not None and entries[new_mask[lane]][0].op == "CONST"
+                }
                 for _li in range(len(merged_bits)):
                     if _li not in _used_c:
-                        merged_bits[_li] = _splat_b
+                        merged_bits[_li] = first_c_lane_val
             disp_bits = merged_bits[0]
             if all_const:
                 old_args = list(n.args)
