@@ -1,0 +1,228 @@
+=== WATERFALL DIFF: d1a9e5ba9485c233d7331c56da78885c294cc7dd3e7d829e90219382b0403388.spv (stage=fragment) ===
+  [MATCH] LIR #01: legalize_cfg (occ=1)
+  [MATCH] LIR #02: split_blocks (occ=1)
+  [MATCH] LIR #03: optimize_memcpy (occ=1)
+  [MATCH] LIR #04: inline_functions (occ=1)
+  [MATCH] LIR #05: tls2alloca (occ=1)
+  [MATCH] LIR #06: mem2reg (occ=1)
+  [MATCH] LIR #07: shrink_phis (occ=1)
+  [MATCH] LIR #08: pre_expand_optimize (occ=1)
+  [MATCH] LIR #09: simplify_nodes (occ=1)
+  [MATCH] LIR #10: split_vector_combine (occ=1)
+  [MATCH] LIR #11: narrow_tl_wl (occ=1)
+  [MATCH] LIR #12: alloca2const (occ=1)
+  [MATCH] LIR #13: constant_fold_blocks (occ=1)
+  [MATCH] LIR #14: optimize_basic_block_sequences (occ=1)
+  [MATCH] LIR #15: optimize_basic_block_joins (occ=1)
+  [MATCH] LIR #16: forward_tls_const (occ=1)
+  [MATCH] LIR #17: loop_unroll (occ=1)
+  [MATCH] LIR #18: constant_fold_blocks (occ=2)
+  [MATCH] LIR #19: optimize_basic_block_sequences (occ=2)
+  [MATCH] LIR #20: optimize_basic_block_joins (occ=2)
+  [MATCH] LIR #21: cse_nodes (occ=1)
+  [DIFF ] LIR #22: simplify_nodes (occ=2)
+  [DIFF ] LIR #23: mem2reg (occ=2)
+  [DIFF ] LIR #24: remove_dead_code (occ=1)
+  [DIFF ] LIR #25: shrink_phis (occ=2)
+  [DIFF ] LIR #26: narrow_tl_wl (occ=2)
+  [DIFF ] LIR #27: simplify_nodes (occ=3)
+  [DIFF ] LIR #28: reassociate_nodes (occ=1)
+  [DIFF ] LIR #29: varying_precision (occ=1)
+  [DIFF ] LIR #30: remove_undefs (occ=1)
+  [DIFF ] LIR #31: coalesce_fifo_attributes (occ=1)
+  [DIFF ] LIR #32: cmpbep_noperspective_interpolation (occ=1)
+  [DIFF ] LIR #33: program_metadata_pass (occ=1)
+  [DIFF ] LIR #34: inline_functions (occ=2)
+  [DIFF ] LIR #35: conditional_select (occ=1)
+  [DIFF ] LIR #36: constant_fold_blocks (occ=3)
+  [DIFF ] LIR #37: range_analysis (occ=1)
+  [DIFF ] LIR #38: optimize_precision (occ=1)
+  [DIFF ] LIR #39: remove_dead_code (occ=2)
+  [DIFF ] LIR #40: shrink_phis (occ=3)
+  [DIFF ] LIR #41: simplify_nodes (occ=4)
+  [DIFF ] LIR #42: reassociate_nodes (occ=2)
+  [DIFF ] LIR #43: normalize_before_llvm (occ=1)
+  [DIFF ] LIR #44: spirv_addr_alloc (occ=1)
+  [DIFF ] LIR #45: vectorizer (occ=1)
+  [DIFF ] LIR2LLVM: DummyModulePass
+  [DIFF ] NewPM #01: mali-simplifycfg (occ=1)
+  [DIFF ] NewPM #02: MaliScalarizer (occ=1)
+  [DIFF ] NewPM #03: DCEPass (occ=1)
+  [DIFF ] NewPM #04: GVNPass (occ=1)
+  [DIFF ] NewPM #05: MaliTexGatherOptimize (occ=1)
+  [DIFF ] NewPM #06: MaliOptimizeNode (occ=1)
+  [DIFF ] NewPM #07: MaliIC (occ=1)
+  [DIFF ] NewPM #08: mali-simplifycfg (occ=2)
+  [DIFF ] NewPM #09: MaliOptimizeDiscard (occ=1)
+  [DIFF ] NewPM #10: SLPVectorizerPass (occ=1)
+  [DIFF ] NewPM #11: GVNPass (occ=2)
+  [DIFF ] NewPM #12: mali-loop-schedule (occ=1)
+  [DIFF ] NewPM #13: LoopUnrollPass (occ=1)
+  [DIFF ] NewPM #14: MaliOptimizeNode (occ=2)
+  [DIFF ] NewPM #15: MaliIC (occ=2)
+  [DIFF ] NewPM #16: MaliPilotShader (occ=1)
+  [DIFF ] NewPM #17: mali-simplifycfg (occ=3)
+  [DIFF ] NewPM #18: ADCEPass (occ=1)
+  [DIFF ] NewPM #19: MaliIndexAllocation (occ=1)
+  [DIFF ] NewPM #20: mali-sink-eos-intrinsics (occ=1)
+  [DIFF ] NewPM #21: mali-expand-lib-calls (occ=1)
+  [DIFF ] NewPM #22: mali-simplifycfg (occ=4)
+  [DIFF ] NewPM #23: MaliUniformAllocation (occ=1)
+  [DIFF ] NewPM #24: MaliLoadStoreVectorizer (occ=1)
+  [DIFF ] NewPM #25: MaliIC (occ=3)
+  [DIFF ] NewPM #26: MaliOptimizeNode (occ=3)
+  [DIFF ] NewPM #27: mali-latesimplifycfg (occ=1)
+  [DIFF ] NewPM #28: DCEPass (occ=2)
+  [DIFF ] NewPM #29: MaliSplitSelects (occ=1)
+
+--- FIRST DIVERGENCE: LIR #22: simplify_nodes (occ=2) ---
+LINE | Python pycmpbe                                             | LINE | Oracle r54p3                                              
+-----------------------------------------------------------------+-----------------------------------------------------------------
+ 236       %234 = CONST.f32 1 (0x3f800000)                        |  236       %234 = CONST.f32 1 (0x3f800000)                       
+ 237       %235 = op_144.f32 %232, %233, %234                     |  237       %235 = op_144.f32 %232, %233, %234                    
+ 238       %236 = op_5.f32 %201, %231                             |  238       %236 = op_5.f32 %201, %231                            
+ 239 |     %237 = op_169.f32 %235                                 |  239 |     %237 = CONST.f32 0 (0x0)                              
+ 240 |     %238 = op_39.i32 %237                                  |  240 |     %238 = op_145.f32 %235, %237                          
+ 241 |     %239 = CONST.i32 0 (0x0)                               |  241 |     %239 = op_169.f32 %238                                
+ 242 |     %240 = CONST.i32 65535 (0xffff)                        |  242 |     %240 = op_39.i32 %239                                 
+ 243 |     %241 = op_133.i32 %238, %239, %240                     |  243 |     %241 = CONST.i32 0 (0x0)                              
+ 244 |     %242 = op_5.f32 %223, %231                             |  244 |     %242 = CONST.i32 65535 (0xffff)                       
+ 245 |     %243 = op_5.f32 %226, %231                             |  245 |     %243 = op_133.i32 %240, %241, %242                    
+ 246 |     %244 = CONST.i32 248 (0xf8)                            |  246 |     %244 = op_5.f32 %223, %231                            
+ 247 |     %245 = LD_BUF_BASE.f32 %6, %244, %7                    |  247 |     %245 = op_5.f32 %226, %231                            
+ 248 |     %246 = op_143.f32 %160, %245, %229                     |  248 |     %246 = CONST.i32 248 (0xf8)                           
+ 249 |     %247 = CONST.i32 196 (0xc4)                            |  249 |     %247 = LD_BUF_BASE.f32 %6, %246, %7                   
+ 250 |     %248 = LD_BUF_BASE.f32 %6, %247, %7                    |  250 |     %248 = op_143.f32 %160, %247, %229                    
+ 251 |     %249 = op_143.f32 %162, %248, %171                     |  251 |     %249 = CONST.i32 196 (0xc4)                           
+ 252 |     %250 = CONST.i32 212 (0xd4)                            |  252 |     %250 = LD_BUF_BASE.f32 %6, %249, %7                   
+ 253 |     %251 = LD_BUF_BASE.f32 %6, %250, %7                    |  253 |     %251 = op_143.f32 %162, %250, %171                    
+ 254 |     %252 = op_143.f32 %162, %251, %217                     |  254 |     %252 = CONST.i32 212 (0xd4)                           
+ 255 |     %253 = CONST.i32 252 (0xfc)                            |  255 |     %253 = LD_BUF_BASE.f32 %6, %252, %7                   
+ 256 |     %254 = LD_BUF_BASE.f32 %6, %253, %7                    |  256 |     %254 = op_143.f32 %162, %253, %217                    
+ 257 |     %255 = FADD.f32 %246, %254                             |  257 |     %255 = CONST.i32 252 (0xfc)                           
+ 258 |     %256 = CONST.i32 200 (0xc8)                            |  258 |     %256 = LD_BUF_BASE.f32 %6, %255, %7                   
+ 259 |     %257 = LD_BUF_BASE.f32 %6, %256, %7                    |  259 |     %257 = FADD.f32 %248, %256                            
+ 260 |     %258 = op_143.f32 %160, %257, %249                     |  260 |     %258 = CONST.i32 200 (0xc8)                           
+ 261 |     %259 = CONST.f32 1 (0x3f800000)                        |  261 |     %259 = LD_BUF_BASE.f32 %6, %258, %7                   
+ 262 |     %260 = CONST.i32 216 (0xd8)                            |  262 |     %260 = op_143.f32 %160, %259, %251                    
+ 263 |     %261 = LD_BUF_BASE.f32 %6, %260, %7                    |  263 |     %261 = CONST.f32 1 (0x3f800000)                       
+ 264 |     %262 = op_143.f32 %160, %261, %252                     |  264 |     %262 = CONST.i32 216 (0xd8)                           
+ 265 |     %263 = CONST.i32 204 (0xcc)                            |  265 |     %263 = LD_BUF_BASE.f32 %6, %262, %7                   
+ 266 |     %264 = LD_BUF_BASE.f32 %6, %263, %7                    |  266 |     %264 = op_143.f32 %160, %263, %254                    
+ 267 |     %265 = FADD.f32 %258, %264                             |  267 |     %265 = CONST.i32 204 (0xcc)                           
+ 268 |     %266 = CONST.i32 220 (0xdc)                            |  268 |     %266 = LD_BUF_BASE.f32 %6, %265, %7                   
+ 269 |     %267 = LD_BUF_BASE.f32 %6, %266, %7                    |  269 |     %267 = FADD.f32 %260, %266                            
+ 270 |     %268 = FADD.f32 %262, %267                             |  270 |     %268 = CONST.i32 220 (0xdc)                           
+ 271 |     %269 = op_9.f32 %255                                   |  271 |     %269 = LD_BUF_BASE.f32 %6, %268, %7                   
+ 272 |     %270 = op_5.f32 %269, %259                             |  272 |     %270 = FADD.f32 %264, %269                            
+ 273 |     %271 = op_5.f32 %265, %270                             |  273 |     %271 = op_9.f32 %257                                  
+ 274 |     %272 = op_5.f32 %268, %270                             |  274 |     %272 = op_5.f32 %271, %261                            
+ 275 |     %273 = op_8.f32 %149                                   |  275 |     %273 = op_5.f32 %267, %272                            
+ 276 |     %274 = CONST.f32 2 (0x40000000)                        |  276 |     %274 = op_5.f32 %270, %272                            
+ 277 |     %275 = op_143.f32 %150, %274, %273                     |  277 |     %275 = op_8.f32 %149                                  
+ 278 |     %276 = op_8.f32 %154                                   |  278 |     %276 = CONST.f32 2 (0x40000000)                       
+ 279 |     %277 = CONST.f32 2 (0x40000000)                        |  279 |     %277 = op_143.f32 %150, %276, %275                    
+ 280 |     %278 = op_143.f32 %155, %277, %276                     |  280 |     %278 = op_8.f32 %154                                  
+ 281       %279 = CONST.f32 2 (0x40000000)                        |  281       %279 = CONST.f32 2 (0x40000000)                       
+ 282 |     %280 = op_143.f32 %275, %279, %24                      |  282 |     %280 = op_143.f32 %155, %279, %278                    
+ 283       %281 = CONST.f32 2 (0x40000000)                        |  283       %281 = CONST.f32 2 (0x40000000)                       
+ 284 |     %282 = op_143.f32 %278, %281, %25                      |  284 |     %282 = op_143.f32 %277, %281, %24                     
+ 285 |     %283 = EXTRACT_0.v2f32 %271                            |  285 |     %283 = CONST.f32 2 (0x40000000)                       
+ 286 |     %284 = EXTRACT_0.v2f32 %272                            |  286 |     %284 = op_143.f32 %280, %283, %25                     
+ 287 |     %285 = op_66.v2f32 %283, %284                          |  287 |     %285 = EXTRACT_0.v2f32 %273                           
+ 288 |     %286 = op_149.v2b32 %285                               |  288 |     %286 = EXTRACT_0.v2f32 %274                           
+ 289 |     %287 = CONST.v2f32 0 (0x0)                             |  289 |     %287 = op_66.v2f32 %285, %286                         
+ 290 |     %288 = op_166.v2f32 %287, %285, %286                   |  290 |     %288 = op_149.v2b32 %287                              
+ 291 |     %289 = EXTRACT_0.v4f32 %288                            |  291 |     %289 = CONST.v2f32 0 (0x0)                            
+ 292 |     %290 = CONST.f32 0 (0x0)                               |  292 |     %290 = op_166.v2f32 %289, %287, %288                  
+ 293 |     %291 = CONST.v3i16 0 (0x0)                             |  293 |     %291 = EXTRACT_0.v4f32 %290                           
+ 294 |     %292 = op_191.v4f32 %10, %11, %289, %290, %291, %290   |  294 |     %292 = CONST.f32 0 (0x0)                              
+ 295 |     %293 = op_48.f32 %241                                  |  295 |     %293 = CONST.v3i16 0 (0x0)                            
+ 296 |     %294 = EXTRACT_0.v3f32 %242                            |  296 |     %294 = op_191.v4f32 %10, %11, %291, %292, %293, %292  
+ 297 |     %295 = EXTRACT_0.v3f32 %243                            |  297 |     %295 = op_48.f32 %243                                 
+ 298 |     %296 = EXTRACT_0.v3f32 %293                            |  298 |     %296 = EXTRACT_0.v3f32 %244                           
+ 299 |     %297 = op_66.v3f32 %294, %295, %296                    |  299 |     %297 = EXTRACT_0.v3f32 %245                           
+ 300 |     %298 = op_149.v3b32 %297                               |  300 |     %298 = EXTRACT_0.v3f32 %295                           
+ 301 |     %299 = CONST.v3f32 0 (0x0)                             |  301 |     %299 = op_66.v3f32 %296, %297, %298                   
+ 302 |     %300 = op_166.v3f32 %299, %297, %298                   |  302 |     %300 = op_149.v3b32 %299                              
+ 303 |     %301 = EXTRACT_0.v4f32 %300                            |  303 |     %301 = CONST.v3f32 0 (0x0)                            
+ 304 |     %302 = CONST.f32 0 (0x0)                               |  304 |     %302 = op_166.v3f32 %301, %299, %300                  
+ 305 |     %303 = CONST.v3i16 0 (0x0)                             |  305 |     %303 = EXTRACT_0.v4f32 %302                           
+ 306 |     %304 = op_191.f32 %12, %13, %301, %302, %303, %236     |  306 |     %304 = CONST.f32 0 (0x0)                              
+ 307 |     %305 = EXTRACT_0.v2f32 %280                            |  307 |     %305 = CONST.v3i16 0 (0x0)                            
+ 308 |     %306 = EXTRACT_0.v2f32 %282                            |  308 |     %306 = op_191.f32 %12, %13, %303, %304, %305, %236    
+ 309 |     %307 = op_66.v2f32 %305, %306                          |  309 |     %307 = EXTRACT_0.v2f32 %282                           
+ 310 |     %308 = op_149.v2b32 %307                               |  310 |     %308 = EXTRACT_0.v2f32 %284                           
+ 311 |     %309 = CONST.v2f32 0 (0x0)                             |  311 |     %309 = op_66.v2f32 %307, %308                         
+ 312 |     %310 = op_166.v2f32 %309, %307, %308                   |  312 |     %310 = op_149.v2b32 %309                              
+ 313 |     %311 = EXTRACT_0.v4f32 %310                            |  313 |     %311 = CONST.v2f32 0 (0x0)                            
+ 314 |     %312 = CONST.f32 0 (0x0)                               |  314 |     %312 = op_166.v2f32 %311, %309, %310                  
+ 315 |     %313 = CONST.v3i16 0 (0x0)                             |  315 |     %313 = EXTRACT_0.v4f32 %312                           
+ 316 |     %314 = op_191.v4f32 %14, %15, %311, %312, %313, %312   |  316 |     %314 = CONST.f32 0 (0x0)                              
+ 317 |     %315 = CONST.i32 224 (0xe0)                            |  317 |     %315 = CONST.v3i16 0 (0x0)                            
+ 318 |     %316 = LD_BUF_BASE.f32 %6, %315, %7                    |  318 |     %316 = op_191.v4f32 %14, %15, %313, %314, %315, %314  
+ 319 |     %317 = op_5.f32 %161, %316                             |  319 |     %317 = CONST.i32 224 (0xe0)                           
+ 320 |     %318 = CONST.i32 228 (0xe4)                            |  320 |     %318 = LD_BUF_BASE.f32 %6, %317, %7                   
+ 321 |     %319 = LD_BUF_BASE.f32 %6, %318, %7                    |  321 |     %319 = op_5.f32 %161, %318                            
+ 322 |     %320 = op_143.f32 %162, %319, %317                     |  322 |     %320 = CONST.i32 228 (0xe4)                           
+ 323 |     %321 = CONST.i32 232 (0xe8)                            |  323 |     %321 = LD_BUF_BASE.f32 %6, %320, %7                   
+ 324 |     %322 = LD_BUF_BASE.f32 %6, %321, %7                    |  324 |     %322 = op_143.f32 %162, %321, %319                    
+ 325 |     %323 = op_143.f32 %160, %322, %320                     |  325 |     %323 = CONST.i32 232 (0xe8)                           
+ 326 |     %324 = CONST.i32 236 (0xec)                            |  326 |     %324 = LD_BUF_BASE.f32 %6, %323, %7                   
+ 327 |     %325 = LD_BUF_BASE.f32 %6, %324, %7                    |  327 |     %325 = op_143.f32 %160, %324, %322                    
+ 328 |     %326 = FADD.f32 %323, %325                             |  328 |     %326 = CONST.i32 236 (0xec)                           
+ 329 |     %327 = CONST.f32 1 (0x3f800000)                        |  329 |     %327 = LD_BUF_BASE.f32 %6, %326, %7                   
+ 330 |     %328 = op_147.f32 %326, %327                           |  330 |     %328 = FADD.f32 %325, %327                            
+ 331 |     %329 = CONST.i32 764 (0x2fc)                           |  331 |     %329 = CONST.f32 1 (0x3f800000)                       
+ 332 |     %330 = LD_BUF_BASE.f32 %6, %329, %7                    |  332 |     %330 = op_147.f32 %328, %329                          
+ 333 |     %331 = op_8.f32 %330                                   |  333 |     %331 = CONST.i32 764 (0x2fc)                          
+ 334 |     %332 = op_8.f32 %160                                   |  334 |     %332 = LD_BUF_BASE.f32 %6, %331, %7                   
+ 335 |     %333 = FADD.f32 %332, %331                             |  335 |     %333 = op_8.f32 %332                                  
+ 336 |     %334 = EXTRACT_0.f32 %292                              |  336 |     %334 = op_8.f32 %160                                  
+ 337 |     %335 = EXTRACT_0.f32 %292                              |  337 |     %335 = FADD.f32 %334, %333                            
+ 338 |     %336 = op_8.f32 %334                                   |  338 |     %336 = EXTRACT_0.f32 %294                             
+ 339 |     %337 = op_143.f32 %334, %336, %335                     |  339 |     %337 = EXTRACT_0.f32 %294                             
+ 340 |     %338 = FADD.f32 %336, %328                             |  340 |     %338 = op_8.f32 %336                                  
+ 341 |     %339 = op_143.f32 %338, %338, %337                     |  341 |     %339 = op_143.f32 %336, %338, %337                    
+ 342 |     %340 = CONST.i32 0 (0x0)                               |  342 |     %340 = FADD.f32 %338, %330                            
+ 343 |     %341 = LD_BUF_BASE.f32 %16, %340, %17                  |  343 |     %341 = op_143.f32 %340, %340, %339                    
+ 344 |     %342 = FCMP.b32 %338, %341                             |  344 |     %342 = CONST.i32 0 (0x0)                              
+ 345 |     %343 = CONST.f32 1 (0x3f800000)                        |  345 |     %343 = LD_BUF_BASE.f32 %16, %342, %17                 
+ 346 |     %344 = CONST.f32 0 (0x0)                               |  346 |     %344 = FCMP.b32 %340, %343                            
+ 347 |     %345 = op_166.f32 %343, %344, %342                     |  347 |     %345 = CONST.f32 1 (0x3f800000)                       
+ 348 |     %346 = CONST.f32 1 (0x3f800000)                        |  348 |     %346 = CONST.f32 0 (0x0)                              
+ 349 |     %347 = CONST.i32 756 (0x2f4)                           |  349 |     %347 = op_166.f32 %345, %346, %344                    
+ 350 |     %348 = LD_BUF_BASE.f32 %6, %347, %7                    |  350 |     %348 = CONST.f32 1 (0x3f800000)                       
+ 351 |     %349 = op_8.f32 %348                                   |  351 |     %349 = CONST.i32 756 (0x2f4)                          
+ 352 |     %350 = FADD.f32 %332, %349                             |  352 |     %350 = LD_BUF_BASE.f32 %6, %349, %7                   
+ 353 |     %351 = CONST.i32 760 (0x2f8)                           |  353 |     %351 = op_8.f32 %350                                  
+ 354 |     %352 = LD_BUF_BASE.f32 %6, %351, %7                    |  354 |     %352 = FADD.f32 %334, %351                            
+ 355 |     %353 = op_5.f32 %350, %352                             |  355 |     %353 = CONST.i32 760 (0x2f8)                          
+ 356 |     %354 = CONST.f32 0 (0x0)                               |  356 |     %354 = LD_BUF_BASE.f32 %6, %353, %7                   
+ 357 |     %355 = CONST.f32 1 (0x3f800000)                        |  357 |     %355 = op_5.f32 %352, %354                            
+ 358 |     %356 = op_144.f32 %353, %354, %355                     |  358 |     %356 = CONST.f32 0 (0x0)                              
+ 359 |     %357 = op_9.f32 %339                                   |  359 |     %357 = CONST.f32 1 (0x3f800000)                       
+ 360 |     %358 = op_5.f32 %357, %346                             |  360 |     %358 = op_144.f32 %355, %356, %357                    
+ 361 |     %359 = op_5.f32 %337, %358                             |  361 |     %359 = op_9.f32 %341                                  
+ 362 |     %360 = CONST.f32 1 (0x3f800000)                        |  362 |     %360 = op_5.f32 %359, %348                            
+ 363 |     %361 = op_147.f32 %359, %360                           |  363 |     %361 = op_5.f32 %339, %360                            
+ 364 |     %362 = op_145.f32 %361, %345                           |  364 |     %362 = CONST.f32 1 (0x3f800000)                       
+ 365 |     %363 = CONST.i32 768 (0x300)                           |  365 |     %363 = op_147.f32 %361, %362                          
+ 366 |     %364 = LD_BUF_BASE.f32 %6, %363, %7                    |  366 |     %364 = op_145.f32 %363, %347                          
+ 367 |     %365 = op_5.f32 %333, %364                             |  367 |     %365 = CONST.i32 768 (0x300)                          
+ 368 |     %366 = CONST.f32 0 (0x0)                               |  368 |     %366 = LD_BUF_BASE.f32 %6, %365, %7                   
+ 369 |     %367 = CONST.f32 1 (0x3f800000)                        |  369 |     %367 = op_5.f32 %335, %366                            
+ 370 |     %368 = op_144.f32 %365, %366, %367                     |  370 |     %368 = CONST.f32 0 (0x0)                              
+ 371 |     %369 = FADD.f32 %362, %368                             |  371 |     %369 = CONST.f32 1 (0x3f800000)                       
+ 372 |     %370 = FADD.f32 %356, %304                             |  372 |     %370 = op_144.f32 %367, %368, %369                    
+ 373 |     %371 = CONST.i32 552 (0x228)                           |  373 |     %371 = FADD.f32 %364, %370                            
+ 374 |     %372 = LD_BUF_BASE.f32 %6, %371, %7                    |  374 |     %372 = FADD.f32 %358, %306                            
+ 375 |     %373 = EXTRACT_0.v4f32 %370                            |  375 |     %373 = CONST.i32 552 (0x228)                          
+ 376 |     %374 = EXTRACT_0.v4f32 %372                            |  376 |     %374 = LD_BUF_BASE.f32 %6, %373, %7                   
+ 377 |     %375 = EXTRACT_0.v4f32 %369                            |  377 |     %375 = EXTRACT_0.v4f32 %372                           
+ 378 |     %376 = op_66.v4f32 %314, %373, %374, %375              |  378 |     %376 = EXTRACT_0.v4f32 %374                           
+ 379 |     %377 = CONST.i32 0 (0x0)                               |  379 |     %377 = EXTRACT_0.v4f32 %371                           
+ 380 |     %378 = LD_BLEND_DESC.i64 %377                          |  380 |     %378 = op_66.v4f32 %316, %375, %376, %377             
+ 381 |     %379 = BLEND.t8 %376, %378, %18                        |  381 |     %379 = CONST.i32 0 (0x0)                              
+     |                                                            |  382 |     %380 = LD_BLEND_DESC.i64 %379                         
+     |                                                            |  383 |     %381 = BLEND.t8 %378, %380, %18                       
