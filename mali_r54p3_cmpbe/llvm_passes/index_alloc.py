@@ -3,10 +3,12 @@
 Parses `!symb.sinp` and `!symb.sout` attribute metadata nodes, allocates
 concrete varying/attribute slot indices independently per namespace (honoring
 fixed SPIR-V Locations when present on vertex inputs, and otherwise packing
-larger multi-slot arrays first followed by single-slot entries in metadata
-order, matching r54p3 `MaliIndexAllocationImpl::run` at `0x2467800`), replaces
-every `@llvm.bifrost.get.attribute.index(metadata !M)` call with its allocated
-`i32` slot immediate, and renumbers SSA registers cleanly.
+outputs by upstream `MaliIndexAllocationImpl::run` (`0x2467800` / `0x24685d4`)
+bucket priority: multi-slot arrays first, then regular user varyings in
+ascending metadata order, followed by position `addrspace(10)`, primitive/clip
+`addrspace(11)`, point-size scalar `addrspace(9)`, and the IDVS position-copy
+`addrspace(9)`), replaces every `@llvm.bifrost.get.attribute.index(metadata !M)`
+call with its allocated `i32` slot immediate, and renumbers SSA registers cleanly.
 """
 from __future__ import annotations
 
@@ -20,6 +22,12 @@ _GET_ATTR_RE = re.compile(
 )
 _SYMB_MD_RE = re.compile(
     r'^!(\d+)\s*=\s*!\{!"(sinp|sout)",\s*i32\s+(\d+),\s*i32\s+(\d+)(?:,\s*i32\s+(\d+))?\}'
+)
+_LEA_ATTR_RE = re.compile(
+    r"^\s*(%\d+)\s*=\s*call\s+<3 x i32>\s+@llvm\.bifrost\.lea\.attr\.(\w+)\([^,]+,\s*[^,]+,\s*i32\s+(%\d+),"
+)
+_INTTOPTR_AS_RE = re.compile(
+    r"^\s*(%\d+)\s*=\s*inttoptr\s+i64\s+%\d+\s+to\s+(.*?)\s+addrspace\((\d+)\)\*$"
 )
 
 
@@ -40,11 +48,80 @@ def _parse_symb_slots(
     return info
 
 
+def _classify_sout_buckets(
+    lines: list[str],
+    reg_to_md: dict[str, int],
+    sout_entries: dict[int, tuple[int, int, Optional[int]]],
+) -> dict[int, int]:
+    """Classify `!symb.sout` metadata IDs into upstream `MaliIndexAllocationImpl` buckets.
+
+    Upstream `MaliIndexAllocationImpl::run` (`0x24685d4..0x2468674`) assigns
+    each output symbol a bucket key before slot allocation:
+      - Bucket 0: Multi-slot arrays (`slots > 1`), sorted by `(-slots, order_idx)`
+      - Bucket 1: Regular user varyings (`addrspace(9)`), ascending `order_idx`
+      - Bucket 2: `BuiltIn Position` (`addrspace(10)`)
+      - Bucket 3: Vertex primitive/header output (`addrspace(11)`)
+      - Bucket 4: `BuiltIn PointSize` (scalar `half`/`float addrspace(9)` emitted
+                  with the `addrspace(10)`/`addrspace(11)` builtin group)
+      - Bucket 5: IDVS position-copy varying (`addrspace(9)` paired with `addrspace(10)`)
+    """
+    md_addrspace: dict[int, int] = {}
+    md_elem_ty: dict[int, str] = {}
+    md_lea_kind: dict[int, str] = {}
+
+    for i, l in enumerate(lines):
+        ml = _LEA_ATTR_RE.match(l)
+        if not ml:
+            continue
+        lea_kind = ml.group(2)
+        idx_reg = ml.group(3)
+        md_id = reg_to_md.get(idx_reg)
+        if md_id is None or md_id not in sout_entries:
+            continue
+        md_lea_kind[md_id] = lea_kind
+        # Look ahead a few lines for the paired `inttoptr ... to <ty> addrspace(<as>)*`
+        for j in range(i + 1, min(i + 10, len(lines))):
+            mp = _INTTOPTR_AS_RE.match(lines[j])
+            if mp:
+                md_elem_ty[md_id] = mp.group(2).strip()
+                md_addrspace[md_id] = int(mp.group(3))
+                break
+
+    pos_mds = {mid for mid, as_id in md_addrspace.items() if as_id == 10}
+    has_as11 = any(as_id == 11 for as_id in md_addrspace.values())
+    idvs_copy_mds: set[int] = set()
+    for pmid in pos_mds:
+        if (pmid + 1) in sout_entries and md_addrspace.get(pmid + 1) == 9:
+            idvs_copy_mds.add(pmid + 1)
+
+    buckets: dict[int, int] = {}
+    for mid, (slots, _, _) in sout_entries.items():
+        if slots > 1:
+            buckets[mid] = 0
+            continue
+        as_id = md_addrspace.get(mid, 9)
+        ty = md_elem_ty.get(mid, "")
+        lea_kind = md_lea_kind.get(mid, "")
+        if as_id == 10:
+            buckets[mid] = 2
+        elif as_id == 11:
+            buckets[mid] = 3
+        elif mid in idvs_copy_mds:
+            buckets[mid] = 5
+        elif as_id == 9 and (
+            lea_kind == "f16"
+            or (has_as11 and pos_mds and mid > max(pos_mds) + 1 and ty in ("half", "float"))
+        ):
+            buckets[mid] = 4
+        else:
+            buckets[mid] = 1
+    return buckets
+
+
 def _allocate_namespace(
     entries: dict[int, tuple[int, int, Optional[int]]],
     used_mds: set[int],
-    use_order: Optional[dict[int, int]] = None,
-    reverse_single: bool = False,
+    buckets: Optional[dict[int, int]] = None,
 ) -> dict[int, int]:
     """Allocate slot indices for one symbol namespace (`sinp` or `sout`)."""
     slot_map: dict[int, int] = {}
@@ -58,15 +135,17 @@ def _allocate_namespace(
         else:
             packed.append(md_id)
 
-    if reverse_single and use_order is not None:
+    if buckets is not None:
         packed.sort(
             key=lambda mid: (
+                buckets.get(mid, 1),
                 -entries[mid][0],
-                -use_order.get(mid, entries[mid][1]) if entries[mid][0] == 1 else entries[mid][1],
+                entries[mid][1],
             )
         )
     else:
         packed.sort(key=lambda mid: (-entries[mid][0], entries[mid][1]))
+
     cur_slot = 0
     for md_id in packed:
         slot_map[md_id] = cur_slot
@@ -94,21 +173,12 @@ def run_mali_index_allocation(ir_text: str) -> tuple[str, bool]:
 
     symb_info = _parse_symb_slots(ir_text)
     used_mds = {md for _, _, md in attr_calls}
-
-    # Track first-use order of each attribute metadata ID in the IR
-    use_order: dict[int, int] = {}
     reg_to_md = {dst: md for _, dst, md in attr_calls}
-    use_seq = 0
-    for l in lines:
-        if "lea.attr" in l or "ld.attr" in l or "ld.uattr" in l or "ld.var" in l:
-            for reg, md in reg_to_md.items():
-                if md not in use_order and re.search(rf"{re.escape(reg)}(?!\d)", l):
-                    use_order[md] = use_seq
-                    use_seq += 1
+    sout_buckets = _classify_sout_buckets(lines, reg_to_md, symb_info["sout"])
 
     slot_map: dict[int, int] = {}
     slot_map.update(_allocate_namespace(symb_info["sinp"], used_mds))
-    slot_map.update(_allocate_namespace(symb_info["sout"], used_mds, use_order=use_order, reverse_single=True))
+    slot_map.update(_allocate_namespace(symb_info["sout"], used_mds, buckets=sout_buckets))
 
     # Fallback for any metadata IDs not listed in sinp/sout
     unmapped = sorted(md for md in used_mds if md not in slot_map)

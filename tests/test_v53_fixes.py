@@ -207,7 +207,8 @@ class TestV53MaliIC(unittest.TestCase):
 """)
         out, changed = run_mali_ic(ir)
         self.assertTrue(changed)
-        self.assertIn("br i1 %2, label %4, label %3", out)
+        self.assertIn("icmp sgt i32 %1, 0", out)
+        self.assertIn("br i1 %2, label %3, label %4", out)
         self.assertNotIn("select", out)
 
 
