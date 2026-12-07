@@ -31,6 +31,8 @@ class SpvIOSig:
     is_flat: bool = False
     is_array: bool = False
     is_f16: bool = False
+    direct_fneg: bool = False
+    direct_mul: bool = False
     lanes: set[int] = field(default_factory=set)
     sig_consts: set[tuple[str, int]] = field(default_factory=set)
     sig_ubo_offs: set[int] = field(default_factory=set)
@@ -52,6 +54,8 @@ class LirIOSig:
     is_flat: bool = False
     is_array: bool = False
     is_f16: bool = False
+    direct_fneg: bool = False
+    direct_mul: bool = False
     lanes: set[int] = field(default_factory=set)
     sig_consts: set[tuple[str, int]] = field(default_factory=set)
     sig_ubo_offs: set[int] = field(default_factory=set)
@@ -413,6 +417,11 @@ def extract_spirv_io_signatures(
                     if u.result_id is not None:
                         queue.append((u.result_id, depth + 1))
                 elif uop in _SPV_ARITH_CAT:
+                    if depth <= 1:
+                        if uop == "OpFSub" and len(u.operands) >= 4 and u.operands[3].value == cur:
+                            sig.direct_fneg = True
+                        elif uop in ("OpFMul", "OpVectorTimesScalar", "OpMatrixTimesScalar", "OpVectorTimesMatrix", "OpMatrixTimesVector"):
+                            sig.direct_mul = True
                     cat = _SPV_ARITH_CAT[uop]
                     for opnd in u.operands[1:]:
                         ov = opnd.value
@@ -438,6 +447,8 @@ def extract_spirv_io_signatures(
                     if gname in _SPV_GLSL_OPS:
                         sig.sig_ops.add(_SPV_GLSL_OPS[gname])
                     if gname in ("Fma", "50"):
+                        if depth <= 1 and len(u.operands) >= 6 and cur in (u.operands[4].value, u.operands[5].value):
+                            sig.direct_mul = True
                         for opnd in u.operands[4:]:
                             ov = opnd.value
                             if isinstance(ov, int) and ov != cur:
@@ -460,6 +471,8 @@ def extract_spirv_io_signatures(
                     "OpPhi",
                     "OpSelect",
                 ):
+                    if depth <= 1 and uop == "OpFNegate":
+                        sig.direct_fneg = True
                     queue.append((u.result_id, depth + 1))
         if spv_ubo_depth:
             _min_d = min(spv_ubo_depth.values())
@@ -630,6 +643,11 @@ def _collect_lir_io_sigs(
                                     lsig.lanes.add(sw)
                         queue.append((u.uid, depth + 1))
                     elif uop in _LIR_ARITH_CAT:
+                        if depth <= 1:
+                            if uop in ("FMUL", "op_5"):
+                                lsig.direct_mul = True
+                            elif uop in ("op_143", "FMA") and len(u.args) >= 2 and cur in (u.args[0], u.args[1]):
+                                lsig.direct_mul = True
                         cat = _LIR_ARITH_CAT[uop]
                         for a in u.args:
                             if a == cur:
@@ -689,6 +707,8 @@ def _collect_lir_io_sigs(
                                     lsig.lanes.add(_li)
                         queue.append((u.uid, depth + 1))
                     elif uop in ("FNEG", "op_8", "op_142", "FPEXT", "FPTRUNC", "BITCAST", "BUILD_VEC", "PHI", "op_166", "MUX"):
+                        if depth <= 1 and uop in ("FNEG", "op_8"):
+                            lsig.direct_fneg = True
                         queue.append((u.uid, depth + 1))
             if lir_ubo_depth:
                 _min_d = min(lir_ubo_depth.values())
@@ -764,6 +784,9 @@ def _score_pair(lsig: LirIOSig, ssig: SpvIOSig, *, is_output: bool) -> int:
     score += 500 * len(lsig.sig_ops & ssig.sig_ops)
     if lsig.lanes and ssig.lanes:
         score += 10 * len(lsig.lanes & ssig.lanes) - 5 * len(lsig.lanes ^ ssig.lanes)
+    if not is_output:
+        score += 40 if (lsig.direct_fneg == ssig.direct_fneg) else -40
+        score += 40 if (lsig.direct_mul == ssig.direct_mul) else -40
     return score
 
 

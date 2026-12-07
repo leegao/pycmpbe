@@ -950,7 +950,7 @@ def compare_waterfall(
     return report
 
 
-def format_waterfall_report(report: WaterfallReport, *, stop_at: Optional[str] = None, context: int = 3) -> str:
+def format_waterfall_report(report: WaterfallReport, *, stop_at: Optional[str] = None, context: int = 3, col_width: int = 58) -> str:
     """Format a WaterfallReport as a concise summary plus side-by-side instruction diff."""
     lines = [f"=== WATERFALL DIFF: {report.shader} (stage={report.stage}) ==="]
     for c in report.comparisons:
@@ -974,6 +974,7 @@ def format_waterfall_report(report: WaterfallReport, *, stop_at: Optional[str] =
             focus.py_text,
             "Oracle r54p3",
             focus.oracle_text,
+            col_width=col_width,
             context=context,
             show_all=focus.matched,
         )
@@ -1027,6 +1028,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="Side-by-side diff against oracle at the FIRST diverging subpass (or at --stop-at if specified)",
     )
     p.add_argument("--no-llvm", action="store_true", help="Skip lir2llvm stage in --waterfall comparison")
+    p.add_argument("--wide", action="store_true", help="Use wider columns (110 chars) in side-by-side waterfall diffs")
     p.add_argument("--context", type=int, default=3, help="Context lines in side-by-side diff")
     p.add_argument("--oracle", default=DEFAULT_ORACLE, help="Path to ddk_google_r54p3_compiler")
     p.add_argument("--ddk", default=DEFAULT_DDK, help="Path to libGLES_mali.so")
@@ -1067,7 +1069,7 @@ def main(argv: Optional[list[str]] = None) -> int:
                 libcpp_so=args.libcpp,
                 timeout=args.timeout,
             )
-            out_txt = format_waterfall_report(report, stop_at=args.stop_at, context=args.context)
+            out_txt = format_waterfall_report(report, stop_at=args.stop_at, context=args.context, col_width=110 if args.wide else 58)
             if args.out:
                 with open(args.out, "w", encoding="utf-8") as fp:
                     fp.write(out_txt + "\n")

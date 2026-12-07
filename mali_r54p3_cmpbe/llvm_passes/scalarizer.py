@@ -45,6 +45,7 @@ _SCALARIZABLE_INTRINSICS = (
     "@llvm.ceil.",
     "@llvm.trunc.",
     "@llvm.rint.",
+    "@llvm.roundeven.",
     "@llvm.sqrt.",
     "@llvm.sin.",
     "@llvm.cos.",
@@ -55,6 +56,9 @@ _SCALARIZABLE_INTRINSICS = (
     "@llvm.umin.",
     "@llvm.umax.",
     "@llvm.bifrost.recip.fast.",
+    "@llvm.bifrost.isnan.",
+    "@llvm.bifrost.isinf.",
+    "@llvm.bifrost.isfinite.",
     "@llvm.bifrost.delta.x.coarse.",
     "@llvm.bifrost.delta.y.coarse.",
     "@llvm.bifrost.delta.x.fine.",
@@ -76,6 +80,7 @@ _ELEM_MANGLE = {
     "float": "f32",
     "half": "f16",
     "double": "f64",
+    "i1": "i1",
     "i8": "i8",
     "i16": "i16",
     "i32": "i32",
@@ -88,7 +93,7 @@ _INS_RE = re.compile(
     r"^(%\d+)\s*=\s*insertelement\s+(<\d+\s+x\s+[a-z0-9]+>)\s+(\S+),\s*([a-z0-9]+)\s+(\S+),\s*i(?:32|64)\s+(\d+)$"
 )
 _SHUF_RE = re.compile(
-    r"^(%\d+)\s*=\s*shufflevector\s+(<\d+\s+x\s+[a-z0-9]+>)\s+(\S+),\s*<\d+\s+x\s+[a-z0-9]+>\s+(\S+),\s*<(\d+)\s+x\s+i32>\s+(.+)$"
+    r"^(%\d+)\s*=\s*shufflevector\s+(<\d+\s+x\s+[a-z0-9]+>)\s+(<[^>]+>|\S+),\s*<\d+\s+x\s+[a-z0-9]+>\s+(<[^>]+>|\S+),\s*<(\d+)\s+x\s+i32>\s+(.+)$"
 )
 _EXT_RE = re.compile(
     r"^(%\d+)\s*=\s*extractelement\s+(<\d+\s+x\s+[a-z0-9]+>)\s+(%\d+),\s*i(?:32|64)\s+(\d+)$"
@@ -105,6 +110,13 @@ _CAST_RE = re.compile(
 _SELECT_RE = re.compile(
     r"^(%\d+)\s*=\s*select(?:\s+(?:nsz|contract|malinnan|nnan|ninf|arcp|afn|reassoc|fast))*\s+(i1|<\d+\s+x\s+i1>)\s+(\S+),\s*(<\d+\s+x\s+[a-z0-9]+>)\s+([^,]+),\s*<\d+\s+x\s+[a-z0-9]+>\s+(.+)$"
 )
+_CMP_RE = re.compile(
+    r"^(%\d+)\s*=\s*(fcmp|icmp)((?:\s+(?:nsz|contract|malinnan|nnan|ninf|arcp|afn|reassoc|fast))*)\s+([a-z]+)\s+(<\d+\s+x\s+[a-z0-9]+>)\s+(<[^>]+>|[^,]+),\s*(.+)$"
+)
+_PHI_VEC_RE = re.compile(
+    r"^(%\d+)\s*=\s*phi\s+(<\d+\s+x\s+[a-z0-9]+>)\s+(\[.+\])$"
+)
+_PHI_PAIR_RE = re.compile(r"\[\s*(<[^>]+>|[^,\]]+?)\s*,\s*(%\d+)\s*\]")
 _VEC_CALL_RE = re.compile(
     r"^(%\d+)\s*=\s*call((?:\s+(?:nsz|contract|malinnan|nnan|ninf|arcp|afn|reassoc|fast))*)\s+(<\d+\s+x\s+[a-z0-9]+>)\s+(@llvm\.[a-zA-Z0-9_.]+)\((.*)\)$"
 )
@@ -203,13 +215,30 @@ def _split_call_args(args_str: str) -> list[tuple[str, str]]:
     return out
 
 
-def _scalarize_intrinsic_name(fn_name: str, nlanes: int, elem_ty: str) -> Optional[str]:
-    mangle = _ELEM_MANGLE.get(elem_ty)
-    if not mangle:
+def _scalarize_intrinsic_name(
+    fn_name: str,
+    nlanes: int,
+    ret_elem_ty: str,
+    arg_elem_tys: Optional[list[str]] = None,
+) -> Optional[str]:
+    rm = _ELEM_MANGLE.get(ret_elem_ty)
+    if not rm:
         return None
-    suffix = f".v{nlanes}{mangle}"
+    if arg_elem_tys:
+        uniq_ams = []
+        for ae in arg_elem_tys:
+            am = _ELEM_MANGLE.get(ae)
+            if not am:
+                return None
+            if am not in uniq_ams:
+                uniq_ams.append(am)
+        if len(uniq_ams) == 1 and uniq_ams[0] != rm:
+            two_suf = f".v{nlanes}{rm}.v{nlanes}{uniq_ams[0]}"
+            if fn_name.endswith(two_suf):
+                return fn_name[: -len(two_suf)] + f".{rm}.{uniq_ams[0]}"
+    suffix = f".v{nlanes}{rm}"
     if fn_name.endswith(suffix):
-        return fn_name[: -len(suffix)] + f".{mangle}"
+        return fn_name[: -len(suffix)] + f".{rm}"
     return None
 
 
@@ -243,6 +272,8 @@ def run_mali_scalarizer(ir_text: str) -> tuple[str, bool]:
     scalarized_defs: set[str] = set()
     vec1_lane0: dict[str, str] = {}
     needs_repack: set[str] = set()
+    phi_vec_defs: dict[str, tuple[tuple[int, str], list[tuple[str, str]]]] = {}
+    non_scalar_lines: list[str] = []
 
     for l in raw_lines:
         s = l.strip()
@@ -335,32 +366,77 @@ def run_mali_scalarizer(ir_text: str) -> tuple[str, bool]:
                         needs_unpack[arg] = vt
                 continue
 
+        mcmp = _CMP_RE.match(s)
+        if mcmp:
+            dst, cmp_op, fmf, pred, op_vty, lhs, rhs = mcmp.groups()
+            ovt = _parse_vec_ty(op_vty)
+            if ovt is not None and _should_scalarize_vec(*ovt):
+                scalarized_defs.add(dst)
+                for arg in (lhs.strip(), rhs.strip()):
+                    if arg.startswith("%") and arg not in scalarized_defs:
+                        needs_unpack[arg] = ovt
+                continue
+
         mcall = _VEC_CALL_RE.match(s)
         if mcall:
             dst, fmf, ret_vty, fn_name, args_s = mcall.groups()
-            vt = _parse_vec_ty(ret_vty)
-            if (
-                vt is not None
-                and _should_scalarize_vec(*vt)
-                and any(fn_name.startswith(p) for p in _SCALARIZABLE_INTRINSICS)
-                and _scalarize_intrinsic_name(fn_name, *vt) is not None
-            ):
+            rvt = _parse_vec_ty(ret_vty)
+            if rvt is not None and any(fn_name.startswith(p) for p in _SCALARIZABLE_INTRINSICS):
                 parsed_args = _split_call_args(args_s)
-                if all(aty == ret_vty for aty, _ in parsed_args):
+                arg_vts = [_parse_vec_ty(aty) for aty, _ in parsed_args]
+                if (
+                    parsed_args
+                    and all(avt is not None and avt[0] == rvt[0] for avt in arg_vts)
+                    and (_should_scalarize_vec(*rvt) or any(_should_scalarize_vec(*avt) for avt in arg_vts if avt))
+                    and _scalarize_intrinsic_name(fn_name, rvt[0], rvt[1], [avt[1] for avt in arg_vts if avt]) is not None
+                ):
                     scalarized_defs.add(dst)
-                    for _, aval in parsed_args:
-                        if aval.startswith("%") and aval not in scalarized_defs:
-                            needs_unpack[aval] = vt
+                    for (aty, aval), avt in zip(parsed_args, arg_vts):
+                        if avt is not None and aval.startswith("%") and aval not in scalarized_defs:
+                            needs_unpack[aval] = avt
                     continue
 
-        rhs = s.split("=", 1)[1] if "=" in s else s
+        mphi = _PHI_VEC_RE.match(s)
+        if mphi:
+            dst, p_vty, pairs_s = mphi.groups()
+            pvt = _parse_vec_ty(p_vty)
+            if pvt is not None and _should_scalarize_vec(*pvt):
+                pairs = [(v.strip(), bl) for v, bl in _PHI_PAIR_RE.findall(pairs_s)]
+                if pairs:
+                    scalarized_defs.add(dst)
+                    phi_vec_defs[dst] = (pvt, pairs)
+                    continue
+
+        non_scalar_lines.append(s)
+
+    for _, (pvt, pairs) in phi_vec_defs.items():
+        for pv, _ in pairs:
+            if pv.startswith("%") and pv not in scalarized_defs and pv not in vec1_lane0:
+                needs_unpack[pv] = pvt
+    # Remove any needs_unpack entries that turned out to be scalarized later (e.g. loop/forward defs)
+    for k in list(needs_unpack.keys()):
+        if k in scalarized_defs:
+            del needs_unpack[k]
+    repack_first_use: dict[str, int] = {}
+    for ns_i, ns in enumerate(non_scalar_lines):
+        rhs = ns.split("=", 1)[1] if "=" in ns else ns
         for rf in re.findall(r"%\d+", rhs):
             if rf in scalarized_defs:
                 needs_repack.add(rf)
+                repack_first_use.setdefault(rf, ns_i)
 
     vec_lanes: dict[str, list[str]] = {}
     scalar_fwd: dict[str, str] = {}
     out_lines: list[str] = []
+    phi_patches: list[tuple[int, str, int, str, list[tuple[str, str]]]] = []
+    pending_phi_repacks: list[tuple[str, list[str], int, str]] = []
+
+    def flush_phi_repacks() -> None:
+        if pending_phi_repacks:
+            pending_phi_repacks.sort(key=lambda item: repack_first_use.get(item[0], 10**9), reverse=True)
+            for r_dst, r_lanes, r_n, r_ety in pending_phi_repacks:
+                emit_repack(r_dst, r_lanes, r_n, r_ety)
+            pending_phi_repacks.clear()
 
     def resolve(val: str) -> str:
         cur = val
@@ -402,11 +478,14 @@ def run_mali_scalarizer(ir_text: str) -> tuple[str, bool]:
     for l in raw_lines:
         s = l.strip()
         if _BLOCK_HDR_RE.match(s):
+            flush_phi_repacks()
             if single_bb and re.match(r"^1:\s*(;.*)?$", s):
                 changed = True
                 continue
             out_lines.append(s)
             continue
+        if " = phi " not in s:
+            flush_phi_repacks()
         if single_bb and s == "br label %1":
             changed = True
             continue
@@ -540,25 +619,65 @@ def run_mali_scalarizer(ir_text: str) -> tuple[str, bool]:
             changed = True
             continue
 
-        mcall = _VEC_CALL_RE.match(s)
-        if mcall and mcall.group(1) in scalarized_defs:
-            dst, fmf, ret_vty, fn_name, args_s = mcall.groups()
-            vt = _parse_vec_ty(ret_vty)
-            assert vt is not None
-            nlanes, elem_ty = vt
-            sc_fn = _scalarize_intrinsic_name(fn_name, nlanes, elem_ty)
-            assert sc_fn is not None
-            parsed_args = _split_call_args(args_s)
-            arg_lanes = [get_lanes(aval, nlanes, elem_ty) for _, aval in parsed_args]
+        mcmp = _CMP_RE.match(s)
+        if mcmp and mcmp.group(1) in scalarized_defs:
+            dst, cmp_op, fmf, pred, op_vty, lhs, rhs = mcmp.groups()
+            ovt = _parse_vec_ty(op_vty)
+            assert ovt is not None
+            nlanes, op_ety = ovt
+            ll = get_lanes(lhs.strip(), nlanes, op_ety)
+            rl_in = get_lanes(rhs.strip(), nlanes, op_ety)
             rl = []
             for k in range(nlanes):
                 t = alloc_tmp()
-                call_args = ", ".join(f"{elem_ty} {al[k]}" for al in arg_lanes)
-                out_lines.append(f"  {t} = call{fmf} {elem_ty} {sc_fn}({call_args})")
+                out_lines.append(f"  {t} = {cmp_op}{fmf} {pred} {op_ety} {ll[k]}, {rl_in[k]}")
                 rl.append(t)
             vec_lanes[dst] = rl
             if dst in needs_repack:
-                emit_repack(dst, rl, nlanes, elem_ty)
+                emit_repack(dst, rl, nlanes, "i1")
+            changed = True
+            continue
+
+        mcall = _VEC_CALL_RE.match(s)
+        if mcall and mcall.group(1) in scalarized_defs:
+            dst, fmf, ret_vty, fn_name, args_s = mcall.groups()
+            rvt = _parse_vec_ty(ret_vty)
+            assert rvt is not None
+            nlanes, ret_ety = rvt
+            parsed_args = _split_call_args(args_s)
+            arg_vts = [_parse_vec_ty(aty) for aty, _ in parsed_args]
+            arg_etys = [avt[1] for avt in arg_vts if avt is not None]
+            sc_fn = _scalarize_intrinsic_name(fn_name, nlanes, ret_ety, arg_etys)
+            assert sc_fn is not None
+            arg_lanes = [
+                (aety, get_lanes(aval, nlanes, aety))
+                for (_, aval), aety in zip(parsed_args, arg_etys)
+            ]
+            rl = []
+            for k in range(nlanes):
+                t = alloc_tmp()
+                call_args = ", ".join(f"{aety} {al[k]}" for aety, al in arg_lanes)
+                out_lines.append(f"  {t} = call{fmf} {ret_ety} {sc_fn}({call_args})")
+                rl.append(t)
+            vec_lanes[dst] = rl
+            if dst in needs_repack:
+                emit_repack(dst, rl, nlanes, ret_ety)
+            changed = True
+            continue
+
+        mphi = _PHI_VEC_RE.match(s)
+        if mphi and mphi.group(1) in phi_vec_defs:
+            dst = mphi.group(1)
+            (nlanes, ety), pairs = phi_vec_defs[dst]
+            rl = []
+            for k in range(nlanes):
+                t = alloc_tmp()
+                phi_patches.append((len(out_lines), t, k, ety, pairs))
+                out_lines.append("")
+                rl.append(t)
+            vec_lanes[dst] = rl
+            if dst in needs_repack:
+                pending_phi_repacks.append((dst, rl, nlanes, ety))
             changed = True
             continue
 
@@ -567,6 +686,26 @@ def run_mali_scalarizer(ir_text: str) -> tuple[str, bool]:
         if ma and ma.group(1) in needs_unpack:
             nlanes, elem_ty = needs_unpack[ma.group(1)]
             get_lanes(ma.group(1), nlanes, elem_ty)
+
+    # Backpatch scalarized PHI nodes now that all blocks' vec_lanes are populated
+    for line_idx, t_reg, k, ety, pairs in phi_patches:
+        inc_parts: list[str] = []
+        for pv, pblk in pairs:
+            rpv = resolve(pv)
+            if rpv in vec_lanes:
+                lv = resolve(vec_lanes[rpv][k])
+            else:
+                cl = _split_vec_const(rpv, len(vec_lanes.get(rpv, [])) or (k + 1), ety)
+                if cl is not None and k < len(cl):
+                    lv = cl[k]
+                else:
+                    # Fallback: try matching exact nlanes from any vec_const
+                    m_c = _split_vec_const(rpv, max(k + 1, 2), ety)
+                    if m_c is None:
+                        m_c = _split_vec_const(rpv, 4, ety) or _split_vec_const(rpv, 3, ety)
+                    lv = m_c[k] if (m_c is not None and k < len(m_c)) else rpv
+            inc_parts.append(f"[ {lv}, {pblk} ]")
+        out_lines[line_idx] = f"  {t_reg} = phi {ety} {', '.join(inc_parts)}"
 
     if changed:
         out_lines = _renumber_function_lines(out_lines)
