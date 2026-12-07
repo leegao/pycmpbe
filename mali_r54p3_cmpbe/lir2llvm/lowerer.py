@@ -1300,13 +1300,19 @@ class Lir2LlvmLowerer:
             _us = [_u for _b in self.fn.blocks for _u in _b.nodes if _u.st != 2 and _suid in _u.args]
             return bool(_us) and all(_u.op == "op_233" and _u.ty == "b32" for _u in _us)
 
-        _prim_flags_syms = [
+        _io_sigs_pre = self.mod.metadata.get("_spv_io_sigs")
+        _has_spv_ff = bool(_io_sigs_pre) and any(
+            getattr(_ss, "builtin", None) == "FrontFacing"
+            for _ss in _io_sigs_pre.get("inputs", [])
+        )
+        _prim_flags_syms = [] if _has_spv_ff else [
             _n for _b in ordered_bbs for _n in _b.nodes
             if _n.st != 2 and _n.op == "SYMBOL" and _n.ty in ("p1.ptr32", "ptr32") and _is_prim_flags_sym(_n.uid)
         ]
         all_attr_syms = [
             _n for _b in ordered_bbs for _n in _b.nodes
-            if _n.st != 2 and _n.op == "SYMBOL" and _n.ty in ("p1.ptr32", "ptr32") and not _is_prim_flags_sym(_n.uid)
+            if _n.st != 2 and _n.op == "SYMBOL" and _n.ty in ("p1.ptr32", "ptr32")
+            and (_has_spv_ff or not _is_prim_flags_sym(_n.uid))
         ]
         if self.cfg.stage == "vertex":
             inp_syms = [_s for _s in all_attr_syms if _s.ty == "ptr32"]
@@ -1420,38 +1426,64 @@ class Lir2LlvmLowerer:
                                 else:
                                     _simg_v3_kind.setdefault(_n.args[0], "2DArray")
         suni_base_md = self.sinp_next + len(attr_syms) + len(_prim_flags_syms) + len(simg_syms) + len(s3bo_syms)
-        _ubo_cnt_pre = int(self.mod.metadata.get("ubo_var_count", 0))
-        if _ubo_cnt_pre >= 2:
-            _non_sysval_op52 = (
-                min(_ubo_cnt_pre, self._total_op52 - 2)
-                if (self.cfg.stage == "vertex" and self._total_op52 > 2)
-                else self._total_op52
-            )
-        else:
-            _non_sysval_op52 = 0
-        sysval_md = suni_base_md + _non_sysval_op52
-        self._suni_buf_idx = 0
-        _op52_ds_b_map: dict[int, tuple[int, int]] = dict(self.mod.metadata.get("op52_ds_binding", {}))
         _all_op52_nodes = [
             _n for _b in ordered_bbs for _n in _b.nodes
             if _n.st != 2 and _n.op == "op_52"
         ]
         _ubo_cnt_md = int(self.mod.metadata.get("ubo_var_count", 0))
-        _non_sys_op52: list[tuple[int, int]] = []
-        for _idx52, _n52 in enumerate(_all_op52_nodes):
-            _is_vp_sys = (
-                self.cfg.stage == "vertex"
-                and _ubo_cnt_md >= 2
-                and _idx52 >= min(_ubo_cnt_md, len(_all_op52_nodes) - 2)
-                and len(_all_op52_nodes) > 2
-            )
-            if _ubo_cnt_md >= 2 and not _is_vp_sys:
-                _non_sys_op52.append((_idx52, _n52.uid))
+        def _op52_uses_op58(_uid52: int) -> bool:
+            for _blk in self.fn.blocks:
+                for _u in _blk.nodes:
+                    if _u.st != 2 and _u.op == "LD_BUF_BASE" and len(_u.args) >= 2 and _u.args[0] == _uid52:
+                        _off_r = self.nmap.get(_u.args[1])
+                        if _off_r is not None:
+                            _on = _off_r[1]
+                            if _on.op == "op_58":
+                                return True
+                            if _on.op == "IADD" and any(
+                                a in self.nmap and self.nmap[a][1].op == "op_58" for a in _on.args
+                            ):
+                                return True
+            return False
+
+        def _op52_uses_dnp(_uid52: int) -> bool:
+            _saw = False
+            for _blk in self.fn.blocks:
+                for _u in _blk.nodes:
+                    if _u.st != 2 and _u.op == "LD_BUF_BASE" and len(_u.args) >= 2 and _u.args[0] == _uid52:
+                        _saw = True
+                        _off_r = self.nmap.get(_u.args[1])
+                        if _off_r is None or _off_r[1].op != "op_62":
+                            return False
+            return _saw
+
+        _vp_sys_op52_uids: set[int] = set()
+        if self.cfg.stage == "vertex" and _ubo_cnt_md >= 2 and len(_all_op52_nodes) > 2:
+            _struct_vp = {_n52.uid for _n52 in _all_op52_nodes if _op52_uses_op58(_n52.uid)}
+            if _struct_vp:
+                _vp_sys_op52_uids = _struct_vp
+            else:
+                for _idx52, _n52 in enumerate(_all_op52_nodes):
+                    if _idx52 >= min(_ubo_cnt_md, len(_all_op52_nodes) - 2):
+                        _vp_sys_op52_uids.add(_n52.uid)
+
+        _dnp_op52_uids: set[int] = {
+            _n52.uid for _n52 in _all_op52_nodes
+            if _n52.uid not in _vp_sys_op52_uids and _op52_uses_dnp(_n52.uid)
+        }
+        _non_sys_op52: list[tuple[int, int]] = [
+            (_idx52, _n52.uid)
+            for _idx52, _n52 in enumerate(_all_op52_nodes)
+            if _ubo_cnt_md >= 2 and _n52.uid not in _vp_sys_op52_uids
+        ]
+        _reg_non_sys_op52 = [(_i, _u) for _i, _u in _non_sys_op52 if _u not in _dnp_op52_uids]
+        self._suni_buf_idx = 0
+        _op52_ds_b_map: dict[int, tuple[int, int]] = dict(self.mod.metadata.get("op52_ds_binding", {}))
         _spv_ubo = self.mod.metadata.get("_spv_ubo_info")
-        if _spv_ubo and _non_sys_op52:
-            # Re-match all non-sys op_52 nodes at DummyModulePass time (catching CSE/split clones)
+        if _spv_ubo and _reg_non_sys_op52:
+            # Re-match all regular non-sys op_52 nodes at DummyModulePass time (catching CSE/split clones)
             _lir_uinfo: dict[int, tuple[set[int], int]] = {}
-            for _, _uid52 in _non_sys_op52:
+            for _, _uid52 in _reg_non_sys_op52:
                 _loffs: set[int] = set()
                 _lcnt = 0
                 for _blk in self.fn.blocks:
@@ -1486,19 +1518,29 @@ class Lir2LlvmLowerer:
             for _sc, _uid52, _vid in _pairs52:
                 if _uid52 not in _matched52:
                     _matched52[_uid52] = _spv_ubo[_vid][0]
-            if len(_matched52) == len(_non_sys_op52):
+            if len(_matched52) == len(_reg_non_sys_op52):
                 _op52_ds_b_map = _matched52
         op52_md_map: dict[int, int] = {}
-        if _op52_ds_b_map and _non_sys_op52:
-            _active_ds_b = sorted({_op52_ds_b_map[_u] for _, _u in _non_sys_op52 if _u in _op52_ds_b_map})
+        if _op52_ds_b_map and _reg_non_sys_op52:
+            _active_ds_b = sorted({_op52_ds_b_map[_u] for _, _u in _reg_non_sys_op52 if _u in _op52_ds_b_map})
             _ds_rank = {_ds: _i for _i, _ds in enumerate(_active_ds_b)}
             _next_fallback = len(_active_ds_b)
-            for _, _uid52 in _non_sys_op52:
+            for _, _uid52 in _reg_non_sys_op52:
                 if _uid52 in _op52_ds_b_map:
                     op52_md_map[_uid52] = suni_base_md + _ds_rank[_op52_ds_b_map[_uid52]]
                 else:
                     op52_md_map[_uid52] = suni_base_md + _next_fallback
                     _next_fallback += 1
+            if _dnp_op52_uids:
+                for _uid52 in _dnp_op52_uids:
+                    op52_md_map[_uid52] = suni_base_md + _next_fallback
+                _next_fallback += 1
+            _non_sysval_op52 = _next_fallback
+        elif _ubo_cnt_md >= 2:
+            _non_sysval_op52 = len(_reg_non_sys_op52) + (1 if _dnp_op52_uids else 0)
+        else:
+            _non_sysval_op52 = 0
+        sysval_md = suni_base_md + _non_sysval_op52
         bb_labels: dict[int, str] = {}
         # Track line indices needing label / forward-value backpatching
         phi_patches: list[tuple[int, int, str, str, list[tuple[int, int]]]] = []
@@ -2888,12 +2930,7 @@ class Lir2LlvmLowerer:
                     r = self._alloc()
                     self.val_map[n.uid] = r
                     ubo_cnt = int(self.mod.metadata.get("ubo_var_count", 0))
-                    is_viewport_sysval = (
-                        self.cfg.stage == "vertex"
-                        and ubo_cnt >= 2
-                        and self._op52_emitted >= min(ubo_cnt, self._total_op52 - 2)
-                        and self._total_op52 > 2
-                    )
+                    is_viewport_sysval = n.uid in _vp_sys_op52_uids
                     self._op52_emitted += 1
                     if ubo_cnt >= 2 and not is_viewport_sysval:
                         self._decl("llvm.bifrost.get.buffer.of", "declare i32 @llvm.bifrost.get.buffer.of(metadata, i32) #1")
@@ -2924,13 +2961,25 @@ class Lir2LlvmLowerer:
                         r = self._alloc()
                         self.val_map[n.uid] = r
                         lines.append(f"  {r} = bitcast [64 x i8]* {a} to i8*")
-                elif op == "op_226":  # Vertex gl_VertexIndex (get.vertex.index + baseVertex @ offset 76)
+                elif op == "op_226":  # Vertex gl_VertexIndex (offset 76) or gl_InstanceIndex (offset 80)
+                    _spv_bnames = {
+                        getattr(_ss, "builtin", None)
+                        for _ss in (self.mod.metadata.get("_spv_io_sigs") or {}).get("inputs", [])
+                    }
+                    _is_inst_idx = ("InstanceIndex" in _spv_bnames) and ("VertexIndex" not in _spv_bnames)
                     vid = self._alloc()
-                    self._decl("llvm.bifrost.get.vertex.index", "declare i32 @llvm.bifrost.get.vertex.index() #1")
-                    lines.append(f"  {vid} = call i32 @llvm.bifrost.get.vertex.index()")
-                    bv = self._alloc()
-                    self._decl("llvm.bifrost.ld.uniform.i32", "declare i32 @llvm.bifrost.ld.uniform.i32(i32, i32, i32) #1")
-                    lines.append(f"  {bv} = call i32 @llvm.bifrost.ld.uniform.i32(i32 2, i32 76, i32 0)")
+                    if _is_inst_idx:
+                        self._decl("llvm.bifrost.get.instance.index", "declare i32 @llvm.bifrost.get.instance.index() #1")
+                        lines.append(f"  {vid} = call i32 @llvm.bifrost.get.instance.index()")
+                        bv = self._alloc()
+                        self._decl("llvm.bifrost.ld.uniform.i32", "declare i32 @llvm.bifrost.ld.uniform.i32(i32, i32, i32) #1")
+                        lines.append(f"  {bv} = call i32 @llvm.bifrost.ld.uniform.i32(i32 2, i32 80, i32 0)")
+                    else:
+                        self._decl("llvm.bifrost.get.vertex.index", "declare i32 @llvm.bifrost.get.vertex.index() #1")
+                        lines.append(f"  {vid} = call i32 @llvm.bifrost.get.vertex.index()")
+                        bv = self._alloc()
+                        self._decl("llvm.bifrost.ld.uniform.i32", "declare i32 @llvm.bifrost.ld.uniform.i32(i32, i32, i32) #1")
+                        lines.append(f"  {bv} = call i32 @llvm.bifrost.ld.uniform.i32(i32 2, i32 76, i32 0)")
                     r = self._alloc()
                     self.val_map[n.uid] = r
                     lines.append(f"  {r} = add i32 {vid}, {bv}")

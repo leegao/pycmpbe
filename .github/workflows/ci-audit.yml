@@ -1,0 +1,166 @@
+name: PyCMPBE Parity Audit & Gap Tracking
+
+on:
+  push:
+    branches:
+      - "**"
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  parity-audit:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Restore oracle cache
+        uses: actions/cache@v4
+        with:
+          path: oracle_cache
+          key: pycmpbe-oracle-cache-slp-${{ hashFiles('third_party/prebuilts/ddk/libGLES_mali.so', 'shaders/sweep-200/*.spv') }}
+          restore-keys: |
+            pycmpbe-oracle-cache-slp-
+
+      - name: Extract prebuilt oracle if archived
+        run: |
+          if [ ! -x third_party/prebuilts/r54p3/ddk_google_r54p3_compiler ] && [ -f predownloaded/third_party_prebuilts.tar.xz ]; then
+            xz -dc -T0 predownloaded/third_party_prebuilts.tar.xz | tar -m -xf -
+          fi
+          mkdir -p oracle_cache waterfall_logs
+
+      - name: Run unit tests
+        id: unittests
+        run: |
+          set +e
+          python3 -m unittest discover -s tests -q > unittest.log 2>&1
+          RC=$?
+          echo "rc=$RC" >> "$GITHUB_OUTPUT"
+          {
+            echo "## Unit Tests (exit=${RC})"
+            echo '```text'
+            tail -n 20 unittest.log
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+          cat unittest.log
+          exit 0
+
+      - name: Check oracle availability
+        id: oracle_check
+        run: |
+          if [ -x third_party/prebuilts/r54p3/ddk_google_r54p3_compiler ] && [ -f third_party/prebuilts/ddk/libGLES_mali.so ]; then
+            echo "available=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "available=false" >> "$GITHUB_OUTPUT"
+            echo "## Oracle Prebuilts Unavailable" >> "$GITHUB_STEP_SUMMARY"
+            echo "Skipped oracle-backed audits because \`third_party/prebuilts/r54p3/ddk_google_r54p3_compiler\` or \`third_party/prebuilts/ddk/libGLES_mali.so\` was not present in the checkout." >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+      - name: Run golden and full audits
+        if: steps.oracle_check.outputs.available == 'true'
+        run: |
+          set +e
+          python3 -m mali_r54p3_cmpbe.verify.audit --mode golden --out audit_golden.md
+          GOLDEN_RC=$?
+          python3 -m mali_r54p3_cmpbe.verify.audit --mode full --out audit_full.md
+          FULL_RC=$?
+          {
+            echo "## Golden Audit (exit=${GOLDEN_RC})"
+            if [ -f audit_golden.md ]; then
+              head -n 45 audit_golden.md
+            fi
+            echo ""
+            echo "## Full Audit (exit=${FULL_RC})"
+            if [ -f audit_full.md ]; then
+              head -n 45 audit_full.md
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
+          exit 0
+
+      - name: Run sweep-200 gap_finder to SLPVectorizerPass
+        if: steps.oracle_check.outputs.available == 'true'
+        run: |
+          set +e
+          { time python3 -m mali_r54p3_cmpbe.tools.gap_finder \
+              --corpus sweep-200 \
+              --limit 100 \
+              --stop-at SLPVectorizerPass \
+              --cache-dir oracle_cache \
+              --out triage_check.md ; } 2> gap_finder_time.log
+          GF_RC=$?
+          {
+            echo "## Sweep-200 Gap Finder (\`--limit 100 --stop-at SLPVectorizerPass\`, exit=${GF_RC})"
+            echo '```text'
+            cat gap_finder_time.log
+            echo '```'
+            if [ -f triage_check.md ]; then
+              cat triage_check.md
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
+          exit 0
+
+      - name: Run waterfalls on 5 selected sweep-200 shaders
+        if: steps.oracle_check.outputs.available == 'true'
+        run: |
+          set +e
+          SHADERS=(
+            "shaders/sweep-200/d2f6b0e3de567148bf75a0d12ac91b6d225e7fa845a499eddbda9a7f36e04efb.spv"
+            "shaders/sweep-200/d425b9ec2df4bf20a682e9ff6151734b8715fdf0c74216e854d020dc5b4fa63b.spv"
+            "shaders/sweep-200/dcf460352fb36d09f1378d1005449ba49533c2476ddf8ec990cde59e555994fc.spv"
+            "shaders/sweep-200/ddb2a4a0037c271d1592080b49b92c2f318e2fe0f6cdcfb8529a226c4b7dda22.spv"
+            "shaders/sweep-200/f061d6acfedc26e1b595deba69b4fb35cdbc006381a40c35a81a6876a7dedfe1.spv"
+          )
+          {
+            echo "## Selected Shader Waterfalls (5 Fixed Random Sweep-200 Shaders)"
+            echo "| Shader | Exit | First Divergence / Status |"
+            echo "| :--- | ---: | :--- |"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+          for spv in "${SHADERS[@]}"; do
+            base=$(basename "$spv" .spv)
+            short="${base:0:20}"
+            log="waterfall_logs/${short}.log"
+            python3 -m mali_r54p3_cmpbe.cli --spirv "$spv" --waterfall > "$log" 2>&1
+            rc=$?
+            first_div=$(grep -m1 -E "FIRST DIVERGENCE:|ALL STAGES MATCH|Exact" "$log" || tail -n 1 "$log")
+            first_div=$(echo "$first_div" | tr '|' '/' | tr '\n' ' ')
+            echo "| \`${short}\` | ${rc} | ${first_div} |" >> "$GITHUB_STEP_SUMMARY"
+          done
+
+          {
+            echo ""
+            echo "<details><summary>Waterfall Excerpts</summary>"
+            echo ""
+          } >> "$GITHUB_STEP_SUMMARY"
+          for spv in "${SHADERS[@]}"; do
+            base=$(basename "$spv" .spv)
+            short="${base:0:20}"
+            log="waterfall_logs/${short}.log"
+            {
+              echo "### \`${short}\`"
+              echo '```text'
+              head -n 60 "$log"
+              echo '```'
+            } >> "$GITHUB_STEP_SUMMARY"
+          done
+          echo "</details>" >> "$GITHUB_STEP_SUMMARY"
+          exit 0
+
+      - name: Upload audit and triage artifacts
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: parity-audit-${{ github.sha }}
+          path: |
+            unittest.log
+            audit_golden.md
+            audit_full.md
+            triage_check.md
+            gap_finder_time.log
+            waterfall_logs/
+          if-no-files-found: ignore

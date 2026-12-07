@@ -1371,7 +1371,11 @@ def cmpbep_constant_fold_node(fn: LIRFunction, b: LIRBlock, n: LIRNode, nmap: di
                     b.nodes.insert(pos, c0)
                     b.nodes.insert(pos + 1, c1)
                     _remove_if_dead(fn, old_sel_uids)
-                    _sink_before_first_use(b, [c1, c0, n], n.uid)
+                    has_same_bb_use = any(
+                        cand.st != 2 and cand.op not in ("PHI", "op_258") and n.uid in cand.args
+                        for cand in b.nodes
+                    )
+                    _sink_before_first_use(b, [c1, c0, n] if has_same_bb_use else [c0, c1, n], n.uid)
                     return True
     # cmpbep_constant_fold_UITOFP (0x1d502a0) / SITOFP (op_48)
     if n.op in ("op_49", "op_48") and n.ty == "f32" and len(n.args) == 1:

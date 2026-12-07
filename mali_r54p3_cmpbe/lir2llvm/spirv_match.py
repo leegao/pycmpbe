@@ -47,6 +47,7 @@ class LirIOSig:
     sym: LIRNode
     order_idx: int
     is_builtin_idx: bool = False
+    is_front_facing: bool = False
     is_position: bool = False
     is_flat: bool = False
     is_array: bool = False
@@ -456,6 +457,8 @@ def extract_spirv_io_signatures(
                     "OpFNegate",
                     "OpFConvert",
                     "OpBitcast",
+                    "OpPhi",
+                    "OpSelect",
                 ):
                     queue.append((u.result_id, depth + 1))
         if spv_ubo_depth:
@@ -465,7 +468,7 @@ def extract_spirv_io_signatures(
     # Filter out dead Input OpVariables and builtins that do not create sinp SYMBOLs
     live_inputs = [
         s for s in inputs
-        if s.first_use_pos < 10**9 and s.builtin not in ("FragCoord", "FrontFacing", "PointCoord")
+        if s.first_use_pos < 10**9 and s.builtin not in ("FragCoord", "PointCoord")
     ]
 
     # Trace Output OpVariable first-use positions and backward UBO/const signatures
@@ -577,6 +580,7 @@ def _collect_lir_io_sigs(
         uops = {u.op for _, u in s_users}
         first_pos = min((p for p, _ in s_users), default=pos_map.get(sym.uid, 10**9))
         is_builtin_idx = "op_226" in uops
+        is_front_facing = bool(s_users) and all(u.op == "op_233" and u.ty == "b32" for _, u in s_users)
         is_position = "op_236" in uops
         is_flat = bool(uops & {"op_233", "op_234"})
         is_array = "op_55" in uops
@@ -586,6 +590,7 @@ def _collect_lir_io_sigs(
             sym=sym,
             order_idx=idx,
             is_builtin_idx=is_builtin_idx,
+            is_front_facing=is_front_facing,
             is_position=is_position,
             is_flat=is_flat,
             is_array=is_array,
@@ -683,7 +688,7 @@ def _collect_lir_io_sigs(
                                 for _li in range(_nl):
                                     lsig.lanes.add(_li)
                         queue.append((u.uid, depth + 1))
-                    elif uop in ("FNEG", "op_8", "op_142", "FPEXT", "FPTRUNC", "BITCAST", "BUILD_VEC"):
+                    elif uop in ("FNEG", "op_8", "op_142", "FPEXT", "FPTRUNC", "BITCAST", "BUILD_VEC", "PHI", "op_166", "MUX"):
                         queue.append((u.uid, depth + 1))
             if lir_ubo_depth:
                 _min_d = min(lir_ubo_depth.values())
@@ -727,6 +732,11 @@ def _score_pair(lsig: LirIOSig, ssig: SpvIOSig, *, is_output: bool) -> int:
         if lsig.is_builtin_idx != spv_bidx:
             return -100000
         if lsig.is_builtin_idx and spv_bidx:
+            score += 10000
+        spv_ff = ssig.builtin == "FrontFacing"
+        if lsig.is_front_facing != spv_ff:
+            return -100000
+        if lsig.is_front_facing and spv_ff:
             score += 10000
     else:
         spv_pos = ssig.builtin == "Position"
