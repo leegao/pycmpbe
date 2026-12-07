@@ -248,6 +248,8 @@ def _fold_swizzle_of_const(fn: LIRFunction, n: LIRNode, cn: LIRNode) -> bool:
                 lanes.append(b)
                 if first_valid_bits is None:
                     first_valid_bits = b
+        if not cn.ty.startswith("v") and first_valid_bits is not None:
+            lanes = [first_valid_bits if in_l < 0 else b for in_l, b in zip(n.swizzle, lanes)]
         disp_bits = lanes[0] if (n.swizzle[0] >= 0 or first_valid_bits is None) else first_valid_bits
         n.op = "CONST"
         n.args = []
@@ -471,6 +473,13 @@ def transform_vector_combine_upstream(
                 if first_c_lane_val is None:
                     first_c_lane_val = bits
         if ok_merge:
+            _valid_c = [merged_bits[l] for ci in const_entry_indices for l in entries[ci][1] if 0 <= l < len(merged_bits)]
+            if not all_const and _valid_c and len(set(_valid_c)) == 1:
+                _splat_b = _valid_c[0]
+                _used_c = {l for ci in const_entry_indices for l in entries[ci][1]}
+                for _li in range(len(merged_bits)):
+                    if _li not in _used_c:
+                        merged_bits[_li] = _splat_b
             disp_bits = merged_bits[0]
             if all_const:
                 old_args = list(n.args)

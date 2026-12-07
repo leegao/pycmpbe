@@ -52,8 +52,9 @@ def format_llvm_float(val: float) -> str:
     # LLVM requires 64-bit IEEE-754 hex (0x...) whenever %.6e is not bit-exact as float32
     f32 = struct.unpack("<f", struct.pack("<f", val))[0]
     dec_s = f"{f32:.6e}"
+    g_s = f"{f32:.6g}"
     try:
-        if struct.pack("<d", float(dec_s)) == struct.pack("<d", float(f32)):
+        if struct.pack("<d", float(g_s)) == struct.pack("<d", float(f32)):
             # LLVM also uses hex for very small sub-1e-4 powers like 2^-15 (0x38000000)
             if f32 == 0.0 or abs(f32) >= 1e-4:
                 return dec_s
@@ -89,9 +90,45 @@ def lir_const_to_llvm(node: LIRNode) -> str:
         lanes = [(iv >> (8 * k)) & 0xFF for k in range(4)]
         lanes = [x - 256 if x >= 128 else x for x in lanes]
         return "<" + ", ".join(f"i8 {x}" for x in lanes) + ">"
+    if ty.startswith("v") and ty.endswith("i32") and ty[1:-3].isdigit():
+        nlanes = int(ty[1:-3])
+        if node.const_lanes and len(node.const_lanes) == nlanes:
+            if all(b == 0 for b in node.const_lanes):
+                return "zeroinitializer"
+            vals = [b - 0x100000000 if (b & 0xFFFFFFFF) >= 0x80000000 else (b & 0xFFFFFFFF) for b in node.const_lanes]
+            return "<" + ", ".join(f"i32 {v}" for v in vals) + ">"
+        iv = parse_const_int(node.imm_text) or 0
+        if iv == 0:
+            return "zeroinitializer"
+        if iv >= 0x80000000:
+            iv -= 0x100000000
+        return "<" + ", ".join(f"i32 {iv if j == 0 else 0}" for j in range(nlanes)) + ">"
     iv = parse_const_int(node.imm_text)
+    if ty in ("b16", "b32"):
+        return "false" if (iv is None or iv == 0) else "true"
     if iv is None:
         return "0"
     if ty == "i32" and iv >= 0x80000000:
         iv -= 0x100000000
     return str(iv)
+
+
+def lir_const_lane_to_llvm(node: LIRNode, lane: int) -> str:
+    ty = node.ty
+    if not ty.startswith("v"):
+        return lir_const_to_llvm(node)
+    if ty.endswith("f32"):
+        if node.const_lanes and lane < len(node.const_lanes):
+            fv = struct.unpack("<f", struct.pack("<I", node.const_lanes[lane] & 0xFFFFFFFF))[0]
+            return format_llvm_float(fv)
+        v = parse_f32_const(node.imm_text)
+        return format_llvm_float(v if v is not None else 0.0)
+    if ty.endswith("i32") and ty[1:-3].isdigit():
+        if node.const_lanes and lane < len(node.const_lanes):
+            b = node.const_lanes[lane] & 0xFFFFFFFF
+            return str(b - 0x100000000 if b >= 0x80000000 else b)
+        iv = parse_const_int(node.imm_text) or 0
+        if iv >= 0x80000000:
+            iv -= 0x100000000
+        return str(iv if lane == 0 else 0)
+    return lir_const_to_llvm(node)

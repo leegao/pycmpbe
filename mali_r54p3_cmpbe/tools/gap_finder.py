@@ -99,9 +99,9 @@ class OracleDumpCache:
                     returncode=int(data.get("returncode", 0)),
                     stdout="",
                     stderr="",
-                    pass_dumps=[OraclePassDump(**d) for d in data.get("pass_dumps", [])],
+                    pass_dumps=[OraclePassDump(**{"pass_num": 0, "num_bbs": 0, "num_nodes": 0, **d}) for d in data.get("pass_dumps", [])],
                     llvm_ir=data.get("llvm_ir"),
-                    newpm_dumps=[OraclePassDump(**d) for d in data.get("newpm_dumps", [])],
+                    newpm_dumps=[OraclePassDump(**{"pass_num": 0, "num_bbs": 0, "num_nodes": 0, **d}) for d in data.get("newpm_dumps", [])],
                 )
         res = run_oracle(
             spirv_path,

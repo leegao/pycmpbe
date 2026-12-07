@@ -694,6 +694,24 @@ def _greedy_bipartite_match(
             continue
         matched_lir[lsig.sym.uid] = ssig
         used_spv.add(ssig.vid)
+
+    # Uncross any order inversion (l1.order_idx < l2.order_idx with s1.first_use_pos > s2.first_use_pos)
+    # when swapping preserves or improves total _score_pair.
+    matched_list = [ls for ls in lir_sigs if ls.sym.uid in matched_lir]
+    changed = True
+    while changed:
+        changed = False
+        for i in range(len(matched_list)):
+            for j in range(i + 1, len(matched_list)):
+                l1, l2 = matched_list[i], matched_list[j]
+                s1, s2 = matched_lir[l1.sym.uid], matched_lir[l2.sym.uid]
+                if s1.first_use_pos > s2.first_use_pos:
+                    cur_sc = _score_pair(l1, s1, is_output=is_output) + _score_pair(l2, s2, is_output=is_output)
+                    swp_sc = _score_pair(l1, s2, is_output=is_output) + _score_pair(l2, s1, is_output=is_output)
+                    if swp_sc >= cur_sc and _score_pair(l1, s2, is_output=is_output) > -50000 and _score_pair(l2, s1, is_output=is_output) > -50000:
+                        matched_lir[l1.sym.uid] = s2
+                        matched_lir[l2.sym.uid] = s1
+                        changed = True
     return matched_lir
 
 
