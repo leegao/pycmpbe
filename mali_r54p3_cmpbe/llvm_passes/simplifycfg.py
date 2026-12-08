@@ -375,9 +375,6 @@ def _try_simplify_empty_phi_block(
             if any(ins.startswith(f"{p_cond} = call") and "provably.uniform" in ins for _, bins in blocks for ins in bins):
                 continue
             other_arm = p_f if p_t == b_lbl else p_t
-            s_preds_cur = {p for p in preds_map.get(succ_lbl, []) if p != b_lbl}
-            if other_arm not in s_preds_cur:
-                continue
             if other_arm in by_lbl:
                 oa_insns = blocks[by_lbl[other_arm]][1]
                 if len(oa_insns) == 1 and oa_insns[0] == f"br label %{succ_lbl}":

@@ -1426,7 +1426,7 @@ class Lir2LlvmLowerer:
             attr_md_map[_sym.uid] = _mid
             _uops = {_u.op for _b in ordered_bbs for _u in _b.nodes if _u.st != 2 and _sym.uid in _u.args}
             _slots = 4 if (_uops & {"op_55", "IADD"}) else 1
-            sinp_slot_info[_mid] = (_slots, attr_in_loc.get(_sym.uid))
+            sinp_slot_info[_mid] = (_slots, attr_in_loc.get(_sym.uid) if self.cfg.stage == 'vertex' else None)
 
         out_base_md = self.sinp_next + len(inp_syms)
         for _i, _sym in enumerate(out_syms):

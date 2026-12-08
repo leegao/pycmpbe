@@ -171,8 +171,13 @@ def run_newpm_pipeline(
     for pname in seq:
         occ = occ_counts.get(pname, 0) + 1
         occ_counts[pname] = occ
+        if pname == "MaliOptimizeNode" and occ_counts.get("MaliLoadStoreVectorizer", 0) >= 1:
+            cur_ir, _jt_ch = run_jump_threading(cur_ir)
+        else:
+            _jt_ch = False
         fn = NEWPM_PASS_REGISTRY.get(pname, _noop_pass)
         cur_ir, changed = fn(cur_ir)
+        changed = changed or _jt_ch
         snapshots.append(
             NewPMSnapshot(pass_name=pname, occurrence=occ, ir_text=cur_ir, changed=changed)
         )

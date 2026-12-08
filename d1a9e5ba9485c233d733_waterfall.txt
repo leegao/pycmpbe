@@ -63,28 +63,16 @@
   [MATCH] NewPM #16: MaliPilotShader (occ=1)
   [MATCH] NewPM #17: mali-simplifycfg (occ=3)
   [MATCH] NewPM #18: ADCEPass (occ=1)
-  [DIFF ] NewPM #19: MaliIndexAllocation (occ=1)
-  [DIFF ] NewPM #20: mali-sink-eos-intrinsics (occ=1)
-  [DIFF ] NewPM #21: mali-expand-lib-calls (occ=1)
-  [DIFF ] NewPM #22: mali-simplifycfg (occ=4)
-  [DIFF ] NewPM #23: MaliUniformAllocation (occ=1)
-  [DIFF ] NewPM #24: MaliLoadStoreVectorizer (occ=1)
-  [DIFF ] NewPM #25: MaliIC (occ=3)
-  [DIFF ] NewPM #26: MaliOptimizeNode (occ=3)
-  [DIFF ] NewPM #27: mali-latesimplifycfg (occ=1)
-  [DIFF ] NewPM #28: DCEPass (occ=2)
-  [DIFF ] NewPM #29: MaliSplitSelects (occ=1)
+  [MATCH] NewPM #19: MaliIndexAllocation (occ=1)
+  [MATCH] NewPM #20: mali-sink-eos-intrinsics (occ=1)
+  [MATCH] NewPM #21: mali-expand-lib-calls (occ=1)
+  [MATCH] NewPM #22: mali-simplifycfg (occ=4)
+  [MATCH] NewPM #23: MaliUniformAllocation (occ=1)
+  [MATCH] NewPM #24: MaliLoadStoreVectorizer (occ=1)
+  [MATCH] NewPM #25: MaliIC (occ=3)
+  [MATCH] NewPM #26: MaliOptimizeNode (occ=3)
+  [MATCH] NewPM #27: mali-latesimplifycfg (occ=1)
+  [MATCH] NewPM #28: DCEPass (occ=2)
+  [MATCH] NewPM #29: MaliSplitSelects (occ=1)
 
---- FIRST DIVERGENCE: NewPM #19: MaliIndexAllocation (occ=1) ---
-LINE | Python pycmpbe                                             | LINE | Oracle r54p3                                              
------------------------------------------------------------------+-----------------------------------------------------------------
-  16   %16 = call <4 x float> @llvm.bifrost.ld.var.v4f32(i64 2, ~ |   16   %16 = call <4 x float> @llvm.bifrost.ld.var.v4f32(i64 2, ~
-  17   %17 = extractelement <4 x float> %16, i64 0                |   17   %17 = extractelement <4 x float> %16, i64 0               
-  18   %18 = extractelement <4 x float> %16, i64 1                |   18   %18 = extractelement <4 x float> %16, i64 1               
-  19 | %19 = call <4 x float> @llvm.bifrost.ld.var.v4f32(i64 2, ~ |   19 | %19 = call <4 x float> @llvm.bifrost.ld.var.v4f32(i64 2, ~
-  20   %20 = extractelement <4 x float> %19, i64 0                |   20   %20 = extractelement <4 x float> %19, i64 0               
-  21   %21 = extractelement <4 x float> %19, i64 1                |   21   %21 = extractelement <4 x float> %19, i64 1               
-  22 | %22 = call <4 x float> @llvm.bifrost.ld.var.v4f32(i64 2, ~ |   22 | %22 = call <4 x float> @llvm.bifrost.ld.var.v4f32(i64 2, ~
-  23   %23 = extractelement <4 x float> %22, i64 0                |   23   %23 = extractelement <4 x float> %22, i64 0               
-  24   %24 = extractelement <4 x float> %22, i64 1                |   24   %24 = extractelement <4 x float> %22, i64 1               
-  25   %25 = call float @llvm.bifrost.ld.uniform.f32(i32 %1, i32~ |   25   %25 = call float @llvm.bifrost.ld.uniform.f32(i32 %1, i32~
+RESULT: EXACT-BIT across all 75 compared stages.

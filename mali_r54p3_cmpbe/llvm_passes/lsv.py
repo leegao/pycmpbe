@@ -125,6 +125,16 @@ def _vectorize_uniform_loads_in_block(
                 chunk_offs = run[pos : pos + chunk_len]
                 pos += chunk_len
                 if len(chunk_offs) < 2:
+                    # Deduplicate identical same-offset ld.uniform.f32 loads in the same block
+                    # (MaliVectorizer::mergeLS 0x2478fb0).
+                    sole_off = chunk_offs[0]
+                    occs = off_map[sole_off]
+                    if len(occs) >= 2:
+                        keep_reg = occs[0][1]
+                        for dup_li, dup_reg in occs[1:]:
+                            repls[dup_reg] = keep_reg
+                            remove_idx.add(dup_li)
+                        changed = True
                     continue
 
                 base_off = chunk_offs[0]

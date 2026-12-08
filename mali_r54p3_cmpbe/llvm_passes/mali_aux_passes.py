@@ -581,6 +581,112 @@ def run_jump_threading(ir_text: str) -> tuple[str, bool]:
         if not threaded:
             break
 
+    # JumpThreadingPass::processImpliedCondition:
+    # Back-to-back identical-condition diamonds:
+    #   H: br i1 %C, label %M, label %S1   (or swapped)
+    #   S1 (sole pred H): ...; br label %M
+    #   M (preds H, S1; PHI-only): %p_i = phi [ %v_s1, %S1 ], [ %v_h, %H ]; br i1 %C, label %E, label %S2
+    #   S2 (sole pred M): ...; br label %E
+    #   E (preds M, S2): %q_j = phi [ %w_s2, %S2 ], [ %w_m, %M ]; ...
+    # Thread H -> E directly and S1 -> S2 (merged into S1) -> E, moving M's PHIs into E.
+    while True:
+        threaded_ic = False
+        by_lbl = {lbl: idx for idx, (lbl, _, _) in enumerate(blocks)}
+        preds_all: dict[str, list[str]] = {}
+        for pl, _, pins in blocks:
+            if not pins:
+                continue
+            for succ in re.findall(r"label\s+%(\d+)", pins[-1]):
+                preds_all.setdefault(succ, []).append(pl)
+
+        for m_idx, (m_lbl, m_hdr, m_insns) in enumerate(blocks):
+            if m_idx == 0 or not m_insns:
+                continue
+            mc_m = _COND_BR_RE.match(m_insns[-1])
+            if not mc_m:
+                continue
+            m_phis = m_insns[:-1]
+            if not all(_PHI_RE.match(x) for x in m_phis):
+                continue
+            cond_c, e_lbl, s2_lbl = mc_m.group(1), mc_m.group(2), mc_m.group(3)
+            m_preds = preds_all.get(m_lbl, [])
+            if len(m_preds) != 2:
+                continue
+            h_lbl = s1_lbl = None
+            swapped = False
+            for cand_h, cand_s1 in ((m_preds[0], m_preds[1]), (m_preds[1], m_preds[0])):
+                if cand_h not in by_lbl or cand_s1 not in by_lbl:
+                    continue
+                h_ins = blocks[by_lbl[cand_h]][2]
+                s1_ins = blocks[by_lbl[cand_s1]][2]
+                if not h_ins or not s1_ins:
+                    continue
+                mc_h = _COND_BR_RE.match(h_ins[-1])
+                mu_s1 = _UNCOND_BR_RE.match(s1_ins[-1])
+                if not mc_h or not mu_s1 or mu_s1.group(1) != m_lbl:
+                    continue
+                if mc_h.group(1) != cond_c:
+                    continue
+                if preds_all.get(cand_s1, []) != [cand_h]:
+                    continue
+                if mc_h.group(2) == m_lbl and mc_h.group(3) == cand_s1:
+                    h_lbl, s1_lbl, swapped = cand_h, cand_s1, False
+                    break
+                if mc_h.group(3) == m_lbl and mc_h.group(2) == cand_s1:
+                    h_lbl, s1_lbl, swapped = cand_h, cand_s1, True
+                    break
+            if h_lbl is None or s1_lbl is None:
+                continue
+            h_dest, s1_side = (s2_lbl, e_lbl) if swapped else (e_lbl, s2_lbl)
+            if h_dest not in by_lbl or s1_side not in by_lbl:
+                continue
+            s2_ins = blocks[by_lbl[s1_side]][2]
+            if preds_all.get(s1_side, []) != [m_lbl]:
+                continue
+            if not s2_ins or _UNCOND_BR_RE.match(s2_ins[-1]) is None:
+                continue
+            if _UNCOND_BR_RE.match(s2_ins[-1]).group(1) != h_dest:
+                continue
+            if set(preds_all.get(h_dest, [])) != {m_lbl, s1_side}:
+                continue
+            m_phi_regs = {_PHI_RE.match(x).group(1) for x in m_phis}
+            if any(_PHI_RE.match(x) for x in s2_ins):
+                continue
+            if any(r in m_phi_regs for ins in s2_ins for r in _REG_USE_RE.findall(ins)):
+                continue
+
+            h_idx = by_lbl[h_lbl]
+            hl, hh, hins = blocks[h_idx]
+            hins = list(hins)
+            hins[-1] = re.sub(rf"label\s+%{m_lbl}\b", f"label %{h_dest}", hins[-1])
+            blocks[h_idx] = (hl, hh, hins)
+
+            s1_idx = by_lbl[s1_lbl]
+            s1l, s1h, s1ins = blocks[s1_idx]
+            merged_s1 = list(s1ins[:-1]) + list(s2_ins)
+            blocks[s1_idx] = (s1l, s1h, merged_s1)
+
+            e_idx = by_lbl[h_dest]
+            el, eh, eins = blocks[e_idx]
+            new_eh = f"{el}: ; preds = %{h_lbl}, %{s1_lbl}"
+            updated_e_insns: list[str] = []
+            for ins in eins:
+                if _PHI_RE.match(ins):
+                    ins = re.sub(rf",\s*%{s1_side}\s*\]", f", %{s1_lbl} ]", ins)
+                    ins = re.sub(rf",\s*%{m_lbl}\s*\]", f", %{h_lbl} ]", ins)
+                updated_e_insns.append(ins)
+            prepended_phis = list(reversed(m_phis))
+            blocks[e_idx] = (el, new_eh, prepended_phis + updated_e_insns)
+
+            s2_idx = by_lbl[s1_side]
+            for rm_i in sorted((m_idx, s2_idx), reverse=True):
+                blocks.pop(rm_i)
+            changed = True
+            threaded_ic = True
+            break
+        if not threaded_ic:
+            break
+
     if not changed:
         return ir_text, False
     return _rebuild_ir(ir_text, m, blocks, renumber=True), True
