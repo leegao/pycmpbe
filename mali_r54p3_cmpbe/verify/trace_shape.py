@@ -86,6 +86,37 @@ _PLUMBING_PREFIXES: tuple[str, ...] = (
     "cmpbep_create_clone_node",
     "cmpbep_get_first_valid_swizzle_index",
     "cmpbep_node_same_convert",
+    # C++ runtime, allocator, TTI, TargetLowering, and LLVM metadata plumbing
+    "ValhallTargetMachine::",
+    "ValhallSubtarget::",
+    "ValhallTTIImpl::",
+    "TargetTransformInfo::",
+    "TargetTransformInfoImplCRTPBase",
+    "BasicTTIImplBase",
+    "TargetLoweringBase::",
+    "Mali::MaliTTIImpl::",
+    "Mali::MaliModuleMD::",
+    "Mali::MaliSymbolMD::",
+    "ProcessInfo::",
+    "gfx::heap_handle::",
+    "DecodeIITType",
+    "DecodeFixedType",
+    "sub_000ba8f0",
+    "sub_000ba900",
+    "sub_000cffbc",
+    "parseArch",
+    "parseVendor",
+    "parseOS",
+    "parseEnvironment",
+    "parseFormat",
+    "getArchPointerBitWidth",
+    "canTrapImpl",
+    "getCalledFunction",
+    "computeStackPO",
+    "concat_iterator",
+    "isPossiblyYUV",
+    "LazyValueInfoCache::",
+    "LVIValueHandle::",
 )
 
 
@@ -880,13 +911,29 @@ KNOWN_PASS_SHAPES: dict[str, PassShapeSpec] = {
             "MaliScalarizer::visitPHINode": "run_mali_scalarizer (phi_vec_defs + phi_patches)",
             "MaliScalarizer::gather": "run_mali_scalarizer (emit_repack + flush_phi_repacks)",
             "MaliScalarizer::scatter": "run_mali_scalarizer (get_lanes)",
+            "MaliScalarizerImpl::scalarize": "run_mali_scalarizer (0x24af9e0)",
+            "MaliScalarizerImpl::updateOperands": "run_mali_scalarizer (0x24b1be0)",
+            "InstrScalarInfo::InstrScalarInfo": "run_mali_scalarizer (helper)",
+            "generateScalarInfo": "run_mali_scalarizer (helper)",
+            "InstrScalarInfo::generateOperands": "run_mali_scalarizer (helper)",
+            "InstrScalarInfo::generateOperandsCommon": "run_mali_scalarizer (helper)",
+            "PartsCacheTy::getOrCreateParts": "run_mali_scalarizer (helper)",
+            "createExtractElementBits": "run_mali_scalarizer (helper)",
+            "assembleVector": "run_mali_scalarizer (helper)",
+            "MaliScalarizerImpl::scalarizeShuffleVector": "run_mali_scalarizer (0x24b5270)",
         },
     ),
     "MaliOptimizeNode": PassShapeSpec(
         pass_name="MaliOptimizeNode",
         py_symbol="mali_r54p3_cmpbe.llvm_passes.optimize_node:run_mali_optimize_node",
         oracle_entry_rva="0x1f62aa0",
-        expected_helpers={"MaliOptimizeNode": "run_mali_optimize_node"},
+        expected_helpers={
+            "MaliOptimizeNode": "run_mali_optimize_node",
+            "Mali::MaliOptimizeNode::run": "run_mali_optimize_node (0x2489d50)",
+            "MaliOptimizeNodeImpl::runOnBasicBlock": "run_mali_optimize_node (0x2489eb0)",
+            "MaliOptimizeNodeImpl::OptimizeLdUniform": "run_mali_optimize_node (0x248dbb0)",
+            "Mali::setUseMask": "run_mali_optimize_node (0x2415080)",
+        },
     ),
     "MaliIC": PassShapeSpec(
         pass_name="MaliIC",
@@ -900,6 +947,18 @@ KNOWN_PASS_SHAPES: dict[str, PassShapeSpec] = {
             "getPreferredVectorIndex": "i32->i64 vector index canonicalization",
             "Mali::MaliInstCombiner::visitInsertElementInst": "insertelement i32->i64 canonicalization",
             "ConstantFoldInstOperandsImpl": "integer identity folding",
+            "ConstantFoldConstantImpl": "constant folding",
+            "Mali::canPilotFromFunction": "pilotability guard (helper)",
+            "Mali::MaliInstCombiner::IPABeforeVisit": "mali_ic pre-visit hook (0x226ee40)",
+            "Mali::MaliInstCombiner::visitCallInst": "mali_ic intrinsic combining (0x2279360)",
+            "Mali::MaliInstCombiner::shouldBeHoisted": "mali_ic (h1h) extractelement hoisting (0x227d0d0)",
+            "Mali::MaliInstCombiner::tryShrinkLoad": "mali_ic load shrinking (0x22861a0)",
+            "InstCombinerImpl::visitCallInst": "mali_ic LLVM intrinsic combining (0x230bcd0)",
+            "InstCombiner::targetInstCombineIntrinsic": "mali_ic target intrinsic combining (0x225de20)",
+            "InstCombinerImpl::visitFNeg": "mali_ic visitFNeg (fneg(fsub)/fneg(fneg)/fneg(fmul))",
+            "InstCombinerImpl::visitFAdd": "mali_ic visitFAdd",
+            "InstCombinerImpl::visitFSub": "mali_ic visitFSub",
+            "InstCombinerImpl::foldIntegerTypedPHI": "mali_ic foldIntegerTypedPHI (0x2317830)",
         },
     ),
     "mali-simplifycfg": PassShapeSpec(
@@ -919,6 +978,15 @@ KNOWN_PASS_SHAPES: dict[str, PassShapeSpec] = {
             "dominatesMergePoint": "simplifycfg._try_speculatively_execute_bb (escape check)",
             "TryToSimplifyUncondBranchFromEmptyBlock": "simplifycfg._try_simplify_empty_phi_block",
             "FoldBranchToCommonDest": "simplifycfg._try_thread_phi_cond_br",
+            "SimplifyCFGOpt::HoistThenElseCodeToIf": "simplifycfg._try_hoist_then_else_code_to_if (0x2a63af0)",
+            "passingValueIsAlwaysUndefined": "simplifycfg PHI undef/poison check (helper)",
+            "GetConstantInt": "simplifycfg constant-int query (helper)",
+            "SafeToMergeTerminators": "simplifycfg branch merge guard (helper)",
+            "shouldFoldCondBranchesToCommonDestination": "simplifycfg branch merge profitability (helper)",
+            "mergeConditionalStores": "simplifycfg conditional store check (helper)",
+            "BlockIsSimpleEnoughToThreadThrough": "simplifycfg._try_thread_phi_cond_br (helper)",
+            "FoldCondBranchOnPHI": "simplifycfg._try_thread_phi_cond_br (0x2a663d0)",
+            "simplifyInstructionWithOperands": "simplifycfg operand simplification (helper)",
         },
     ),
     "mali-latesimplifycfg": PassShapeSpec(
@@ -930,6 +998,21 @@ KNOWN_PASS_SHAPES: dict[str, PassShapeSpec] = {
             "Mali::MaliLateSimplifyCFGPass::run": "run_mali_simplifycfg",
             "Mali::MaliSimplifyCFGPass::run": "run_mali_simplifycfg",
             "simplifyFunctionCFG": "run_mali_simplifycfg",
+            "SimplifyCFGPass::run": "run_mali_simplifycfg",
+            "iterativelySimplifyCFG": "run_mali_simplifycfg (fixpoint loop)",
+            "SimplifyCFGOpt::run": "run_mali_simplifycfg",
+            "SimplifyCFGOpt::simplifyCondBranch": "simplifycfg._try_speculatively_execute_bb",
+            "SimplifyCFGOpt::SpeculativelyExecuteBB": "simplifycfg._try_speculatively_execute_bb",
+            "SimplifyCFGOpt::isValueEqualityComparison": "simplifycfg._try_fold_value_cmp_to_switch",
+            "SimplifyCFGOpt::HoistThenElseCodeToIf": "simplifycfg._try_hoist_then_else_code_to_if (0x2a63af0)",
+            "passingValueIsAlwaysUndefined": "simplifycfg PHI undef/poison check (helper)",
+            "GetConstantInt": "simplifycfg constant-int query (helper)",
+            "SafeToMergeTerminators": "simplifycfg branch merge guard (helper)",
+            "shouldFoldCondBranchesToCommonDestination": "simplifycfg branch merge profitability (helper)",
+            "mergeConditionalStores": "simplifycfg conditional store check (helper)",
+            "BlockIsSimpleEnoughToThreadThrough": "simplifycfg._try_thread_phi_cond_br (helper)",
+            "FoldCondBranchOnPHI": "simplifycfg._try_thread_phi_cond_br (0x2a663d0)",
+            "simplifyInstructionWithOperands": "simplifycfg operand simplification (helper)",
         },
     ),
     "DCEPass": PassShapeSpec(
@@ -940,6 +1023,7 @@ KNOWN_PASS_SHAPES: dict[str, PassShapeSpec] = {
             "DCEPass": "run_dce_pass",
             "DCEPass::run": "run_dce_pass",
             "eliminateDeadCode": "run_dce_pass",
+            "DCEInstruction": "run_dce_pass (0x28be110)",
         },
     ),
     "ADCEPass": PassShapeSpec(
@@ -949,6 +1033,8 @@ KNOWN_PASS_SHAPES: dict[str, PassShapeSpec] = {
         expected_helpers={
             "ADCEPass": "run_dce_pass",
             "ADCEPass::run": "run_dce_pass",
+            "AggressiveDeadCodeElimination::performDeadCodeElimination": "run_dce_pass (0x28b1e90)",
+            "AggressiveDeadCodeElimination::markLive": "run_dce_pass (0x28b5810)",
         },
     ),
     "MaliLoadStoreVectorizer": PassShapeSpec(
@@ -963,6 +1049,8 @@ KNOWN_PASS_SHAPES: dict[str, PassShapeSpec] = {
             "MaliVectorizer::mergeLS": "lsv._vectorize_uniform_loads_in_block (0x2478fb0)",
             "MaliVectorizer::mergeSubrange": "lsv._vectorize_uniform_loads_in_block (0x247b2c0)",
             "MaliVectorizer::getRangeElementType": "lsv.py <N x float> (0x247e0b0)",
+            "getTexFromOperandChain": "lsv.py tex operand chain guard (0x247b1f0)",
+            "getAccessSizeInBitsAndMemFactor": "lsv.py 32-bit float stride check (0x24785b0)",
         },
     ),
     "GVNPass": PassShapeSpec(
@@ -974,6 +1062,12 @@ KNOWN_PASS_SHAPES: dict[str, PassShapeSpec] = {
             "GVNPass::run": "run_gvn_pass",
             "GVNPass::runImpl": "run_gvn_pass",
             "GVNPass::ValueTable::lookupOrAdd": "run_gvn_pass value table",
+            "GVNPass::cleanupGlobalSets": "run_gvn_pass iteration cleanup (helper)",
+            "GVNPass::ValueTable::clear": "run_gvn_pass value table reset (helper)",
+            "GVNPass::performScalarPRE": "dce_gvn.run_gvn_pass scalar PRE (0x28d4110)",
+            "GVNPass::processLoad": "dce_gvn.run_gvn_pass MemDep load CSE & store-to-load forwarding",
+            "ThreadCmpOverPHI": "dce_gvn.run_gvn_pass ThreadCmpOverPHI (0x2b64650)",
+            "simplifyInstructionWithOperands": "dce_gvn._simplify_instruction",
         },
     ),
     "EarlyCSEPass": PassShapeSpec(
@@ -1002,6 +1096,14 @@ KNOWN_PASS_SHAPES: dict[str, PassShapeSpec] = {
             "MaliPilotShader": "run_mali_pilot_shader",
             "Mali::MaliPilotShader::run": "run_mali_pilot_shader",
             "Mali::canPilotFromFunction": "run_mali_pilot_shader",
+            "MaliPilotShaderImpl::run": "run_mali_pilot_shader (0x2492190)",
+            "Mali::canPilotNonEntryPoints": "run_mali_pilot_shader (helper)",
+            "Mali::canCreatePilotShader": "run_mali_pilot_shader (helper)",
+            "MaliPilotShaderImpl::createMPVarCandidates": "run_mali_pilot_shader (0x2497f20)",
+            "getMPVar": "run_mali_pilot_shader (helper)",
+            "MaliPilotShaderImpl::performPVarCSE": "run_mali_pilot_shader (0x24986d0)",
+            "MaliPilotShaderImpl::trimInstruction": "run_mali_pilot_shader (0x24a0080)",
+            "Mali::isFNegFAbs": "run_mali_pilot_shader (helper)",
         },
     ),
     "MaliIndexAllocation": PassShapeSpec(
@@ -1041,8 +1143,11 @@ def _spec_for_pass(pass_name: str) -> Optional[PassShapeSpec]:
     return None
 
 
+_PLUMBING_EXACT: frozenset[str] = frozenset({"new", "delete", "long", "initialize"})
+
+
 def _is_plumbing(canonical: str) -> bool:
-    return any(canonical.startswith(p) for p in _PLUMBING_PREFIXES)
+    return canonical in _PLUMBING_EXACT or any(canonical.startswith(p) for p in _PLUMBING_PREFIXES)
 
 
 def _flatten_calls(nodes: list[TraceCallNode]) -> list[TraceCallNode]:

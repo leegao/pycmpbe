@@ -13,6 +13,15 @@ _LOAD_RE = re.compile(r"^\s*%\d+\s*=\s*load\s+<[^>]+>,\s*<[^>]+>\*\s+(%\d+),")
 _LD_UNIFORM_F32_RE = re.compile(
     r"^\s*(%\d+)\s*=\s*call\s+float\s+@llvm\.bifrost\.ld\.uniform\.f32\(i32\s+([^,]+),\s*i32\s+(\d+),\s*i32\s+(\d+)\)$"
 )
+_AS1_GEP_RE = re.compile(
+    r"^\s*(%\d+)\s*=\s*getelementptr\s+(?:inbounds\s+)?i8,\s*i8\s+addrspace\(1\)\*\s+(%\d+),\s*i64\s+(-?\d+)\s*$"
+)
+_AS1_BC_F32_RE = re.compile(
+    r"^\s*(%\d+)\s*=\s*bitcast\s+i8\s+addrspace\(1\)\*\s+(%\d+)\s+to\s+float\s+addrspace\(1\)\*\s*$"
+)
+_AS1_LOAD_F32_RE = re.compile(
+    r"^\s*(%\d+)\s*=\s*load\s+float,\s*float\s+addrspace\(1\)\*\s+(%\d+),\s*align\s+(\d+)(?:,\s*!.*)?\s*$"
+)
 _DEF_RE = re.compile(r"^(\s*)(%[a-zA-Z0-9_.]+)(\s*=\s*.+)$")
 _BLK_RE = re.compile(r"^(\d+):(\s*(?:;.*)?)$")
 _REG_RE = re.compile(r"(%[a-zA-Z0-9_.]+)\b")
@@ -155,6 +164,140 @@ def _vectorize_uniform_loads_in_block(
     return out, repls, True
 
 
+
+def _vectorize_as1_loads_in_block(
+    blk_lines: list[str],
+    tmp_counter: list[int],
+    fn_use_counts: dict[str, int],
+) -> tuple[list[str], dict[str, str], bool]:
+    """Mirror MaliVectorizer::mergeLS (0x2478fb0) + mergeSubrange (0x247b2c0)
+    for contiguous constant-offset addrspace(1) GEP + bitcast + load float chains.
+    """
+    gep_info: dict[str, tuple[int, str, int]] = {}  # gep_reg -> (line_idx, base_reg, offset)
+    bc_info: dict[str, tuple[int, str]] = {}        # bc_reg -> (line_idx, ptr_reg)
+
+    # Groups: (base_reg, align) -> {offset: [(load_idx, load_reg, bc_idx, bc_reg, gep_idx, gep_reg), ...]}
+    groups: dict[tuple[str, int], dict[int, list[tuple[int, str, int, str, int, str]]]] = defaultdict(
+        lambda: defaultdict(list)
+    )
+    mem_barriers: list[int] = []
+
+    for i, line in enumerate(blk_lines):
+        mg = _AS1_GEP_RE.match(line)
+        if mg:
+            gep_info[mg.group(1)] = (i, mg.group(2), int(mg.group(3)))
+            continue
+        mb = _AS1_BC_F32_RE.match(line)
+        if mb:
+            bc_info[mb.group(1)] = (i, mb.group(2))
+            continue
+        ml = _AS1_LOAD_F32_RE.match(line)
+        if ml:
+            ld_reg, bc_reg, align = ml.group(1), ml.group(2), int(ml.group(3))
+            if bc_reg in bc_info:
+                bc_idx, ptr_reg = bc_info[bc_reg]
+                if ptr_reg in gep_info:
+                    gep_idx, base_reg, off = gep_info[ptr_reg]
+                    groups[(base_reg, align)][off].append((i, ld_reg, bc_idx, bc_reg, gep_idx, ptr_reg))
+                else:
+                    groups[(ptr_reg, align)][0].append((i, ld_reg, bc_idx, bc_reg, -1, ptr_reg))
+            continue
+        s = line.strip()
+        if s.startswith("store ") or "@llvm.bifrost.st." in s or "@llvm.bifrost.barrier" in s:
+            mem_barriers.append(i)
+
+    if not groups:
+        return blk_lines, {}, False
+
+    insert_at: dict[int, list[str]] = {}
+    remove_idx: set[int] = set()
+    repls: dict[str, str] = {}
+    changed = False
+
+    for (base_reg, align), off_map in groups.items():
+        sorted_offs = sorted(off_map.keys())
+        runs: list[list[int]] = []
+        for off in sorted_offs:
+            if runs and off == runs[-1][-1] + 4:
+                runs[-1].append(off)
+            else:
+                runs.append([off])
+
+        for run in runs:
+            pos = 0
+            while pos < len(run):
+                rem = len(run) - pos
+                chunk_len = 4 if rem >= 4 else rem
+                chunk_offs = run[pos : pos + chunk_len]
+                pos += chunk_len
+                if len(chunk_offs) < 2:
+                    continue
+
+                all_entries = [e for off in chunk_offs for e in off_map[off]]
+                earliest_ld = min(e[0] for e in all_entries)
+                latest_ld = max(e[0] for e in all_entries)
+                # Abort if any store/barrier sits between earliest and latest load
+                if any(earliest_ld < mb < latest_ld for mb in mem_barriers):
+                    continue
+
+                base_off = chunk_offs[0]
+                n = len(chunk_offs)
+                # Lowest-offset GEP/ptr
+                first_off_entry = off_map[base_off][0]
+                _, _, _, _, gep0_idx, gep0_reg = first_off_entry
+
+                emitted: list[str] = []
+                # If the lowest-offset GEP appears AFTER earliest_ld, hoist a fresh GEP at earliest_ld
+                if gep0_idx == -1:
+                    ptr_for_bc = gep0_reg
+                elif gep0_idx < earliest_ld:
+                    ptr_for_bc = gep0_reg
+                else:
+                    ptr_for_bc = f"%_lsv_{tmp_counter[0]}"
+                    tmp_counter[0] += 1
+                    emitted.append(
+                        f"  {ptr_for_bc} = getelementptr i8, i8 addrspace(1)* {base_reg}, i64 {base_off}"
+                    )
+
+                bc_vec_reg = f"%_lsv_{tmp_counter[0]}"
+                tmp_counter[0] += 1
+                vec_reg = f"%_lsv_{tmp_counter[0]}"
+                tmp_counter[0] += 1
+                emitted.append(
+                    f"  {bc_vec_reg} = bitcast i8 addrspace(1)* {ptr_for_bc} to <{n} x float> addrspace(1)*"
+                )
+                emitted.append(
+                    f"  {vec_reg} = load <{n} x float>, <{n} x float> addrspace(1)* {bc_vec_reg}, align {align}"
+                )
+
+                for lane in range(n - 1, -1, -1):
+                    off = base_off + lane * 4
+                    for ld_idx, ld_reg, bc_idx, bc_reg, g_idx, g_reg in reversed(off_map[off]):
+                        ext_reg = f"%_lsv_{tmp_counter[0]}"
+                        tmp_counter[0] += 1
+                        emitted.append(f"  {ext_reg} = extractelement <{n} x float> {vec_reg}, i64 {lane}")
+                        repls[ld_reg] = ext_reg
+                        remove_idx.add(ld_idx)
+                        if fn_use_counts.get(bc_reg, 0) <= 1:
+                            remove_idx.add(bc_idx)
+                            if g_idx != -1 and g_reg != ptr_for_bc and fn_use_counts.get(g_reg, 0) <= 1:
+                                remove_idx.add(g_idx)
+
+                insert_at.setdefault(earliest_ld, []).extend(emitted)
+                changed = True
+
+    if not changed:
+        return blk_lines, {}, False
+
+    out: list[str] = []
+    for i, line in enumerate(blk_lines):
+        if i in insert_at:
+            out.extend(insert_at[i])
+        if i not in remove_idx:
+            out.append(line)
+    return out, repls, True
+
+
 def run_mali_load_store_vectorizer(ir_text: str) -> tuple[str, bool]:
     """Mirror Mali::MaliLoadStoreVectorizer::run (0x2472b90):
     1. Probe bitcast materialization on byte-array allocas.
@@ -228,6 +371,13 @@ def run_mali_load_store_vectorizer(ir_text: str) -> tuple[str, bool]:
         if cur:
             blocks.append(cur)
 
+        fn_use_counts: dict[str, int] = defaultdict(int)
+        for ln in body:
+            md = _DEF_RE.match(ln)
+            rhs = md.group(3) if md else ln
+            for tok in _REG_RE.findall(rhs):
+                fn_use_counts[tok] += 1
+
         fn_changed = False
         all_repls: dict[str, str] = {}
         new_body: list[str] = []
@@ -236,7 +386,11 @@ def run_mali_load_store_vectorizer(ir_text: str) -> tuple[str, bool]:
             if bch:
                 fn_changed = True
                 all_repls.update(brepls)
-            new_body.extend(nblk)
+            nblk2, brepls2, bch2 = _vectorize_as1_loads_in_block(nblk, tmp_counter, fn_use_counts)
+            if bch2:
+                fn_changed = True
+                all_repls.update(brepls2)
+            new_body.extend(nblk2)
 
         if not fn_changed:
             return flines, False

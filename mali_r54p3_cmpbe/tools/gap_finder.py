@@ -89,6 +89,10 @@ class OracleDumpCache:
         libcpp_so: str = DEFAULT_LIBCPP,
     ) -> OracleRunResult:
         path = self._key_path(spirv_path, emit, stop_at)
+        if not os.path.isfile(path) and emit == "all" and stop_at == "MaliSplitSelects":
+            alt_path = self._key_path(spirv_path, emit, "SLPVectorizerPass")
+            if os.path.isfile(alt_path):
+                path = alt_path
         if os.path.isfile(path):
             os.utime(path, None)
             with open(path, "r", encoding="utf-8") as f:

@@ -1117,58 +1117,140 @@ def _run_mali_find_best_block_pre_ua(ir_text: str) -> tuple[str, bool]:
             blocks[b_idx] = (b_lbl, b_hdr, [ins for ii, ins in enumerate(b_insns) if ii not in hoist_indices])
             changed = True
 
-    # 2. trySink (0x244e0a0): bottom-up sinking of extractelement and @llvm.bifrost.ld.attr.*
-    #    to the deepest common dominator U of all their uses (inserted after U's PHIs).
-    for _sink_pass in range(2):
-        use_blks: dict[str, set[str]] = {}
-        has_phi_use: set[str] = set()
-        for lbl, _, insns in blocks:
-            for ins in insns:
-                md = _DEF_RE.match(ins)
-                rhs = md.group(2) if md else ins
-                is_phi = rhs.startswith("phi ")
-                for tok in _REG_USE_RE.findall(rhs):
-                    use_blks.setdefault(tok, set()).add(lbl)
-                    if is_phi:
-                        has_phi_use.add(tok)
+    # 2. trySink (0x244e0a0) driven by Mali::FindBestBlock::run (0x244f0fc..0x244f43c):
+    #    Iterate blocks in reverse order; within each block collect sinkable candidates
+    #    (@llvm.bifrost.ld.attr.*) and walk them in reverse order, running `while trySink(I):`.
+    #    Each trySink(I) computes the same-block pure-use transitive closure ToSink (no PHI,
+    #    no terminator, no memory read/write) and sinks ToSink (in original block order)
+    #    to the nearest common dominator BestBB of all out-of-block uses (before FirstInsertionPt).
+    _PHI_PAIR_RE = re.compile(r"\[\s*([^,\]]+),\s*%(\d+)\s*\]")
 
-        sunk_any = False
-        # Pass 0: sink extractelements of ld.attr first; Pass 1: sink ld.attr itself
-        for b_idx in range(len(blocks) - 1, -1, -1):
-            b_lbl, b_hdr, b_insns = blocks[b_idx]
-            sunk_to: dict[str, list[str]] = {}
-            new_b_insns: list[str] = []
-            for ins in b_insns:
-                md = _DEF_RE.match(ins)
-                if md:
-                    rhs = md.group(2)
-                    is_cand = (
-                        (_sink_pass == 0 and rhs.startswith("extractelement "))
-                        or (_sink_pass == 1 and "@llvm.bifrost.ld.attr." in rhs)
-                    )
-                    if is_cand:
-                        reg = md.group(1)
-                        ublks = use_blks.get(reg, set())
-                        if ublks and b_lbl not in ublks and reg not in has_phi_use:
-                            common_doms = set.intersection(*(dom[u] for u in ublks))
-                            lca = max(common_doms, key=lambda b: len(dom[b]))
-                            if lca != b_lbl and lca not in loop_blocks and b_lbl in dom[lca]:
-                                sunk_to.setdefault(lca, []).append(ins)
-                                changed = True
-                                sunk_any = True
-                                continue
+    def _is_pure_sinkable_user(ins: str) -> bool:
+        md_u = _DEF_RE.match(ins)
+        if not md_u:
+            return False
+        rhs_u = md_u.group(2)
+        if rhs_u.startswith("phi ") or rhs_u.startswith("load ") or rhs_u.startswith("store "):
+            return False
+        if rhs_u.startswith(("br ", "ret ", "switch ", "unreachable")):
+            return False
+        if rhs_u.startswith("call "):
+            # Only pure (readnone/readonly-free) math/intrinsic calls can be sunk with ld.attr
+            if any(k in rhs_u for k in ("@llvm.fma.", "@llvm.fabs.", "@llvm.minnum.", "@llvm.maxnum.",
+                                        "@llvm.floor.", "@llvm.ceil.", "@llvm.trunc.", "@llvm.round.",
+                                        "@llvm.abs.", "@llvm.smin.", "@llvm.smax.", "@llvm.umin.", "@llvm.umax.",
+                                        "@llvm.fshl.", "@llvm.fshr.", "@llvm.bitreverse.", "@llvm.ctpop.",
+                                        "@llvm.bifrost.recip.", "@llvm.bifrost.rsqrt.", "@llvm.bifrost.sqrt.",
+                                        "@llvm.bifrost.log2.", "@llvm.bifrost.exp2.", "@llvm.bifrost.sin.",
+                                        "@llvm.bifrost.cos.", "@llvm.bifrost.fclamp.", "@llvm.bifrost.f2i",
+                                        "@llvm.bifrost.i2f", "@llvm.bifrost.cvt.")):
+                return True
+            return False
+        return True
+
+    def _try_sink_reg(seed_reg: str, cur_b_idx: int) -> tuple[bool, int]:
+        b_lbl, b_hdr, b_insns = blocks[cur_b_idx]
+        # Build use index across all blocks: reg -> list of (blk_idx, ins_idx, ins)
+        # Fast scan: only needed for regs in worklist, so build global def->uses map once per call
+        uses_map: dict[str, list[tuple[int, int, str]]] = {}
+        reg_to_idx_in_b: dict[str, int] = {}
+        for ii, ins in enumerate(b_insns):
+            md_i = _DEF_RE.match(ins)
+            if md_i:
+                reg_to_idx_in_b[md_i.group(1)] = ii
+        if seed_reg not in reg_to_idx_in_b:
+            return False, cur_b_idx
+
+        for bi, (lbl, _, insns) in enumerate(blocks):
+            for ii, ins in enumerate(insns):
+                md_i = _DEF_RE.match(ins)
+                rhs_i = md_i.group(2) if md_i else ins
+                for tok in _REG_USE_RE.findall(rhs_i):
+                    uses_map.setdefault(tok, []).append((bi, ii, ins))
+
+        worklist = [seed_reg]
+        to_sink: set[str] = set()
+        best_bb: Optional[str] = None
+        while worklist:
+            if len(to_sink) >= 16:
+                return False, cur_b_idx
+            cur_reg = worklist.pop()
+            if cur_reg in to_sink:
+                continue
+            for ubi, uii, uins in uses_map.get(cur_reg, ()):
+                if ubi == cur_b_idx:
+                    if not _is_pure_sinkable_user(uins):
+                        return False, cur_b_idx
+                    umd = _DEF_RE.match(uins)
+                    if not umd:
+                        return False, cur_b_idx
+                    ureg = umd.group(1)
+                    if ureg not in to_sink:
+                        worklist.append(ureg)
+                else:
+                    ulbl = blocks[ubi][0]
+                    umd = _DEF_RE.match(uins)
+                    urhs = umd.group(2) if umd else uins
+                    if urhs.startswith("phi "):
+                        # Upstream trySink (0x244e250..0x244e3fc) computes NCD over all
+                        # incoming blocks of the PHINode (so a PHI merging from another
+                        # branch anchored at B keeps BestBB == B and aborts sinking).
+                        use_bbs = [plbl for _, plbl in _PHI_PAIR_RE.findall(urhs)]
+                        if not use_bbs:
+                            return False, cur_b_idx
+                    else:
+                        use_bbs = [ulbl]
+                    for ubb in use_bbs:
+                        if best_bb is None:
+                            best_bb = ubb
+                        else:
+                            common = dom[best_bb] & dom[ubb]
+                            if not common:
+                                return False, cur_b_idx
+                            best_bb = max(common, key=lambda b: len(dom[b]))
+                        if best_bb == b_lbl or b_lbl not in dom.get(best_bb, set()):
+                            return False, cur_b_idx
+            to_sink.add(cur_reg)
+
+        if best_bb is None or best_bb == b_lbl or best_bb in loop_blocks or b_lbl not in dom.get(best_bb, set()):
+            return False, cur_b_idx
+
+        # Preserve original program order of to_sink instructions in b_insns
+        sunk_insns: list[str] = []
+        new_b_insns: list[str] = []
+        for ins in b_insns:
+            md_i = _DEF_RE.match(ins)
+            if md_i and md_i.group(1) in to_sink:
+                sunk_insns.append(ins)
+            else:
                 new_b_insns.append(ins)
-            if sunk_to:
-                blocks[b_idx] = (b_lbl, b_hdr, new_b_insns)
-                for tgt_lbl, sins in sunk_to.items():
-                    ti = by_lbl[tgt_lbl]
-                    tl, th, tinsns = blocks[ti]
-                    phi_end = 0
-                    while phi_end < len(tinsns) and " = phi " in tinsns[phi_end]:
-                        phi_end += 1
-                    blocks[ti] = (tl, th, tinsns[:phi_end] + sins + tinsns[phi_end:])
-        if not sunk_any and _sink_pass == 0:
-            pass
+        if not sunk_insns:
+            return False, cur_b_idx
+
+        blocks[cur_b_idx] = (b_lbl, b_hdr, new_b_insns)
+        ti = by_lbl[best_bb]
+        tl, th, tinsns = blocks[ti]
+        phi_end = 0
+        while phi_end < len(tinsns) and " = phi " in tinsns[phi_end]:
+            phi_end += 1
+        blocks[ti] = (tl, th, tinsns[:phi_end] + sunk_insns + tinsns[phi_end:])
+        return True, ti
+
+    for b_idx in range(len(blocks) - 1, -1, -1):
+        _, _, b_insns = blocks[b_idx]
+        cands: list[str] = []
+        for ins in b_insns:
+            md_c = _DEF_RE.match(ins)
+            if md_c and "@llvm.bifrost.ld.attr." in md_c.group(2):
+                cands.append(md_c.group(1))
+        for reg in reversed(cands):
+            cur_bi = b_idx
+            while True:
+                ok_s, next_bi = _try_sink_reg(reg, cur_bi)
+                if not ok_s:
+                    break
+                changed = True
+                cur_bi = next_bi
 
     if not changed:
         return ir_text, False
@@ -1202,14 +1284,16 @@ def run_mali_uniform_allocation(ir_text: str) -> tuple[str, bool]:
         return ir_text, fbb_changed
     changed = False
     out_lines: list[str] = []
-    ldu_re = re.compile(r"(@llvm\.bifrost\.ld\.uniform\.[a-z0-9_]+\(i32\s+)(%\d+)(,)")
+    ldu_re = re.compile(r"(@llvm\.bifrost\.ld\.uniform\.[a-z0-9_]+\(i32\s+)(%\d+)(,\s*i32\s+)(%\d+|\d+)(,\s*i32\s+)(\d+)(\))")
     for line in body.splitlines():
         if "@llvm.bifrost.ld.uniform." in line:
             def _sub(mm: re.Match[str]) -> str:
                 nonlocal changed
                 if mm.group(2) in buf_regs:
                     changed = True
-                    return f"{mm.group(1)}0{mm.group(3)}"
+                    off_tok, flg_tok = mm.group(4), mm.group(6)
+                    slot = "2" if (off_tok.startswith("%") and flg_tok == "0") else "0"
+                    return f"{mm.group(1)}{slot}{mm.group(3)}{off_tok}{mm.group(5)}{flg_tok}{mm.group(7)}"
                 return mm.group(0)
             line = ldu_re.sub(_sub, line)
         out_lines.append(line)

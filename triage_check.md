@@ -1,16 +1,14 @@
 # LIR Early-Exit Divergence Triage (`sweep-200`)
 
-**Total:** 100 | **Runnable:** 98 | **LIR Exact:** 35/98 (35.7%) | **Diffs:** 63 | **Errors:** 2 | **Elapsed:** 244.81s
+**Total:** 100 | **Runnable:** 98 | **LIR Exact:** 40/98 (40.8%) | **Diffs:** 58 | **Errors:** 2 | **Elapsed:** 238.36s
 
 ## First-Divergence Clusters
 
 | Count | Pass (occ) | Signature | Example Shaders |
 | ---: | :--- | :--- | :--- |
-| 4 | `MaliUniformAllocation` (occ=1) | `operand-diff(call)` | `d2f6b0e3de567148bf75`, `d81ecf3e1786a799c4e4`, `d98e1f47fa6b987da933` |
 | 2 | `MaliIC` (occ=1) | `op-mismatch(icmp vs call)` | `d1c1ab8d7e2ee8e377dc`, `df40b355a86137389825` |
 | 2 | `MaliIC` (occ=1) | `operand-diff(call)` | `d977c205ebb3d7ba7de3`, `d9ad37f4c4ea41c025bd` |
 | 2 | `MaliIC` (occ=1) | `ssa-id-shift(phi)` | `d0625ed6e74d74160a40`, `d5f8a4f45a4e41c81201` |
-| 1 | `GVNPass` (occ=1) | `line-diff(br i1 %11, label %2626, labe vs br i1 %11, label %2578, labe)` | `d7d2b692f1100b1f5558` |
 | 1 | `MaliIC` (occ=1) | `line-diff(%48 = extractelement <4 x fl vs call void @llvm.bifrost.disc)` | `d8dc896d356ab0b979c3` |
 | 1 | `MaliIC` (occ=1) | `line-diff(br i1 %10, label %1004, labe vs br i1 %10, label %1006, labe)` | `d4834f07f807b98087dd` |
 | 1 | `MaliIC` (occ=1) | `line-diff(br i1 %10, label %1056, labe vs br i1 %10, label %1045, labe)` | `dd3c9bd492514a475783` |
@@ -57,17 +55,17 @@
 | 1 | `MaliIC` (occ=1) | `op-mismatch(fmul vs call)` | `d5e069417996ab2db916` |
 | 1 | `MaliIC` (occ=1) | `op-mismatch(fmul vs fneg)` | `d3b66d87e23643b24c3c` |
 | 1 | `MaliIC` (occ=1) | `op-mismatch(fneg vs call)` | `d5f5ba798b1c13ff4a58` |
-| 1 | `MaliIC` (occ=1) | `op-mismatch(fsub vs fadd)` | `d297e6ddcc8a1bb722b6` |
 | 1 | `MaliIC` (occ=1) | `op-mismatch(icmp vs select)` | `ddd2441fa924d0a8ad3f` |
 | 1 | `MaliIC` (occ=1) | `op-mismatch(lshr vs zext)` | `da91e6b05b31dbd8ad5d` |
 | 1 | `MaliIC` (occ=1) | `op-mismatch(zext vs mul)` | `d78867edb6ef1a1bf31d` |
-| 1 | `MaliUniformAllocation` (occ=1) | `line-diff(br i1 %42, label %57, label  vs %57 = extractelement <4 x fl)` | `d021cfe321515b685122` |
-| 1 | `MaliUniformAllocation` (occ=1) | `op-mismatch(call vs extractelement)` | `d3fcab049d73374cf7b7` |
+| 1 | `MaliIC` (occ=1) | `operand-diff(icmp)` | `d7d2b692f1100b1f5558` |
+| 1 | `MaliOptimizeNode` (occ=2) | `line-diff(br i1 %9, label %1055, label vs br i1 %9, label %1053, label)` | `d021cfe321515b685122` |
+| 1 | `MaliUniformAllocation` (occ=1) | `operand-diff(call)` | `da01e63c13edcd6eec3e` |
 
 ## Per-Pass First-Divergence Totals
 
 | Pass (occ) | First-Divergence Count |
 | :--- | ---: |
 | `MaliIC` (occ=1) | 56 |
-| `MaliUniformAllocation` (occ=1) | 6 |
-| `GVNPass` (occ=1) | 1 |
+| `MaliOptimizeNode` (occ=2) | 1 |
+| `MaliUniformAllocation` (occ=1) | 1 |

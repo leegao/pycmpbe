@@ -76,8 +76,7 @@ _PURE_CALL_PREFIXES = (
 def _is_trivially_dead_rhs(rhs: str) -> bool:
     if rhs.startswith(_PURE_OPCODES):
         return True
-    if rhs.startswith("load ") and "!invariant.load" in rhs:
-        return True
+    # Loads (even !invariant.load) are handled via MemDep (BlockScanLimit=100), not ValueTable.
     if rhs.startswith("call ") or rhs.startswith("tail call "):
         return any(pfx in rhs for pfx in _PURE_CALL_PREFIXES)
     return False
@@ -746,16 +745,156 @@ def run_gvn_pass(ir_text: str) -> tuple[str, bool]:
                 ],
             )
 
+    _MEM_LOAD_RE = re.compile(
+        r"^load\s+(i32|float|i16|half|i64|<[^>]+>),\s*(?:i32|float|i16|half|i64|<[^>]+>)\s+addrspace\((\d+)\)\*\s+(.+?),\s*align\s+\d+(?:,\s*!.*)?$"
+    )
+    _MEM_STORE_RE = re.compile(
+        r"^store\s+(i32|float|i16|half|i64|<[^>]+>)\s+([^,]+),\s*(?:i32|float|i16|half|i64|<[^>]+>)\s+addrspace\((\d+)\)\*\s+(.+?),\s*align\s+\d+(?:,\s*!.*)?$"
+    )
+    _AS3_CONST_PTR_RE = re.compile(
+        r"^bitcast\s*\((?:i8\s+addrspace\(3\)\*\s+getelementptr\s+inbounds\s*\([^,]+,\s*[^,]+\s+(@[\w.]+),\s*i32\s+0,\s*i64\s+(\d+)\)|\[\d+\s+x\s+i8\]\s+addrspace\(3\)\*\s+(@[\w.]+))\s+to\s+(?:i32|float)\s+addrspace\(3\)\*\)$"
+    )
+
+    def _canonical_mem_key(aspace: str, ptr_s: str) -> tuple[str, str]:
+        p = ptr_s.strip()
+        if aspace == "3":
+            mc = _AS3_CONST_PTR_RE.match(p)
+            if mc:
+                if mc.group(1):
+                    return ("3_const", f"{mc.group(1)}:{mc.group(2)}")
+                return ("3_const", f"{mc.group(3)}:0")
+        return (aspace, p)
+
+    _ALIAS_SCOPE_RE = re.compile(r"!alias\.scope\s+(!\d+)")
+    _PTR_ORIGIN_BC_RE = re.compile(r"^bitcast\s+[^\s]+\s+addrspace\(1\)\*\s+(%\d+)\s+to\s+")
+    _PTR_ORIGIN_GEP_RE = re.compile(r"^getelementptr\s+(?:inbounds\s+)?i8,\s*i8\s+addrspace\(1\)\*\s+(%\d+),\s*i64\s+(-?\d+)$")
+
+    def _build_as1_ptr_origins() -> dict[str, tuple[str, Optional[int]]]:
+        """Resolve addrspace(1) pointer SSA regs to (root_base_reg, const_byte_offset_or_None)."""
+        raw_def: dict[str, str] = {}
+        for _, _, _bins in blocks:
+            for _ins in _bins:
+                _md = _DEF_RE.match(_ins)
+                if _md:
+                    raw_def[_md.group(1)] = _md.group(2).strip()
+        memo: dict[str, tuple[str, Optional[int]]] = {}
+        def _resolve(r: str, depth: int = 0) -> tuple[str, Optional[int]]:
+            if r in memo:
+                return memo[r]
+            if depth > 12 or r not in raw_def:
+                return (r, 0)
+            rhs_r = raw_def[r]
+            mbc = _PTR_ORIGIN_BC_RE.match(rhs_r)
+            if mbc:
+                res = _resolve(mbc.group(1), depth + 1)
+                memo[r] = res
+                return res
+            mg = _PTR_ORIGIN_GEP_RE.match(rhs_r)
+            if mg:
+                base_r, base_off = _resolve(mg.group(1), depth + 1)
+                off_val = None if base_off is None else base_off + int(mg.group(2))
+                res = (base_r, off_val)
+                memo[r] = res
+                return res
+            if rhs_r.startswith("getelementptr "):
+                m_any = re.search(r"addrspace\(1\)\*\s+(%\d+)", rhs_r)
+                if m_any:
+                    base_r, _ = _resolve(m_any.group(1), depth + 1)
+                    res = (base_r, None)
+                    memo[r] = res
+                    return res
+            memo[r] = (r, 0)
+            return (r, 0)
+        for r in raw_def:
+            if "addrspace(1)*" in raw_def[r]:
+                _resolve(r)
+        return memo
+
+    as1_ptr_origins: dict[str, tuple[str, Optional[int]]] = {}
+
+    def _is_clobber_for(ins: str, aspace: str, ptr_key: tuple[str, str], load_scope: Optional[str] = None) -> bool:
+        s_in = ins.strip()
+        if any(k in s_in for k in ("@llvm.bifrost.barrier", "@llvm.bifrost.mem.barrier", "atomicrmw", "cmpxchg")):
+            return True
+        ms = _MEM_STORE_RE.match(s_in)
+        if ms:
+            s_as = ms.group(3)
+            if s_as != aspace:
+                return False
+            if ptr_key[0] == "3_const":
+                sk = _canonical_mem_key(s_as, ms.group(4))
+                if sk[0] == "3_const":
+                    return sk == ptr_key
+            if load_scope is not None:
+                ms_sc = _ALIAS_SCOPE_RE.search(s_in)
+                if ms_sc and ms_sc.group(1) != load_scope and "!noalias " in s_in:
+                    return False
+            if aspace == "1":
+                l_orig = as1_ptr_origins.get(ptr_key[1])
+                s_orig = as1_ptr_origins.get(ms.group(4).strip())
+                if l_orig is not None and s_orig is not None:
+                    # Distinct ld.uniform.p1i8 buffer descriptors or distinct 4-byte offsets do not alias
+                    if l_orig[0] != s_orig[0]:
+                        return False
+                    if l_orig[1] is not None and s_orig[1] is not None and abs(l_orig[1] - s_orig[1]) >= 4:
+                        return False
+            return True
+        if s_in.startswith("store "):
+            return f"addrspace({aspace})*" in s_in
+        if "@llvm.bifrost.st." in s_in and aspace == "1":
+            return True
+        return False
+
+    def _path_has_clobber(src_lbl: str, src_idx: int, dst_lbl: str, dst_idx: int, aspace: str, ptr_key: tuple[str, str], load_scope: Optional[str] = None) -> bool:
+        by_l = {blocks[k][0]: k for k in range(len(blocks))}
+        si = by_l[src_lbl]
+        di = by_l[dst_lbl]
+        if src_lbl == dst_lbl:
+            return any(_is_clobber_for(blocks[si][2][k], aspace, ptr_key, load_scope) for k in range(src_idx + 1, dst_idx))
+        if any(_is_clobber_for(ins, aspace, ptr_key, load_scope) for ins in blocks[si][2][src_idx + 1 :]):
+            return True
+        if any(_is_clobber_for(ins, aspace, ptr_key, load_scope) for ins in blocks[di][2][:dst_idx]):
+            return True
+        visited: set[str] = {src_lbl}
+        stack = [p for p in preds.get(dst_lbl, []) if p not in visited]
+        while stack:
+            cur = stack.pop()
+            if cur in visited:
+                continue
+            visited.add(cur)
+            ci = by_l.get(cur)
+            if ci is not None and any(_is_clobber_for(ins, aspace, ptr_key, load_scope) for ins in blocks[ci][2]):
+                return True
+            for pr in preds.get(cur, []):
+                if pr not in visited:
+                    stack.append(pr)
+        return False
+
+    gvn_bc_counter = [950000]
+
     # Fixed-point loop (mirrors GVNPass::runImpl `while (ShouldContinue)`)
     for _gvn_iter in range(6):
         iter_changed = False
         block_exprs = {lbl: {} for lbl in block_order}
+        as1_ptr_origins.clear()
+        as1_ptr_origins.update(_build_as1_ptr_origins())
+        block_stores: dict[str, dict[tuple[str, str], tuple[int, str, str]]] = {lbl: {} for lbl in block_order}
+        block_loads: dict[str, dict[tuple[tuple[str, str], str], tuple[int, str]]] = {lbl: {} for lbl in block_order}
         bitcast_map.clear()
         xor_not_map.clear()
         icmp_map.clear()
         non_neg.clear()
         fp_non_neg.clear()
         select_const_map.clear()
+        ext_i1_map: dict[str, str] = {}
+        phi_in_map: dict[str, list[str]] = {}
+        for _, _, _bins in blocks:
+            for _ins in _bins:
+                _md = _DEF_RE.match(_ins)
+                if _md:
+                    _me1 = re.match(r"^(?:s|z)ext\s+i1\s+(%\d+)\s+to\s+i\d+$", _md.group(2).strip())
+                    if _me1:
+                        ext_i1_map[_md.group(1)] = _me1.group(1)
         for b_idx in range(len(blocks)):
             lbl = blocks[b_idx][0]
             i = 0
@@ -780,17 +919,81 @@ def run_gvn_pass(ir_text: str) -> tuple[str, bool]:
                             changed = True
                             iter_changed = True
                             continue
+                        phi_in_map[reg] = phi_vals
                         block_exprs[lbl][rhs] = reg
                         i += 1
                         continue
 
                     simp = _simplify_instruction(rhs, bitcast_map, xor_not_map, icmp_map, non_neg, fp_non_neg, select_const_map)
+                    if simp is None and rhs.startswith("icmp ne "):
+                        m_ic0 = re.match(r"^icmp\s+ne\s+i\d+\s+(%\d+),\s*0$", rhs)
+                        if m_ic0:
+                            op0 = m_ic0.group(1)
+                            if op0 in ext_i1_map:
+                                simp = ext_i1_map[op0]
+                            elif op0 in phi_in_map:
+                                pvs = phi_in_map[op0]
+                                mapped = [ext_i1_map.get(v) for v in pvs]
+                                if mapped and all(x is not None and x == mapped[0] for x in mapped):
+                                    simp = mapped[0]
                     if simp is not None:
                         replace_all(reg, simp)
                         blocks[b_idx][2].pop(i)
                         changed = True
                         iter_changed = True
                         continue
+                    ml = _MEM_LOAD_RE.match(rhs)
+                    if ml:
+                        l_ty, l_as, l_ptr = ml.group(1), ml.group(2), ml.group(3).strip()
+                        is_inv = "!invariant.load" in rhs
+                        if l_as in ("1", "3"):
+                            l_key = _canonical_mem_key(l_as, l_ptr)
+                            fwd_val: Optional[str] = None
+                            if not is_inv:
+                                best_store: Optional[tuple[str, int, str, str]] = None
+                                for d_lbl in sorted(dom[lbl], key=lambda b: len(dom[b]), reverse=True):
+                                    st_rec = block_stores.get(d_lbl, {}).get(l_key)
+                                    if st_rec is not None:
+                                        s_idx, s_ty, s_val = st_rec
+                                        if not _path_has_clobber(d_lbl, s_idx, lbl, i, l_as, l_key):
+                                            best_store = (d_lbl, s_idx, s_ty, s_val)
+                                            break
+                                if best_store is not None:
+                                    s_lbl, s_idx, s_ty, s_val = best_store
+                                    if s_ty == l_ty:
+                                        fwd_val = s_val
+                                    elif (s_ty, l_ty) in (("float", "i32"), ("i32", "float")) and l_key[0] == "3_const":
+                                        bc_reg = f"%{gvn_bc_counter[0]}"
+                                        gvn_bc_counter[0] += 1
+                                        s_bi = next(k for k in range(len(blocks)) if blocks[k][0] == s_lbl)
+                                        blocks[s_bi][2].insert(len(blocks[s_bi][2]) - 1, f"{bc_reg} = bitcast {s_ty} {s_val} to {l_ty}")
+                                        bitcast_map[bc_reg] = (s_ty, s_val, l_ty)
+                                        fwd_val = bc_reg
+                            if fwd_val is None:
+                                _lsc_m = _ALIAS_SCOPE_RE.search(rhs)
+                                _lsc = _lsc_m.group(1) if _lsc_m else None
+                                by_l_cur = {blocks[k][0]: k for k in range(len(blocks))}
+                                for d_lbl in sorted(dom[lbl], key=lambda b: len(dom[b]), reverse=True):
+                                    ld_rec = block_loads.get(d_lbl, {}).get((l_key, l_ty))
+                                    if ld_rec is not None:
+                                        d_idx, d_reg = ld_rec
+                                        # Mirror LLVM MemoryDependenceAnalysis BlockScanLimit = 100
+                                        if d_lbl == lbl:
+                                            if i - d_idx > 100:
+                                                continue
+                                        else:
+                                            if len(blocks[by_l_cur[d_lbl]][2]) - d_idx > 100:
+                                                continue
+                                        if is_inv or not _path_has_clobber(d_lbl, d_idx, lbl, i, l_as, l_key, _lsc):
+                                            fwd_val = d_reg
+                                            break
+                            if fwd_val is not None:
+                                replace_all(reg, fwd_val)
+                                blocks[b_idx][2].pop(i)
+                                changed = True
+                                iter_changed = True
+                                continue
+                            block_loads[lbl][(l_key, l_ty)] = (i, reg)
                     mbc = _BITCAST_RE.match(rhs)
                     if mbc:
                         bitcast_map[reg] = (mbc.group(1).strip(), mbc.group(2).strip(), mbc.group(3).strip())
@@ -819,6 +1022,9 @@ def run_gvn_pass(ir_text: str) -> tuple[str, bool]:
                                     non_neg.add(reg)
                             elif xop == "lshr" and re.match(r"^\d+$", xrhs) and int(xrhs) >= 1:
                                 non_neg.add(reg)
+                        m_e1 = re.match(r"^(?:s|z)ext\s+i1\s+(%\d+)\s+to\s+i\d+$", rhs)
+                        if m_e1:
+                            ext_i1_map[reg] = m_e1.group(1)
                         if re.match(r"^zext\s+i(\d+)\s+\S+\s+to\s+i(\d+)$", rhs):
                             mz = re.match(r"^zext\s+i(\d+)\s+\S+\s+to\s+i(\d+)$", rhs)
                             if int(mz.group(1)) < int(mz.group(2)):
@@ -873,14 +1079,22 @@ def run_gvn_pass(ir_text: str) -> tuple[str, bool]:
                                 mic.group(4).strip(),
                             )
                     if _is_trivially_dead_rhs(rhs):
-                        prev = lookup_dom_expr(lbl, rhs)
+                        expr_key = re.sub(r"(?:,\s*!(?:invariant\.load|alias\.scope|noalias|tbaa)\s+!\d+)+$", "", rhs) if rhs.startswith("load ") else rhs
+                        prev = lookup_dom_expr(lbl, expr_key)
                         if prev is not None:
                             replace_all(reg, prev)
                             blocks[b_idx][2].pop(i)
                             changed = True
                             iter_changed = True
                             continue
-                        block_exprs[lbl][rhs] = reg
+                        block_exprs[lbl][expr_key] = reg
+                else:
+                    ms = _MEM_STORE_RE.match(s.strip())
+                    if ms:
+                        s_ty, s_val, s_as, s_ptr = ms.group(1), ms.group(2).strip(), ms.group(3), ms.group(4).strip()
+                        if s_as in ("1", "3"):
+                            s_key = _canonical_mem_key(s_as, s_ptr)
+                            block_stores[lbl][s_key] = (i, s_ty, s_val)
                 i += 1
 
         if not iter_changed:

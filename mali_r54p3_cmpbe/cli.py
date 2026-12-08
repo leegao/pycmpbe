@@ -173,9 +173,22 @@ IMPLEMENTED_NEWPM_PASSES: set[str] = {
     "ADCEPass",
     "GVNPass",
     "EarlyCSEPass",
+    "MaliTexGatherOptimize",
     "MaliOptimizeNode",
     "MaliIC",
+    "MaliOptimizeDiscard",
     "SLPVectorizerPass",
+    "mali-loop-schedule",
+    "LoopUnrollPass",
+    "MaliPilotShader",
+    "MaliIDVSVariants",
+    "MaliDeadVectorElementRemoval",
+    "MaliIndexAllocation",
+    "mali-sink-eos-intrinsics",
+    "mali-expand-lib-calls",
+    "MaliUniformAllocation",
+    "MaliLoadStoreVectorizer",
+    "MaliSplitSelects",
 }
 UNIMPLEMENTED_PASS_STAGE: dict[str, str] = {
     name: stage

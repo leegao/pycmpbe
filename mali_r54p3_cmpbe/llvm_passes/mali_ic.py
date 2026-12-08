@@ -594,6 +594,14 @@ def _run_mali_ic_once(ir_text: str) -> tuple[str, bool]:
     # extract-of-insert forwarding, trivial integer identities, and pure zero-arg CSE.
     uses = _count_uses(work)
     fneg_defs: dict[str, tuple[str, str, str]] = {}
+    fsub_defs: dict[str, tuple[str, str, str, str]] = {}
+    _pass1_use_counts: dict[str, int] = {}
+    for _ul in work:
+        _us = _ul.strip()
+        _umd = re.match(r"^(%[a-zA-Z0-9_.]+)\s*=(.*)$", _us)
+        _urhs = _umd.group(2) if _umd else _us
+        for _rm in re.finditer(r"%[a-zA-Z0-9_.]+", _urhs):
+            _pass1_use_counts[_rm.group(0)] = _pass1_use_counts.get(_rm.group(0), 0) + 1
     bitcount_regs: dict[str, int] = {}
     inserts: dict[str, tuple[str, str, int]] = {}
     seen_pure_calls: dict[str, str] = {}
@@ -629,7 +637,20 @@ def _run_mali_ic_once(ir_text: str) -> tuple[str, bool]:
 
         m_fn = _FNEG_RE.match(s)
         if m_fn:
-            fneg_defs[m_fn.group(1)] = (m_fn.group(2), m_fn.group(3), m_fn.group(4))
+            fn_dst, fn_fmf, fn_ty, fn_src = m_fn.groups()
+            if fn_src in fsub_defs and _pass1_use_counts.get(fn_src, 0) == 1:
+                fs_fmf, fs_ty, fs_a, fs_b = fsub_defs[fn_src]
+                if fs_ty == fn_ty and ("nsz" in fs_fmf and "nsz" in fn_fmf):
+                    # Erase the consumed single-use fsub definition from new_work
+                    for _ki in range(len(new_work) - 1, -1, -1):
+                        if new_work[_ki].strip().startswith(f"{fn_src} = fsub"):
+                            new_work[_ki] = ""
+                            break
+                    new_work.append(f"  {fn_dst} = fsub{fn_fmf} {fn_ty} {fs_b}, {fs_a}")
+                    fsub_defs[fn_dst] = (fn_fmf, fn_ty, fs_b, fs_a)
+                    changed = True
+                    continue
+            fneg_defs[fn_dst] = (fn_fmf, fn_ty, fn_src)
             new_work.append(l)
             continue
 
@@ -639,10 +660,12 @@ def _run_mali_ic_once(ir_text: str) -> tuple[str, bool]:
             a_s, b_s = a_s.strip(), b_s.strip()
             if b_s in fneg_defs and fneg_defs[b_s][1] == ty:
                 new_work.append(f"  {dst} = fsub{fmf} {ty} {a_s}, {fneg_defs[b_s][2]}")
+                fsub_defs[dst] = (fmf, ty, a_s, fneg_defs[b_s][2])
                 changed = True
                 continue
             if a_s in fneg_defs and fneg_defs[a_s][1] == ty:
                 new_work.append(f"  {dst} = fsub{fmf} {ty} {b_s}, {fneg_defs[a_s][2]}")
+                fsub_defs[dst] = (fmf, ty, b_s, fneg_defs[a_s][2])
                 changed = True
                 continue
 
@@ -663,6 +686,7 @@ def _run_mali_ic_once(ir_text: str) -> tuple[str, bool]:
                 new_work.append(f"  {dst} = fneg{fmf} {ty} {add_tmp}")
                 changed = True
                 continue
+            fsub_defs[dst] = (fmf, ty, a_s, b_s)
 
         mi = _INSERT_RE.match(s)
         if mi:
