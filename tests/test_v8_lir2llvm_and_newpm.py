@@ -87,6 +87,7 @@ class TestV8Layer5NewPmPasses(unittest.TestCase):
             "  %3 = insertelement <4 x float> undef, float 1.0, i32 0\n"
             "  %4 = extractelement <4 x float> %3, i32 0\n"
             "  %5 = add i32 %2, 0\n"
+            "  call void @__sink(<4 x float> %3)\n"
             "  ret void\n"
             "}\n"
         )

@@ -288,6 +288,7 @@ class TestV51M83ParityFixes(unittest.TestCase):
   %2 = bitcast <2 x float> %1 to i64
   %3 = bitcast i64 %2 to <4 x i16>
   %4 = extractelement <4 x i16> %3, i32 0
+  call void @__sink(i16 %4)
   %5 = call float @llvm.bifrost.ld.uniform.f32(i32 0, i32 8, i32 4)
   %6 = call nsz contract malinnan float @llvm.bifrost.fround.even.f32(float %5)
   %7 = call i32 @llvm.bifrost.fptoui.tz.i32.f32(float %6)

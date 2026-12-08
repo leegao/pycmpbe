@@ -142,6 +142,7 @@ class TestV11MidLateNewPMPasses(unittest.TestCase):
             "  %12 = shl i32 %7, 5\n"
             "  %13 = or i32 %12, %11\n"
             "  %14 = add i32 0, %13\n"
+            "  call void @__sink(<2 x i8> %5)\n"
             "  ret void"
         )
         out, changed = run_mali_ic(ir)

@@ -1361,6 +1361,7 @@ def _run_mali_ic_once(ir_text: str) -> tuple[str, bool]:
                     arm2_ok = (not sv2.startswith("%")) or _uses_g.get(sv2, 0) == 1
                     if same_blk_sel and r1 is not None and r2 is not None and (arm1_ok or arm2_ok):
                         new_work[idx_g] = f"  {bdst} = select i1 {scond}, {bdty} {r1}, {bdty} {r2}"
+                        bc_defs.pop(bdst, None)
                         changed = True
                         continue
             # 2b. Upstream InstCombinerImpl::foldOpIntoPhi for bitcast i32 (phi i32 ...) to float
@@ -2586,6 +2587,7 @@ def _run_mali_ic_once(ir_text: str) -> tuple[str, bool]:
     _lshr_map: dict[str, tuple[str, int]] = {}
     _add_lshr_emitted: dict[tuple[str, int], str] = {}
     _sel_map: dict[str, tuple[str, str, str, str]] = {}
+    _sel_blk: dict[str, str] = {}
     _uses_h = _count_uses(new_work)
     _extra_before: dict[int, list[str]] = {}
     _val_complexity: dict[str, int] = {}
@@ -2781,9 +2783,11 @@ def _run_mali_ic_once(ir_text: str) -> tuple[str, bool]:
                 else:
                     new_work[idx_h] = f"  {sdst} = select i1 {sc}, {st1} {nsv1}, {st2} {nsv2}"
                     _sel_map[sdst] = (sc, st1, nsv1, nsv2)
+                    _sel_blk[sdst] = _cur_b
                 changed = True
                 continue
             _sel_map[sdst] = (sc, st1, sv1, sv2)
+            _sel_blk[sdst] = _cur_b
             # foldSelectValueEquivalence (simplifyWithOpReplaced 0x2b55b40):
             # If tv (or fv) is a single-use pure op (or bitcast of a single-use pure op)
             # referencing an inner `select i1 sc, a, b`, replace that operand with `a` (or `b`).
@@ -2826,7 +2830,7 @@ def _run_mali_ic_once(ir_text: str) -> tuple[str, bool]:
             zero_lit = "0.000000e+00"
             if "nsz" in ffmf:
                 # Check LHS is single-use select-zero
-                if fa_s in _sel_map and _uses_h.get(fa_s, 0) == 1 and (not fb_s.startswith("%") or "malinnan" in ffmf):
+                if fa_s in _sel_map and _uses_h.get(fa_s, 0) == 1 and (not fb_s.startswith("%") or ("malinnan" in ffmf and _sel_blk.get(fa_s) == _cur_b)):
                     sc, sty, sv1, sv2 = _sel_map[fa_s]
                     if sty == fty:
                         if sv2 == zero_lit and sv1.startswith("%"):
@@ -2836,6 +2840,7 @@ def _run_mali_ic_once(ir_text: str) -> tuple[str, bool]:
                             )
                             new_work[idx_h] = f"  {fdst} = select i1 {sc}, {fty} {mreg}, {fty} {zero_lit}"
                             _sel_map[fdst] = (sc, fty, mreg, zero_lit)
+                            _sel_blk[fdst] = _cur_b
                             changed = True
                             continue
                         if sv1 == zero_lit and sv2.startswith("%"):
@@ -2845,10 +2850,11 @@ def _run_mali_ic_once(ir_text: str) -> tuple[str, bool]:
                             )
                             new_work[idx_h] = f"  {fdst} = select i1 {sc}, {fty} {zero_lit}, {fty} {mreg}"
                             _sel_map[fdst] = (sc, fty, zero_lit, mreg)
+                            _sel_blk[fdst] = _cur_b
                             changed = True
                             continue
                 # Check RHS is single-use select-zero
-                if fb_s in _sel_map and _uses_h.get(fb_s, 0) == 1 and (not fa_s.startswith("%") or "malinnan" in ffmf):
+                if fb_s in _sel_map and _uses_h.get(fb_s, 0) == 1 and (not fa_s.startswith("%") or ("malinnan" in ffmf and _sel_blk.get(fb_s) == _cur_b)):
                     sc, sty, sv1, sv2 = _sel_map[fb_s]
                     if sty == fty:
                         if sv2 == zero_lit and sv1.startswith("%"):
@@ -2858,6 +2864,7 @@ def _run_mali_ic_once(ir_text: str) -> tuple[str, bool]:
                             )
                             new_work[idx_h] = f"  {fdst} = select i1 {sc}, {fty} {mreg}, {fty} {zero_lit}"
                             _sel_map[fdst] = (sc, fty, mreg, zero_lit)
+                            _sel_blk[fdst] = _cur_b
                             changed = True
                             continue
                         if sv1 == zero_lit and sv2.startswith("%"):
@@ -2867,6 +2874,7 @@ def _run_mali_ic_once(ir_text: str) -> tuple[str, bool]:
                             )
                             new_work[idx_h] = f"  {fdst} = select i1 {sc}, {fty} {zero_lit}, {fty} {mreg}"
                             _sel_map[fdst] = (sc, fty, zero_lit, mreg)
+                            _sel_blk[fdst] = _cur_b
                             changed = True
                             continue
 
@@ -3391,8 +3399,18 @@ def _run_mali_ic_once(ir_text: str) -> tuple[str, bool]:
     # (h1c) InstCombinerImpl::foldSelectInstWithICmp:
     # select i1 (icmp sgt/ne (and i32 %x, 1<<k), 0), i32 -1, i32 0 -> ashr(shl(%x, 31-k), 31)
     _uses_h1c = _count_uses(new_work)
-    _and_pow2_h1c: dict[str, tuple[str, int]] = {}
-    _icmp_pow2_h1c: dict[str, tuple[str, int]] = {}
+    _and_pow2_h1c: dict[str, tuple[str, int, str]] = {}
+    _icmp_pow2_h1c: dict[str, tuple[str, int, str]] = {}
+    _abs_only_users_h1c: dict[str, list[tuple[int, str]]] = {}
+    for _ia1c, _la1c in enumerate(new_work):
+        _sa1c = _la1c.strip()
+        _mab0 = re.match(r"^(%[a-zA-Z0-9_.]+)\s*=\s*call\s+i32\s+@llvm\.abs\.i32\(i32\s+(%[a-zA-Z0-9_.]+),\s*i1\s+(?:true|false)\)$", _sa1c)
+        if _mab0:
+            _abs_only_users_h1c.setdefault(_mab0.group(2), []).append((_ia1c, _mab0.group(1)))
+            continue
+        _msub0 = re.match(r"^(%[a-zA-Z0-9_.]+)\s*=\s*sub(?:\s+(?:nuw|nsw))*\s+i32\s+0,\s*(%[a-zA-Z0-9_.]+)$", _sa1c)
+        if _msub0:
+            _abs_only_users_h1c.setdefault(_msub0.group(2), []).append((_ia1c, _msub0.group(1)))
     _extra_h1c: dict[int, list[str]] = {}
     for _i1c, _l1c in enumerate(new_work):
         _s1c = _l1c.strip()
@@ -3402,7 +3420,7 @@ def _run_mali_ic_once(ir_text: str) -> tuple[str, bool]:
             if _mv > 0 and (_mv & (_mv - 1)) == 0:
                 _kbit = _mv.bit_length() - 1
                 if 0 <= _kbit < 31:
-                    _and_pow2_h1c[_ma1c.group(1)] = (_ma1c.group(2), _kbit)
+                    _and_pow2_h1c[_ma1c.group(1)] = (_ma1c.group(2), _kbit, _ma1c.group(1))
             continue
         _mi1c = re.match(r"^(%[a-zA-Z0-9_.]+)\s*=\s*icmp\s+(?:sgt|ne)\s+i32\s+(%[a-zA-Z0-9_.]+),\s*0$", _s1c)
         if _mi1c and _mi1c.group(2) in _and_pow2_h1c and _uses_h1c.get(_mi1c.group(2), 0) == 1:
@@ -3415,7 +3433,14 @@ def _run_mali_ic_once(ir_text: str) -> tuple[str, bool]:
         _sc1c = (_ms1c.group(2) or _ms1c.group(3)) if _ms1c else None
         if _ms1c and _sc1c in _icmp_pow2_h1c and _uses_h1c.get(_sc1c, 0) == 1:
             _sdst, _sc = _ms1c.group(1), _sc1c
-            _bx, _kbit = _icmp_pow2_h1c[_sc]
+            _bx, _kbit, _and_reg = _icmp_pow2_h1c[_sc]
+            if _kbit == 0 and _sdst in _abs_only_users_h1c and len(_abs_only_users_h1c[_sdst]) == _uses_h1c.get(_sdst, 0):
+                for _abs_li, _abs_dst in _abs_only_users_h1c[_sdst]:
+                    new_work = _replace_ssa(new_work, _abs_dst, _and_reg)
+                    new_work[_abs_li] = ""
+                new_work[_i1c] = ""
+                changed = True
+                continue
             _sh = 31 - _kbit
             _shreg = f"%_shbit_{_i1c}"
             _extra_h1c.setdefault(_i1c, []).append(f"  {_shreg} = shl i32 {_bx}, {_sh}")
@@ -4095,7 +4120,7 @@ def _run_mali_ic_once(ir_text: str) -> tuple[str, bool]:
     # Sweep dead instructions including shufflevector/insertelement/xor/bitcast left behind
     _dead_p7 = (
         "shl ", "lshr ", "ashr ", "add ", "sub ", "mul ", "or ", "xor ", "and ", "zext ",
-        "sext ", "trunc ", "fpext ", "fptrunc ", "fneg ", "fadd ", "fmul ", "bitcast ", "shufflevector ", "icmp ", "fcmp ", "select ", "phi ",
+        "sext ", "trunc ", "fpext ", "fptrunc ", "fneg ", "fadd ", "fmul ", "bitcast ", "shufflevector ", "insertelement ", "extractelement ", "icmp ", "fcmp ", "select ", "phi ",
     )
     _dead_pure_calls = (
         "@llvm.bifrost.sitofp.te.",

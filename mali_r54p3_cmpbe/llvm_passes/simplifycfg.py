@@ -304,12 +304,16 @@ def _try_speculatively_execute_bb(
                 if v_side is None or v_h is None:
                     ok_phis = False
                     break
+                tv, fv = (v_side, v_h) if is_true_side else (v_h, v_side)
                 if v_side == v_h:
                     new_val = v_h
+                elif cond == "true" or fv in ("undef", "poison"):
+                    new_val = tv
+                elif cond == "false" or tv in ("undef", "poison"):
+                    new_val = fv
                 else:
                     sel_reg = f"%{next_id[0]}"
                     next_id[0] += 1
-                    tv, fv = (v_side, v_h) if is_true_side else (v_h, v_side)
                     select_insns.append(f"{sel_reg} = select i1 {cond}, {pty} {tv}, {pty} {fv}")
                     new_val = sel_reg
                 new_pairs = [(v, pl) for v, pl in pairs if pl not in (side_lbl, h_lbl)]
@@ -439,15 +443,12 @@ def _try_simplify_empty_phi_block(
                 continue
             dst, pty, pairs_str = mp.group(1), mp.group(2), mp.group(3)
             pairs = [(v.strip(), pl) for v, pl in _PHI_PAIR_RE.findall(pairs_str)]
-            # Mirror LLVM PHINode::removeIncomingValue(b_lbl) (swap-with-last) then addIncoming (append)
+            # Remove b_lbl's incoming entry preserving order of remaining entries, then append b_lbl's predecessors
             new_pairs = list(pairs)
             to_append: list[tuple[str, str]] = []
             rm_idx = next((i for i, (_, pl) in enumerate(new_pairs) if pl == b_lbl), None)
             if rm_idx is not None:
-                v_rm, _ = new_pairs[rm_idx]
-                if rm_idx != len(new_pairs) - 1:
-                    new_pairs[rm_idx] = new_pairs[-1]
-                new_pairs.pop()
+                v_rm, _ = new_pairs.pop(rm_idx)
                 if v_rm in b_phi_map:
                     to_append.extend(b_phi_map[v_rm])
                 else:
@@ -495,6 +496,15 @@ def _try_thread_phi_cond_br(
             continue
         inc_map = {p_lbl: val.strip() for val, p_lbl in incoming}
         if not any(v in ("true", "false") for v in inc_map.values()):
+            continue
+        phi_reg = m_phi.group(1)
+        phi_pat = re.compile(rf"{re.escape(phi_reg)}\b")
+        if any(
+            phi_pat.search(ins)
+            for b_i, (_, b_insns) in enumerate(blocks)
+            if b_i != t_idx
+            for ins in b_insns
+        ):
             continue
         can_thread = True
         for b_i, (b_lbl, b_insns) in enumerate(blocks):
