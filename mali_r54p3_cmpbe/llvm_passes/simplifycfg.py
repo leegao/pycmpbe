@@ -483,8 +483,9 @@ def _try_thread_phi_cond_br(
     orig_preds: dict[str, list[str]],
 ) -> bool:
     """Fold PHI-only conditional-branch trampoline blocks (SimplifyCFG::FoldBranchToCommonDest)."""
-    for t_idx, (t_lbl, t_insns) in enumerate(blocks):
-        if t_idx == 0 or len(t_insns) != 2:
+    for t_idx in range(len(blocks) - 1, 0, -1):
+        t_lbl, t_insns = blocks[t_idx]
+        if len(t_insns) != 2:
             continue
         m_phi = re.match(r"^(%\d+)\s*=\s*phi\s+i1\s+(.+)$", t_insns[0])
         m_cbr = re.match(r"^br\s+i1\s+(%\d+),\s*label\s+%(\d+),\s*label\s+%(\d+)$", t_insns[1])
@@ -516,7 +517,9 @@ def _try_thread_phi_cond_br(
                 break
         if not can_thread:
             continue
-        for b_i, (b_lbl, b_insns) in enumerate(blocks):
+        # Redirect predecessors in reverse block order (matching LLVM use-list prepend order)
+        for b_i in range(len(blocks) - 1, -1, -1):
+            b_lbl, b_insns = blocks[b_i]
             if b_i == t_idx or not b_insns:
                 continue
             term = b_insns[-1]
@@ -528,15 +531,20 @@ def _try_thread_phi_cond_br(
             if mu_p and mu_p.group(1) == t_lbl:
                 if val == "true":
                     new_term = f"br label %{true_tgt}"
+                    _prepend_pred(orig_preds, true_tgt, f"%{b_lbl}")
                 elif val == "false":
                     new_term = f"br label %{false_tgt}"
+                    _prepend_pred(orig_preds, false_tgt, f"%{b_lbl}")
                 else:
                     new_term = f"br i1 {val}, label %{true_tgt}, label %{false_tgt}"
+                    _prepend_pred(orig_preds, true_tgt, f"%{b_lbl}")
+                    _prepend_pred(orig_preds, false_tgt, f"%{b_lbl}")
                 blocks[b_i] = (b_lbl, b_insns[:-1] + [new_term])
             elif mc_p and val in ("true", "false"):
                 repl_tgt = true_tgt if val == "true" else false_tgt
                 new_term = re.sub(rf"label\s+%{re.escape(t_lbl)}\b", f"label %{repl_tgt}", term)
                 blocks[b_i] = (b_lbl, b_insns[:-1] + [new_term])
+                _prepend_pred(orig_preds, repl_tgt, f"%{b_lbl}")
         blocks.pop(t_idx)
         orig_preds.pop(t_lbl, None)
         for k in list(orig_preds.keys()):
@@ -698,7 +706,7 @@ def _try_fold_value_cmp_to_switch(
     return False
 
 
-def run_mali_simplifycfg(ir_text: str) -> tuple[str, bool]:
+def run_mali_simplifycfg(ir_text: str, *, allow_speculate: bool = True) -> tuple[str, bool]:
     """Run upstream-equivalent SimplifyCFGOpt transformations on @__start."""
     m = re.search(r"(define void @__start\(\)[^{]*\{\n)(.*?)(\n\})", ir_text, re.S)
     if not m:
@@ -741,7 +749,7 @@ def run_mali_simplifycfg(ir_text: str) -> tuple[str, bool]:
         if _try_simplify_empty_phi_block(blocks, orig_preds, by_lbl):
             changed = True
             continue
-        if _try_speculatively_execute_bb(blocks, orig_preds, pred_counts, by_lbl, next_id):
+        if allow_speculate and _try_speculatively_execute_bb(blocks, orig_preds, pred_counts, by_lbl, next_id):
             changed = True
             continue
         if _try_fold_value_cmp_to_switch(blocks, orig_preds, pred_counts, by_lbl):

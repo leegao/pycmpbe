@@ -46,10 +46,10 @@ _BITCAST_VAL_RE = re.compile(
     rf"^(%[a-zA-Z0-9_.]+)\s*=\s*bitcast\s+({_LOAD_TY_PAT})\s+(%[a-zA-Z0-9_.]+)\s+to\s+({_LOAD_TY_PAT})$"
 )
 _LOAD_RE = re.compile(
-    rf"^(%[a-zA-Z0-9_.]+)\s*=\s*load\s+({_LOAD_TY_PAT}),\s*({_LOAD_TY_PAT})\s+addrspace\((\d+)\)\*\s+(%[a-zA-Z0-9_.]+)(.*)$"
+    rf"^(%[a-zA-Z0-9_.]+)\s*=\s*load\s+({_LOAD_TY_PAT}),\s*({_LOAD_TY_PAT})(?:\s+addrspace\((\d+)\))?\*\s+(%[a-zA-Z0-9_.]+)(.*)$"
 )
 _PTR_BITCAST_RE = re.compile(
-    rf"^(%[a-zA-Z0-9_.]+)\s*=\s*bitcast\s+(i\d+)\s+addrspace\((\d+)\)\*\s+(%[a-zA-Z0-9_.]+)\s+to\s+({_LOAD_TY_PAT})\s+addrspace\((\d+)\)\*$"
+    rf"^(%[a-zA-Z0-9_.]+)\s*=\s*bitcast\s+(i\d+)(?:\s+addrspace\((\d+)\))?\*\s+(%[a-zA-Z0-9_.]+)\s+to\s+({_LOAD_TY_PAT})(?:\s+addrspace\((\d+)\))?\*$"
 )
 _SELECT_BOOL_RE = re.compile(
     r"^(%[a-zA-Z0-9_.]+)\s*=\s*select\s+i1\s+(%[a-zA-Z0-9_.]+),\s*(i\d+)\s+1,\s*i\d+\s+0$"
@@ -182,17 +182,48 @@ def _sink_single_bb_uses(work: list[str]) -> tuple[list[str], bool]:
     if len(blocks) <= 1:
         return work, False
 
-    # Identify blocks with a single predecessor from "; preds = %X"
+    # Build predecessor map, single_pred map, dominators, and loop-body block set
     single_pred: dict[str, str] = {}
+    all_preds: dict[str, list[str]] = {bid: [] for bid, _, _ in blocks}
     for bid, hdr, _ in blocks:
         if hdr:
             mp = re.search(r";\s*preds\s*=\s*(.+)$", hdr)
             if mp:
                 preds = [p.strip().lstrip("%") for p in mp.group(1).split(",") if p.strip()]
+                all_preds[bid] = preds
                 if len(preds) == 1:
                     single_pred[bid] = preds[0]
 
-    if not single_pred:
+    blk_order = [bid for bid, _, _ in blocks]
+    all_set = set(blk_order)
+    dom: dict[str, set[str]] = {blk_order[0]: {blk_order[0]}}
+    for bid in blk_order[1:]:
+        dom[bid] = set(all_set)
+    _dch = True
+    while _dch:
+        _dch = False
+        for bid in blk_order[1:]:
+            ps = [p for p in all_preds.get(bid, []) if p in dom]
+            nd = (set.intersection(*(dom[p] for p in ps)) | {bid}) if ps else {bid}
+            if nd != dom[bid]:
+                dom[bid] = nd
+                _dch = True
+
+    # Identify blocks inside natural loops (backedge p -> h where h dominates p)
+    loop_blks: set[str] = set()
+    for h in blk_order:
+        for p in all_preds.get(h, []):
+            if h in dom.get(p, set()):
+                loop_blks.add(h)
+                stack = [p]
+                while stack:
+                    cur = stack.pop()
+                    if cur not in loop_blks:
+                        loop_blks.add(cur)
+                        for pp in all_preds.get(cur, []):
+                            stack.append(pp)
+
+    if not single_pred and len(blocks) <= 1:
         return work, False
 
     changed = False
@@ -594,11 +625,13 @@ def _run_mali_ic_once(ir_text: str) -> tuple[str, bool]:
         mpbc = _PTR_BITCAST_RE.match(work[pbc_idx].strip())
         if not mpbc or mpbc.group(5) != src_ty or mpbc.group(6) != aspace:
             continue
+        src_as = f" addrspace({mpbc.group(3)})" if mpbc.group(3) is not None else ""
+        dst_as = f" addrspace({aspace})" if aspace is not None else ""
         work[pbc_idx] = (
-            f"  {ptr_r} = bitcast {mpbc.group(2)} addrspace({mpbc.group(3)})* "
-            f"{mpbc.group(4)} to {dst_ty} addrspace({aspace})*"
+            f"  {ptr_r} = bitcast {mpbc.group(2)}{src_as}* "
+            f"{mpbc.group(4)} to {dst_ty}{dst_as}*"
         )
-        work[ld_idx] = f"  {ld_reg} = load {dst_ty}, {dst_ty} addrspace({aspace})* {ptr_r}{tail}"
+        work[ld_idx] = f"  {ld_reg} = load {dst_ty}, {dst_ty}{dst_as}* {ptr_r}{tail}"
         work[idx] = ""
         bc_replacements.append((bc_dst, ld_reg))
         changed = True
@@ -614,6 +647,7 @@ def _run_mali_ic_once(ir_text: str) -> tuple[str, bool]:
     uses = _count_uses(work)
     fneg_defs: dict[str, tuple[str, str, str]] = {}
     fsub_defs: dict[str, tuple[str, str, str, str]] = {}
+    fadd_const_defs: dict[str, tuple[str, str, str, str]] = {}
     _pass1_use_counts: dict[str, int] = {}
     for _ul in work:
         _us = _ul.strip()
@@ -669,6 +703,17 @@ def _run_mali_ic_once(ir_text: str) -> tuple[str, bool]:
                     fsub_defs[fn_dst] = (fn_fmf, fn_ty, fs_b, fs_a)
                     changed = True
                     continue
+            if fn_src in fadd_const_defs and _pass1_use_counts.get(fn_src, 0) == 1:
+                fa_fmf, fa_ty, fa_x, fa_neg_c = fadd_const_defs[fn_src]
+                if fa_ty == fn_ty and ("nsz" in fa_fmf or "nsz" in fn_fmf):
+                    for _ki in range(len(new_work) - 1, -1, -1):
+                        if new_work[_ki].strip().startswith(f"{fn_src} = fadd"):
+                            new_work[_ki] = ""
+                            break
+                    new_work.append(f"  {fn_dst} = fsub{fn_fmf} {fn_ty} {fa_neg_c}, {fa_x}")
+                    fsub_defs[fn_dst] = (fn_fmf, fn_ty, fa_neg_c, fa_x)
+                    changed = True
+                    continue
             fneg_defs[fn_dst] = (fn_fmf, fn_ty, fn_src)
             new_work.append(l)
             continue
@@ -687,6 +732,18 @@ def _run_mali_ic_once(ir_text: str) -> tuple[str, bool]:
                 fsub_defs[dst] = (fmf, ty, b_s, fneg_defs[a_s][2])
                 changed = True
                 continue
+            if a_s.startswith("%") and not b_s.startswith("%") and b_s not in ("undef", "poison"):
+                _neg_c: Optional[str] = None
+                if b_s.startswith("-"):
+                    _neg_c = b_s[1:]
+                elif b_s.startswith("0xH") and len(b_s) == 7:
+                    _neg_c = f"0xH{int(b_s[3:], 16) ^ 0x8000:04X}"
+                elif b_s.startswith("0x") and len(b_s) == 18:
+                    _neg_c = f"0x{int(b_s[2:], 16) ^ 0x8000000000000000:016X}"
+                elif re.match(r"^\d", b_s):
+                    _neg_c = "-" + b_s
+                if _neg_c is not None:
+                    fadd_const_defs[dst] = (fmf, ty, a_s, _neg_c)
 
         m_fs = re.match(
             r"^(%[a-zA-Z0-9_.]+)\s*=\s*fsub((?:\s+(?:nsz|contract|malinnan|nnan|ninf|arcp|afn|reassoc|fast))*)\s+(float|half|double)\s+([^,]+),\s*(.+)$",
@@ -1891,9 +1948,9 @@ def _run_mali_ic_once(ir_text: str) -> tuple[str, bool]:
         _mz = re.match(r"^(%[a-zA-Z0-9_.]+)\s*=\s*zext\s+i1\s+(%[a-zA-Z0-9_.]+)\s+to\s+i32$", _s2f)
         if _mz:
             _zext_i1_2f[_mz.group(1)] = (_i2f, _mz.group(2))
-        _msx = re.match(r"^(%[a-zA-Z0-9_.]+)\s*=\s*sext\s+i1\s+(%[a-zA-Z0-9_.]+)\s+to\s+i32$", _s2f)
+        _msx = re.match(r"^(%[a-zA-Z0-9_.]+)\s*=\s*(?:sext\s+i1\s+(%[a-zA-Z0-9_.]+)\s+to\s+i32|select\s+i1\s+(%[a-zA-Z0-9_.]+),\s*i32\s+-1,\s*i32\s+0)$", _s2f)
         if _msx:
-            _sext_i1_2f[_msx.group(1)] = (_i2f, _msx.group(2))
+            _sext_i1_2f[_msx.group(1)] = (_i2f, _msx.group(2) or _msx.group(3))
         # Only swap br i1 on xor i1 created from `icmp eq (zext i1), 0` above,
         # avoiding unwanted branch inversions on pre-existing loop-exit `xor i1, true`.
         _md2f = re.match(r"^(%[a-zA-Z0-9_.]+)\s*=(.*)$", _s2f)
@@ -3389,9 +3446,8 @@ def _run_mali_ic_once(ir_text: str) -> tuple[str, bool]:
                     return r
                 _nba, _nbb = _do_inv(_ba), _do_inv(_bb)
                 _invop = "and" if _bop == "or" else "or"
-                new_work[_bi] = f"  {_xsrc} = {_invop} i1 {_nba}, {_nbb}"
-                new_work = _replace_ssa(new_work, _xdst, _xsrc)
-                new_work[_i1b] = ""
+                new_work[_i1b] = f"  {_xdst} = {_invop} i1 {_nba}, {_nbb}"
+                new_work[_bi] = ""
                 changed = True
                 continue
         _xor_not_h1b[_xdst] = _xsrc
@@ -4171,8 +4227,9 @@ def _run_mali_ic_once(ir_text: str) -> tuple[str, bool]:
     _uses_dm = _count_uses(new_work)
     _cmp_dm: set[str] = set()
     _xor_dm: dict[str, str] = {}
+    _xor_user_of: dict[str, tuple[int, str]] = {}
     _free_inv_users_dm: dict[str, bool] = {}
-    for _ldm in new_work:
+    for _ixd, _ldm in enumerate(new_work):
         _sdm = _ldm.strip()
         _mcmp = re.match(r"^(%[a-zA-Z0-9_.]+)\s*=\s*(?:fcmp|icmp)\s+", _sdm)
         if _mcmp:
@@ -4180,6 +4237,7 @@ def _run_mali_ic_once(ir_text: str) -> tuple[str, bool]:
         _mxd = re.match(r"^(%[a-zA-Z0-9_.]+)\s*=\s*xor\s+i1\s+(%[a-zA-Z0-9_.]+),\s*true$", _sdm)
         if _mxd:
             _xor_dm[_mxd.group(1)] = _mxd.group(2)
+            _xor_user_of[_mxd.group(2)] = (_ixd, _mxd.group(1))
     # Track i1 values whose ONLY use is a select condition or br i1 or xor true
     for _ldm in new_work:
         _sdm = _ldm.strip()
@@ -4209,10 +4267,16 @@ def _run_mali_ic_once(ir_text: str) -> tuple[str, bool]:
                 _u2 = _uses_dm.get(_bdm, 0) == 1
                 if (_u1 and _u2) or ((_u1 or _u2) and _free_inv_users_dm.get(_ddm, False)):
                     _inv_op = "or" if _opdm == "and" else "and"
-                    _tmp_dm = f"%_dm_{_idm}"
-                    new_work[_idm] = f"  {_tmp_dm} = {_inv_op} i1 {_xa}, {_xb}\n  {_ddm} = xor i1 {_tmp_dm}, true"
-                    _xor_dm[_ddm] = _tmp_dm
-                    changed = True
+                    if _uses_dm.get(_ddm, 0) == 1 and _ddm in _xor_user_of:
+                        _xli, _xdst = _xor_user_of[_ddm]
+                        new_work[_xli] = f"  {_xdst} = {_inv_op} i1 {_xa}, {_xb}"
+                        new_work[_idm] = ""
+                        changed = True
+                    else:
+                        _tmp_dm = f"%_dm_{_idm}"
+                        new_work[_idm] = f"  {_tmp_dm} = {_inv_op} i1 {_xa}, {_xb}\n  {_ddm} = xor i1 {_tmp_dm}, true"
+                        _xor_dm[_ddm] = _tmp_dm
+                        changed = True
     new_work = [sub for ln in new_work for sub in ln.split("\n") if sub]
 
     # Pass 3b (post-fold/DCE): Sink single-block-used instructions into single-predecessor successor blocks
@@ -4220,6 +4284,58 @@ def _run_mali_ic_once(ir_text: str) -> tuple[str, bool]:
         new_work, sank = _sink_single_bb_uses(new_work)
         if sank:
             changed = True
+
+    # InstCombinerImpl::visitLoadInst / visitStoreInst -> getOrEnforceKnownAlignment:
+    # Propagate known alignment from alloca through GEP (constant or known-trailing-zero offsets)
+    # and pointer bitcasts onto load/store instructions when known_align > current align.
+    _ptr_align: dict[str, int] = {}
+    _tz_align: dict[str, int] = {}
+    for _ia, _la in enumerate(new_work):
+        _sa = _la.strip()
+        if not _sa:
+            continue
+        _mal = re.match(r"^(%[a-zA-Z0-9_.]+)\s*=\s*alloca\s+.+,\s*align\s+(\d+)$", _sa)
+        if _mal:
+            _ptr_align[_mal.group(1)] = int(_mal.group(2))
+            continue
+        _msh_a = re.match(r"^(%[a-zA-Z0-9_.]+)\s*=\s*shl(?:\s+(?:nuw|nsw))*\s+i\d+\s+(?:%[a-zA-Z0-9_.]+),\s*(\d+)$", _sa)
+        if _msh_a:
+            _tz_align[_msh_a.group(1)] = 1 << min(int(_msh_a.group(2)), 10)
+            continue
+        _mao_a = re.match(r"^(%[a-zA-Z0-9_.]+)\s*=\s*(?:add|or)(?:\s+(?:nuw|nsw))*\s+i\d+\s+(%[a-zA-Z0-9_.]+),\s*(-?\d+)$", _sa)
+        if _mao_a and _mao_a.group(2) in _tz_align:
+            _cv_a = abs(int(_mao_a.group(3)))
+            _tz_align[_mao_a.group(1)] = min(_tz_align[_mao_a.group(2)], (_cv_a & -_cv_a) if _cv_a else _tz_align[_mao_a.group(2)])
+            continue
+        _mzx_a = re.match(r"^(%[a-zA-Z0-9_.]+)\s*=\s*zext\s+i\d+\s+(%[a-zA-Z0-9_.]+)\s+to\s+i64$", _sa)
+        if _mzx_a and _mzx_a.group(2) in _tz_align:
+            _tz_align[_mzx_a.group(1)] = _tz_align[_mzx_a.group(2)]
+            continue
+        _mgep_a = re.match(
+            r"^(%[a-zA-Z0-9_.]+)\s*=\s*getelementptr(?:\s+inbounds)?\s+(?:i8,\s*i8\*|\[\d+\s+x\s+i8\],\s*\[\d+\s+x\s+i8\]\*)\s+(%[a-zA-Z0-9_.]+),(?:\s*i\d+\s+0,)?\s*i\d+\s+(-?\d+|%[a-zA-Z0-9_.]+)$",
+            _sa,
+        )
+        if _mgep_a and _mgep_a.group(2) in _ptr_align:
+            _ba = _ptr_align[_mgep_a.group(2)]
+            _off_tok = _mgep_a.group(3)
+            if _off_tok.startswith("%"):
+                _oa = _tz_align.get(_off_tok, 1)
+            else:
+                _ov = abs(int(_off_tok))
+                _oa = (_ov & -_ov) if _ov != 0 else _ba
+            _ptr_align[_mgep_a.group(1)] = min(_ba, _oa)
+            continue
+        _mpbc_a = re.match(r"^(%[a-zA-Z0-9_.]+)\s*=\s*bitcast\s+[^*]+\*\s+(%[a-zA-Z0-9_.]+)\s+to\s+[^*]+\*$", _sa)
+        if _mpbc_a and _mpbc_a.group(2) in _ptr_align:
+            _ptr_align[_mpbc_a.group(1)] = _ptr_align[_mpbc_a.group(2)]
+            continue
+        _mls_a = re.match(r"^((?:%[a-zA-Z0-9_.]+\s*=\s*load\s+[^,]+,\s*[^*]+\*|store\s+[^,]+,\s*[^*]+\*)\s+(%[a-zA-Z0-9_.]+),\s*align\s+)(\d+)(.*)$", _sa)
+        if _mls_a:
+            _pref_a, _pr_a, _cur_al, _tail_a = _mls_a.group(1), _mls_a.group(2), int(_mls_a.group(3)), _mls_a.group(4)
+            _ka = _ptr_align.get(_pr_a, 0)
+            if _ka > _cur_al:
+                new_work[_ia] = f"  {_pref_a}{_ka}{_tail_a}"
+                changed = True
 
     # InstCombinerImpl::visitPHINode (0x231b7f0): canonicalize incoming block order of every
     # PHINode in a BasicBlock to match the first PHINode in that block.

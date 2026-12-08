@@ -865,8 +865,8 @@ KNOWN_PASS_SHAPES: dict[str, PassShapeSpec] = {
             "Mali::MaliFindBestBlockFragment::run": "mali_aux_passes.run_mali_find_best_block_fragment (0x244fe60)",
             "Mali::FindBestBlock::gatherInstructions": "mali_aux_passes.run_mali_find_best_block_fragment (0x244b380)",
             "Mali::FindBestBlock::run": "mali_aux_passes.run_mali_find_best_block_fragment (0x244edb0)",
-            "Mali::FindBestBlock::hoistSingleInst": "mali_aux_passes.run_mali_find_best_block_fragment (0x244d7c0)",
-            "Mali::FindBestBlock::findHoistTargetBB": "mali_aux_passes.run_mali_find_best_block_fragment (0x244c120)",
+            "Mali::FindBestBlock::hoistSingleInst": "mali_aux_passes.run_mali_hoist_atest + run_mali_find_best_block_fragment (0x244d7c0)",
+            "Mali::FindBestBlock::findHoistTargetBB": "mali_aux_passes.run_mali_hoist_atest + run_mali_find_best_block_fragment (0x244c120)",
             "Mali::FindBestBlock::addBlocksBetween": "mali_aux_passes.run_mali_find_best_block_fragment (0x244bae0)",
             "Mali::FindBestBlock::hoistOperands": "mali_aux_passes.run_mali_find_best_block_fragment (0x244bca0)",
             "Mali::FindBestBlock::trySink": "mali_aux_passes.run_mali_find_best_block_fragment (0x244e0a0)",
@@ -955,7 +955,8 @@ KNOWN_PASS_SHAPES: dict[str, PassShapeSpec] = {
             "Mali::MaliInstCombiner::tryShrinkLoad": "mali_ic load shrinking (0x22861a0)",
             "InstCombinerImpl::visitCallInst": "mali_ic LLVM intrinsic combining (0x230bcd0)",
             "InstCombiner::targetInstCombineIntrinsic": "mali_ic target intrinsic combining (0x225de20)",
-            "InstCombinerImpl::visitFNeg": "mali_ic visitFNeg (fneg(fsub)/fneg(fneg)/fneg(fmul))",
+            "InstCombinerImpl::visitFNeg": "mali_ic visitFNeg (fneg(fsub)/fneg(fadd)/fneg(fneg)/fneg(fmul))",
+            "getOrEnforceKnownAlignment": "mali_ic getOrEnforceKnownAlignment (alloca/gep/bitcast align)",
             "InstCombinerImpl::visitFAdd": "mali_ic visitFAdd",
             "InstCombinerImpl::visitFSub": "mali_ic visitFSub",
             "InstCombinerImpl::sinkNotIntoOtherHandOfAndOrOr": "mali_ic (h1b0) De Morgan and(not X, cmp) -> or+br swap (0x22a37c0)",
@@ -1132,6 +1133,7 @@ KNOWN_PASS_SHAPES: dict[str, PassShapeSpec] = {
         expected_helpers={
             "mali-sink-eos-intrinsics": "_run_mali_sink_eos_intrinsics",
             "Mali::MaliSinkEOSIntrinsics::run": "_run_mali_sink_eos_intrinsics",
+            "MaliSinkEOSIntrinsicsImpl::run": "_run_mali_sink_eos_intrinsics (0x24b9070)",
         },
     ),
 }

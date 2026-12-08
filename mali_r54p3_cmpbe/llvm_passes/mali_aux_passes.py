@@ -1382,6 +1382,86 @@ def _run_mali_find_best_block_pre_ua(ir_text: str) -> tuple[str, bool]:
     return new_ir, True
 
 
+def run_mali_hoist_atest(ir_text: str) -> tuple[str, bool]:
+    """Mali::FindBestBlock::findHoistTargetBB (0x244c120) + hoistSingleInst (0x244d7c0)
+    for `@llvm.bifrost.atest.*` in fragment shaders (runs before MaliUniformAllocation).
+
+    Hoists `@llvm.bifrost.atest.*` up the dominator tree to the highest dominating block
+    `TargetBB` such that:
+      - All SSA operands of `atest` are defined in `TargetBB` or a dominator of `TargetBB`,
+      - No `@llvm.bifrost.discard` exists in any block other than `TargetBB` (or dominators of
+        `TargetBB`) that can reach `atest`'s block, and
+      - `TargetBB` strictly dominates `atest`'s block (placing `atest` right before `TargetBB`'s
+        terminator).
+    """
+    m = _FN_RE.search(ir_text)
+    if not m:
+        return ir_text, False
+
+    blocks = _split_blocks(m.group(2))
+    if len(blocks) <= 1:
+        return ir_text, False
+
+    block_order = [lbl for lbl, _, _ in blocks]
+    preds = _compute_preds(blocks)
+    dom = _compute_dominators(block_order, preds)
+    by_lbl = {lbl: idx for idx, (lbl, _, _) in enumerate(blocks)}
+
+    # Map each SSA reg -> defining block label, and find all blocks containing discard
+    def_blk: dict[str, str] = {}
+    discard_blks: set[str] = set()
+    for lbl, _, insns in blocks:
+        for ins in insns:
+            md = _DEF_RE.match(ins)
+            if md:
+                def_blk[md.group(1)] = lbl
+            if "@llvm.bifrost.discard(" in ins:
+                discard_blks.add(lbl)
+
+    changed = False
+    for b_idx, (b_lbl, _, b_insns) in enumerate(blocks):
+        if b_idx == 0:
+            continue
+        for li, ins in enumerate(b_insns):
+            if "@llvm.bifrost.atest." not in ins:
+                continue
+            md = _DEF_RE.match(ins)
+            if not md:
+                continue
+            rhs = ins.split("=", 1)[1]
+            op_regs = _REG_USE_RE.findall(rhs)
+            # Candidate target blocks: strict dominators of b_lbl, ordered highest (entry-first)
+            b_doms = dom.get(b_lbl, set()) - {b_lbl}
+            candidates = [lbl for lbl in block_order if lbl in b_doms]
+            target_lbl: Optional[str] = None
+            for cand in candidates:
+                cand_doms = dom.get(cand, set())
+                # All operand defs must dominate cand (or be defined in cand)
+                if not all(def_blk.get(r, block_order[0]) in cand_doms for r in op_regs):
+                    continue
+                # Every discard block must dominate cand (so atest stays after all discards)
+                if not all(db in cand_doms for db in discard_blks):
+                    continue
+                # Must not hoist into a block that itself has no terminator
+                if not blocks[by_lbl[cand]][2]:
+                    continue
+                target_lbl = cand
+                break
+            if target_lbl is not None:
+                moved = b_insns.pop(li)
+                t_idx = by_lbl[target_lbl]
+                t_lbl, t_hdr, t_insns = blocks[t_idx]
+                blocks[t_idx] = (t_lbl, t_hdr, t_insns[:-1] + [moved, t_insns[-1]])
+                changed = True
+                break
+        if changed:
+            break
+
+    if not changed:
+        return ir_text, False
+    return _rebuild_ir(ir_text, m, blocks, renumber=True), True
+
+
 def run_mali_uniform_allocation(ir_text: str) -> tuple[str, bool]:
     """MaliUniformAllocation (slot_rva=0x02f737d0): bind resolved uniform buffer handles
     (`@llvm.bifrost.get.buffer.of(metadata !M, i32 1)`) in `@llvm.bifrost.ld.uniform.*`

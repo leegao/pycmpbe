@@ -14,6 +14,7 @@ from mali_r54p3_cmpbe.llvm_passes.pilot_shader import run_mali_pilot_shader
 from mali_r54p3_cmpbe.llvm_passes.scalarizer import run_mali_scalarizer
 from mali_r54p3_cmpbe.llvm_passes.simplifycfg import run_mali_simplifycfg
 from mali_r54p3_cmpbe.llvm_passes.mali_aux_passes import (
+    run_mali_hoist_atest,
     run_eliminate_dead_stores,
     run_jump_threading,
     run_mali_alpha_info,
@@ -30,7 +31,7 @@ NewPMPassFn = Callable[[str], tuple[str, bool]]
 
 
 def _run_mali_sink_eos_intrinsics(ir_text: str) -> tuple[str, bool]:
-    """Sink end-of-shader `@llvm.bifrost.blend.*` calls adjacent to `ret void`."""
+    """Sink end-of-shader `@llvm.bifrost.blend.*` calls adjacent to `ret void` in every exit block."""
     import re
     from mali_r54p3_cmpbe.llvm_passes.dce_gvn import _renumber_function_lines
 
@@ -39,24 +40,34 @@ def _run_mali_sink_eos_intrinsics(ir_text: str) -> tuple[str, bool]:
         return ir_text, False
     prefix, body, suffix = m.group(1), m.group(2), m.group(3)
     lines = [l.rstrip() for l in body.splitlines() if l.strip()]
-    # Only sink within the final block before ret void when a blend call precedes a non-blend insn
-    if not lines or lines[-1].strip() != "ret void":
+    if not lines:
         return ir_text, False
-    # Find start of final basic block
+
+    # Split into basic blocks and sink blend calls before `ret void` in every exit block
+    out_lines: list[str] = []
+    changed = False
     bb_start = 0
-    for idx in range(len(lines) - 1, -1, -1):
-        if re.match(r"^\d+:", lines[idx].strip()):
-            bb_start = idx + 1
-            break
-    bb_insns = lines[bb_start:-1]
-    blends = [l for l in bb_insns if "call void @llvm.bifrost.blend." in l]
-    if not blends:
+    while bb_start < len(lines):
+        bb_end = bb_start + 1
+        while bb_end < len(lines) and not re.match(r"^\d+:", lines[bb_end].strip()):
+            bb_end += 1
+        bb = lines[bb_start:bb_end]
+        if bb and bb[-1].strip() == "ret void":
+            hdr_off = 1 if re.match(r"^\d+:", bb[0].strip()) else 0
+            bb_insns = bb[hdr_off:-1]
+            blends = [l for l in bb_insns if "call void @llvm.bifrost.blend." in l]
+            if blends:
+                non_blends = [l for l in bb_insns if "call void @llvm.bifrost.blend." not in l]
+                reordered = non_blends + blends
+                if reordered != bb_insns:
+                    bb = bb[:hdr_off] + reordered + [bb[-1]]
+                    changed = True
+        out_lines.extend(bb)
+        bb_start = bb_end
+
+    if not changed:
         return ir_text, False
-    non_blends = [l for l in bb_insns if "call void @llvm.bifrost.blend." not in l]
-    reordered = non_blends + blends
-    if reordered == bb_insns:
-        return ir_text, False
-    new_lines = _renumber_function_lines(lines[:bb_start] + reordered + [lines[-1]])
+    new_lines = _renumber_function_lines(out_lines)
     return ir_text[: m.start()] + prefix + "\n".join(new_lines) + suffix + ir_text[m.end() :], True
 
 
@@ -173,6 +184,10 @@ def run_newpm_pipeline(
         occ_counts[pname] = occ
         if pname == "MaliOptimizeNode" and occ_counts.get("MaliLoadStoreVectorizer", 0) >= 1:
             cur_ir, _jt_ch = run_jump_threading(cur_ir)
+        elif pname == "MaliOptimizeNode" and occ == 2:
+            cur_ir, _jt_ch = run_mali_simplifycfg(cur_ir, allow_speculate=False)
+        elif pname == "MaliUniformAllocation":
+            cur_ir, _jt_ch = run_mali_hoist_atest(cur_ir)
         else:
             _jt_ch = False
         fn = NEWPM_PASS_REGISTRY.get(pname, _noop_pass)
