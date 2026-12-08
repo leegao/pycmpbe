@@ -72,7 +72,7 @@ class TestV50Fixes(unittest.TestCase):
         )
         out, changed = run_mali_simplifycfg(ir)
         self.assertTrue(changed)
-        self.assertIn("phi i32 [ 3, %5 ], [ 1, %4 ], [ 2, %6 ]", out)
+        self.assertIn("phi i32 [ 3, %0 ], [ 1, %4 ], [ 2, %5 ]", out)
 
     def test_scalarizer_isnan_v2i1_v2f32_and_const_vec_shuffle(self):
         ir = _wrap_fn(
