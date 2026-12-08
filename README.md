@@ -25,8 +25,8 @@ python3 -m mali_r54p3_cmpbe.verify.trace_shape --spirv shaders/sweep-200/d1a9e5b
 python3 -m mali_r54p3_cmpbe.cli --spirv shaders/sweep-200/d1a9e5ba9485c233d733*.spv --waterfall | tee d1a9e5ba9485c233d733_waterfall.txt
 ```
 
-Update the gap-analysis triage (stop at MaliSplitSelects for now)
+Update the gap-analysis triage (stop at SLPVectorizerPass for now)
 
 ```sh
-time python3 -m mali_r54p3_cmpbe.tools.gap_finder --corpus sweep-200 --limit 100 --stop-at MaliSplitSelects --cache-dir oracle_cache --out triage_check.md
+python3 -m mali_r54p3_cmpbe.tools.gap_finder --corpus sweep-200 --limit 100 --stop-at SLPVectorizerPass --cache-dir oracle_cache --out triage_check.md
 ```

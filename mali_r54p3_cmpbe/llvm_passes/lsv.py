@@ -1,7 +1,8 @@
-"""MaliLoadStoreVectorizer LLVM-IR pass (llvm::LoadStoreVectorizerPass)."""
+"""MaliLoadStoreVectorizer LLVM-IR pass (Mali::MaliLoadStoreVectorizer::run 0x2472b90)."""
 from __future__ import annotations
 
 import re
+from collections import defaultdict
 
 
 _BITCAST_ARR_RE = re.compile(r"^\s*(%\d+)\s*=\s*bitcast\s+(\[\d+\s+x\s+i8\]\*)\s+(%\d+)\s+to\s+(<[^>]+>\*)")
@@ -9,9 +10,12 @@ _BITCAST_I8_RE = re.compile(r"^\s*(%\d+)\s*=\s*bitcast\s+i8\*\s+(%\d+)\s+to\s+(<
 _GEP_ARR_RE = re.compile(r"^\s*(%\d+)\s*=\s*getelementptr\s+inbounds\s+(\[\d+\s+x\s+i8\]),\s+\[\d+\s+x\s+i8\]\*\s+(%\d+),")
 _STORE_RE = re.compile(r"^\s*store\s+[^,]+,\s*<[^>]+>\*\s+(%\d+),")
 _LOAD_RE = re.compile(r"^\s*%\d+\s*=\s*load\s+<[^>]+>,\s*<[^>]+>\*\s+(%\d+),")
-_DEF_RE = re.compile(r"^(\s*)(%\d+)(\s*=\s*.+)$")
+_LD_UNIFORM_F32_RE = re.compile(
+    r"^\s*(%\d+)\s*=\s*call\s+float\s+@llvm\.bifrost\.ld\.uniform\.f32\(i32\s+([^,]+),\s*i32\s+(\d+),\s*i32\s+(\d+)\)$"
+)
+_DEF_RE = re.compile(r"^(\s*)(%[a-zA-Z0-9_.]+)(\s*=\s*.+)$")
 _BLK_RE = re.compile(r"^(\d+):(\s*(?:;.*)?)$")
-_REG_RE = re.compile(r"(%\d+)\b")
+_REG_RE = re.compile(r"(%[a-zA-Z0-9_.]+)\b")
 
 
 def _renumber_ssa(ir_text: str) -> str:
@@ -48,7 +52,7 @@ def _renumber_ssa(ir_text: str) -> str:
             if mb:
                 old_lbl = mb.group(1)
                 new_lbl = b_map.get(old_lbl, old_lbl)
-                res.append(f"{new_lbl}:{mb.group(2)}")
+                res.append(f"{new_lbl}:{_REG_RE.sub(lambda m: reg_map.get(m.group(1), m.group(1)), mb.group(2))}")
                 continue
             res.append(_REG_RE.sub(lambda m: reg_map.get(m.group(1), m.group(1)), l))
         return res
@@ -70,11 +74,95 @@ def _renumber_ssa(ir_text: str) -> str:
     return "\n".join(out) + ("\n" if ir_text.endswith("\n") else "")
 
 
+def _vectorize_uniform_loads_in_block(
+    blk_lines: list[str],
+    tmp_counter: list[int],
+) -> tuple[list[str], dict[str, str], bool]:
+    """Mirror MaliVectorizer::mergeLS (0x2478fb0) + mergeSubrange (0x247b2c0)
+    for constant-offset @llvm.bifrost.ld.uniform.f32 loads within a basic block.
+    """
+    # Group loads by (buf_arg, flags_arg) -> {offset: [(line_idx, reg), ...]}
+    groups: dict[tuple[str, str], dict[int, list[tuple[int, str]]]] = defaultdict(lambda: defaultdict(list))
+    for i, line in enumerate(blk_lines):
+        m = _LD_UNIFORM_F32_RE.match(line)
+        if m:
+            reg, buf_s, off_s, flg_s = m.group(1), m.group(2).strip(), int(m.group(3)), m.group(4).strip()
+            groups[(buf_s, flg_s)][off_s].append((i, reg))
+
+    if not groups:
+        return blk_lines, {}, False
+
+    insert_at: dict[int, list[str]] = {}
+    remove_idx: set[int] = set()
+    repls: dict[str, str] = {}
+    changed = False
+
+    for (buf_s, flg_s), off_map in groups.items():
+        sorted_offs = sorted(off_map.keys())
+        # Partition into maximal contiguous runs (stride = 4 bytes)
+        runs: list[list[int]] = []
+        for off in sorted_offs:
+            if runs and off == runs[-1][-1] + 4:
+                runs[-1].append(off)
+            else:
+                runs.append([off])
+
+        for run in runs:
+            # Split runs > 4 into chunks of 4, then remainder (2, 3, or 4; skip 1)
+            pos = 0
+            while pos < len(run):
+                rem = len(run) - pos
+                chunk_len = 4 if rem >= 4 else rem
+                chunk_offs = run[pos : pos + chunk_len]
+                pos += chunk_len
+                if len(chunk_offs) < 2:
+                    continue
+
+                base_off = chunk_offs[0]
+                n = len(chunk_offs)
+                # Earliest instruction index in this block among all loads in the chunk
+                all_loads = [(li, r, off) for off in chunk_offs for (li, r) in off_map[off]]
+                earliest_idx = min(li for li, _, _ in all_loads)
+
+                vec_reg = f"%_lsv_{tmp_counter[0]}"
+                tmp_counter[0] += 1
+                emitted = [
+                    f"  {vec_reg} = call <{n} x float> @llvm.bifrost.ld.uniform.v{n}f32(i32 {buf_s}, i32 {base_off}, i32 {flg_s})"
+                ]
+                # Emit extractelement in descending lane order (and reverse occurrence order per lane),
+                # matching LLVM IRBuilder inserting each extract immediately after VecLoad.
+                for lane in range(n - 1, -1, -1):
+                    off = base_off + lane * 4
+                    for li, orig_reg in reversed(off_map[off]):
+                        ext_reg = f"%_lsv_{tmp_counter[0]}"
+                        tmp_counter[0] += 1
+                        emitted.append(f"  {ext_reg} = extractelement <{n} x float> {vec_reg}, i64 {lane}")
+                        repls[orig_reg] = ext_reg
+                        remove_idx.add(li)
+
+                insert_at.setdefault(earliest_idx, []).extend(emitted)
+                changed = True
+
+    if not changed:
+        return blk_lines, {}, False
+
+    out: list[str] = []
+    for i, line in enumerate(blk_lines):
+        if i in insert_at:
+            out.extend(insert_at[i])
+        if i not in remove_idx:
+            out.append(line)
+    return out, repls, True
+
+
 def run_mali_load_store_vectorizer(ir_text: str) -> tuple[str, bool]:
-    """Mirror llvm::LoadStoreVectorizerPass probe bitcast materialization on byte-array allocas."""
+    """Mirror Mali::MaliLoadStoreVectorizer::run (0x2472b90):
+    1. Probe bitcast materialization on byte-array allocas.
+    2. Vectorize contiguous constant-offset @llvm.bifrost.ld.uniform.f32 loads into v2f32/v3f32/v4f32.
+    """
     lines = ir_text.splitlines()
 
-    # Track byte-array bitcasts (%bc -> (arr_ty, base_ptr)) and GEP-derived pointer casts (%ptrc -> base_ptr)
+    # Pass 1: byte-array alloca probe bitcasts
     arr_bitcasts: dict[str, tuple[str, str]] = {}
     gep_bases: dict[str, str] = {}
     for l in lines:
@@ -98,7 +186,6 @@ def run_mali_load_store_vectorizer(ir_text: str) -> tuple[str, bool]:
         if ptr_op and ptr_op in arr_bitcasts:
             arr_ty, base_ptr = arr_bitcasts[ptr_op]
             is_store = m_st is not None
-            # Check if a consecutive store/load in the same block accesses base_ptr via GEP
             has_followup = False
             for j in range(i + 1, min(len(lines), i + 12)):
                 if lines[j].strip().startswith("}") or _BLK_RE.match(lines[j].strip()):
@@ -117,7 +204,69 @@ def run_mali_load_store_vectorizer(ir_text: str) -> tuple[str, bool]:
                 changed = True
         out_lines.append(line)
 
+    # Pass 2: constant-offset @llvm.bifrost.ld.uniform.f32 vectorization per basic block
+    final_lines: list[str] = []
+    in_fn = False
+    fn_buf: list[str] = []
+    tmp_counter = [0]
+
+    def _process_fn_lsv(flines: list[str]) -> tuple[list[str], bool]:
+        if len(flines) < 2:
+            return flines, False
+        header = flines[0]
+        closing = flines[-1]
+        body = flines[1:-1]
+        # Split body into basic blocks
+        blocks: list[list[str]] = []
+        cur: list[str] = []
+        for ln in body:
+            if _BLK_RE.match(ln.strip()) and cur:
+                blocks.append(cur)
+                cur = [ln]
+            else:
+                cur.append(ln)
+        if cur:
+            blocks.append(cur)
+
+        fn_changed = False
+        all_repls: dict[str, str] = {}
+        new_body: list[str] = []
+        for blk in blocks:
+            nblk, brepls, bch = _vectorize_uniform_loads_in_block(blk, tmp_counter)
+            if bch:
+                fn_changed = True
+                all_repls.update(brepls)
+            new_body.extend(nblk)
+
+        if not fn_changed:
+            return flines, False
+
+        if all_repls:
+            new_body = [
+                _REG_RE.sub(lambda m: all_repls.get(m.group(1), m.group(1)), ln)
+                for ln in new_body
+            ]
+        return [header] + new_body + [closing], True
+
+    for ln in out_lines:
+        if ln.startswith("define "):
+            in_fn = True
+            fn_buf = [ln]
+        elif in_fn:
+            fn_buf.append(ln)
+            if ln.strip() == "}":
+                pfl, fch = _process_fn_lsv(fn_buf)
+                if fch:
+                    changed = True
+                final_lines.extend(pfl)
+                fn_buf = []
+                in_fn = False
+        else:
+            final_lines.append(ln)
+    if fn_buf:
+        final_lines.extend(fn_buf)
+
     if not changed:
         return ir_text, False
-    new_ir = _renumber_ssa("\n".join(out_lines) + ("\n" if ir_text.endswith("\n") else ""))
+    new_ir = _renumber_ssa("\n".join(final_lines) + ("\n" if ir_text.endswith("\n") else ""))
     return new_ir, True

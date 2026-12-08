@@ -267,7 +267,7 @@ def run_mali_increase_alignment(ir_text: str) -> tuple[str, bool]:
         blocks[b_idx] = (lbl, hdr, new_insns)
 
     if not changed:
-        return ir_text, False
+        return ir_text, fbb_changed
     return _rebuild_ir(ir_text, m, blocks, renumber=False), True
 
 
@@ -1011,11 +1011,184 @@ def run_mali_optimize_barrier(ir_text: str) -> tuple[str, bool]:
     return _rebuild_ir(ir_text, m, blocks, renumber=True), True
 
 
+
+
+def _run_mali_find_best_block_pre_ua(ir_text: str) -> tuple[str, bool]:
+    """Unprinted Mali::FindBestBlock::run (0x244edb0) running before MaliUniformAllocation:
+      1. hoistSingleInst (0x244d7c0): hoist constant-value `@llvm.bifrost.st.cvt.f16.p9f16`
+         output stores (and their entry-independent operand chain: get.internal.vertex.id,
+         lea.attr.f16, extractelement, insertelement, bitcast, inttoptr) from a post-dominating
+         exit block into the entry block right before its terminator.
+      2. trySink (0x244e0a0): sink `@llvm.bifrost.ld.attr.*` calls from block B to the
+         nearest common dominator U of all their uses (inserted right after U's PHIs)
+         when B strictly dominates U and U is not inside a loop deeper than B.
+    """
+    m = _FN_RE.search(ir_text)
+    if not m:
+        return ir_text, False
+    blocks = _split_blocks(m.group(2))
+    if len(blocks) <= 1:
+        return ir_text, False
+
+    block_order = [lbl for lbl, _, _ in blocks]
+    preds = _compute_preds(blocks)
+    dom = _compute_dominators(block_order, preds)
+    by_lbl = {lbl: idx for idx, (lbl, _, _) in enumerate(blocks)}
+
+    # Detect loop blocks (any block with a backedge pred dominated by it)
+    loop_blocks: set[str] = set()
+    for lbl in block_order:
+        for pr in preds.get(lbl, []):
+            if lbl in dom.get(pr, set()):
+                loop_blocks.add(lbl)
+                loop_blocks.add(pr)
+
+    changed = False
+
+    # 1. hoistSingleInst: hoist constant-value st.cvt.f16.p9f16 chain from exit block to entry block
+    entry_lbl = block_order[0]
+    for b_idx in range(1, len(blocks)):
+        b_lbl, b_hdr, b_insns = blocks[b_idx]
+        if not b_insns or not b_insns[-1].startswith("ret "):
+            continue
+        # Build def map within this exit block
+        blk_defs: dict[str, int] = {}
+        blk_uses: dict[str, int] = {}
+        for ii, ins in enumerate(b_insns):
+            md = _DEF_RE.match(ins)
+            if md:
+                blk_defs[md.group(1)] = ii
+            rhs = md.group(2) if md else ins
+            for tok in _REG_USE_RE.findall(rhs):
+                blk_uses[tok] = blk_uses.get(tok, 0) + 1
+        # Check for st.cvt.f16.p9f16(half <const>, half addrspace(9)* %ptr, i32 %idx)
+        hoist_indices: set[int] = set()
+        hoist_order: list[int] = []
+        for ii, ins in enumerate(b_insns):
+            mst = re.match(
+                r"^call\s+void\s+@llvm\.bifrost\.st\.cvt\.f16\.p9f16\(half\s+(?!%)([^,]+),\s*half\s+addrspace\(9\)\*\s+(%\d+),\s*i32\s+(%\d+)\)(?:\s*,.*)?$",
+                ins,
+            )
+            if not mst:
+                continue
+            # Mirror Mali::FindBestBlock::hoistOperands (0x244bca0): post-order DFS of operands
+            chain_order: list[int] = []
+            visited_c: set[int] = set()
+            ok = True
+
+            def _dfs_hoist(idx_i: int) -> None:
+                nonlocal ok
+                if not ok or idx_i in visited_c:
+                    return
+                visited_c.add(idx_i)
+                dins = b_insns[idx_i]
+                if idx_i != ii and not any(
+                    k in dins
+                    for k in (
+                        "@llvm.bifrost.get.internal.vertex.id()",
+                        "@llvm.bifrost.lea.attr.f16(",
+                        "= extractelement ",
+                        "= insertelement ",
+                        "= bitcast ",
+                        "= inttoptr ",
+                    )
+                ):
+                    ok = False
+                    return
+                md_c = _DEF_RE.match(dins)
+                rhs_c = md_c.group(2) if md_c else dins
+                for tok in _REG_USE_RE.findall(rhs_c):
+                    if tok not in blk_defs:
+                        ok = False
+                        return
+                    _dfs_hoist(blk_defs[tok])
+                chain_order.append(idx_i)
+
+            _dfs_hoist(ii)
+            if ok:
+                for ci in chain_order:
+                    if ci not in hoist_indices:
+                        hoist_indices.add(ci)
+                        hoist_order.append(ci)
+        if hoist_indices:
+            hoisted_insns = [b_insns[ii] for ii in hoist_order]
+            e_lbl, e_hdr, e_insns = blocks[0]
+            blocks[0] = (e_lbl, e_hdr, e_insns[:-1] + hoisted_insns + [e_insns[-1]])
+            blocks[b_idx] = (b_lbl, b_hdr, [ins for ii, ins in enumerate(b_insns) if ii not in hoist_indices])
+            changed = True
+
+    # 2. trySink (0x244e0a0): bottom-up sinking of extractelement and @llvm.bifrost.ld.attr.*
+    #    to the deepest common dominator U of all their uses (inserted after U's PHIs).
+    for _sink_pass in range(2):
+        use_blks: dict[str, set[str]] = {}
+        has_phi_use: set[str] = set()
+        for lbl, _, insns in blocks:
+            for ins in insns:
+                md = _DEF_RE.match(ins)
+                rhs = md.group(2) if md else ins
+                is_phi = rhs.startswith("phi ")
+                for tok in _REG_USE_RE.findall(rhs):
+                    use_blks.setdefault(tok, set()).add(lbl)
+                    if is_phi:
+                        has_phi_use.add(tok)
+
+        sunk_any = False
+        # Pass 0: sink extractelements of ld.attr first; Pass 1: sink ld.attr itself
+        for b_idx in range(len(blocks) - 1, -1, -1):
+            b_lbl, b_hdr, b_insns = blocks[b_idx]
+            sunk_to: dict[str, list[str]] = {}
+            new_b_insns: list[str] = []
+            for ins in b_insns:
+                md = _DEF_RE.match(ins)
+                if md:
+                    rhs = md.group(2)
+                    is_cand = (
+                        (_sink_pass == 0 and rhs.startswith("extractelement "))
+                        or (_sink_pass == 1 and "@llvm.bifrost.ld.attr." in rhs)
+                    )
+                    if is_cand:
+                        reg = md.group(1)
+                        ublks = use_blks.get(reg, set())
+                        if ublks and b_lbl not in ublks and reg not in has_phi_use:
+                            common_doms = set.intersection(*(dom[u] for u in ublks))
+                            lca = max(common_doms, key=lambda b: len(dom[b]))
+                            if lca != b_lbl and lca not in loop_blocks and b_lbl in dom[lca]:
+                                sunk_to.setdefault(lca, []).append(ins)
+                                changed = True
+                                sunk_any = True
+                                continue
+                new_b_insns.append(ins)
+            if sunk_to:
+                blocks[b_idx] = (b_lbl, b_hdr, new_b_insns)
+                for tgt_lbl, sins in sunk_to.items():
+                    ti = by_lbl[tgt_lbl]
+                    tl, th, tinsns = blocks[ti]
+                    phi_end = 0
+                    while phi_end < len(tinsns) and " = phi " in tinsns[phi_end]:
+                        phi_end += 1
+                    blocks[ti] = (tl, th, tinsns[:phi_end] + sins + tinsns[phi_end:])
+        if not sunk_any and _sink_pass == 0:
+            pass
+
+    if not changed:
+        return ir_text, False
+
+    flat: list[str] = []
+    for idx, (lbl, hdr, insns) in enumerate(blocks):
+        if idx > 0 and hdr:
+            flat.append(hdr)
+        flat.extend(f"  {x}" for x in insns)
+    flat = _renumber_function_lines(flat)
+    new_ir = ir_text[: m.start()] + m.group(1) + "\n".join(flat) + m.group(3) + ir_text[m.end() :]
+    return new_ir, True
+
+
 def run_mali_uniform_allocation(ir_text: str) -> tuple[str, bool]:
     """MaliUniformAllocation (slot_rva=0x02f737d0): bind resolved uniform buffer handles
     (`@llvm.bifrost.get.buffer.of(metadata !M, i32 1)`) in `@llvm.bifrost.ld.uniform.*`
     calls to constant buffer slot `i32 0`.
     """
+    ir_text, fbb_changed = _run_mali_find_best_block_pre_ua(ir_text)
     m = re.search(r"(define void @__start\(\)[^{]*\{\n)(.*?)(\n\})", ir_text, re.S)
     if not m:
         return ir_text, False
@@ -1026,7 +1199,7 @@ def run_mali_uniform_allocation(ir_text: str) -> tuple[str, bool]:
         if mb:
             buf_regs.add(mb.group(1))
     if not buf_regs:
-        return ir_text, False
+        return ir_text, fbb_changed
     changed = False
     out_lines: list[str] = []
     ldu_re = re.compile(r"(@llvm\.bifrost\.ld\.uniform\.[a-z0-9_]+\(i32\s+)(%\d+)(,)")

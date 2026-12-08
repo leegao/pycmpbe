@@ -190,7 +190,19 @@ def _try_speculatively_execute_bb(
             if any(ins.startswith(f"{cond} = call") and "provably.uniform" in ins for _, bins in blocks for ins in bins):
                 continue
             is_two_pred = pred_counts[end_lbl] == 2
-            non_free = sum(1 for ins in body if " = bitcast " not in ins)
+            # Valhall input modifiers (@llvm.fabs, bitcast) and the minnum half of clamp(0,1) have TTI cost 0
+            has_clamp_pair = (
+                len(body) == 2
+                and "@llvm.maxnum." in body[0]
+                and "@llvm.minnum." in body[1]
+            )
+            non_free = sum(
+                1
+                for ins in body
+                if " = bitcast " not in ins and not (len(body) <= 2 and "@llvm.fabs." in ins)
+            )
+            if has_clamp_pair:
+                non_free = min(non_free, 1)
             # Mali SpeculativelyExecuteBB (0x2a64ed0..0x2a64ee8) rejects FCmpInst conditions
             # (ValueID 0x51 = FCmp). FoldTwoEntryPHINode (2-pred EndBB with <= 1 non-free op)
             # does not have this guard.
@@ -300,15 +312,7 @@ def _try_speculatively_execute_bb(
                     tv, fv = (v_side, v_h) if is_true_side else (v_h, v_side)
                     select_insns.append(f"{sel_reg} = select i1 {cond}, {pty} {tv}, {pty} {fv}")
                     new_val = sel_reg
-                # Mirror LLVM SpeculativelyExecuteBB: removeIncomingValue(side_lbl),
-                # removeIncomingValue(h_lbl) (each swap-with-last), then addIncoming(new_val, h_lbl).
-                new_pairs = list(pairs)
-                for rm_lbl in (side_lbl, h_lbl):
-                    rm_idx = next((i for i, (_, pl) in enumerate(new_pairs) if pl == rm_lbl), None)
-                    if rm_idx is not None:
-                        if rm_idx != len(new_pairs) - 1:
-                            new_pairs[rm_idx] = new_pairs[-1]
-                        new_pairs.pop()
+                new_pairs = [(v, pl) for v, pl in pairs if pl not in (side_lbl, h_lbl)]
                 new_pairs.append((new_val, h_lbl))
                 if len(new_pairs) == 1:
                     trivial_phi_repls.append((dst, new_val))
@@ -578,7 +582,15 @@ def _try_hoist_then_else_code_to_if(
             op_f, rhs_f = mf.group(2), mf.group(3).strip()
             if op_t != op_f or rhs_t != rhs_f:
                 break
-            if op_t not in _SPEC_SAFE_OPS:
+            if op_t in ("phi", "alloca"):
+                break
+            if op_t == "call":
+                if any(bad in rhs_t for bad in (
+                    "discard", "barrier", "atomic", "store", ".st.", "image.write",
+                    "subgroup", "ballot", "shuffle", "quad", "ddx", "ddy", "dsx", "dsy",
+                )):
+                    break
+            elif op_t not in _SPEC_SAFE_OPS and op_t not in ("load", "getelementptr", "bitcast", "extractelement", "insertelement", "shufflevector"):
                 break
             hoisted.append(t_cur)
             repls.append((mf.group(1), mt.group(1)))
@@ -719,10 +731,10 @@ def run_mali_simplifycfg(ir_text: str) -> tuple[str, bool]:
         if _try_merge_single_pred(blocks, orig_preds, pred_counts, by_lbl):
             changed = True
             continue
-        if _try_speculatively_execute_bb(blocks, orig_preds, pred_counts, by_lbl, next_id):
+        if _try_simplify_empty_phi_block(blocks, orig_preds, by_lbl):
             changed = True
             continue
-        if _try_simplify_empty_phi_block(blocks, orig_preds, by_lbl):
+        if _try_speculatively_execute_bb(blocks, orig_preds, pred_counts, by_lbl, next_id):
             changed = True
             continue
         if _try_fold_value_cmp_to_switch(blocks, orig_preds, pred_counts, by_lbl):

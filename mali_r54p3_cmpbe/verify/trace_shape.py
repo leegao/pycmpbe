@@ -951,6 +951,20 @@ KNOWN_PASS_SHAPES: dict[str, PassShapeSpec] = {
             "ADCEPass::run": "run_dce_pass",
         },
     ),
+    "MaliLoadStoreVectorizer": PassShapeSpec(
+        pass_name="MaliLoadStoreVectorizer",
+        py_symbol="mali_r54p3_cmpbe.llvm_passes.lsv:run_mali_load_store_vectorizer",
+        oracle_entry_rva="0x2472b90",
+        expected_helpers={
+            "Mali::MaliLoadStoreVectorizer::run": "run_mali_load_store_vectorizer (0x2472b90)",
+            "MaliVectorizer::run": "lsv._vectorize_uniform_loads_in_block (0x2472f20)",
+            "MaliVectorizer::getBaseAndOffset": "lsv._LD_UNIFORM_F32_RE (0x2478740)",
+            "cmpOffset": "lsv.py sorted(off_map.keys()) (0x247a1c0)",
+            "MaliVectorizer::mergeLS": "lsv._vectorize_uniform_loads_in_block (0x2478fb0)",
+            "MaliVectorizer::mergeSubrange": "lsv._vectorize_uniform_loads_in_block (0x247b2c0)",
+            "MaliVectorizer::getRangeElementType": "lsv.py <N x float> (0x247e0b0)",
+        },
+    ),
     "GVNPass": PassShapeSpec(
         pass_name="GVNPass",
         py_symbol="mali_r54p3_cmpbe.llvm_passes.dce_gvn:run_gvn_pass",

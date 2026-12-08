@@ -1016,6 +1016,155 @@ def run_gvn_pass(ir_text: str) -> tuple[str, bool]:
                 new_insns_post.append(ins)
             blocks[b_idx] = (lbl, hdr, new_insns_post)
 
+    # GVNPass::performScalarPRE (0x28d4110): hoist pure binop (e.g., fadd nsz %inv, %phi)
+    # when %phi is in a dominating 2+-pred block PhiBB, simplifies to %inv on all preds
+    # except one single-successor PREPred, and %inv dominates PhiBB.
+    preds_pre, _, dom_pre = _build_cfg_and_dom()
+    by_lbl_pre = {lbl: bi for bi, (lbl, _, _) in enumerate(blocks)}
+    def_block_pre: dict[str, str] = {}
+    phi_defs_pre: dict[str, tuple[str, str, list[tuple[str, str]]]] = {}
+    for bl_p, _, insns_p in blocks:
+        for ins_p in insns_p:
+            md_p = _DEF_RE.match(ins_p)
+            if not md_p:
+                continue
+            r_p, rhs_p = md_p.group(1), md_p.group(2).strip()
+            def_block_pre[r_p] = bl_p
+            if rhs_p.startswith("phi "):
+                m_pt = re.match(r"^phi\s+([^\[]+?)\s+(\[.+)$", rhs_p)
+                if m_pt:
+                    pty_p = m_pt.group(1).strip()
+                    pairs_p = [
+                        (m_v.group(1).strip(), m_v.group(2).strip())
+                        for m_v in re.finditer(r"\[\s*([^,\]]+?)\s*,\s*%(\d+)\s*\]", m_pt.group(2))
+                    ]
+                    phi_defs_pre[r_p] = (bl_p, pty_p, pairs_p)
+
+    succ_counts_pre: dict[str, int] = {}
+    for bl_p, _, insns_p in blocks:
+        if not insns_p:
+            continue
+        t_p = insns_p[-1]
+        if re.match(r"^br\s+label\s+%\d+$", t_p):
+            succ_counts_pre[bl_p] = 1
+        else:
+            succ_counts_pre[bl_p] = 2
+
+    # Collect scalar PRE candidates in forward order, then process LIFO to match
+    # upstream worklist insertion order in PREPred and immediately after PN in PhiBB.
+    pre_cands: list[tuple] = []
+    fadd_nsz_re = re.compile(r"^(fadd\s+(?:[a-z]+\s+)*)(float|half)\s+(%\d+),\s*(%\d+|[-+]?\d+\.\d+e[+-]\d+|0x[0-9A-Fa-f]+)$")
+    fneg_re_pre = re.compile(r"^(fneg\s+(?:[a-z]+\s+)*)(float|half)\s+(%\d+)$")
+    # Also track single-use fneg(phi) -> fadd(fneg, const) chains
+    fneg_of_phi: dict[str, tuple[str, str, str, str]] = {}
+    reg_uses_pre: dict[str, int] = {}
+    for _, _, insns_p in blocks:
+        for ins_p in insns_p:
+            md_u = _DEF_RE.match(ins_p)
+            rhs_u = md_u.group(2) if md_u else ins_p
+            for rm in re.finditer(r"%\d+", rhs_u):
+                reg_uses_pre[rm.group(0)] = reg_uses_pre.get(rm.group(0), 0) + 1
+
+    for bl_p, _, insns_p in blocks:
+        for ins_p in insns_p:
+            md_p = _DEF_RE.match(ins_p)
+            if not md_p:
+                continue
+            r_p, rhs_p = md_p.group(1), md_p.group(2).strip()
+            mneg = fneg_re_pre.match(rhs_p)
+            if mneg and mneg.group(3) in phi_defs_pre and reg_uses_pre.get(r_p, 0) == 1:
+                fneg_of_phi[r_p] = (bl_p, mneg.group(1), mneg.group(2), mneg.group(3))
+                continue
+            mf_p = fadd_nsz_re.match(rhs_p)
+            if not mf_p:
+                continue
+            op_pfx, fty_p, lhs_p, rhs_op = mf_p.group(1), mf_p.group(2), mf_p.group(3), mf_p.group(4)
+            if "nsz" not in op_pfx:
+                continue
+            # Case A: fadd nsz (fneg %phi), C where %phi has 0.0 on all-but-one pred
+            if lhs_p in fneg_of_phi and not rhs_op.startswith("%"):
+                neg_bl, neg_pfx, neg_ty, phi_op = fneg_of_phi[lhs_p]
+                if neg_bl == bl_p and neg_ty == fty_p and phi_op in phi_defs_pre:
+                    phi_bb, pty_p, pairs_p = phi_defs_pre[phi_op]
+                    if pty_p == fty_p and len(pairs_p) >= 2 and phi_bb in dom_pre.get(bl_p, set()):
+                        zero_preds = [(v, pl) for v, pl in pairs_p if v in ("0.000000e+00", "-0.000000e+00", "0xH0000", "0xH8000")]
+                        nonzero_preds = [(v, pl) for v, pl in pairs_p if v not in ("0.000000e+00", "-0.000000e+00", "0xH0000", "0xH8000")]
+                        if len(nonzero_preds) == 1 and len(zero_preds) >= 1:
+                            nz_val, nz_pred = nonzero_preds[0]
+                            if nz_val.startswith('%') and succ_counts_pre.get(nz_pred, 2) == 1 and nz_pred in by_lbl_pre:
+                                pre_cands.append(("fneg_fadd", bl_p, r_p, op_pfx, fty_p, rhs_op, phi_op, phi_bb, nz_pred, pairs_p, lhs_p, neg_pfx))
+                                continue
+            # Case B: fadd nsz %inv, %phi where %phi has 0.0 on all-but-one pred and %inv dominates PhiBB
+            for inv_op, phi_op in ((lhs_p, rhs_op), (rhs_op, lhs_p)):
+                if phi_op not in phi_defs_pre or not inv_op.startswith("%"):
+                    continue
+                phi_bb, pty_p, pairs_p = phi_defs_pre[phi_op]
+                if pty_p != fty_p or len(pairs_p) < 2:
+                    continue
+                if phi_bb not in dom_pre.get(bl_p, set()):
+                    continue
+                inv_bb = def_block_pre.get(inv_op)
+                if inv_bb is None or inv_bb not in dom_pre.get(phi_bb, set()) or inv_bb == phi_bb:
+                    continue
+                zero_preds = [(v, pl) for v, pl in pairs_p if v in ("0.000000e+00", "-0.000000e+00", "0xH0000", "0xH8000")]
+                nonzero_preds = [(v, pl) for v, pl in pairs_p if v not in ("0.000000e+00", "-0.000000e+00", "0xH0000", "0xH8000")]
+                if len(nonzero_preds) == 1 and len(zero_preds) >= 1:
+                    nz_val, nz_pred = nonzero_preds[0]
+                    if nz_val.startswith('%') and succ_counts_pre.get(nz_pred, 2) == 1 and nz_pred in by_lbl_pre:
+                        pre_cands.append(("fadd", bl_p, r_p, op_pfx, fty_p, inv_op, phi_op, phi_bb, nz_pred, pairs_p, "", ""))
+                        break
+
+    if pre_cands:
+        pre_next_id = max(split_counter, 900000)
+        pre_repls: dict[str, str] = {}
+        while pre_cands:
+            kind_p, bl_p, orig_reg, op_pfx, fty_p, inv_op, phi_op, phi_bb, nz_pred, pairs_p, neg_reg, neg_pfx = pre_cands.pop()
+            nz_val = next(v for v, pl in pairs_p if pl == nz_pred)
+            p_idx = by_lbl_pre[nz_pred]
+            pl_lbl, pl_hdr, pl_insns = blocks[p_idx]
+            if kind_p == "fneg_fadd":
+                new_neg_reg = f"%{pre_next_id}"
+                pre_next_id += 1
+                new_op_reg = f"%{pre_next_id}"
+                pre_next_id += 1
+                new_neg_ins = f"{new_neg_reg} = {neg_pfx}{fty_p} {nz_val}"
+                new_op_ins = f"{new_op_reg} = {op_pfx}{fty_p} {new_neg_reg}, {inv_op}"
+                blocks[p_idx] = (pl_lbl, pl_hdr, pl_insns[:-1] + [new_neg_ins, new_op_ins, pl_insns[-1]])
+            else:
+                new_op_reg = f"%{pre_next_id}"
+                pre_next_id += 1
+                new_op_ins = f"{new_op_reg} = {op_pfx}{fty_p} {inv_op}, {nz_val}"
+                blocks[p_idx] = (pl_lbl, pl_hdr, pl_insns[:-1] + [new_op_ins, pl_insns[-1]])
+            # Insert new PHI right after phi_op in phi_bb
+            new_phi_reg = f"%{pre_next_id}"
+            pre_next_id += 1
+            new_pairs = [
+                f"[ {new_op_reg}, %{pl} ]" if pl == nz_pred else f"[ {inv_op}, %{pl} ]"
+                for _, pl in pairs_p
+            ]
+            new_phi_ins = f"{new_phi_reg} = phi {fty_p} {', '.join(new_pairs)}"
+            pb_idx = by_lbl_pre[phi_bb]
+            pb_lbl, pb_hdr, pb_insns = blocks[pb_idx]
+            ins_pos = next(
+                (ii + 1 for ii, x in enumerate(pb_insns) if x.startswith(f"{phi_op} = ")),
+                0,
+            )
+            blocks[pb_idx] = (pb_lbl, pb_hdr, pb_insns[:ins_pos] + [new_phi_ins] + pb_insns[ins_pos:])
+            # Remove orig_reg (and dead neg_reg) from bl_p and record replacement
+            ob_idx = by_lbl_pre[bl_p]
+            ob_lbl, ob_hdr, ob_insns = blocks[ob_idx]
+            dead_regs = {orig_reg} | ({neg_reg} if neg_reg else set())
+            blocks[ob_idx] = (ob_lbl, ob_hdr, [x for x in ob_insns if not any(x.startswith(f"{dr} = ") for dr in dead_regs)])
+            pre_repls[orig_reg] = new_phi_reg
+            changed = True
+        if pre_repls:
+            for bi_r, (bl_r, hdr_r, insns_r) in enumerate(blocks):
+                blocks[bi_r] = (
+                    bl_r,
+                    hdr_r,
+                    [re.sub(r"%\d+", lambda mm: pre_repls.get(mm.group(0), mm.group(0)), x) for x in insns_r],
+                )
+
     if not changed:
         return ir_text, False
 
