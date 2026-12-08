@@ -554,6 +554,83 @@ def _try_hoist_then_else_code_to_if(
     return False
 
 
+def _try_fold_value_cmp_to_switch(
+    blocks: list[tuple[str, list[str]]],
+    orig_preds: dict[str, list[str]],
+    pred_counts: Counter[str],
+    by_lbl: dict[str, int],
+) -> bool:
+    """Fold chained `icmp eq V, C` branches into a `switch` (SimplifyCFGOpt::isValueEqualityComparison)."""
+    _ICMP_EQ_RE = re.compile(
+        r"^(%[a-zA-Z0-9_.]+)\s*=\s*icmp\s+eq\s+(i\d+)\s+(%[a-zA-Z0-9_.]+),\s*(-?\d+)$"
+    )
+    for h_idx, (h_lbl, h_insns) in enumerate(blocks):
+        if not h_insns:
+            continue
+        mc = _COND_BR_RE.match(h_insns[-1])
+        if not mc:
+            continue
+        cond1, t1, f1 = mc.group(1), mc.group(2), mc.group(3)
+        if t1 == f1 or f1 not in by_lbl or pred_counts[f1] != 1:
+            continue
+        # Find cond1 = icmp eq ty val, c1 in h_insns
+        cmp1_idx = None
+        ty1 = val1 = c1 = None
+        for idx in range(len(h_insns) - 2, -1, -1):
+            mi = _ICMP_EQ_RE.match(h_insns[idx])
+            if mi and mi.group(1) == cond1:
+                cmp1_idx, ty1, val1, c1 = idx, mi.group(2), mi.group(3), mi.group(4)
+                break
+        if cmp1_idx is None:
+            continue
+        # Ensure cond1 is only used by h_insns[-1]
+        if any(re.search(rf"{re.escape(cond1)}\b", ins) for bi, (_, bins) in enumerate(blocks) for ii, ins in enumerate(bins) if not (bi == h_idx and ii in (cmp1_idx, len(h_insns) - 1))):
+            continue
+        f_idx = by_lbl[f1]
+        _, f_insns = blocks[f_idx]
+        if len(f_insns) != 2:
+            continue
+        mi2 = _ICMP_EQ_RE.match(f_insns[0])
+        mc2 = _COND_BR_RE.match(f_insns[1])
+        if not (mi2 and mc2 and mc2.group(1) == mi2.group(1)):
+            continue
+        if mi2.group(2) != ty1 or mi2.group(3) != val1 or mi2.group(4) == c1:
+            continue
+        cond2, c2, t2, default_lbl = mi2.group(1), mi2.group(4), mc2.group(2), mc2.group(3)
+        if any(re.search(rf"{re.escape(cond2)}\b", ins) for bi, (_, bins) in enumerate(blocks) for ii, ins in enumerate(bins) if not (bi == f_idx)):
+            continue
+        # Replace h_insns[-1] with switch, remove dead cond1 and block f1
+        new_h = [ins for idx, ins in enumerate(h_insns[:-1]) if idx != cmp1_idx]
+        new_h.append(f"switch {ty1} {val1}, label %{default_lbl} [")
+        new_h.append(f"  {ty1} {c1}, label %{t1}")
+        new_h.append(f"  {ty1} {c2}, label %{t2}")
+        new_h.append("]")
+        blocks[h_idx] = (h_lbl, new_h)
+        f1_tok, h_tok = f"%{f1}", f"%{h_lbl}"
+        for bi, (bl, bins) in enumerate(blocks):
+            if bl in (t2, default_lbl):
+                new_bins = []
+                for ins in bins:
+                    mp = _PHI_RE.match(ins)
+                    if mp:
+                        pairs = _PHI_PAIR_RE.findall(mp.group(3))
+                        kept = [(v, p) for v, p in pairs if p != f1]
+                        moved = [(v, h_lbl) for v, p in pairs if p == f1]
+                        pairs_str = ", ".join(f"[ {v}, %{p} ]" for v, p in kept + moved)
+                        new_bins.append(f"{mp.group(1)} = phi {mp.group(2)} {pairs_str}")
+                    else:
+                        new_bins.append(ins)
+                blocks[bi] = (bl, new_bins)
+        for tgt_l in (t2, default_lbl):
+            if f1_tok in orig_preds.get(tgt_l, []):
+                orig_preds[tgt_l] = [p for p in orig_preds[tgt_l] if p != f1_tok]
+                _prepend_pred(orig_preds, tgt_l, h_tok)
+        del blocks[f_idx]
+        orig_preds.pop(f1, None)
+        return True
+    return False
+
+
 def run_mali_simplifycfg(ir_text: str) -> tuple[str, bool]:
     """Run upstream-equivalent SimplifyCFGOpt transformations on @__start."""
     m = re.search(r"(define void @__start\(\)[^{]*\{\n)(.*?)(\n\})", ir_text, re.S)
@@ -582,6 +659,12 @@ def run_mali_simplifycfg(ir_text: str) -> tuple[str, bool]:
             if mc:
                 pred_counts[mc.group(2)] += 1
                 pred_counts[mc.group(3)] += 1
+                continue
+            if term == "]":
+                for sl in insns:
+                    if sl.startswith("switch ") or ", label %" in sl:
+                        for lm in re.finditer(r"label\s+%([a-zA-Z0-9_.]+)", sl):
+                            pred_counts[lm.group(1)] += 1
 
         by_lbl = {lbl: idx for idx, (lbl, _) in enumerate(blocks)}
 
@@ -592,6 +675,9 @@ def run_mali_simplifycfg(ir_text: str) -> tuple[str, bool]:
             changed = True
             continue
         if _try_simplify_empty_phi_block(blocks, orig_preds, by_lbl):
+            changed = True
+            continue
+        if _try_fold_value_cmp_to_switch(blocks, orig_preds, pred_counts, by_lbl):
             changed = True
             continue
         if _try_hoist_then_else_code_to_if(blocks, pred_counts, by_lbl):
@@ -620,6 +706,14 @@ def run_mali_simplifycfg(ir_text: str) -> tuple[str, bool]:
             for tgt in (mc.group(2), mc.group(3)):
                 if tgt in actual_preds and f"%{b_lbl}" not in actual_preds[tgt]:
                     actual_preds[tgt].append(f"%{b_lbl}")
+            continue
+        if term == "]":
+            for sl in b_insns:
+                if sl.startswith("switch ") or ", label %" in sl:
+                    for lm in re.finditer(r"label\s+%([a-zA-Z0-9_.]+)", sl):
+                        tgt = lm.group(1)
+                        if tgt in actual_preds and f"%{b_lbl}" not in actual_preds[tgt]:
+                            actual_preds[tgt].append(f"%{b_lbl}")
 
     preds_map: dict[str, list[str]] = {}
     for lbl, _ in blocks:

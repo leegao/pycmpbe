@@ -179,9 +179,9 @@ class TestLirPassFixes(unittest.TestCase):
         self.assertIn("ST_BUF.v4i8", out)
         self.assertNotIn("BITCAST.i32", out)
         self.assertNotIn("EXTRACT_0.v4f32", out)
-        # FMUL (op_5) has non-const RCP first, CONST 1.0 second
+        # FMUL (op_5) with CONST 1.0 folds away even when the other operand is op_9 (FRCP)
         self.assertIn("op_9.f32", out)
-        self.assertRegex(out, r"op_5\.f32 %(\d+), %(\d+)")
+        self.assertNotIn("op_5.f32", out)
 
     def test_bb_joins_hoists_pure_diamond_arm(self):
         dump = (

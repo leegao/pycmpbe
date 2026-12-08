@@ -980,7 +980,58 @@ def annotate_lir_from_spirv(mod: LIRModule, spv_mod: object) -> None:
                                     lod_b[1].swizzle = [0, 0]
 
 
-    # Tag gl_PointSize output SYMBOL.p1.ptr32 (SPIR2LIR clamps PointSize to [16.0, 1024.0])
+    # Annotate general 2-source OpVectorShuffle -> op_66(EXTRACT_0(v1), EXTRACT_0(v2))
+    _shuf2_queues: dict[int, list[tuple[list[int], list[int], list[int]]]] = {}
+    _spv_type_vlen: dict[int, int] = {}
+    for _ins in insns:
+        if _ins.opname == "OpTypeVector" and len(_ins.operands) >= 3:
+            _tid = _ins.operands[0].value
+            _cnt = _ins.operands[2].value
+            if isinstance(_tid, int) and isinstance(_cnt, int):
+                _spv_type_vlen[_tid] = _cnt
+    _spv_res_vlen: dict[int, int] = {}
+    for _ins in insns:
+        if _ins.result_id is not None and _ins.operands and _ins.operands[0].value in _spv_type_vlen:
+            _spv_res_vlen[_ins.result_id] = _spv_type_vlen[_ins.operands[0].value]
+    for _ins in insns:
+        if _ins.opname == "OpVectorShuffle" and len(_ins.operands) >= 5:
+            _res_id = _ins.result_id
+            _v1, _v2 = _ins.operands[2].value, _ins.operands[3].value
+            _nlanes = _spv_res_vlen.get(_res_id, 0)
+            if _v1 != _v2 and _nlanes > 1 and _spv_res_vlen.get(_v1) == _nlanes and _spv_res_vlen.get(_v2) == _nlanes:
+                _raw_m = [_o.value for _o in _ins.operands[4:]]
+                if len(_raw_m) == _nlanes and all(isinstance(x, int) and 0 <= x < 2 * _nlanes for x in _raw_m):
+                    _cmask = [0 if x < _nlanes else 1 for x in _raw_m]
+                    if 0 in _cmask and 1 in _cmask:
+                        _sw0 = [x if x < _nlanes else -1 for x in _raw_m]
+                        _sw1 = [(x - _nlanes) if x >= _nlanes else -1 for x in _raw_m]
+                        _shuf2_queues.setdefault(_nlanes, []).append((_sw0, _sw1, _cmask))
+    if _shuf2_queues and mod.functions:
+        _sq_idx: dict[int, int] = {}
+        for _fn in mod.functions:
+            _fn_nmap = _fn.node_map()
+            for _bb in _fn.blocks:
+                for _nd in _bb.nodes:
+                    if _nd.st == 2 or _nd.op != "op_66" or _nd.combine_mask is not None or len(_nd.args) != 2:
+                        continue
+                    _ol = int(_nd.ty[1]) if (_nd.ty and _nd.ty.startswith("v") and _nd.ty[1].isdigit()) else 0
+                    _q = _shuf2_queues.get(_ol)
+                    if not _q:
+                        continue
+                    _r0, _r1 = _fn_nmap.get(_nd.args[0]), _fn_nmap.get(_nd.args[1])
+                    if not (_r0 and _r1 and _r0[1].op == "EXTRACT_0" and _r1[1].op == "EXTRACT_0"):
+                        continue
+                    if _r0[1].ty != _nd.ty or _r1[1].ty != _nd.ty or _r0[1].swizzle is not None or _r1[1].swizzle is not None:
+                        continue
+                    _qi = _sq_idx.get(_ol, 0)
+                    if _qi < len(_q):
+                        _sw0, _sw1, _cm = _q[_qi]
+                        _sq_idx[_ol] = _qi + 1
+                        _r0[1].swizzle = list(_sw0)
+                        _r1[1].swizzle = list(_sw1)
+                        _nd.combine_mask = list(_cm)
+
+    # Tag gl_PointSize output SYMBOL.p1.ptr32 (SPIR2LIR clamps PointSize to [1.0, 1024.0])
     if has_point_size_builtin:
         for fn in mod.functions:
             nmap = fn.node_map()
@@ -1000,7 +1051,7 @@ def annotate_lir_from_spirv(mod: LIRModule, spv_mod: object) -> None:
                             lo_r = nmap.get(vrec[1].args[1])
                             hi_r = nmap.get(vrec[1].args[2])
                             if (
-                                lo_r is not None and lo_r[1].op == "CONST" and "0x41800000" in (lo_r[1].imm_text or "")
+                                lo_r is not None and lo_r[1].op == "CONST" and "0x3f800000" in (lo_r[1].imm_text or "")
                                 and hi_r is not None and hi_r[1].op == "CONST" and "0x44800000" in (hi_r[1].imm_text or "")
                             ):
                                 srec[1].tags.add("pos_fifo:PointSize")

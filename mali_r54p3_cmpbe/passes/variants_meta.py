@@ -567,8 +567,8 @@ def p_normalize_before_llvm(mod: LIRModule, cfg: CompilerConfig) -> bool:
                     sz = emit("EXTRACT_0", "f32", [vp_scale], tags={"lane:2"})
 
                     z_gt_w = emit("FCMP", "b32", [az, aw], tags={"cse_pred:OpFOrdGreaterThan"})
-                    c16 = emit("CONST", "f32", imm="16 (0x41800000)")
-                    cm16 = emit("CONST", "f32", imm="-16 (0xc1800000)")
+                    c16 = emit("CONST", "f32", imm="1 (0x3f800000)")
+                    cm16 = emit("CONST", "f32", imm="-1 (0xbf800000)")
                     z_div_w = emit("op_5", "f32", [z, inv_w])
                     z_clamped = emit("op_144", "f32", [z_div_w, cm16, c16])
                     z_sel = emit("op_166", "f32", [z_div_w, z_clamped, z_gt_w])

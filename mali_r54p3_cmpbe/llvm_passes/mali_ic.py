@@ -973,6 +973,34 @@ def _run_mali_ic_once(ir_text: str) -> tuple[str, bool]:
                             break
                     if ok:
                         shuf4_combine.append((idx_s4, m_c4.group(1), ety_a, m_c4.group(3), resolved))
+    # Direct 2-source <4 x T> shufflevector (neither operand in shuf4_unary) -> interleaved extract+insert
+    shuf4_direct: list[tuple[int, str, str, list[tuple[str, int]]]] = []
+    for idx_s4, ls4 in enumerate(new_work):
+        ss4 = ls4.strip()
+        m_c4 = re.match(
+            r"^(%[a-zA-Z0-9_.]+)\s*=\s*shufflevector\s+<4\s+x\s+([a-z0-9]+)>\s+(%[a-zA-Z0-9_.]+),\s*<4\s+x\s+[a-z0-9]+>\s+(%[a-zA-Z0-9_.]+),\s*<4\s+x\s+i32>\s+<([^>]+)>$",
+            ss4,
+        )
+        if m_c4 and m_c4.group(3) not in shuf4_unary and m_c4.group(4) not in shuf4_unary:
+            mask = [int(p.strip().split()[-1]) for p in m_c4.group(5).split(",") if "undef" not in p]
+            if len(mask) == 4 and all(0 <= mv < 8 for mv in mask):
+                resolved = [(m_c4.group(3), mv) if mv < 4 else (m_c4.group(4), mv - 4) for mv in mask]
+                shuf4_direct.append((idx_s4, m_c4.group(1), m_c4.group(2), resolved))
+    if shuf4_direct:
+        rep_d: dict[int, list[str]] = {}
+        for idx_s4, dst_s4, ety, resolved in shuf4_direct:
+            ins_lines = []
+            prev = "undef"
+            for lane_i, (sreg, slane) in enumerate(resolved):
+                ereg = f"%_sh4de_{idx_s4}_{lane_i}"
+                ins_lines.append(f"  {ereg} = extractelement <4 x {ety}> {sreg}, i64 {slane}")
+                out_r = dst_s4 if lane_i == 3 else f"%_sh4di_{idx_s4}_{lane_i}"
+                ins_lines.append(f"  {out_r} = insertelement <4 x {ety}> {prev}, {ety} {ereg}, i64 {lane_i}")
+                prev = out_r
+            rep_d[idx_s4] = ins_lines
+            changed = True
+        new_work = [x for idx_d, ld in enumerate(new_work) for x in (rep_d[idx_d] if idx_d in rep_d else [ld])]
+
     if shuf4_combine:
         def_idx_s4 = {}
         for idx_d, ld in enumerate(new_work):

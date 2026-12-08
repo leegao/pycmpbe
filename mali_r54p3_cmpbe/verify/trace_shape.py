@@ -915,6 +915,7 @@ KNOWN_PASS_SHAPES: dict[str, PassShapeSpec] = {
             "SimplifyCFGOpt::run": "run_mali_simplifycfg",
             "SimplifyCFGOpt::simplifyCondBranch": "simplifycfg._try_speculatively_execute_bb",
             "SimplifyCFGOpt::SpeculativelyExecuteBB": "simplifycfg._try_speculatively_execute_bb",
+            "SimplifyCFGOpt::isValueEqualityComparison": "simplifycfg._try_fold_value_cmp_to_switch",
             "dominatesMergePoint": "simplifycfg._try_speculatively_execute_bb (escape check)",
             "TryToSimplifyUncondBranchFromEmptyBlock": "simplifycfg._try_simplify_empty_phi_block",
             "FoldBranchToCommonDest": "simplifycfg._try_thread_phi_cond_br",

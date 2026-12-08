@@ -380,7 +380,7 @@ def transform_fmul(fn: LIRFunction, b: LIRBlock, n: LIRNode, nmap: dict, cfg: Co
             _remove_if_dead(fn, [ln.uid, rn.uid])
             return True
     for const_n, other_n in ((rn, ln), (ln, rn)):
-        if _is_f32_const_val(const_n, 1.0) and other_n.op != "op_9":
+        if _is_f32_const_val(const_n, 1.0):
             fn.replace_all_uses(n.uid, other_n.uid)
             fn.remove_node(n.uid)
             _remove_if_dead(fn, [const_n.uid])
@@ -1248,7 +1248,7 @@ def transform_fcmp(fn: LIRFunction, b: LIRBlock, n: LIRNode, nmap: dict, cfg: Co
     return True
 
 
-def transform_clamped_fround(fn: LIRFunction, b: LIRBlock, n: LIRNode, nmap: dict) -> bool:
+def transform_clamped_fround(fn: LIRFunction, b: LIRBlock, n: LIRNode, nmap: dict, cfg: CompilerConfig) -> bool:
     """Push FMAX/FMIN/FCLAMP with exact-integer bounds inside rounding ops (0x1d7f970)."""
     if n.op not in ("op_144", "op_145", "op_147") or n.ty != "f32" or len(n.args) < 2:
         return False
@@ -1275,6 +1275,9 @@ def transform_clamped_fround(fn: LIRFunction, b: LIRBlock, n: LIRNode, nmap: dic
     n.op = rnd.op
     n.args = [inner_clamp.uid]
     _remove_if_dead(fn, [rnd.uid])
+    inner_nmap = fn.node_map()
+    if not cmpbep_constant_fold_node(fn, b, inner_clamp, inner_nmap):
+        transform_fminmax_and_clamp(fn, b, inner_clamp, inner_nmap, cfg)
     return True
 
 
@@ -2039,7 +2042,8 @@ def p_simplify_nodes_upstream(mod: LIRModule, cfg: CompilerConfig) -> bool:
                 if cmpbep_expand_node(fn, b, i, cfg):
                     changed = True
                     nmap = fn.node_map()
-                    continue
+                    if n not in b.nodes:
+                        continue
                 if cmpbep_constant_fold_node(fn, b, n, nmap):
                     if n in b.nodes and n.op == "CONST" and not n.ty.startswith("v"):
                         _sink_before_first_use(b, [n], n.uid)
@@ -2098,7 +2102,7 @@ def p_simplify_nodes_upstream(mod: LIRModule, cfg: CompilerConfig) -> bool:
                 elif transform_add_and_sub(fn, b, n, nmap):
                     changed = True
                     nmap = fn.node_map()
-                elif transform_clamped_fround(fn, b, n, nmap):
+                elif transform_clamped_fround(fn, b, n, nmap, cfg):
                     changed = True
                     nmap = fn.node_map()
                 elif transform_int_to_float_roundtrip(fn, b, n, nmap):
