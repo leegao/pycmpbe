@@ -143,12 +143,14 @@ define void @__start(float %a, float %b) {
   %4 = fmul nsz malinnan float %1, %3
   %5 = call float @llvm.bifrost.ld.uniform.f32(i32 0, i32 372, i32 4)
   %6 = call nsz malinnan float @llvm.fma.f32(float %1, float %5, float %4)
-  br i1 %2, label %7, label %10
+  br i1 %2, label %7, label %11
 7: ; preds = %0
   %8 = fadd nsz malinnan float %6, 1.000000e+00
-  %9 = bitcast float %8 to i32
-  br label %10
-10: ; preds = %0, %7
+  %9 = call i8 addrspace(1)* @llvm.bifrost.ld.uniform.p1i8(i32 0, i32 16, i32 8)
+  %10 = bitcast i8 addrspace(1)* %9 to float addrspace(1)*
+  store float %8, float addrspace(1)* %10, align 4
+  br label %11
+11: ; preds = %0, %7
   ret void
 }
 """

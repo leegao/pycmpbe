@@ -273,7 +273,7 @@ def _sink_single_bb_uses(work: list[str]) -> tuple[list[str], bool]:
             if single_pred.get(tgt_bid) != bid:
                 return None
             is_pure = (rhs.startswith(sinkable_pure) or rhs.startswith("extractelement ")) and len(user_locs.get(reg, ())) == 1
-            is_pure_call = rhs.startswith("call ") and any(k in rhs for k in _sinkable_calls) and use_counts.get(reg, 0) == 1
+            is_pure_call = rhs.startswith("call ") and any(k in rhs for k in _sinkable_calls) and len(user_locs.get(reg, ())) == 1
             is_load = rhs.startswith("load ") and reg not in phi_used_regs and len(user_locs.get(reg, ())) == 1
             if not (is_pure or is_load or is_pure_call):
                 return None
@@ -411,11 +411,6 @@ def _run_mali_ic_once(ir_text: str) -> tuple[str, bool]:
             else:
                 zext_src[dst] = (sw, sr)
 
-    # Pass 3b: Sink single-block-used instructions into single-predecessor successor blocks
-    if not single_bb:
-        work, sank = _sink_single_bb_uses(work)
-        if sank:
-            changed = True
 
     # Pass 4: Narrow shl (zext i32 X to i64), k2 -> zext (shl i32 X, k2) to i64 when safe.
     # Snapshot original shl/add definitions before mutating so multi-use base shifts are
@@ -1391,9 +1386,10 @@ def _run_mali_ic_once(ir_text: str) -> tuple[str, bool]:
                             new_phi_pairs.append((uv, pb))
                         elif pv in sel_defs and _uses_g.get(pv, 0) == 1 and sel_defs[pv][1] == "i32":
                             sc, _, sa, sb = sel_defs[pv]
+                            _has_bc_arm = (sa in bc_defs) or (sb in bc_defs)
                             _sa_ok = (sa not in bc_defs) or _uses_g.get(sa, 0) == 1
                             _sb_ok = (sb not in bc_defs) or _uses_g.get(sb, 0) == 1
-                            ua, ub = (_unbc_phi_arm(sa), _unbc_phi_arm(sb)) if (_sa_ok and _sb_ok) else (None, None)
+                            ua, ub = (_unbc_phi_arm(sa), _unbc_phi_arm(sb)) if (_has_bc_arm and _sa_ok and _sb_ok) else (None, None)
                             if ua is not None and ub is not None:
                                 sels_to_convert.append((pv, sel_line_idx[pv], sc, ua, ub))
                                 new_phi_pairs.append((pv, pb))
@@ -1695,6 +1691,90 @@ def _run_mali_ic_once(ir_text: str) -> tuple[str, bool]:
         _2d_changed = True
         changed = True
     if _2d_changed:
+        new_work = [sub for ln in new_work for sub in ln.split("\n") if sub]
+
+    # 2d2. InstCombinerImpl::foldOpIntoPhi(BinaryOperator):
+    #      For `fmul nsz [flags] float %phi, C` where `%phi` is a single-use `phi float`
+    #      with at least one `0.000000e+00` (or undef/poison) arm and every non-zero arm
+    #      comes from an unconditional predecessor (`br label %merge`), materialize `fmul`
+    #      before each such predecessor's terminator and fold `0.0 * C -> 0.0`.
+    _blk_ranges_2d2: dict[str, tuple[int, int]] = {}
+    _cur_b2d2 = "0"
+    _cur_s2d2 = 0
+    _phi_f_2d2: dict[str, tuple[int, list[tuple[str, str]]]] = {}
+    _uses_2d2 = _count_uses(new_work)
+    for _i2d2, _l2d2 in enumerate(new_work):
+        _s2d2 = _l2d2.strip()
+        _mb2d2 = re.match(r"^(\d+):", _s2d2)
+        if _mb2d2:
+            _blk_ranges_2d2[_cur_b2d2] = (_cur_s2d2, _i2d2)
+            _cur_b2d2 = _mb2d2.group(1)
+            _cur_s2d2 = _i2d2
+            continue
+        _mpf2 = re.match(r"^(%[a-zA-Z0-9_.]+)\s*=\s*phi\s+float\s+(.+)$", _s2d2)
+        if _mpf2:
+            _phi_f_2d2[_mpf2.group(1)] = (
+                _i2d2,
+                [(v.strip(), b) for v, b in re.findall(r"\[\s*([^,\]]+?)\s*,\s*%(\d+)\s*\]", _mpf2.group(2))],
+            )
+    _blk_ranges_2d2[_cur_b2d2] = (_cur_s2d2, len(new_work))
+
+    _2d2_changed = False
+    for _i2d2, _l2d2 in enumerate(new_work):
+        _s2d2 = _l2d2.strip()
+        _mfm2 = re.match(
+            r"^(%[a-zA-Z0-9_.]+)\s*=\s*fmul((?:\s+(?:nsz|contract|malinnan|nnan|ninf|arcp|afn|reassoc|fast))*)\s+float\s+(%[a-zA-Z0-9_.]+),\s*([^%\s][^,\s]*)$",
+            _s2d2,
+        )
+        if not _mfm2:
+            continue
+        _fd2, _ffmf2, _fphi2, _fconst2 = _mfm2.groups()
+        if "nsz" not in _ffmf2 or _fphi2 not in _phi_f_2d2 or _uses_2d2.get(_fphi2, 0) != 1:
+            continue
+        _pli2, _ppairs2 = _phi_f_2d2[_fphi2]
+        # Must be in the same block as the PHI
+        if _pli2 >= _i2d2 or any(re.match(r"^\d+:", new_work[_k].strip()) for _k in range(_pli2 + 1, _i2d2)):
+            continue
+        _has_zero2 = False
+        _need_op2: list[tuple[int, str, str]] = []
+        _ok_2d2 = True
+        for _ai2, (_av2, _ab2) in enumerate(_ppairs2):
+            if _av2 in ("0.000000e+00", "-0.000000e+00", "undef", "poison"):
+                _has_zero2 = True
+            else:
+                _br2 = _blk_ranges_2d2.get(_ab2)
+                if _br2 is None:
+                    _ok_2d2 = False
+                    break
+                _ti2 = _br2[1] - 1
+                while _ti2 > _br2[0] and not new_work[_ti2].strip():
+                    _ti2 -= 1
+                if not new_work[_ti2].splitlines()[-1].strip().startswith("br label %"):
+                    _ok_2d2 = False
+                    break
+                _need_op2.append((_ai2, _av2, _ab2))
+        if not (_ok_2d2 and _has_zero2 and len(_need_op2) == 1):
+            continue
+        _arm_m2: dict[int, str] = {}
+        for _ai2, _av2, _ab2 in _need_op2:
+            _br2 = _blk_ranges_2d2[_ab2]
+            _ti2 = _br2[1] - 1
+            while _ti2 > _br2[0] and not new_work[_ti2].strip():
+                _ti2 -= 1
+            _nfm = f"%_fop_fm_{_pli2}_{_ai2}"
+            _tl2 = new_work[_ti2].splitlines()
+            new_work[_ti2] = "\n".join(_tl2[:-1] + [f"  {_nfm} = fmul{_ffmf2} float {_av2}, {_fconst2}", _tl2[-1]])
+            _arm_m2[_ai2] = _nfm
+        _narms2 = [
+            f"[ {_arm_m2[_ai2] if _ai2 in _arm_m2 else ('0.000000e+00' if _av2 in ('0.000000e+00', '-0.000000e+00') else _av2)}, %{_ab2} ]"
+            for _ai2, (_av2, _ab2) in enumerate(_ppairs2)
+        ]
+        new_work[_pli2] = f"  {_fphi2} = phi float " + ", ".join(_narms2)
+        new_work[_i2d2] = ""
+        new_work = _replace_ssa(new_work, _fd2, _fphi2)
+        _2d2_changed = True
+        changed = True
+    if _2d2_changed:
         new_work = [sub for ln in new_work for sub in ln.split("\n") if sub]
 
     # 2e. InstCombinerImpl::foldPHIArgOpIntoPHI(BitCastInst):
@@ -2224,6 +2304,14 @@ def _run_mali_ic_once(ir_text: str) -> tuple[str, bool]:
     _zext_i16_i32_2i: dict[str, tuple[int, str]] = {}
     _mul_i32_2i: dict[str, tuple[int, str, str]] = {}
     _tz_2i: dict[str, int] = {}
+    _phi_h_2i: dict[str, tuple[int, list[tuple[str, str]]]] = {}
+    for _i2i_p, _l2i_p in enumerate(new_work):
+        _mph2 = re.match(r"^(%[a-zA-Z0-9_.]+)\s*=\s*phi\s+half\s+(.+)$", _l2i_p.strip())
+        if _mph2:
+            _phi_h_2i[_mph2.group(1)] = (
+                _i2i_p,
+                [(v.strip(), b) for v, b in re.findall(r"\[\s*([^,\]]+?)\s*,\s*%(\d+)\s*\]", _mph2.group(2))],
+            )
     for _i2i, _l2i in enumerate(new_work):
         _s2i = _l2i.strip()
         if not _s2i:
@@ -2287,6 +2375,26 @@ def _run_mali_ic_once(ir_text: str) -> tuple[str, bool]:
             continue
         # Rule 1: fpext half (select i1 %c, half %a, half %b) to float (1-use select, >=1 const arm)
         _mfp = re.match(r"^(%[a-zA-Z0-9_.]+)\s*=\s*fpext\s+half\s+(%[a-zA-Z0-9_.]+)\s+to\s+float$", _s2i)
+        if _mfp and _mfp.group(2) in _phi_h_2i and _use_2i.get(_mfp.group(2), 0) == 1:
+            _fped, _fpes = _mfp.groups()
+            _ph_li, _ph_pairs = _phi_h_2i[_fpes]
+            _conv_arms: list[str] = []
+            _all_const_h = True
+            for _hv, _hb in _ph_pairs:
+                if _hv in ("undef", "poison"):
+                    _conv_arms.append(f"[ {_hv}, %{_hb} ]")
+                else:
+                    _fv = _half_hex_to_f32_str(_hv)
+                    if _fv is None:
+                        _all_const_h = False
+                        break
+                    _conv_arms.append(f"[ {_fv}, %{_hb} ]")
+            if _all_const_h and _conv_arms:
+                new_work[_ph_li] = f"  {_fpes} = phi float " + ", ".join(_conv_arms)
+                new_work[_i2i] = ""
+                new_work = _replace_ssa(new_work, _fped, _fpes)
+                changed = True
+                continue
         if _mfp and _mfp.group(2) in _sel_h_2i and _use_2i.get(_mfp.group(2), 0) == 1:
             _fd, _fs = _mfp.groups()
             _si, _sc, _sa, _sb = _sel_h_2i[_fs]
@@ -2698,7 +2806,7 @@ def _run_mali_ic_once(ir_text: str) -> tuple[str, bool]:
                                 if _new_rhs_k != _rhs_k:
                                     new_work[_k] = f"  {_cur_arm} = {_new_rhs_k}"
                                     changed = True
-                                else:
+                                elif not _rhs_k.startswith("bitcast "):
                                     _hop_regs = [t for t in _REG_RE.findall(_rhs_k) if _uses_h.get(t, 0) == 1]
                                     if len(_hop_regs) == 1:
                                         _found_next = _hop_regs[0]
@@ -2905,16 +3013,17 @@ def _run_mali_ic_once(ir_text: str) -> tuple[str, bool]:
                 continue
             if _fs0 in _fmul_h0 and _uses_h0.get(_fs0, 0) == 1:
                 _mi0, _mfmf0, _mty0, _ma0, _mb0 = _fmul_h0[_fs0]
+                _fmf_order = ("nsz", "contract", "malinnan", "nnan", "ninf", "arcp", "afn", "reassoc", "fast")
+                _u_flags = set(_mfmf0.split()) | set(_fmf0.split())
+                _comb_fmf0 = "".join(f" {fl}" for fl in _fmf_order if fl in _u_flags)
                 if _mb0 in _fneg_h0:
-                    new_work[_mi0] = f"  {_fs0} = fmul{_mfmf0} {_mty0} {_ma0}, {_fneg_h0[_mb0]}"
-                    new_work = _replace_ssa(new_work, _fd0, _fs0)
-                    new_work[_i0] = ""
+                    new_work[_mi0] = ""
+                    new_work[_i0] = f"  {_fd0} = fmul{_comb_fmf0} {_mty0} {_ma0}, {_fneg_h0[_mb0]}"
                     changed = True
                     continue
                 if _ma0 in _fneg_h0:
-                    new_work[_mi0] = f"  {_fs0} = fmul{_mfmf0} {_mty0} {_fneg_h0[_ma0]}, {_mb0}"
-                    new_work = _replace_ssa(new_work, _fd0, _fs0)
-                    new_work[_i0] = ""
+                    new_work[_mi0] = ""
+                    new_work[_i0] = f"  {_fd0} = fmul{_comb_fmf0} {_mty0} {_fneg_h0[_ma0]}, {_mb0}"
                     changed = True
                     continue
                 if _ma0.startswith("%") and _mb0.startswith("%"):
@@ -3104,6 +3213,26 @@ def _run_mali_ic_once(ir_text: str) -> tuple[str, bool]:
         new_work = _kept_pre
         if not _dropped_pre:
             break
+
+    # (h1b00) InstCombinerImpl::visitBranchInst: canonicalize single-use `fcmp oge` feeding `br i1` -> `fcmp ult` + swap targets
+    _uses_oge = _count_uses(new_work)
+    _fcmp_oge: dict[str, tuple[int, str, str, str, str]] = {}
+    for _io, _lo in enumerate(new_work):
+        _so = _lo.strip()
+        _mo = re.match(
+            r"^(%[a-zA-Z0-9_.]+)\s*=\s*fcmp((?:\s+(?:nsz|contract|malinnan|nnan|ninf|arcp|afn|reassoc|fast))*)\s+oge\s+(float|half|double)\s+([^,]+),\s*(.+)$",
+            _so,
+        )
+        if _mo and _uses_oge.get(_mo.group(1), 0) == 1:
+            _fcmp_oge[_mo.group(1)] = (_io, _mo.group(2), _mo.group(3), _mo.group(4).strip(), _mo.group(5).strip())
+            continue
+        _mbro = re.match(r"^br\s+i1\s+(%[a-zA-Z0-9_.]+),\s*label\s+(%\d+),\s*label\s+(%\d+)$", _so)
+        if _mbro and _mbro.group(1) in _fcmp_oge:
+            _cr, _bt, _bf = _mbro.groups()
+            _fi, _ffmf, _fty, _fa, _fb = _fcmp_oge[_cr]
+            new_work[_fi] = f"  {_cr} = fcmp{_ffmf} ult {_fty} {_fa}, {_fb}"
+            new_work[_io] = f"  br i1 {_cr}, label {_bf}, label {_bt}"
+            changed = True
 
     # (h1b0) InstCombinerImpl::sinkNotIntoOtherHandOfAndOrOr (0x22a37c0) + visitBranchInst:
     #        For `br i1 %c, label %T, label %F` where `%c = and i1 %a, %b` (1-use), one hand is
@@ -3998,6 +4127,12 @@ def _run_mali_ic_once(ir_text: str) -> tuple[str, bool]:
             break
     if len(new_work) != _pre_len or len(new_work) != len(work):
         changed = True
+
+    # Pass 3b (post-fold/DCE): Sink single-block-used instructions into single-predecessor successor blocks
+    if not single_bb:
+        new_work, sank = _sink_single_bb_uses(new_work)
+        if sank:
+            changed = True
 
     # InstCombinerImpl::visitPHINode (0x231b7f0): canonicalize incoming block order of every
     # PHINode in a BasicBlock to match the first PHINode in that block.
