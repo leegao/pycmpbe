@@ -334,8 +334,176 @@ _AS3_CONST_STORE_RE = re.compile(
     r"^\s*store\s+(float|i32)\s+([^,]+),\s*(float|i32)\s+addrspace\(3\)\*\s+"
     r"bitcast\s*\(i8\s+addrspace\(3\)\*\s+getelementptr\s+inbounds\s*"
     r"\((\[\d+\s+x\s+i8\]),\s*\[\d+\s+x\s+i8\]\s+addrspace\(3\)\*\s+(@[^,]+),\s*"
-    r"i(?:32|64)\s+0,\s*i64\s+(\d+)\)\s+to\s+(?:float|i32)\s+addrspace\(3\)\*\),\s*align\s+(\d+)\s*$"
+    r"i(?:32|64)\s+0,\s*i64\s+(\d+)\)\s+to\s+(?:float|i32)\s+addrspace\(3\)\*\),\s*align\s+(\d+)(?:,\s*!.*)?\s*$"
 )
+
+
+def _vectorize_as0_alloca_stores_in_block(
+    blk_lines: list[str],
+    tmp_counter: list[int],
+    fn_use_counts: dict[str, int],
+) -> tuple[list[str], bool]:
+    """Vectorize contiguous addrspace(0) alloca `[N x i8]*` scalar float/i32 stores.
+
+    Mirrors MaliVectorizer::mergeLS (0x2478fb0) on `alloca [N x i8]`:
+    - Recognizes `bitcast [N x i8]* %base to float*` (offset 0) and
+      `getelementptr inbounds [N x i8], [N x i8]* %base, i64 0, i64 OFF` + `bitcast i8* to float*`.
+    - Groups contiguous 4-byte-strided runs of length 2..4 (splitting at max width 4),
+      emits `bitcast [N x i8]* %base to i8*` (reusing an existing one if present),
+      and emits `insertelement <W x ty>` + `getelementptr i8` (when base_off != 0) +
+      `bitcast i8* to <W x ty>*` + `store <W x ty>` at the latest store in each run.
+    """
+    _bc_arr_to_i8_re = re.compile(
+        r"^\s*(%[a-zA-Z0-9_.]+)\s*=\s*bitcast\s+(\[\d+\s+x\s+i8\]\*)\s+(%[a-zA-Z0-9_.]+)\s+to\s+i8\*$"
+    )
+    _bc_arr_to_el_re = re.compile(
+        r"^\s*(%[a-zA-Z0-9_.]+)\s*=\s*bitcast\s+(\[\d+\s+x\s+i8\]\*)\s+(%[a-zA-Z0-9_.]+)\s+to\s+(float|i32)\*$"
+    )
+    _gep_arr_off_re = re.compile(
+        r"^\s*(%[a-zA-Z0-9_.]+)\s*=\s*getelementptr(?:\s+inbounds)?\s+\[\d+\s+x\s+i8\],\s*(\[\d+\s+x\s+i8\]\*)\s+(%[a-zA-Z0-9_.]+),\s*i64\s+0,\s*i64\s+(\d+)$"
+    )
+    _bc_i8_to_el_re = re.compile(
+        r"^\s*(%[a-zA-Z0-9_.]+)\s*=\s*bitcast\s+i8\*\s+(%[a-zA-Z0-9_.]+)\s+to\s+(float|i32)\*$"
+    )
+    _st_el_re = re.compile(
+        r"^\s*store\s+(float|i32)\s+([^,]+),\s*(float|i32)\*\s+(%[a-zA-Z0-9_.]+),\s*align\s+(\d+)(.*)$"
+    )
+
+    arr_i8_bc: dict[str, str] = {}  # base -> i8* reg
+    gep_info: dict[str, tuple[int, str, str, int]] = {}  # gep_reg -> (li, arr_ty, base, off)
+    ptr_info: dict[str, tuple[int, Optional[int], str, str, int, str]] = {}  # ptr_reg -> (bc_li, gep_li, arr_ty, base, off, el_ty)
+
+    # (store_li, bc_li, gep_li, arr_ty, base, off, el_ty, val, align, tail, ptr_reg, gep_reg)
+    stores: list[tuple[int, int, Optional[int], str, str, int, str, str, int, str, str, Optional[str]]] = []
+
+    for li, ln in enumerate(blk_lines):
+        m = _bc_arr_to_i8_re.match(ln)
+        if m:
+            arr_i8_bc.setdefault(m.group(3), m.group(1))
+            continue
+        m = _gep_arr_off_re.match(ln)
+        if m:
+            gep_info[m.group(1)] = (li, m.group(2), m.group(3), int(m.group(4)))
+            continue
+        m = _bc_arr_to_el_re.match(ln)
+        if m:
+            ptr_info[m.group(1)] = (li, None, m.group(2), m.group(3), 0, m.group(4))
+            continue
+        m = _bc_i8_to_el_re.match(ln)
+        if m and m.group(2) in gep_info:
+            gli, aty, base, off = gep_info[m.group(2)]
+            ptr_info[m.group(1)] = (li, gli, aty, base, off, m.group(3))
+            continue
+        m = _st_el_re.match(ln)
+        if m and m.group(1) == m.group(3) and m.group(4) in ptr_info:
+            bc_li, gli, aty, base, off, el_ty = ptr_info[m.group(4)]
+            if el_ty == m.group(1):
+                gep_reg = None
+                if gli is not None:
+                    gm = _gep_arr_off_re.match(blk_lines[gli])
+                    if gm:
+                        gep_reg = gm.group(1)
+                stores.append((li, bc_li, gli, aty, base, off, el_ty, m.group(2).strip(), int(m.group(5)), m.group(6), m.group(4), gep_reg))
+
+    if len(stores) < 2:
+        return blk_lines, False
+
+    # Check if there are any loads/calls with memory side effects in the block (conservative: check for loads from the same base)
+    # Group by (base, el_ty)
+    by_base: dict[tuple[str, str], list] = defaultdict(list)
+    for st in stores:
+        by_base[(st[4], st[6])].append(st)
+
+    drop_lines: set[int] = set()
+    insert_at: dict[int, list[str]] = defaultdict(list)
+    changed = False
+
+    for (base, el_ty), group in by_base.items():
+        if len(group) < 2:
+            continue
+        # Index by offset (keep first store per offset; if duplicate offsets exist, bail on this base)
+        by_off: dict[int, tuple] = {}
+        dup = False
+        for st in group:
+            if st[5] in by_off:
+                dup = True
+                break
+            by_off[st[5]] = st
+        if dup:
+            continue
+        offs = sorted(by_off.keys())
+        # Partition into maximal contiguous 4-byte runs, chunked to <= 4
+        runs: list[list[int]] = []
+        cur_run = [offs[0]]
+        for o in offs[1:]:
+            if o == cur_run[-1] + 4 and len(cur_run) < 4:
+                cur_run.append(o)
+            else:
+                if len(cur_run) >= 2:
+                    runs.append(cur_run)
+                cur_run = [o]
+        if len(cur_run) >= 2:
+            runs.append(cur_run)
+        if not runs:
+            continue
+
+        # Ensure an i8* bitcast exists for `base`
+        i8_reg = arr_i8_bc.get(base)
+        if i8_reg is None:
+            # Create at the earliest store's bitcast line
+            first_st = min(group, key=lambda x: x[0])
+            tmp_counter[0] += 1
+            i8_reg = f"%_lsv_a0i8_{tmp_counter[0]}"
+            insert_at[first_st[1]].append(f"  {i8_reg} = bitcast {first_st[3]} {base} to i8*")
+            arr_i8_bc[base] = i8_reg
+
+        for run in runs:
+            # Check no load between min_li and max_li in this block
+            sts = [by_off[o] for o in run]
+            min_li = min(s[0] for s in sts)
+            max_li = max(s[0] for s in sts)
+            if any("= load " in blk_lines[k] for k in range(min_li + 1, max_li)):
+                continue
+            w = len(run)
+            base_off = run[0]
+            base_align = sts[0][8]
+            tail = sts[-1][9]
+            emit_lines: list[str] = []
+            prev_v = "undef"
+            for lane, st in enumerate(sts):
+                tmp_counter[0] += 1
+                vr = f"%_lsv_a0v_{tmp_counter[0]}"
+                emit_lines.append(f"  {vr} = insertelement <{w} x {el_ty}> {prev_v}, {el_ty} {st[7]}, i32 {lane}")
+                prev_v = vr
+            if base_off == 0:
+                ptr_i8 = i8_reg
+            else:
+                tmp_counter[0] += 1
+                ptr_i8 = f"%_lsv_a0g_{tmp_counter[0]}"
+                emit_lines.append(f"  {ptr_i8} = getelementptr i8, i8* {i8_reg}, i64 {base_off}")
+            tmp_counter[0] += 1
+            vec_ptr = f"%_lsv_a0p_{tmp_counter[0]}"
+            emit_lines.append(f"  {vec_ptr} = bitcast i8* {ptr_i8} to <{w} x {el_ty}>*")
+            emit_lines.append(f"  store <{w} x {el_ty}> {prev_v}, <{w} x {el_ty}>* {vec_ptr}, align {base_align}{tail}")
+            insert_at[max_li].extend(emit_lines)
+            for st in sts:
+                drop_lines.add(st[0])
+                if fn_use_counts.get(st[10], 0) <= 1:
+                    drop_lines.add(st[1])
+                if st[2] is not None and st[11] is not None and fn_use_counts.get(st[11], 0) <= 1:
+                    drop_lines.add(st[2])
+            changed = True
+
+    if not changed:
+        return blk_lines, False
+
+    out: list[str] = []
+    for li, ln in enumerate(blk_lines):
+        if li in insert_at:
+            out.extend(insert_at[li])
+        if li not in drop_lines:
+            out.append(ln)
+    return out, True
 
 
 def _vectorize_as3_const_stores_in_block(
@@ -602,7 +770,10 @@ def run_mali_load_store_vectorizer(ir_text: str) -> tuple[str, bool]:
             if bch4:
                 fn_changed = True
                 all_repls.update(brepls4)
-            new_body.extend(nblk4)
+            nblk5, bch5 = _vectorize_as0_alloca_stores_in_block(nblk4, tmp_counter, fn_use_counts)
+            if bch5:
+                fn_changed = True
+            new_body.extend(nblk5)
 
         if not fn_changed:
             return flines, False
