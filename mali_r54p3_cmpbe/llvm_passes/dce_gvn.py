@@ -674,6 +674,7 @@ def run_gvn_pass(ir_text: str) -> tuple[str, bool]:
                             block_eq_facts[b_lbl].extend(facts)
 
         local_changed = False
+        bool_repls: dict[str, str] = {}
         for b_idx, (lbl, hdr, insns) in enumerate(blocks):
             new_insns: list[str] = []
             for ins in insns:
@@ -697,7 +698,8 @@ def run_gvn_pass(ir_text: str) -> tuple[str, bool]:
                 else:
                     updated = ins
                     eq_facts_here = [f for f in block_eq_facts.get(lbl, ()) if f[1] not in ("true", "false")]
-                    if eq_facts_here:
+                    bool_facts_here = [f for f in block_eq_facts.get(lbl, ()) if f[1] in ("true", "false")]
+                    if eq_facts_here or bool_facts_here:
                         md_i = _DEF_RE.match(updated)
                         if md_i:
                             lhs_i, rhs_i = md_i.group(1), md_i.group(2)
@@ -707,9 +709,46 @@ def run_gvn_pass(ir_text: str) -> tuple[str, bool]:
                                     if nr != rhs_i:
                                         rhs_i = nr
                                         local_changed = True
+                            if bool_facts_here and rhs_i.lstrip().startswith(("or i1 ", "and i1 ", "xor i1 ", "select i1 ")):
+                                for x_reg, c_str in bool_facts_here:
+                                    if x_reg in rhs_i:
+                                        nr = re.sub(rf"(?<![A-Za-z0-9_]){re.escape(x_reg)}(?![A-Za-z0-9_])", c_str, rhs_i)
+                                        if nr != rhs_i:
+                                            rhs_i = nr
+                                            local_changed = True
+                            # Fold simplified boolean & select identities immediately
+                            _mbf = re.match(r"^(or|and)\s+i1\s+([^,]+),\s*(.+)$", rhs_i.strip())
+                            _rep_bool: Optional[str] = None
+                            if _mbf:
+                                _bo, _ba, _bb = _mbf.group(1), _mbf.group(2).strip(), _mbf.group(3).strip()
+                                if _bo == "or":
+                                    if _ba == "false": _rep_bool = _bb
+                                    elif _bb == "false": _rep_bool = _ba
+                                    elif _ba == "true" or _bb == "true": _rep_bool = "true"
+                                elif _bo == "and":
+                                    if _ba == "true": _rep_bool = _bb
+                                    elif _bb == "true": _rep_bool = _ba
+                                    elif _ba == "false" or _bb == "false": _rep_bool = "false"
+                            else:
+                                _msel_b = re.match(r"^select\s+i1\s+(true|false),\s*\S+\s+([^,]+),\s*\S+\s+(.+)$", rhs_i.strip())
+                                if _msel_b:
+                                    _rep_bool = _msel_b.group(2).strip() if _msel_b.group(1) == "true" else _msel_b.group(3).strip()
+                            if _rep_bool is not None:
+                                bool_repls[lhs_i] = _rep_bool
+                                local_changed = True
+                                continue
                             updated = f"{lhs_i} = {rhs_i}"
                     new_insns.append(updated)
             blocks[b_idx] = (lbl, hdr, new_insns)
+        if bool_repls:
+            for bi_r, (bl_r, bh_r, bins_r) in enumerate(blocks):
+                nins_r = []
+                for ln_r in bins_r:
+                    for old_r, new_r in bool_repls.items():
+                        if old_r in ln_r:
+                            ln_r = re.sub(rf"(?<![A-Za-z0-9_]){re.escape(old_r)}(?![A-Za-z0-9_])", new_r, ln_r)
+                    nins_r.append(ln_r)
+                blocks[bi_r] = (bl_r, bh_r, nins_r)
         return local_changed
 
     # Upstream GVN::processBlock simplifies instructions before terminator propagateEquality.
@@ -1169,7 +1208,7 @@ def run_gvn_pass(ir_text: str) -> tuple[str, bool]:
                         changed = True
         b_i += 1
 
-    if _propagate_equalities():
+    while _propagate_equalities():
         changed = True
     if changed:
         # Post-split duplicate-PHI & dominated-expr CSE (matches GVNPass fixed-point iteration)

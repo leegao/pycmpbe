@@ -3745,13 +3745,13 @@ def _run_mali_ic_once(ir_text: str) -> tuple[str, bool]:
 
     # (h1f) InstCombinerImpl::visitFSub on fsub C, select(cond, fneg X, X) -> fadd (select fmf cond, X, fneg X), C
     _uses_h1f = _count_uses(new_work)
-    _fneg_h1f: dict[str, tuple[str, str]] = {}  # dst -> (fmf, src)
+    _fneg_h1f: dict[str, tuple[int, str, str]] = {}  # dst -> (idx, fmf, src)
     _sel_f_h1f: dict[str, tuple[int, str, str, str, str]] = {}  # dst -> (idx, cond, fty, tv, fv)
     for _i1f, _l1f in enumerate(new_work):
         _s1f = _l1f.strip()
         _mn1f = re.match(r"^(%[a-zA-Z0-9_.]+)\s*=\s*fneg((?:\s+(?:nsz|contract|malinnan|nnan|ninf|arcp|afn|reassoc|fast))*)\s+(float|half)\s+(%[a-zA-Z0-9_.]+)$", _s1f)
         if _mn1f:
-            _fneg_h1f[_mn1f.group(1)] = (_mn1f.group(2), _mn1f.group(4))
+            _fneg_h1f[_mn1f.group(1)] = (_i1f, _mn1f.group(2), _mn1f.group(4))
             continue
         _ms1f = re.match(r"^(%[a-zA-Z0-9_.]+)\s*=\s*select\s+i1\s+(%[a-zA-Z0-9_.]+),\s*(float|half)\s+(%[a-zA-Z0-9_.]+),\s*(?:float|half)\s+(%[a-zA-Z0-9_.]+)$", _s1f)
         if _ms1f:
@@ -3764,17 +3764,28 @@ def _run_mali_ic_once(ir_text: str) -> tuple[str, bool]:
                 _sidx, _scond, _sty, _stv, _sfv = _sel_f_h1f[_frhs]
                 if _sty == _fty:
                     _neg_fmf = None
-                    if _stv in _fneg_h1f and _fneg_h1f[_stv][1] == _sfv:
-                        _neg_fmf = _fneg_h1f[_stv][0]
-                    elif _sfv in _fneg_h1f and _fneg_h1f[_sfv][1] == _stv:
-                        _neg_fmf = _fneg_h1f[_sfv][0]
+                    _neg_reg = None
+                    _neg_idx = -1
+                    _neg_src = None
+                    if _stv in _fneg_h1f and _fneg_h1f[_stv][2] == _sfv:
+                        _neg_idx, _neg_fmf, _neg_src = _fneg_h1f[_stv]
+                        _neg_reg = _stv
+                    elif _sfv in _fneg_h1f and _fneg_h1f[_sfv][2] == _stv:
+                        _neg_idx, _neg_fmf, _neg_src = _fneg_h1f[_sfv]
+                        _neg_reg = _sfv
                     if _neg_fmf is not None:
-                        # Strip nsz from select FMF if not present; upstream copies contract malinnan
                         _sel_fmf = " ".join(tok for tok in _neg_fmf.split() if tok != "nsz")
                         _sel_fmf_s = f" {_sel_fmf}" if _sel_fmf else ""
-                        new_work[_sidx] = f"  {_frhs} = select{_sel_fmf_s} i1 {_scond}, {_fty} {_sfv}, {_fty} {_stv}"
-                        new_work[_i1f] = f"  {_fdst} = fadd{_ffmf} {_fty} {_frhs}, {_flhs}"
+                        new_work[_sidx] = ""
+                        _emit_h1f: list[str] = []
+                        if _neg_reg is not None and _uses_h1f.get(_neg_reg, 0) == 1:
+                            new_work[_neg_idx] = ""
+                            _emit_h1f.append(f"  {_neg_reg} = fneg{_neg_fmf} {_fty} {_neg_src}")
+                        _emit_h1f.append(f"  {_frhs} = select{_sel_fmf_s} i1 {_scond}, {_fty} {_sfv}, {_fty} {_stv}")
+                        _emit_h1f.append(f"  {_fdst} = fadd{_ffmf} {_fty} {_frhs}, {_flhs}")
+                        new_work[_i1f] = "\n".join(_emit_h1f)
                         changed = True
+    new_work = [sub for ln in new_work for sub in ln.split("\n") if sub]
 
     # (h1g) InstCombinerImpl::visitMul + visitAdd:
     #       add (mul (zext i1 %c to i32), %A), (mul (sub 1, zext i1 %c to i32), %B) -> select i1 %c, i32 %A, i32 %B
@@ -4084,7 +4095,7 @@ def _run_mali_ic_once(ir_text: str) -> tuple[str, bool]:
     # Sweep dead instructions including shufflevector/insertelement/xor/bitcast left behind
     _dead_p7 = (
         "shl ", "lshr ", "ashr ", "add ", "sub ", "mul ", "or ", "xor ", "and ", "zext ",
-        "sext ", "fneg ", "fadd ", "fmul ", "bitcast ", "shufflevector ", "icmp ", "fcmp ", "select ",
+        "sext ", "trunc ", "fpext ", "fptrunc ", "fneg ", "fadd ", "fmul ", "bitcast ", "shufflevector ", "icmp ", "fcmp ", "select ", "phi ",
     )
     _dead_pure_calls = (
         "@llvm.bifrost.sitofp.te.",
@@ -4127,6 +4138,57 @@ def _run_mali_ic_once(ir_text: str) -> tuple[str, bool]:
             break
     if len(new_work) != _pre_len or len(new_work) != len(work):
         changed = True
+
+    # (h3) InstCombinerImpl::matchDeMorgansLaws (post-visitXor):
+    #      and i1 (xor A, true), (xor B, true) -> xor (or A, B), true
+    #      or  i1 (xor A, true), (xor B, true) -> xor (and A, B), true
+    #      Skip when A or B is a single-use fcmp/icmp (visitXor folds those directly).
+    _uses_dm = _count_uses(new_work)
+    _cmp_dm: set[str] = set()
+    _xor_dm: dict[str, str] = {}
+    _free_inv_users_dm: dict[str, bool] = {}
+    for _ldm in new_work:
+        _sdm = _ldm.strip()
+        _mcmp = re.match(r"^(%[a-zA-Z0-9_.]+)\s*=\s*(?:fcmp|icmp)\s+", _sdm)
+        if _mcmp:
+            _cmp_dm.add(_mcmp.group(1))
+        _mxd = re.match(r"^(%[a-zA-Z0-9_.]+)\s*=\s*xor\s+i1\s+(%[a-zA-Z0-9_.]+),\s*true$", _sdm)
+        if _mxd:
+            _xor_dm[_mxd.group(1)] = _mxd.group(2)
+    # Track i1 values whose ONLY use is a select condition or br i1 or xor true
+    for _ldm in new_work:
+        _sdm = _ldm.strip()
+        _msel_u = re.match(r"^%[a-zA-Z0-9_.]+\s*=\s*select\s+i1\s+(%[a-zA-Z0-9_.]+),", _sdm)
+        if _msel_u and _uses_dm.get(_msel_u.group(1), 0) == 1:
+            _free_inv_users_dm[_msel_u.group(1)] = True
+        _mbr_u = re.match(r"^br\s+i1\s+(%[a-zA-Z0-9_.]+),\s*label\s+", _sdm)
+        if _mbr_u and _uses_dm.get(_mbr_u.group(1), 0) == 1:
+            _free_inv_users_dm[_mbr_u.group(1)] = True
+        _mand_u = re.match(r"^%[a-zA-Z0-9_.]+\s*=\s*(?:and|or)\s+i1\s+(%[a-zA-Z0-9_.]+),\s*(%[a-zA-Z0-9_.]+)$", _sdm)
+        if _mand_u:
+            _ua, _ub = _mand_u.groups()
+            if _ub in _xor_dm and _uses_dm.get(_ua, 0) == 1:
+                _free_inv_users_dm[_ua] = True
+            if _ua in _xor_dm and _uses_dm.get(_ub, 0) == 1:
+                _free_inv_users_dm[_ub] = True
+    for _idm, _ldm in enumerate(new_work):
+        _sdm = _ldm.strip()
+        _mbd = re.match(r"^(%[a-zA-Z0-9_.]+)\s*=\s*(and|or)\s+i1\s+(%[a-zA-Z0-9_.]+),\s*(%[a-zA-Z0-9_.]+)$", _sdm)
+        if _mbd:
+            _ddm, _opdm, _adm, _bdm = _mbd.groups()
+            if _adm in _xor_dm and _bdm in _xor_dm:
+                _xa, _xb = _xor_dm[_adm], _xor_dm[_bdm]
+                if (_xa in _cmp_dm and _uses_dm.get(_xa, 0) == 1) or (_xb in _cmp_dm and _uses_dm.get(_xb, 0) == 1):
+                    continue
+                _u1 = _uses_dm.get(_adm, 0) == 1
+                _u2 = _uses_dm.get(_bdm, 0) == 1
+                if (_u1 and _u2) or ((_u1 or _u2) and _free_inv_users_dm.get(_ddm, False)):
+                    _inv_op = "or" if _opdm == "and" else "and"
+                    _tmp_dm = f"%_dm_{_idm}"
+                    new_work[_idm] = f"  {_tmp_dm} = {_inv_op} i1 {_xa}, {_xb}\n  {_ddm} = xor i1 {_tmp_dm}, true"
+                    _xor_dm[_ddm] = _tmp_dm
+                    changed = True
+    new_work = [sub for ln in new_work for sub in ln.split("\n") if sub]
 
     # Pass 3b (post-fold/DCE): Sink single-block-used instructions into single-predecessor successor blocks
     if not single_bb:
