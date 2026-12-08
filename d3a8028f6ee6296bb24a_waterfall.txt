@@ -48,9 +48,9 @@
   [MATCH] NewPM #01: mali-simplifycfg (occ=1)
   [MATCH] NewPM #02: MaliScalarizer (occ=1)
   [MATCH] NewPM #03: DCEPass (occ=1)
-  [DIFF ] NewPM #04: GVNPass (occ=1)
-  [DIFF ] NewPM #05: MaliTexGatherOptimize (occ=1)
-  [DIFF ] NewPM #06: MaliOptimizeNode (occ=1)
+  [MATCH] NewPM #04: GVNPass (occ=1)
+  [MATCH] NewPM #05: MaliTexGatherOptimize (occ=1)
+  [MATCH] NewPM #06: MaliOptimizeNode (occ=1)
   [DIFF ] NewPM #07: MaliIC (occ=1)
   [DIFF ] NewPM #08: mali-simplifycfg (occ=2)
   [DIFF ] NewPM #09: MaliOptimizeDiscard (occ=1)
@@ -75,197 +75,1222 @@
   [DIFF ] NewPM #28: DCEPass (occ=2)
   [DIFF ] NewPM #29: MaliSplitSelects (occ=1)
 
---- FIRST DIVERGENCE: NewPM #04: GVNPass (occ=1) ---
+--- FIRST DIVERGENCE: NewPM #07: MaliIC (occ=1) ---
 LINE | Python pycmpbe                                             | LINE | Oracle r54p3                                              
 -----------------------------------------------------------------+-----------------------------------------------------------------
-  73   %69 = phi i32 [ %63, %60 ], [ %543, %548 ], [ %564, %558 ~ |   73   %69 = phi i32 [ %63, %60 ], [ %543, %548 ], [ %564, %558 ~
-  74   %70 = phi i32 [ %62, %60 ], [ %542, %548 ], [ %566, %558 ~ |   74   %70 = phi i32 [ %62, %60 ], [ %542, %548 ], [ %566, %558 ~
-  75   %71 = phi i32 [ %61, %60 ], [ %541, %548 ], [ %567, %558 ~ |   75   %71 = phi i32 [ %61, %60 ], [ %541, %548 ], [ %567, %558 ~
-  76 | %72 = phi i32 [ 0, %60 ], [ %537, %540 ], [ %537, %548 ],~ |   76 | %72 = phi i32 [ 0, %60 ], [ %537, %540 ], [ 0, %548 ], [ ~
-  77   %73 = phi i32 [ 0, %60 ], [ %543, %540 ], [ %543, %548 ],~ |   77   %73 = phi i32 [ 0, %60 ], [ %543, %540 ], [ %543, %548 ],~
-  78   %74 = phi i32 [ 0, %60 ], [ %542, %540 ], [ %542, %548 ],~ |   78   %74 = phi i32 [ 0, %60 ], [ %542, %540 ], [ %542, %548 ],~
-  79   %75 = phi i32 [ 0, %60 ], [ %541, %540 ], [ %541, %548 ],~ |   79   %75 = phi i32 [ 0, %60 ], [ %541, %540 ], [ %541, %548 ],~
+  19   %19 = call i32 @llvm.bifrost.get.attribute.index(metadata~ |   19   %19 = call i32 @llvm.bifrost.get.attribute.index(metadata~
+  20   %20 = call <4 x float> @llvm.bifrost.ld.var.v4f32(i64 2, ~ |   20   %20 = call <4 x float> @llvm.bifrost.ld.var.v4f32(i64 2, ~
+  21   %21 = extractelement <4 x float> %20, i64 0                |   21   %21 = extractelement <4 x float> %20, i64 0               
+  22 | %22 = extractelement <4 x float> %20, i64 2                |   22 | %22 = extractelement <4 x float> %20, i64 1               
+  23 | %23 = extractelement <4 x float> %20, i64 3                |   23 | %23 = extractelement <4 x float> %20, i64 2               
+  24 | %24 = call i32 @llvm.bifrost.get.attribute.index(metadata~ |   24 | %24 = extractelement <4 x float> %20, i64 3               
+  25 | %25 = call <4 x float> @llvm.bifrost.ld.var.v4f32(i64 2, ~ |   25 | %25 = call i32 @llvm.bifrost.get.attribute.index(metadata~
+  26 | %26 = extractelement <4 x float> %25, i64 0                |   26 | %26 = call <4 x float> @llvm.bifrost.ld.var.v4f32(i64 2, ~
+  27 | %27 = extractelement <4 x float> %25, i64 1                |   27 | %27 = extractelement <4 x float> %26, i64 0               
+  28 | %28 = extractelement <4 x float> %25, i64 2                |   28 | %28 = extractelement <4 x float> %26, i64 1               
+  29 | %29 = extractelement <4 x float> %25, i64 3                |   29 | %29 = extractelement <4 x float> %26, i64 2               
+  30 | br i1 %15, label %539, label %30                           |   30 | %30 = extractelement <4 x float> %26, i64 3               
+  31 | 30: ; preds = %0, %715                                     |   31 | br i1 %15, label %518, label %31                          
+  32 | %31 = phi float [ %769, %715 ], [ 0.000000e+00, %0 ]       |   32 | 31: ; preds = %0, %690                                    
+  33 | %32 = phi float [ %768, %715 ], [ 0.000000e+00, %0 ]       |   33 | %32 = phi float [ %744, %690 ], [ 0.000000e+00, %0 ]      
+  34 | %33 = fcmp nsz contract malinnan ule float %16, 0.000000e~ |   34 | %33 = phi float [ %743, %690 ], [ 0.000000e+00, %0 ]      
+  35 | br i1 %33, label %538, label %34                           |   35 | %34 = fcmp nsz contract malinnan ule float %16, 0.000000e~
+  36 | 34: ; preds = %30                                          |   36 | br i1 %34, label %517, label %35                          
+  37 | %35 = call i1 @llvm.bifrost.isnan.i1.f32(float %26)        |   37 | 35: ; preds = %31                                         
+  38   %36 = call i1 @llvm.bifrost.isnan.i1.f32(float %27)        |   38   %36 = call i1 @llvm.bifrost.isnan.i1.f32(float %27)       
+  39 | %37 = select i1 %35, float 0.000000e+00, float %26         |   39 | %37 = call i1 @llvm.bifrost.isnan.i1.f32(float %28)       
+  40   %38 = select i1 %36, float 0.000000e+00, float %27         |   40   %38 = select i1 %36, float 0.000000e+00, float %27        
+  41 | %39 = call <4 x float> (float, float, i64, i32, i32, ...)~ |   41 | %39 = select i1 %37, float 0.000000e+00, float %28        
+  42 | %40 = extractelement <4 x float> %39, i64 1                |   42 | %40 = call <4 x float> (float, float, i64, i32, i32, ...)~
+  43 | %41 = call i1 @llvm.bifrost.isnan.i1.f32(float %40)        |   43 | %41 = extractelement <4 x float> %40, i64 1               
+  44 | %42 = fcmp one float %40, 0.000000e+00                     |   44 | %42 = call i1 @llvm.bifrost.isnan.i1.f32(float %41)       
+  45 | %43 = or i1 %42, %41                                       |   45 | %43 = fcmp one float %41, 0.000000e+00                    
+  46 | %44 = call float @llvm.bifrost.ld.uniform.f32(i32 %3, i32~ |   46 | %44 = or i1 %43, %42                                      
+  47 | %45 = extractelement <4 x float> %39, i64 0                |   47 | %45 = call float @llvm.bifrost.ld.uniform.f32(i32 %3, i32~
+  48 | %46 = fcmp nsz contract malinnan ole float %45, %44        |   48 | %46 = extractelement <4 x float> %40, i64 0               
+  49 | %47 = or i1 %46, %43                                       |   49 | %47 = fcmp nsz contract malinnan ole float %46, %45       
+  50 | %48 = zext i1 %47 to i32                                   |   50 | %48 = or i1 %47, %44                                      
+  51 | %49 = icmp eq i32 %48, 0                                   |   51 | %49 = call float @llvm.bifrost.ld.uniform.f32(i32 %2, i32~
+  52 | %50 = call float @llvm.bifrost.ld.uniform.f32(i32 %2, i32~ |   52 | %50 = call nsz malinnan float @llvm.fma.f32(float %49, fl~
+  53 | %51 = call nsz malinnan float @llvm.fma.f32(float %50, fl~ |   53 | br i1 %48, label %51, label %510                          
+  54 | %52 = bitcast float %40 to i32                             |   54 | 51: ; preds = %35, %510                                   
+  55 | %53 = bitcast float %45 to i32                             |   55 | %52 = phi float [ %514, %510 ], [ %50, %35 ]              
+  56 | %54 = bitcast float %51 to i32                             |   56 | %53 = phi float [ %516, %510 ], [ %46, %35 ]              
+  57 | br i1 %47, label %55, label %528                           |   57 | %54 = phi float [ %515, %510 ], [ %41, %35 ]              
+  58 | 55: ; preds = %34, %528                                    |   58 | %55 = bitcast float %54 to i32                            
+  59 | %56 = phi i32 [ %537, %528 ], [ %54, %34 ]                 |   59 | %56 = bitcast float %53 to i32                            
+  60 | %57 = phi i32 [ %536, %528 ], [ %53, %34 ]                 |   60 | %57 = bitcast float %52 to i32                            
+  61 | %58 = phi i32 [ %534, %528 ], [ %52, %34 ]                 |   61 | br i1 %48, label %58, label %470                          
+  62 | %59 = bitcast i32 %56 to float                             |   62 | 58: ; preds = %490, %483, %477, %51                       
+  63 | br i1 %49, label %483, label %60                           |   63 | %59 = phi i1 [ %48, %51 ], [ %489, %483 ], [ %489, %490 ]~
+  64 | 60: ; preds = %508, %499, %493, %55                        |   64 | %60 = phi i32 [ %55, %51 ], [ %480, %483 ], [ %496, %490 ~
+  65 | %61 = phi i32 [ %48, %55 ], [ %507, %499 ], [ %507, %508 ~ |   65 | %61 = phi i32 [ %56, %51 ], [ %479, %483 ], [ %498, %490 ~
+  66 | %62 = phi i32 [ %58, %55 ], [ %496, %499 ], [ %514, %508 ~ |   66 | %62 = phi i32 [ %57, %51 ], [ %478, %483 ], [ %499, %490 ~
+  67 | %63 = phi i32 [ %57, %55 ], [ %495, %499 ], [ %516, %508 ~ |   67 | %63 = phi i32 [ 0, %51 ], [ 0, %483 ], [ 0, %490 ], [ %47~
+  68 | %64 = phi i32 [ %56, %55 ], [ %494, %499 ], [ %517, %508 ~ |   68 | %64 = phi i32 [ 0, %51 ], [ %480, %483 ], [ %480, %490 ],~
+  69 | %65 = phi i32 [ 0, %55 ], [ %491, %493 ], [ 0, %499 ], [ ~ |   69 | %65 = phi i32 [ 0, %51 ], [ %479, %483 ], [ %479, %490 ],~
+  70 | %66 = phi i32 [ 0, %55 ], [ %496, %493 ], [ %496, %499 ],~ |   70 | %66 = phi i32 [ 0, %51 ], [ %478, %483 ], [ %478, %490 ],~
+  71 | %67 = phi i32 [ 0, %55 ], [ %495, %493 ], [ %495, %499 ],~ |   71 | %67 = phi i1 [ false, %51 ], [ %475, %483 ], [ %475, %490~
+  72 | %68 = phi i32 [ 0, %55 ], [ %494, %493 ], [ %494, %499 ],~ |   72 | %68 = xor i1 %59, true                                    
+  73 | %69 = phi i1 [ false, %55 ], [ %498, %493 ], [ %498, %499~ |   73 | %69 = or i1 %67, %68                                      
+  74 | %70 = icmp eq i32 %61, 0                                   |   74 | %70 = select i1 %67, i32 0, i32 %62                       
+  75 | %71 = select i1 %69, i1 false, i1 %70                      |   75 | %71 = select i1 %67, i32 0, i32 %61                       
+  76 | %72 = or i1 %71, %69                                       |   76 | %72 = select i1 %67, i32 0, i32 %60                       
+  77 | %73 = select i1 %69, i32 0, i32 %64                        |   77 | %73 = xor i1 %67, true                                    
+  78 | %74 = select i1 %69, i32 0, i32 %63                        |   78 | %74 = and i1 %59, %73                                     
+  79 | %75 = select i1 %69, i32 0, i32 %62                        |   79 | %75 = zext i1 %74 to i32                                  
+  80 | %76 = select i1 %69, i32 0, i32 %61                        |   80 | %76 = bitcast i32 %62 to float                            
+  81 | %77 = bitcast i32 %64 to float                             |   81 | %77 = select i1 %67, float 0.000000e+00, float %76        
+  82 | %78 = select i1 %69, float 0.000000e+00, float %77         |   82 | %78 = bitcast i32 %61 to float                            
+  83 | %79 = bitcast i32 %63 to float                             |   83 | %79 = select i1 %67, float 0.000000e+00, float %78        
+  84 | %80 = select i1 %69, float 0.000000e+00, float %79         |   84 | %80 = bitcast i32 %60 to float                            
+  85 | %81 = bitcast i32 %62 to float                             |   85 | %81 = select i1 %67, float 0.000000e+00, float %80        
+  86 | %82 = select i1 %69, float 0.000000e+00, float %81         |   86 | %82 = select i1 %67, i32 %66, i32 %62                     
+  87 | %83 = select i1 %69, i32 %68, i32 %64                      |   87 | %83 = select i1 %67, i32 %65, i32 %61                     
+  88 | %84 = select i1 %69, i32 %67, i32 %63                      |   88 | %84 = select i1 %67, i32 %64, i32 %60                     
+  89 | %85 = select i1 %69, i32 %66, i32 %62                      |   89 | br i1 %69, label %425, label %85                          
+  90 | br i1 %72, label %438, label %86                           |   90 | 85: ; preds = %443, %435, %426, %58                       
+  91 | 86: ; preds = %456, %447, %439, %60                        |   91 | %86 = phi i1 [ false, %58 ], [ %434, %426 ], [ %434, %435~
+  92 | %87 = phi i1 [ false, %60 ], [ %446, %439 ], [ %446, %447~ |   92 | %87 = phi i32 [ 0, %58 ], [ %427, %426 ], [ %427, %435 ],~
+  93 | %88 = phi i32 [ 0, %60 ], [ %440, %439 ], [ %440, %447 ],~ |   93 | %88 = phi i32 [ 0, %58 ], [ %430, %426 ], [ 0, %435 ], [ ~
+  94 | %89 = phi i32 [ 0, %60 ], [ %443, %439 ], [ 0, %447 ], [ ~ |   94 | %89 = phi i32 [ 0, %58 ], [ %428, %426 ], [ %428, %435 ],~
+  95 | %90 = phi i32 [ 0, %60 ], [ %441, %439 ], [ %441, %447 ],~ |   95 | %90 = phi i32 [ 0, %58 ], [ %429, %426 ], [ %429, %435 ],~
+  96 | %91 = phi i32 [ 0, %60 ], [ %442, %439 ], [ %442, %447 ],~ |   96 | %91 = phi i32 [ %70, %58 ], [ %427, %426 ], [ %427, %435 ~
+  97 | %92 = phi i32 [ %73, %60 ], [ %440, %447 ], [ %465, %456 ~ |   97 | %92 = phi i32 [ %71, %58 ], [ %428, %426 ], [ %428, %435 ~
+  98 | %93 = phi i32 [ %74, %60 ], [ %441, %447 ], [ %464, %456 ~ |   98 | %93 = phi i32 [ %72, %58 ], [ %429, %426 ], [ %429, %435 ~
+  99 | %94 = phi i32 [ %75, %60 ], [ %442, %447 ], [ %462, %456 ~ |   99 | %94 = phi i32 [ %75, %58 ], [ %75, %426 ], [ %442, %435 ]~
+ 100 | %95 = phi i32 [ %76, %60 ], [ %455, %447 ], [ %455, %456 ~ |  100 | br i1 %86, label %95, label %403                          
+ 101 | br i1 %87, label %96, label %416                           |  101 | 95: ; preds = %415, %407, %403, %85                       
+ 102 | 96: ; preds = %428, %419, %416, %86                        |  102 | %96 = phi i32 [ %87, %85 ], [ %91, %407 ], [ %424, %415 ]~
+ 103 | %97 = phi i32 [ %88, %86 ], [ %92, %419 ], [ %437, %428 ]~ |  103 | %97 = phi i32 [ %88, %85 ], [ %414, %407 ], [ %414, %415 ~
+ 104 | %98 = phi i32 [ %89, %86 ], [ %427, %419 ], [ %427, %428 ~ |  104 | %98 = phi i32 [ %89, %85 ], [ %92, %407 ], [ %423, %415 ]~
+ 105 | %99 = phi i32 [ %90, %86 ], [ %93, %419 ], [ %436, %428 ]~ |  105 | %99 = phi i32 [ %90, %85 ], [ %93, %407 ], [ %421, %415 ]~
+ 106 | %100 = phi i32 [ %91, %86 ], [ %94, %419 ], [ %434, %428 ~ |  106 | %100 = bitcast i32 %99 to float                           
+ 107 | %101 = bitcast i32 %100 to float                           |  107 | %101 = bitcast i32 %98 to float                           
+ 108 | %102 = bitcast i32 %99 to float                            |  108 | %102 = bitcast i32 %96 to float                           
+ 109 | %103 = fcmp one float %101, 0.000000e+00                   |  109 | %103 = fcmp one float %100, 0.000000e+00                  
+ 110 | %104 = call i1 @llvm.bifrost.isnan.i1.f32(float %101)      |  110 | %104 = call i1 @llvm.bifrost.isnan.i1.f32(float %100)     
+ 111   %105 = or i1 %103, %104                                    |  111   %105 = or i1 %103, %104                                   
+ 112 | %106 = fcmp nsz contract malinnan oge float %44, %102      |  112 | %106 = fcmp nsz contract malinnan oge float %45, %101     
+ 113   %107 = or i1 %106, %105                                    |  113   %107 = or i1 %106, %105                                   
+ 114 | %108 = icmp ne i32 %98, 0                                  |  114 | %108 = icmp ne i32 %97, 0                                 
+ 115   %109 = or i1 %108, %107                                    |  115   %109 = or i1 %108, %107                                   
+ 116 | br i1 %109, label %110, label %405                         |  116 | br i1 %109, label %110, label %393                        
+ 117 | 110: ; preds = %96, %405                                   |  117 | 110: ; preds = %95, %393                                  
+ 118 | %111 = phi i32 [ %415, %405 ], [ %97, %96 ]                |  118 | %111 = phi i32 [ %402, %393 ], [ %96, %95 ]               
+ 119 | %112 = phi i32 [ %414, %405 ], [ %100, %96 ]               |  119 | %112 = phi i32 [ %401, %393 ], [ %99, %95 ]               
+ 120 | %113 = phi i32 [ %412, %405 ], [ %99, %96 ]                |  120 | %113 = phi i32 [ %399, %393 ], [ %98, %95 ]               
+ 121   %114 = bitcast i32 %113 to float                           |  121   %114 = bitcast i32 %113 to float                          
+ 122   %115 = bitcast i32 %112 to float                           |  122   %115 = bitcast i32 %112 to float                          
+ 123   %116 = bitcast i32 %111 to float                           |  123   %116 = bitcast i32 %111 to float                          
+ 124   %117 = call nsz malinnan float @llvm.fma.f32(float %114, ~ |  124   %117 = call nsz malinnan float @llvm.fma.f32(float %114, ~
+ 125   %118 = call nsz malinnan float @llvm.fma.f32(float %115, ~ |  125   %118 = call nsz malinnan float @llvm.fma.f32(float %115, ~
+ 126 | %119 = call i1 @llvm.bifrost.isnan.i1.f32(float %28)       |  126 | %119 = call i1 @llvm.bifrost.isnan.i1.f32(float %29)      
+ 127 | %120 = call i1 @llvm.bifrost.isnan.i1.f32(float %29)       |  127 | %120 = call i1 @llvm.bifrost.isnan.i1.f32(float %30)      
+ 128 | %121 = select i1 %119, float 0.000000e+00, float %28       |  128 | %121 = select i1 %119, float 0.000000e+00, float %29      
+ 129 | %122 = select i1 %120, float 0.000000e+00, float %29       |  129 | %122 = select i1 %120, float 0.000000e+00, float %30      
+ 130   %123 = call <4 x float> (float, float, i64, i32, i32, ...~ |  130   %123 = call <4 x float> (float, float, i64, i32, i32, ...~
+ 131   %124 = call i1 @llvm.bifrost.isnan.i1.f32(float %118)      |  131   %124 = call i1 @llvm.bifrost.isnan.i1.f32(float %118)     
+ 132   %125 = call i1 @llvm.bifrost.isnan.i1.f32(float %117)      |  132   %125 = call i1 @llvm.bifrost.isnan.i1.f32(float %117)     
  ... | ...                                                        |  ... | ...                                                       
-  99   94: ; preds = %499, %489, %479, %67                        |   99   94: ; preds = %499, %489, %479, %67                       
- 100   %95 = phi i1 [ false, %67 ], [ %488, %479 ], [ %488, %489~ |  100   %95 = phi i1 [ false, %67 ], [ %488, %479 ], [ %488, %489~
- 101   %96 = phi i32 [ 0, %67 ], [ %480, %479 ], [ %480, %489 ],~ |  101   %96 = phi i32 [ 0, %67 ], [ %480, %479 ], [ %480, %489 ],~
- 102 | %97 = phi i32 [ 0, %67 ], [ %483, %479 ], [ %483, %489 ],~ |  102 | %97 = phi i32 [ 0, %67 ], [ %483, %479 ], [ 0, %489 ], [ ~
- 103   %98 = phi i32 [ 0, %67 ], [ %481, %479 ], [ %481, %489 ],~ |  103   %98 = phi i32 [ 0, %67 ], [ %481, %479 ], [ %481, %489 ],~
- 104   %99 = phi i32 [ 0, %67 ], [ %482, %479 ], [ %482, %489 ],~ |  104   %99 = phi i32 [ 0, %67 ], [ %482, %479 ], [ %482, %489 ],~
- 105   %100 = phi i32 [ %81, %67 ], [ %480, %489 ], [ %508, %499~ |  105   %100 = phi i32 [ %81, %67 ], [ %480, %489 ], [ %508, %499~
- ... | ...                                                        |  ... | ...                                                       
- 188   %179 = phi i32 [ %161, %159 ], [ %399, %405 ], [ %423, %4~ |  188   %179 = phi i32 [ %161, %159 ], [ %399, %405 ], [ %423, %4~
- 189   %180 = phi i32 [ %167, %159 ], [ %414, %405 ], [ %414, %4~ |  189   %180 = phi i32 [ %167, %159 ], [ %414, %405 ], [ %414, %4~
- 190   %181 = phi i32 [ %165, %159 ], [ %398, %405 ], [ %424, %4~ |  190   %181 = phi i32 [ %165, %159 ], [ %398, %405 ], [ %424, %4~
- 191 | %182 = phi i32 [ 0, %159 ], [ %394, %397 ], [ %394, %405 ~ |  191 | %182 = phi i32 [ 0, %159 ], [ %394, %397 ], [ 0, %405 ], ~
- 192   %183 = phi i32 [ 0, %159 ], [ %400, %397 ], [ %400, %405 ~ |  192   %183 = phi i32 [ 0, %159 ], [ %400, %397 ], [ %400, %405 ~
- 193   %184 = phi i32 [ 0, %159 ], [ %399, %397 ], [ %399, %405 ~ |  193   %184 = phi i32 [ 0, %159 ], [ %399, %397 ], [ %399, %405 ~
- 194   %185 = phi i32 [ 0, %159 ], [ %398, %397 ], [ %398, %405 ~ |  194   %185 = phi i32 [ 0, %159 ], [ %398, %397 ], [ %398, %405 ~
- ... | ...                                                        |  ... | ...                                                       
- 214   204: ; preds = %356, %346, %336, %177                      |  214   204: ; preds = %356, %346, %336, %177                     
- 215   %205 = phi i1 [ false, %177 ], [ %345, %336 ], [ %345, %3~ |  215   %205 = phi i1 [ false, %177 ], [ %345, %336 ], [ %345, %3~
- 216   %206 = phi i32 [ 0, %177 ], [ %337, %336 ], [ %337, %346 ~ |  216   %206 = phi i32 [ 0, %177 ], [ %337, %336 ], [ %337, %346 ~
- 217 | %207 = phi i32 [ 0, %177 ], [ %340, %336 ], [ %340, %346 ~ |  217 | %207 = phi i32 [ 0, %177 ], [ %340, %336 ], [ 0, %346 ], ~
- 218   %208 = phi i32 [ 0, %177 ], [ %338, %336 ], [ %338, %346 ~ |  218   %208 = phi i32 [ 0, %177 ], [ %338, %336 ], [ %338, %346 ~
- 219   %209 = phi i32 [ 0, %177 ], [ %339, %336 ], [ %339, %346 ~ |  219   %209 = phi i32 [ 0, %177 ], [ %339, %336 ], [ %339, %346 ~
- 220   %210 = phi i32 [ %191, %177 ], [ %337, %346 ], [ %365, %3~ |  220   %210 = phi i32 [ %191, %177 ], [ %337, %346 ], [ %365, %3~
- ... | ...                                                        |  ... | ...                                                       
- 338   %321 = fcmp nsz contract malinnan ole float %312, %48      |  338   %321 = fcmp nsz contract malinnan ole float %312, %48     
- 339   %322 = or i1 %321, %320                                    |  339   %322 = or i1 %321, %320                                   
- 340   %323 = xor i1 %322, true                                   |  340   %323 = xor i1 %322, true                                  
- 341 | %324 = select i1 %322, i32 1, i32 %213                     |  341 | %324 = select i1 %322, i32 1, i32 0                       
- 342   br i1 %323, label %325, label %215                         |  342   br i1 %323, label %325, label %215                        
- 343   325: ; preds = %315                                        |  343   325: ; preds = %315                                       
- 344   %326 = call i1 @llvm.bifrost.isnan.i1.f32(float %313)      |  344   %326 = call i1 @llvm.bifrost.isnan.i1.f32(float %313)     
- ... | ...                                                        |  ... | ...                                                       
- 373   %352 = fcmp nsz contract malinnan ole float %342, %48      |  373   %352 = fcmp nsz contract malinnan ole float %342, %48     
- 374   %353 = or i1 %352, %351                                    |  374   %353 = or i1 %352, %351                                   
- 375   %354 = xor i1 %353, true                                   |  375   %354 = xor i1 %353, true                                  
- 376 | %355 = select i1 %353, i32 1, i32 %340                     |  376 | %355 = select i1 %353, i32 1, i32 0                       
- 377   br i1 %354, label %356, label %204                         |  377   br i1 %354, label %356, label %204                        
- 378   356: ; preds = %346                                        |  378   356: ; preds = %346                                       
- 379   %357 = call i1 @llvm.bifrost.isnan.i1.f32(float %343)      |  379   %357 = call i1 @llvm.bifrost.isnan.i1.f32(float %343)     
- ... | ...                                                        |  ... | ...                                                       
- 416   %391 = or i1 %390, %387                                    |  416   %391 = or i1 %390, %387                                   
- 417   %392 = fcmp nsz contract malinnan ole float %170, %48      |  417   %392 = fcmp nsz contract malinnan ole float %170, %48     
- 418   %393 = or i1 %392, %391                                    |  418   %393 = or i1 %392, %391                                   
- 419 | %394 = select i1 %393, i32 1, i32 %167                     |  419 | %394 = select i1 %393, i32 1, i32 0                       
- 420   %395 = icmp eq i32 %394, 0                                 |  420   %395 = icmp eq i32 %394, 0                                
- 421   %396 = xor i1 %393, true                                   |  421   %396 = xor i1 %393, true                                  
- 422   br i1 %396, label %425, label %397                         |  422   br i1 %396, label %425, label %397                        
- ... | ...                                                        |  ... | ...                                                       
- 438   %411 = fcmp nsz contract malinnan ole float %402, %48      |  438   %411 = fcmp nsz contract malinnan ole float %402, %48     
- 439   %412 = or i1 %411, %410                                    |  439   %412 = or i1 %411, %410                                   
- 440   %413 = xor i1 %412, true                                   |  440   %413 = xor i1 %412, true                                  
- 441 | %414 = select i1 %412, i32 1, i32 %394                     |  441 | %414 = select i1 %412, i32 1, i32 0                       
- 442   br i1 %413, label %415, label %177                         |  442   br i1 %413, label %415, label %177                        
- 443   415: ; preds = %405                                        |  443   415: ; preds = %405                                       
- 444   %416 = call i1 @llvm.bifrost.isnan.i1.f32(float %403)      |  444   %416 = call i1 @llvm.bifrost.isnan.i1.f32(float %403)     
- ... | ...                                                        |  ... | ...                                                       
- 497   %464 = fcmp nsz contract malinnan ole float %455, %48      |  497   %464 = fcmp nsz contract malinnan ole float %455, %48     
- 498   %465 = or i1 %464, %463                                    |  498   %465 = or i1 %464, %463                                   
- 499   %466 = xor i1 %465, true                                   |  499   %466 = xor i1 %465, true                                  
- 500 | %467 = select i1 %465, i32 1, i32 %103                     |  500 | %467 = select i1 %465, i32 1, i32 0                       
- 501   br i1 %466, label %468, label %105                         |  501   br i1 %466, label %468, label %105                        
- 502   468: ; preds = %458                                        |  502   468: ; preds = %458                                       
- 503   %469 = call i1 @llvm.bifrost.isnan.i1.f32(float %456)      |  503   %469 = call i1 @llvm.bifrost.isnan.i1.f32(float %456)     
- ... | ...                                                        |  ... | ...                                                       
- 532   %495 = fcmp nsz contract malinnan ole float %485, %48      |  532   %495 = fcmp nsz contract malinnan ole float %485, %48     
- 533   %496 = or i1 %495, %494                                    |  533   %496 = or i1 %495, %494                                   
- 534   %497 = xor i1 %496, true                                   |  534   %497 = xor i1 %496, true                                  
- 535 | %498 = select i1 %496, i32 1, i32 %483                     |  535 | %498 = select i1 %496, i32 1, i32 0                       
- 536   br i1 %497, label %499, label %94                          |  536   br i1 %497, label %499, label %94                         
- 537   499: ; preds = %489                                        |  537   499: ; preds = %489                                       
- 538   %500 = call i1 @llvm.bifrost.isnan.i1.f32(float %486)      |  538   %500 = call i1 @llvm.bifrost.isnan.i1.f32(float %486)     
- ... | ...                                                        |  ... | ...                                                       
- 575   %534 = or i1 %533, %530                                    |  575   %534 = or i1 %533, %530                                   
- 576   %535 = fcmp nsz contract malinnan ole float %65, %48       |  576   %535 = fcmp nsz contract malinnan ole float %65, %48      
- 577   %536 = or i1 %535, %534                                    |  577   %536 = or i1 %535, %534                                   
- 578 | %537 = select i1 %536, i32 1, i32 %52                      |  578 | %537 = select i1 %536, i32 1, i32 0                       
- 579   %538 = icmp eq i32 %537, 0                                 |  579   %538 = icmp eq i32 %537, 0                                
- 580   %539 = xor i1 %536, true                                   |  580   %539 = xor i1 %536, true                                  
- 581   br i1 %539, label %568, label %540                         |  581   br i1 %539, label %568, label %540                        
- ... | ...                                                        |  ... | ...                                                       
- 597   %554 = fcmp nsz contract malinnan ole float %545, %48      |  597   %554 = fcmp nsz contract malinnan ole float %545, %48     
- 598   %555 = or i1 %554, %553                                    |  598   %555 = or i1 %554, %553                                   
- 599   %556 = xor i1 %555, true                                   |  599   %556 = xor i1 %555, true                                  
- 600 | %557 = select i1 %555, i32 1, i32 %537                     |  600 | %557 = select i1 %555, i32 1, i32 0                       
- 601   br i1 %556, label %558, label %67                          |  601   br i1 %556, label %558, label %67                         
- 602   558: ; preds = %548                                        |  602   558: ; preds = %548                                       
- 603   %559 = call i1 @llvm.bifrost.isnan.i1.f32(float %546)      |  603   %559 = call i1 @llvm.bifrost.isnan.i1.f32(float %546)     
- ... | ...                                                        |  ... | ...                                                       
- 674   %624 = phi i32 [ %618, %615 ], [ %1088, %1093 ], [ %1109,~ |  674   %624 = phi i32 [ %618, %615 ], [ %1088, %1093 ], [ %1109,~
- 675   %625 = phi i32 [ %617, %615 ], [ %1087, %1093 ], [ %1111,~ |  675   %625 = phi i32 [ %617, %615 ], [ %1087, %1093 ], [ %1111,~
- 676   %626 = phi i32 [ %616, %615 ], [ %1086, %1093 ], [ %1112,~ |  676   %626 = phi i32 [ %616, %615 ], [ %1086, %1093 ], [ %1112,~
- 677 | %627 = phi i32 [ 0, %615 ], [ %1082, %1085 ], [ %1082, %1~ |  677 | %627 = phi i32 [ 0, %615 ], [ %1082, %1085 ], [ 0, %1093 ~
- 678   %628 = phi i32 [ 0, %615 ], [ %1088, %1085 ], [ %1088, %1~ |  678   %628 = phi i32 [ 0, %615 ], [ %1088, %1085 ], [ %1088, %1~
- 679   %629 = phi i32 [ 0, %615 ], [ %1087, %1085 ], [ %1087, %1~ |  679   %629 = phi i32 [ 0, %615 ], [ %1087, %1085 ], [ %1087, %1~
- 680   %630 = phi i32 [ 0, %615 ], [ %1086, %1085 ], [ %1086, %1~ |  680   %630 = phi i32 [ 0, %615 ], [ %1086, %1085 ], [ %1086, %1~
- ... | ...                                                        |  ... | ...                                                       
- 700   649: ; preds = %1044, %1034, %1024, %622                   |  700   649: ; preds = %1044, %1034, %1024, %622                  
- 701   %650 = phi i1 [ false, %622 ], [ %1033, %1024 ], [ %1033,~ |  701   %650 = phi i1 [ false, %622 ], [ %1033, %1024 ], [ %1033,~
- 702   %651 = phi i32 [ 0, %622 ], [ %1025, %1024 ], [ %1025, %1~ |  702   %651 = phi i32 [ 0, %622 ], [ %1025, %1024 ], [ %1025, %1~
- 703 | %652 = phi i32 [ 0, %622 ], [ %1028, %1024 ], [ %1028, %1~ |  703 | %652 = phi i32 [ 0, %622 ], [ %1028, %1024 ], [ 0, %1034 ~
- 704   %653 = phi i32 [ 0, %622 ], [ %1026, %1024 ], [ %1026, %1~ |  704   %653 = phi i32 [ 0, %622 ], [ %1026, %1024 ], [ %1026, %1~
- 705   %654 = phi i32 [ 0, %622 ], [ %1027, %1024 ], [ %1027, %1~ |  705   %654 = phi i32 [ 0, %622 ], [ %1027, %1024 ], [ %1027, %1~
- 706   %655 = phi i32 [ %636, %622 ], [ %1025, %1034 ], [ %1053,~ |  706   %655 = phi i32 [ %636, %622 ], [ %1025, %1034 ], [ %1053,~
- ... | ...                                                        |  ... | ...                                                       
- 789   %734 = phi i32 [ %716, %714 ], [ %944, %950 ], [ %968, %9~ |  789   %734 = phi i32 [ %716, %714 ], [ %944, %950 ], [ %968, %9~
- 790   %735 = phi i32 [ %722, %714 ], [ %959, %950 ], [ %959, %9~ |  790   %735 = phi i32 [ %722, %714 ], [ %959, %950 ], [ %959, %9~
- 791   %736 = phi i32 [ %720, %714 ], [ %943, %950 ], [ %969, %9~ |  791   %736 = phi i32 [ %720, %714 ], [ %943, %950 ], [ %969, %9~
- 792 | %737 = phi i32 [ 0, %714 ], [ %939, %942 ], [ %939, %950 ~ |  792 | %737 = phi i32 [ 0, %714 ], [ %939, %942 ], [ 0, %950 ], ~
- 793   %738 = phi i32 [ 0, %714 ], [ %945, %942 ], [ %945, %950 ~ |  793   %738 = phi i32 [ 0, %714 ], [ %945, %942 ], [ %945, %950 ~
- 794   %739 = phi i32 [ 0, %714 ], [ %944, %942 ], [ %944, %950 ~ |  794   %739 = phi i32 [ 0, %714 ], [ %944, %942 ], [ %944, %950 ~
- 795   %740 = phi i32 [ 0, %714 ], [ %943, %942 ], [ %943, %950 ~ |  795   %740 = phi i32 [ 0, %714 ], [ %943, %942 ], [ %943, %950 ~
- ... | ...                                                        |  ... | ...                                                       
- 815   759: ; preds = %901, %891, %881, %732                      |  815   759: ; preds = %901, %891, %881, %732                     
- 816   %760 = phi i1 [ false, %732 ], [ %890, %881 ], [ %890, %8~ |  816   %760 = phi i1 [ false, %732 ], [ %890, %881 ], [ %890, %8~
- 817   %761 = phi i32 [ 0, %732 ], [ %882, %881 ], [ %882, %891 ~ |  817   %761 = phi i32 [ 0, %732 ], [ %882, %881 ], [ %882, %891 ~
- 818 | %762 = phi i32 [ 0, %732 ], [ %885, %881 ], [ %885, %891 ~ |  818 | %762 = phi i32 [ 0, %732 ], [ %885, %881 ], [ 0, %891 ], ~
- 819   %763 = phi i32 [ 0, %732 ], [ %883, %881 ], [ %883, %891 ~ |  819   %763 = phi i32 [ 0, %732 ], [ %883, %881 ], [ %883, %891 ~
- 820   %764 = phi i32 [ 0, %732 ], [ %884, %881 ], [ %884, %891 ~ |  820   %764 = phi i32 [ 0, %732 ], [ %884, %881 ], [ %884, %891 ~
- 821   %765 = phi i32 [ %746, %732 ], [ %882, %891 ], [ %910, %9~ |  821   %765 = phi i32 [ %746, %732 ], [ %882, %891 ], [ %910, %9~
- ... | ...                                                        |  ... | ...                                                       
- 927   %866 = fcmp nsz contract malinnan ole float %857, %603     |  927   %866 = fcmp nsz contract malinnan ole float %857, %603    
- 928   %867 = or i1 %866, %865                                    |  928   %867 = or i1 %866, %865                                   
- 929   %868 = xor i1 %867, true                                   |  929   %868 = xor i1 %867, true                                  
- 930 | %869 = select i1 %867, i32 1, i32 %768                     |  930 | %869 = select i1 %867, i32 1, i32 0                       
- 931   br i1 %868, label %870, label %770                         |  931   br i1 %868, label %870, label %770                        
- 932   870: ; preds = %860                                        |  932   870: ; preds = %860                                       
- 933   %871 = call i1 @llvm.bifrost.isnan.i1.f32(float %858)      |  933   %871 = call i1 @llvm.bifrost.isnan.i1.f32(float %858)     
- ... | ...                                                        |  ... | ...                                                       
- 962   %897 = fcmp nsz contract malinnan ole float %887, %603     |  962   %897 = fcmp nsz contract malinnan ole float %887, %603    
- 963   %898 = or i1 %897, %896                                    |  963   %898 = or i1 %897, %896                                   
- 964   %899 = xor i1 %898, true                                   |  964   %899 = xor i1 %898, true                                  
- 965 | %900 = select i1 %898, i32 1, i32 %885                     |  965 | %900 = select i1 %898, i32 1, i32 0                       
- 966   br i1 %899, label %901, label %759                         |  966   br i1 %899, label %901, label %759                        
- 967   901: ; preds = %891                                        |  967   901: ; preds = %891                                       
- 968   %902 = call i1 @llvm.bifrost.isnan.i1.f32(float %888)      |  968   %902 = call i1 @llvm.bifrost.isnan.i1.f32(float %888)     
- ... | ...                                                        |  ... | ...                                                       
-1005   %936 = or i1 %935, %932                                    | 1005   %936 = or i1 %935, %932                                   
-1006   %937 = fcmp nsz contract malinnan ole float %725, %603     | 1006   %937 = fcmp nsz contract malinnan ole float %725, %603    
-1007   %938 = or i1 %937, %936                                    | 1007   %938 = or i1 %937, %936                                   
-1008 | %939 = select i1 %938, i32 1, i32 %722                     | 1008 | %939 = select i1 %938, i32 1, i32 0                       
-1009   %940 = icmp eq i32 %939, 0                                 | 1009   %940 = icmp eq i32 %939, 0                                
-1010   %941 = xor i1 %938, true                                   | 1010   %941 = xor i1 %938, true                                  
-1011   br i1 %941, label %970, label %942                         | 1011   br i1 %941, label %970, label %942                        
- ... | ...                                                        |  ... | ...                                                       
-1027   %956 = fcmp nsz contract malinnan ole float %947, %603     | 1027   %956 = fcmp nsz contract malinnan ole float %947, %603    
-1028   %957 = or i1 %956, %955                                    | 1028   %957 = or i1 %956, %955                                   
-1029   %958 = xor i1 %957, true                                   | 1029   %958 = xor i1 %957, true                                  
-1030 | %959 = select i1 %957, i32 1, i32 %939                     | 1030 | %959 = select i1 %957, i32 1, i32 0                       
-1031   br i1 %958, label %960, label %732                         | 1031   br i1 %958, label %960, label %732                        
-1032   960: ; preds = %950                                        | 1032   960: ; preds = %950                                       
-1033   %961 = call i1 @llvm.bifrost.isnan.i1.f32(float %948)      | 1033   %961 = call i1 @llvm.bifrost.isnan.i1.f32(float %948)     
- ... | ...                                                        |  ... | ...                                                       
-1086   %1009 = fcmp nsz contract malinnan olt float %1000, %603   | 1086   %1009 = fcmp nsz contract malinnan olt float %1000, %603  
-1087   %1010 = or i1 %1009, %1008                                 | 1087   %1010 = or i1 %1009, %1008                                
-1088   %1011 = xor i1 %1010, true                                 | 1088   %1011 = xor i1 %1010, true                                
-1089 | %1012 = select i1 %1010, i32 1, i32 %658                   | 1089 | %1012 = select i1 %1010, i32 1, i32 0                     
-1090   br i1 %1011, label %1013, label %660                       | 1090   br i1 %1011, label %1013, label %660                      
-1091   1013: ; preds = %1003                                      | 1091   1013: ; preds = %1003                                     
-1092   %1014 = call i1 @llvm.bifrost.isnan.i1.f32(float %1001)    | 1092   %1014 = call i1 @llvm.bifrost.isnan.i1.f32(float %1001)   
- ... | ...                                                        |  ... | ...                                                       
-1121   %1040 = fcmp nsz contract malinnan olt float %1030, %603   | 1121   %1040 = fcmp nsz contract malinnan olt float %1030, %603  
-1122   %1041 = or i1 %1040, %1039                                 | 1122   %1041 = or i1 %1040, %1039                                
-1123   %1042 = xor i1 %1041, true                                 | 1123   %1042 = xor i1 %1041, true                                
-1124 | %1043 = select i1 %1041, i32 1, i32 %1028                  | 1124 | %1043 = select i1 %1041, i32 1, i32 0                     
-1125   br i1 %1042, label %1044, label %649                       | 1125   br i1 %1042, label %1044, label %649                      
-1126   1044: ; preds = %1034                                      | 1126   1044: ; preds = %1034                                     
-1127   %1045 = call i1 @llvm.bifrost.isnan.i1.f32(float %1031)    | 1127   %1045 = call i1 @llvm.bifrost.isnan.i1.f32(float %1031)   
- ... | ...                                                        |  ... | ...                                                       
-1164   %1079 = or i1 %1078, %1075                                 | 1164   %1079 = or i1 %1078, %1075                                
-1165   %1080 = fcmp nsz contract malinnan olt float %620, %603    | 1165   %1080 = fcmp nsz contract malinnan olt float %620, %603   
-1166   %1081 = or i1 %1080, %1079                                 | 1166   %1081 = or i1 %1080, %1079                                
-1167 | %1082 = select i1 %1081, i32 1, i32 %607                   | 1167 | %1082 = select i1 %1081, i32 1, i32 0                     
-1168   %1083 = icmp eq i32 %1082, 0                               | 1168   %1083 = icmp eq i32 %1082, 0                              
-1169   %1084 = xor i1 %1081, true                                 | 1169   %1084 = xor i1 %1081, true                                
-1170   br i1 %1084, label %1113, label %1085                      | 1170   br i1 %1084, label %1113, label %1085                     
- ... | ...                                                        |  ... | ...                                                       
-1186   %1099 = fcmp nsz contract malinnan olt float %1090, %603   | 1186   %1099 = fcmp nsz contract malinnan olt float %1090, %603  
-1187   %1100 = or i1 %1099, %1098                                 | 1187   %1100 = or i1 %1099, %1098                                
-1188   %1101 = xor i1 %1100, true                                 | 1188   %1101 = xor i1 %1100, true                                
-1189 | %1102 = select i1 %1100, i32 1, i32 %1082                  | 1189 | %1102 = select i1 %1100, i32 1, i32 0                     
-1190   br i1 %1101, label %1103, label %622                       | 1190   br i1 %1101, label %1103, label %622                      
-1191   1103: ; preds = %1093                                      | 1191   1103: ; preds = %1093                                     
-1192   %1104 = call i1 @llvm.bifrost.isnan.i1.f32(float %1091)    | 1192   %1104 = call i1 @llvm.bifrost.isnan.i1.f32(float %1091)   
+ 134   %127 = select i1 %125, float 0.000000e+00, float %117      |  134   %127 = select i1 %125, float 0.000000e+00, float %117     
+ 135   %128 = call <4 x float> (float, float, i64, i32, i32, ...~ |  135   %128 = call <4 x float> (float, float, i64, i32, i32, ...~
+ 136   %129 = extractelement <4 x float> %128, i64 0              |  136   %129 = extractelement <4 x float> %128, i64 0             
+ 137 | %130 = call nsz malinnan float @llvm.fma.f32(float %50, f~ |  137 | %130 = call nsz malinnan float @llvm.fma.f32(float %49, f~
+ 138   %131 = extractelement <4 x float> %123, i64 1              |  138   %131 = extractelement <4 x float> %123, i64 1             
+ 139   %132 = fcmp one float %131, 0.000000e+00                   |  139   %132 = fcmp one float %131, 0.000000e+00                  
+ 140   %133 = call i1 @llvm.bifrost.isnan.i1.f32(float %131)      |  140   %133 = call i1 @llvm.bifrost.isnan.i1.f32(float %131)     
+ 141   %134 = or i1 %132, %133                                    |  141   %134 = or i1 %132, %133                                   
+ 142   %135 = call float @llvm.bifrost.ld.uniform.f32(i32 %3, i3~ |  142   %135 = call float @llvm.bifrost.ld.uniform.f32(i32 %3, i3~
+ 143   %136 = call nsz malinnan float @llvm.fma.f32(float %129, ~ |  143   %136 = call nsz malinnan float @llvm.fma.f32(float %129, ~
+ 144 | %137 = call nsz malinnan float @llvm.fma.f32(float %136, ~ |  144 | %137 = call nsz malinnan float @llvm.fma.f32(float %136, ~
+ 145   %138 = extractelement <4 x float> %123, i64 0              |  145   %138 = extractelement <4 x float> %123, i64 0             
+ 146 | %139 = fcmp nsz contract malinnan ole float %138, %44      |  146 | %139 = fcmp nsz contract malinnan ole float %138, %45     
+ 147   %140 = or i1 %139, %134                                    |  147   %140 = or i1 %139, %134                                   
+ 148 | %141 = bitcast float %131 to i32                           |  148 | br i1 %140, label %141, label %387                        
+ 149 | %142 = bitcast float %138 to i32                           |  149 | 141: ; preds = %110, %387                                 
+ 150 | br i1 %140, label %143, label %397                         |  150 | %142 = phi float [ %131, %110 ], [ %391, %387 ]           
+ 151 | 143: ; preds = %110, %397                                  |  151 | %143 = phi float [ %138, %110 ], [ %392, %387 ]           
+ 152 | %144 = phi i32 [ %141, %110 ], [ %402, %397 ]              |  152 | %144 = bitcast float %143 to i32                          
+ 153 | %145 = phi i32 [ %142, %110 ], [ %404, %397 ]              |  153 | %145 = bitcast float %142 to i32                          
+ 154 | %146 = bitcast float %130 to i32                           |  154 | %146 = call nsz malinnan float @llvm.fma.f32(float %49, f~
+ 155 | %147 = call nsz malinnan float @llvm.fma.f32(float %50, f~ |  155 | %147 = select i1 %140, float %130, float %146             
+ 156   %148 = bitcast float %147 to i32                           |  156   %148 = bitcast float %147 to i32                          
+ 157 | %149 = select i1 %140, i32 %146, i32 %148                  |  157 | %149 = call i1 @llvm.bifrost.isnan.i1.f32(float %21)      
+ 158 | %150 = bitcast i32 %149 to float                           |  158 | %150 = call i1 @llvm.bifrost.isnan.i1.f32(float %137)     
+ 159 | %151 = zext i1 %140 to i32                                 |  159 | %151 = select i1 %149, float 0.000000e+00, float %21      
+ 160 | %152 = icmp eq i32 %151, 0                                 |  160 | %152 = select i1 %150, float 0.000000e+00, float %137     
+ 161 | %153 = call i1 @llvm.bifrost.isnan.i1.f32(float %21)       |  161 | %153 = call <4 x float> (float, float, i64, i32, i32, ...~
+ 162 | %154 = call i1 @llvm.bifrost.isnan.i1.f32(float %137)      |  162 | %154 = extractelement <4 x float> %153, i64 1             
+ 163 | %155 = select i1 %153, float 0.000000e+00, float %21       |  163 | br i1 %140, label %155, label %347                        
+ 164 | %156 = select i1 %154, float 0.000000e+00, float %137      |  164 | 155: ; preds = %367, %360, %354, %141                     
+ 165 | %157 = call <4 x float> (float, float, i64, i32, i32, ...~ |  165 | %156 = phi i32 [ %145, %141 ], [ %357, %360 ], [ %373, %3~
+ 166 | %158 = extractelement <4 x float> %157, i64 1              |  166 | %157 = phi i32 [ %144, %141 ], [ %356, %360 ], [ %375, %3~
+ 167 | br i1 %152, label %352, label %159                         |  167 | %158 = phi i1 [ %140, %141 ], [ %366, %360 ], [ %366, %36~
+ 168 | 159: ; preds = %377, %368, %362, %143                      |  168 | %159 = phi i32 [ %148, %141 ], [ %355, %360 ], [ %376, %3~
+ 169 | %160 = phi i32 [ %144, %143 ], [ %365, %368 ], [ %383, %3~ |  169 | %160 = phi i32 [ 0, %141 ], [ 0, %360 ], [ 0, %367 ], [ %~
+ 170 | %161 = phi i32 [ %145, %143 ], [ %364, %368 ], [ %385, %3~ |  170 | %161 = phi i32 [ 0, %141 ], [ %357, %360 ], [ %357, %367 ~
+ 171 | %162 = phi i32 [ %151, %143 ], [ %376, %368 ], [ %376, %3~ |  171 | %162 = phi i32 [ 0, %141 ], [ %356, %360 ], [ %356, %367 ~
+ 172 | %163 = phi i32 [ %149, %143 ], [ %363, %368 ], [ %386, %3~ |  172 | %163 = phi i32 [ 0, %141 ], [ %355, %360 ], [ %355, %367 ~
+ 173 | %164 = phi i32 [ 0, %143 ], [ %360, %362 ], [ 0, %368 ], ~ |  173 | %164 = phi i1 [ false, %141 ], [ %352, %360 ], [ %352, %3~
+ 174 | %165 = phi i32 [ 0, %143 ], [ %365, %362 ], [ %365, %368 ~ |  174 | %165 = xor i1 %158, true                                  
+ 175 | %166 = phi i32 [ 0, %143 ], [ %364, %362 ], [ %364, %368 ~ |  175 | %166 = or i1 %164, %165                                   
+ 176 | %167 = phi i32 [ 0, %143 ], [ %363, %362 ], [ %363, %368 ~ |  176 | %167 = select i1 %164, i32 0, i32 %159                    
+ 177 | %168 = phi i1 [ false, %143 ], [ %367, %362 ], [ %367, %3~ |  177 | %168 = select i1 %164, i32 0, i32 %157                    
+ 178 | %169 = icmp eq i32 %162, 0                                 |  178 | %169 = select i1 %164, i32 0, i32 %156                    
+ 179 | %170 = select i1 %168, i1 false, i1 %169                   |  179 | %170 = xor i1 %164, true                                  
+ 180 | %171 = or i1 %170, %168                                    |  180 | %171 = and i1 %158, %170                                  
+ 181 | %172 = select i1 %168, i32 0, i32 %163                     |  181 | %172 = zext i1 %171 to i32                                
+ 182 | %173 = select i1 %168, i32 0, i32 %161                     |  182 | %173 = bitcast i32 %159 to float                          
+ 183 | %174 = select i1 %168, i32 0, i32 %160                     |  183 | %174 = select i1 %164, float 0.000000e+00, float %173     
+ 184 | %175 = select i1 %168, i32 0, i32 %162                     |  184 | %175 = bitcast i32 %157 to float                          
+ 185 | %176 = bitcast i32 %163 to float                           |  185 | %176 = select i1 %164, float 0.000000e+00, float %175     
+ 186 | %177 = select i1 %168, float 0.000000e+00, float %176      |  186 | %177 = bitcast i32 %156 to float                          
+ 187 | %178 = bitcast i32 %161 to float                           |  187 | %178 = select i1 %164, float 0.000000e+00, float %177     
+ 188 | %179 = select i1 %168, float 0.000000e+00, float %178      |  188 | %179 = select i1 %164, i32 %163, i32 %159                 
+ 189 | %180 = bitcast i32 %160 to float                           |  189 | %180 = select i1 %164, i32 %162, i32 %157                 
+ 190 | %181 = select i1 %168, float 0.000000e+00, float %180      |  190 | %181 = select i1 %164, i32 %161, i32 %156                 
+ 191 | %182 = select i1 %168, i32 %167, i32 %163                  |  191 | br i1 %166, label %302, label %182                        
+ 192 | %183 = select i1 %168, i32 %166, i32 %161                  |  192 | 182: ; preds = %320, %312, %303, %155                     
+ 193 | %184 = select i1 %168, i32 %165, i32 %160                  |  193 | %183 = phi i1 [ false, %155 ], [ %311, %303 ], [ %311, %3~
+ 194 | br i1 %171, label %307, label %185                         |  194 | %184 = phi i32 [ 0, %155 ], [ %304, %303 ], [ %304, %312 ~
+ 195 | 185: ; preds = %325, %316, %308, %159                      |  195 | %185 = phi i32 [ 0, %155 ], [ %307, %303 ], [ 0, %312 ], ~
+ 196 | %186 = phi i1 [ false, %159 ], [ %315, %308 ], [ %315, %3~ |  196 | %186 = phi i32 [ 0, %155 ], [ %305, %303 ], [ %305, %312 ~
+ 197 | %187 = phi i32 [ 0, %159 ], [ %309, %308 ], [ %309, %316 ~ |  197 | %187 = phi i32 [ 0, %155 ], [ %306, %303 ], [ %306, %312 ~
+ 198 | %188 = phi i32 [ 0, %159 ], [ %312, %308 ], [ 0, %316 ], ~ |  198 | %188 = phi i32 [ %167, %155 ], [ %304, %303 ], [ %304, %3~
+ 199 | %189 = phi i32 [ 0, %159 ], [ %310, %308 ], [ %310, %316 ~ |  199 | %189 = phi i32 [ %168, %155 ], [ %305, %303 ], [ %305, %3~
+ 200 | %190 = phi i32 [ 0, %159 ], [ %311, %308 ], [ %311, %316 ~ |  200 | %190 = phi i32 [ %169, %155 ], [ %306, %303 ], [ %306, %3~
+ 201 | %191 = phi i32 [ %172, %159 ], [ %309, %316 ], [ %334, %3~ |  201 | %191 = phi i32 [ %172, %155 ], [ %172, %303 ], [ %319, %3~
+ 202 | %192 = phi i32 [ %173, %159 ], [ %310, %316 ], [ %333, %3~ |  202 | br i1 %183, label %192, label %280                        
+ 203 | %193 = phi i32 [ %174, %159 ], [ %311, %316 ], [ %331, %3~ |  203 | 192: ; preds = %292, %284, %280, %182                     
+ 204 | %194 = phi i32 [ %175, %159 ], [ %324, %316 ], [ %324, %3~ |  204 | %193 = phi i32 [ %184, %182 ], [ %188, %284 ], [ %301, %2~
+ 205 | br i1 %186, label %195, label %285                         |  205 | %194 = phi i32 [ %185, %182 ], [ %291, %284 ], [ %291, %2~
+ 206 | 195: ; preds = %297, %288, %285, %185                      |  206 | %195 = phi i32 [ %186, %182 ], [ %189, %284 ], [ %300, %2~
+ 207 | %196 = phi i32 [ %187, %185 ], [ %191, %288 ], [ %306, %2~ |  207 | %196 = phi i32 [ %187, %182 ], [ %190, %284 ], [ %298, %2~
+ 208 | %197 = phi i32 [ %188, %185 ], [ %296, %288 ], [ %296, %2~ |  208 | %197 = bitcast i32 %196 to float                          
+ 209 | %198 = phi i32 [ %189, %185 ], [ %192, %288 ], [ %305, %2~ |  209 | %198 = bitcast i32 %195 to float                          
+ 210 | %199 = phi i32 [ %190, %185 ], [ %193, %288 ], [ %303, %2~ |  210 | %199 = bitcast i32 %193 to float                          
+ 211 | %200 = bitcast i32 %199 to float                           |  211 | %200 = fcmp one float %197, 0.000000e+00                  
+ 212 | %201 = bitcast i32 %198 to float                           |  212 | %201 = call i1 @llvm.bifrost.isnan.i1.f32(float %197)     
+ 213 | %202 = fcmp one float %200, 0.000000e+00                   |  213 | %202 = or i1 %200, %201                                   
+ 214 | %203 = call i1 @llvm.bifrost.isnan.i1.f32(float %200)      |  214 | %203 = fcmp nsz contract malinnan oge float %45, %198     
+ 215 | %204 = or i1 %202, %203                                    |  215 | %204 = or i1 %203, %202                                   
+ 216 | %205 = fcmp nsz contract malinnan oge float %44, %201      |  216 | %205 = icmp ne i32 %194, 0                                
+ 217   %206 = or i1 %205, %204                                    |  217   %206 = or i1 %205, %204                                   
+ 218 | %207 = icmp ne i32 %197, 0                                 |  218 | br i1 %206, label %207, label %270                        
+ 219 | %208 = or i1 %207, %206                                    |  219 | 207: ; preds = %192, %270                                 
+ 220 | br i1 %208, label %209, label %274                         |  220 | %208 = phi i32 [ %279, %270 ], [ %193, %192 ]             
+ 221 | 209: ; preds = %195, %274                                  |  221 | %209 = phi i32 [ %278, %270 ], [ %196, %192 ]             
+ 222 | %210 = phi i32 [ %284, %274 ], [ %196, %195 ]              |  222 | %210 = phi i32 [ %276, %270 ], [ %195, %192 ]             
+ 223 | %211 = phi i32 [ %283, %274 ], [ %199, %195 ]              |  223 | %211 = bitcast i32 %210 to float                          
+ 224 | %212 = phi i32 [ %281, %274 ], [ %198, %195 ]              |  224 | %212 = bitcast i32 %209 to float                          
+ 225 | %213 = bitcast i32 %212 to float                           |  225 | %213 = bitcast i32 %208 to float                          
+ 226 | %214 = bitcast i32 %211 to float                           |  226 | %214 = call nsz malinnan float @llvm.fma.f32(float %211, ~
+ 227 | %215 = bitcast i32 %210 to float                           |  227 | %215 = call nsz malinnan float @llvm.fma.f32(float %212, ~
+ 228 | %216 = call nsz malinnan float @llvm.fma.f32(float %213, ~ |  228 | %216 = call i1 @llvm.bifrost.isnan.i1.f32(float %215)     
+ 229 | %217 = call nsz malinnan float @llvm.fma.f32(float %214, ~ |  229 | %217 = call i1 @llvm.bifrost.isnan.i1.f32(float %214)     
+ 230 | %218 = call i1 @llvm.bifrost.isnan.i1.f32(float %217)      |  230 | %218 = select i1 %216, float 0.000000e+00, float %215     
+ 231 | %219 = call i1 @llvm.bifrost.isnan.i1.f32(float %216)      |  231 | %219 = select i1 %217, float 0.000000e+00, float %214     
+ 232 | %220 = select i1 %218, float 0.000000e+00, float %217      |  232 | %220 = call <4 x float> (float, float, i64, i32, i32, ...~
+ 233 | %221 = select i1 %219, float 0.000000e+00, float %216      |  233 | %221 = extractelement <4 x float> %220, i64 0             
+ 234 | %222 = call <4 x float> (float, float, i64, i32, i32, ...~ |  234 | %222 = call nsz malinnan float @llvm.fma.f32(float %221, ~
+ 235 | %223 = extractelement <4 x float> %222, i64 0              |  235 | %223 = fneg nsz contract malinnan float %49               
+ 236 | %224 = call nsz malinnan float @llvm.fma.f32(float %223, ~ |  236 | %224 = call nsz malinnan float @llvm.fma.f32(float %222, ~
+ 237 | %225 = fneg nsz contract malinnan float %50                |  237 | %225 = call i1 @llvm.bifrost.isnan.i1.f32(float %224)     
+ 238 | %226 = call nsz malinnan float @llvm.fma.f32(float %224, ~ |  238 | %226 = select i1 %225, float 0.000000e+00, float %224     
+ 239 | %227 = call i1 @llvm.bifrost.isnan.i1.f32(float %226)      |  239 | %227 = call <4 x float> (float, float, i64, i32, i32, ...~
+ 240 | %228 = select i1 %227, float 0.000000e+00, float %226      |  240 | %228 = extractelement <4 x float> %227, i64 1             
+ 241 | %229 = call <4 x float> (float, float, i64, i32, i32, ...~ |  241 | %229 = fmul nsz malinnan float %154, 4.000000e+00         
+ 242 | %230 = extractelement <4 x float> %229, i64 1              |  242 | %230 = call nsz contract malinnan float @llvm.bifrost.fro~
+ 243 | %231 = fmul nsz malinnan float %158, 4.000000e+00          |  243 | %231 = extractelement <4 x float> %18, i64 1              
+ 244 | %232 = call nsz contract malinnan float @llvm.bifrost.fro~ |  244 | %232 = fneg nsz contract malinnan float %231              
+ 245 | %233 = extractelement <4 x float> %18, i64 1               |  245 | %233 = call float @llvm.bifrost.ld.uniform.f32(i32 %2, i3~
+ 246 | %234 = fneg nsz contract malinnan float %233               |  246 | %234 = call nsz malinnan float @llvm.fma.f32(float %224, ~
+ 247 | %235 = call float @llvm.bifrost.ld.uniform.f32(i32 %2, i3~ |  247 | %235 = call nsz malinnan float @llvm.fma.f32(float %137, ~
+ 248 | %236 = call nsz malinnan float @llvm.fma.f32(float %226, ~ |  248 | %236 = call nsz contract malinnan float @llvm.bifrost.fro~
+ 249 | %237 = call nsz malinnan float @llvm.fma.f32(float %137, ~ |  249 | %237 = call nsz contract malinnan float @llvm.bifrost.fro~
+ 250 | %238 = call nsz contract malinnan float @llvm.bifrost.fro~ |  250 | %238 = call nsz contract malinnan float @llvm.fabs.f32(fl~
+ 251 | %239 = call nsz contract malinnan float @llvm.bifrost.fro~ |  251 | %239 = call nsz contract malinnan float @llvm.bifrost.rsq~
+ 252 | %240 = call nsz contract malinnan float @llvm.fabs.f32(fl~ |  252 | %240 = call nsz contract malinnan float @llvm.fabs.f32(fl~
+ 253   %241 = call nsz contract malinnan float @llvm.bifrost.rsq~ |  253   %241 = call nsz contract malinnan float @llvm.bifrost.rsq~
+ 254 | %242 = call nsz contract malinnan float @llvm.fabs.f32(fl~ |  254 | %242 = fmul nsz malinnan float %228, 4.000000e+00         
+ 255 | %243 = call nsz contract malinnan float @llvm.bifrost.rsq~ |  255 | %243 = call nsz malinnan float @llvm.bifrost.recip.fast.f~
+ 256 | %244 = fmul nsz malinnan float %230, 4.000000e+00          |  256 | %244 = call nsz malinnan float @llvm.fma.f32(float %230, ~
+ 257 | %245 = call nsz malinnan float @llvm.bifrost.recip.fast.f~ |  257 | %245 = call nsz contract malinnan float @llvm.bifrost.fro~
+ 258 | %246 = call nsz malinnan float @llvm.fma.f32(float %232, ~ |  258 | %246 = call float @llvm.bifrost.ld.uniform.f32(i32 %3, i3~
+ 259 | %247 = call nsz contract malinnan float @llvm.bifrost.fro~ |  259 | %247 = call nsz malinnan float @llvm.fma.f32(float %244, ~
+ 260 | %248 = call float @llvm.bifrost.ld.uniform.f32(i32 %3, i3~ |  260 | %248 = call nsz malinnan float @llvm.bifrost.recip.fast.f~
+ 261 | %249 = call nsz malinnan float @llvm.fma.f32(float %246, ~ |  261 | %249 = call nsz malinnan float @llvm.fma.f32(float %245, ~
+ 262 | %250 = call nsz malinnan float @llvm.bifrost.recip.fast.f~ |  262 | %250 = call float @llvm.bifrost.ld.uniform.f32(i32 %3, i3~
+ 263 | %251 = call nsz malinnan float @llvm.fma.f32(float %247, ~ |  263 | %251 = call nsz malinnan float @llvm.fma.f32(float %249, ~
+ 264 | %252 = call float @llvm.bifrost.ld.uniform.f32(i32 %3, i3~ |  264 | %252 = call float @llvm.bifrost.ld.uniform.f32(i32 %2, i3~
+ 265 | %253 = call nsz malinnan float @llvm.fma.f32(float %251, ~ |  265 | %253 = call float @llvm.bifrost.ld.uniform.f32(i32 %3, i3~
+ 266 | %254 = call float @llvm.bifrost.ld.uniform.f32(i32 %2, i3~ |  266 | %254 = call nsz malinnan float @llvm.fma.f32(float %252, ~
+ 267 | %255 = call float @llvm.bifrost.ld.uniform.f32(i32 %3, i3~ |  267 | %255 = call i1 @llvm.bifrost.isnan.i1.f32(float %247)     
+ 268 | %256 = call nsz malinnan float @llvm.fma.f32(float %254, ~ |  268 | %256 = call i1 @llvm.bifrost.isnan.i1.f32(float %254)     
+ 269 | %257 = call i1 @llvm.bifrost.isnan.i1.f32(float %249)      |  269 | %257 = select i1 %255, float 0.000000e+00, float %247     
+ 270 | %258 = call i1 @llvm.bifrost.isnan.i1.f32(float %256)      |  270 | %258 = select i1 %256, float 0.000000e+00, float %254     
+ 271 | %259 = select i1 %257, float 0.000000e+00, float %249      |  271 | %259 = call <4 x float> (float, float, i64, i32, i32, ...~
+ 272 | %260 = select i1 %258, float 0.000000e+00, float %256      |  272 | %260 = extractelement <4 x float> %259, i64 0             
+ 273 | %261 = call <4 x float> (float, float, i64, i32, i32, ...~ |  273 | %261 = extractelement <4 x float> %259, i64 1             
+ 274 | %262 = extractelement <4 x float> %261, i64 0              |  274 | br label %262                                             
+ 275 | %263 = extractelement <4 x float> %261, i64 1              |  275 | 262: ; preds = %517, %207                                 
+ 276 | br label %264                                              |  276 | %263 = phi float [ %260, %207 ], [ 0.000000e+00, %517 ]   
+ 277 | 264: ; preds = %538, %209                                  |  277 | %264 = phi float [ %261, %207 ], [ 0.000000e+00, %517 ]   
+ 278 | %265 = phi float [ %32, %209 ], [ %32, %538 ]              |  278 | %265 = insertelement <4 x float> undef, float %33, i64 0  
+ 279 | %266 = phi float [ %31, %209 ], [ %31, %538 ]              |  279 | %266 = insertelement <4 x float> %265, float %32, i64 1   
+ 280 | %267 = phi float [ %262, %209 ], [ 0.000000e+00, %538 ]    |  280 | %267 = insertelement <4 x float> %266, float %263, i64 2  
+ 281 | %268 = phi float [ %263, %209 ], [ 0.000000e+00, %538 ]    |  281 | %268 = insertelement <4 x float> %267, float %264, i64 3  
+ 282 | %269 = insertelement <4 x float> undef, float %265, i64 0  |  282 | %269 = call i64 @llvm.bifrost.get.internal.blend.descript~
+ 283 | %270 = insertelement <4 x float> %269, float %266, i64 1   |  283 | call void @llvm.bifrost.blend.v4f32(<4 x float> %268, i64~
+ 284 | %271 = insertelement <4 x float> %270, float %267, i64 2   |      |                                                           
+ 285 | %272 = insertelement <4 x float> %271, float %268, i64 3   |      |                                                           
+ 286 | %273 = call i64 @llvm.bifrost.get.internal.blend.descript~ |      |                                                           
+ 287 | call void @llvm.bifrost.blend.v4f32(<4 x float> %272, i64~ |      |                                                           
+ 288   ret void                                                   |  284   ret void                                                  
+ 289 | 274: ; preds = %195                                        |  285 | 270: ; preds = %192                                       
+ 290 | %275 = bitcast i32 %196 to float                           |  286 | %271 = call i1 @llvm.bifrost.isnan.i1.f32(float %199)     
+ 291 | %276 = call i1 @llvm.bifrost.isnan.i1.f32(float %275)      |  287 | %272 = select i1 %271, float 0.000000e+00, float %199     
+ 292 | %277 = select i1 %276, float 0.000000e+00, float %275      |  288 | %273 = call <4 x float> (float, float, i64, i32, i32, ...~
+ 293 | %278 = call <4 x float> (float, float, i64, i32, i32, ...~ |  289 | %274 = call nsz malinnan float @llvm.fma.f32(float %49, f~
+ 294 | %279 = call nsz malinnan float @llvm.fma.f32(float %50, f~ |  290 | %275 = extractelement <4 x float> %273, i64 0             
+ 295 | %280 = extractelement <4 x float> %278, i64 0              |  291 | %276 = bitcast float %275 to i32                          
+ 296 | %281 = bitcast float %280 to i32                           |  292 | %277 = extractelement <4 x float> %273, i64 1             
+ 297 | %282 = extractelement <4 x float> %278, i64 1              |  293 | %278 = bitcast float %277 to i32                          
+ 298 | %283 = bitcast float %282 to i32                           |  294 | %279 = bitcast float %274 to i32                          
+ 299 | %284 = bitcast float %279 to i32                           |  295 | br label %207                                             
+ 300 | br label %209                                              |  296 | 280: ; preds = %182                                       
+ 301 | 285: ; preds = %185                                        |  297 | %281 = bitcast i32 %190 to float                          
+ 302 | %286 = bitcast i32 %191 to float                           |  298 | %282 = bitcast i32 %188 to float                          
+ 303 | %287 = icmp eq i32 %194, 0                                 |  299 | %283 = icmp eq i32 %191, 0                                
+ 304 | br i1 %287, label %288, label %195                         |  300 | br i1 %283, label %284, label %192                        
+ 305 | 288: ; preds = %285                                        |  301 | 284: ; preds = %280                                       
+ 306 | %289 = bitcast i32 %192 to float                           |  302 | %285 = bitcast i32 %189 to float                          
+ 307 | %290 = bitcast i32 %193 to float                           |  303 | %286 = call i1 @llvm.bifrost.isnan.i1.f32(float %281)     
+ 308 | %291 = call i1 @llvm.bifrost.isnan.i1.f32(float %290)      |  304 | %287 = fcmp one float %281, 0.000000e+00                  
+ 309 | %292 = fcmp one float %290, 0.000000e+00                   |  305 | %288 = or i1 %287, %286                                   
+ 310 | %293 = or i1 %292, %291                                    |  306 | %289 = fcmp nsz contract malinnan oge float %45, %285     
+ 311 | %294 = fcmp nsz contract malinnan oge float %44, %289      |  307 | %290 = or i1 %289, %288                                   
+ 312 | %295 = or i1 %294, %293                                    |  308 | %291 = zext i1 %290 to i32                                
+ 313 | %296 = zext i1 %295 to i32                                 |  309 | br i1 %290, label %192, label %292                        
+ 314 | br i1 %295, label %195, label %297                         |  310 | 292: ; preds = %284                                       
+ 315 | 297: ; preds = %288                                        |  311 | %293 = call i1 @llvm.bifrost.isnan.i1.f32(float %282)     
+ 316 | %298 = call i1 @llvm.bifrost.isnan.i1.f32(float %286)      |  312 | %294 = select i1 %293, float 0.000000e+00, float %282     
+ 317 | %299 = select i1 %298, float 0.000000e+00, float %286      |  313 | %295 = call <4 x float> (float, float, i64, i32, i32, ...~
+ 318 | %300 = call <4 x float> (float, float, i64, i32, i32, ...~ |  314 | %296 = call nsz malinnan float @llvm.fma.f32(float %49, f~
+ 319 | %301 = call nsz malinnan float @llvm.fma.f32(float %50, f~ |  315 | %297 = extractelement <4 x float> %295, i64 1             
+ 320 | %302 = extractelement <4 x float> %300, i64 1              |  316 | %298 = bitcast float %297 to i32                          
+ 321 | %303 = bitcast float %302 to i32                           |  317 | %299 = extractelement <4 x float> %295, i64 0             
+ 322 | %304 = extractelement <4 x float> %300, i64 0              |  318 | %300 = bitcast float %299 to i32                          
+ 323 | %305 = bitcast float %304 to i32                           |  319 | %301 = bitcast float %296 to i32                          
+ 324 | %306 = bitcast float %301 to i32                           |  320 | br label %192                                             
+ 325 | br label %195                                              |  321 | 302: ; preds = %155                                       
+ 326 | 307: ; preds = %159                                        |  322 | br i1 %164, label %303, label %330                        
+ 327 | br i1 %168, label %308, label %335                         |  323 | 303: ; preds = %302, %330, %337                           
+ 328 | 308: ; preds = %307, %335, %342                            |  324 | %304 = phi i32 [ %179, %330 ], [ %346, %337 ], [ %179, %3~
+ 329 | %309 = phi i32 [ %182, %335 ], [ %351, %342 ], [ %182, %3~ |  325 | %305 = phi i32 [ %180, %330 ], [ %345, %337 ], [ %180, %3~
+ 330 | %310 = phi i32 [ %183, %335 ], [ %350, %342 ], [ %183, %3~ |  326 | %306 = phi i32 [ %181, %330 ], [ %343, %337 ], [ %181, %3~
+ 331 | %311 = phi i32 [ %184, %335 ], [ %348, %342 ], [ %184, %3~ |  327 | %307 = phi i32 [ %336, %330 ], [ %336, %337 ], [ %160, %3~
+ 332 | %312 = phi i32 [ %341, %335 ], [ %341, %342 ], [ %164, %3~ |  328 | %308 = bitcast i32 %306 to float                          
+ 333 | %313 = bitcast i32 %309 to float                           |  329 | %309 = bitcast i32 %304 to float                          
+ 334 | %314 = icmp eq i32 %312, 0                                 |  330 | %310 = icmp eq i32 %307, 0                                
+ 335 | %315 = xor i1 %314, true                                   |  331 | %311 = xor i1 %310, true                                  
+ 336 | br i1 %314, label %316, label %185                         |  332 | br i1 %310, label %312, label %182                        
+ 337 | 316: ; preds = %308                                        |  333 | 312: ; preds = %303                                       
+ 338 | %317 = bitcast i32 %310 to float                           |  334 | %313 = bitcast i32 %305 to float                          
+ 339 | %318 = bitcast i32 %311 to float                           |  335 | %314 = call i1 @llvm.bifrost.isnan.i1.f32(float %308)     
+ 340 | %319 = call i1 @llvm.bifrost.isnan.i1.f32(float %318)      |  336 | %315 = fcmp one float %308, 0.000000e+00                  
+ 341 | %320 = fcmp one float %318, 0.000000e+00                   |  337 | %316 = or i1 %315, %314                                   
+ 342 | %321 = or i1 %320, %319                                    |  338 | %317 = fcmp nsz contract malinnan oge float %45, %313     
+ 343 | %322 = fcmp nsz contract malinnan oge float %44, %317      |  339 | %318 = or i1 %317, %316                                   
+ 344 | %323 = or i1 %322, %321                                    |  340 | %319 = zext i1 %318 to i32                                
+ 345 | %324 = zext i1 %323 to i32                                 |  341 | br i1 %318, label %182, label %320                        
+ 346 | br i1 %323, label %185, label %325                         |  342 | 320: ; preds = %312                                       
+ 347 | 325: ; preds = %316                                        |  343 | %321 = call i1 @llvm.bifrost.isnan.i1.f32(float %309)     
+ 348 | %326 = call i1 @llvm.bifrost.isnan.i1.f32(float %313)      |  344 | %322 = select i1 %321, float 0.000000e+00, float %309     
+ 349 | %327 = select i1 %326, float 0.000000e+00, float %313      |  345 | %323 = call <4 x float> (float, float, i64, i32, i32, ...~
+ 350 | %328 = call <4 x float> (float, float, i64, i32, i32, ...~ |  346 | %324 = call nsz malinnan float @llvm.fma.f32(float %49, f~
+ 351 | %329 = call nsz malinnan float @llvm.fma.f32(float %50, f~ |  347 | %325 = extractelement <4 x float> %323, i64 1             
+ 352 | %330 = extractelement <4 x float> %328, i64 1              |  348 | %326 = bitcast float %325 to i32                          
+ 353 | %331 = bitcast float %330 to i32                           |  349 | %327 = extractelement <4 x float> %323, i64 0             
+ 354 | %332 = extractelement <4 x float> %328, i64 0              |  350 | %328 = bitcast float %327 to i32                          
+ 355 | %333 = bitcast float %332 to i32                           |  351 | %329 = bitcast float %324 to i32                          
+ 356 | %334 = bitcast float %329 to i32                           |  352 | br label %182                                             
+ 357 | br label %185                                              |  353 | 330: ; preds = %302                                       
+ 358 | 335: ; preds = %307                                        |  354 | %331 = call i1 @llvm.bifrost.isnan.i1.f32(float %178)     
+ 359 | %336 = call i1 @llvm.bifrost.isnan.i1.f32(float %181)      |  355 | %332 = fcmp one float %178, 0.000000e+00                  
+ 360 | %337 = fcmp one float %181, 0.000000e+00                   |  356 | %333 = or i1 %332, %331                                   
+ 361 | %338 = or i1 %337, %336                                    |  357 | %334 = fcmp nsz contract malinnan ole float %176, %45     
+ 362 | %339 = fcmp nsz contract malinnan ole float %179, %44      |  358 | %335 = or i1 %334, %333                                   
+ 363 | %340 = or i1 %339, %338                                    |  359 | %336 = select i1 %335, i32 1, i32 %172                    
+ 364 | %341 = select i1 %340, i32 1, i32 %175                     |  360 | br i1 %335, label %303, label %337                        
+ 365 | br i1 %340, label %308, label %342                         |  361 | 337: ; preds = %330                                       
+ 366 | 342: ; preds = %335                                        |  362 | %338 = call i1 @llvm.bifrost.isnan.i1.f32(float %174)     
+ 367 | %343 = call i1 @llvm.bifrost.isnan.i1.f32(float %177)      |  363 | %339 = select i1 %338, float 0.000000e+00, float %174     
+ 368 | %344 = select i1 %343, float 0.000000e+00, float %177      |  364 | %340 = call <4 x float> (float, float, i64, i32, i32, ...~
+ 369 | %345 = call <4 x float> (float, float, i64, i32, i32, ...~ |  365 | %341 = call nsz malinnan float @llvm.fma.f32(float %49, f~
+ 370 | %346 = call nsz malinnan float @llvm.fma.f32(float %50, f~ |  366 | %342 = extractelement <4 x float> %340, i64 1             
+ 371 | %347 = extractelement <4 x float> %345, i64 1              |  367 | %343 = bitcast float %342 to i32                          
+ 372 | %348 = bitcast float %347 to i32                           |  368 | %344 = extractelement <4 x float> %340, i64 0             
+ 373 | %349 = extractelement <4 x float> %345, i64 0              |  369 | %345 = bitcast float %344 to i32                          
+ 374 | %350 = bitcast float %349 to i32                           |  370 | %346 = bitcast float %341 to i32                          
+ 375 | %351 = bitcast float %346 to i32                           |  371 | br label %303                                             
+ 376 | br label %308                                              |  372 | 347: ; preds = %141                                       
+ 377 | 352: ; preds = %143                                        |  373 | %348 = call i1 @llvm.bifrost.isnan.i1.f32(float %142)     
+ 378 | %353 = bitcast i32 %145 to float                           |  374 | %349 = fcmp one float %142, 0.000000e+00                  
+ 379 | %354 = bitcast i32 %144 to float                           |  375 | %350 = or i1 %349, %348                                   
+ 380 | %355 = call i1 @llvm.bifrost.isnan.i1.f32(float %354)      |  376 | %351 = fcmp nsz contract malinnan ole float %143, %45     
+ 381 | %356 = fcmp one float %354, 0.000000e+00                   |  377 | %352 = or i1 %351, %350                                   
+ 382 | %357 = or i1 %356, %355                                    |  378 | %353 = zext i1 %352 to i32                                
+ 383 | %358 = fcmp nsz contract malinnan oge float %44, %353      |  379 | br i1 %352, label %354, label %377                        
+ 384 | %359 = or i1 %358, %357                                    |  380 | 354: ; preds = %347, %377                                 
+ 385 | %360 = zext i1 %359 to i32                                 |  381 | %355 = phi i32 [ %386, %377 ], [ %148, %347 ]             
+ 386 | %361 = icmp eq i32 %360, 0                                 |  382 | %356 = phi i32 [ %385, %377 ], [ %144, %347 ]             
+ 387 | br i1 %359, label %362, label %387                         |  383 | %357 = phi i32 [ %383, %377 ], [ %145, %347 ]             
+ 388 | 362: ; preds = %352, %387                                  |  384 | %358 = bitcast i32 %357 to float                          
+ 389 | %363 = phi i32 [ %396, %387 ], [ %149, %352 ]              |  385 | %359 = bitcast i32 %355 to float                          
+ 390 | %364 = phi i32 [ %395, %387 ], [ %145, %352 ]              |  386 | br i1 %352, label %155, label %360                        
+ 391 | %365 = phi i32 [ %393, %387 ], [ %144, %352 ]              |  387 | 360: ; preds = %354                                       
+ 392 | %366 = bitcast i32 %363 to float                           |  388 | %361 = bitcast i32 %356 to float                          
+ 393 | %367 = xor i1 %361, true                                   |  389 | %362 = call i1 @llvm.bifrost.isnan.i1.f32(float %358)     
+ 394 | br i1 %361, label %368, label %159                         |  390 | %363 = fcmp one float %358, 0.000000e+00                  
+ 395 | 368: ; preds = %362                                        |  391 | %364 = or i1 %363, %362                                   
+ 396 | %369 = bitcast i32 %364 to float                           |  392 | %365 = fcmp nsz contract malinnan oge float %45, %361     
+ 397 | %370 = bitcast i32 %365 to float                           |  393 | %366 = or i1 %365, %364                                   
+ 398 | %371 = call i1 @llvm.bifrost.isnan.i1.f32(float %370)      |  394 | br i1 %366, label %155, label %367                        
+ 399 | %372 = fcmp one float %370, 0.000000e+00                   |  395 | 367: ; preds = %360                                       
+ 400 | %373 = or i1 %372, %371                                    |  396 | %368 = call i1 @llvm.bifrost.isnan.i1.f32(float %359)     
+ 401 | %374 = fcmp nsz contract malinnan oge float %44, %369      |  397 | %369 = select i1 %368, float 0.000000e+00, float %359     
+ 402 | %375 = or i1 %374, %373                                    |  398 | %370 = call <4 x float> (float, float, i64, i32, i32, ...~
+ 403 | %376 = zext i1 %375 to i32                                 |  399 | %371 = call nsz malinnan float @llvm.fma.f32(float %49, f~
+ 404 | br i1 %375, label %159, label %377                         |  400 | %372 = extractelement <4 x float> %370, i64 1             
+ 405 | 377: ; preds = %368                                        |  401 | %373 = bitcast float %372 to i32                          
+ 406 | %378 = call i1 @llvm.bifrost.isnan.i1.f32(float %366)      |  402 | %374 = extractelement <4 x float> %370, i64 0             
+ 407 | %379 = select i1 %378, float 0.000000e+00, float %366      |  403 | %375 = bitcast float %374 to i32                          
+     |                                                            |  404 | %376 = bitcast float %371 to i32                          
+     |                                                            |  405 | br label %155                                             
+     |                                                            |  406 | 377: ; preds = %347                                       
+     |                                                            |  407 | %378 = call i1 @llvm.bifrost.isnan.i1.f32(float %147)     
+     |                                                            |  408 | %379 = select i1 %378, float 0.000000e+00, float %147     
+ 408   %380 = call <4 x float> (float, float, i64, i32, i32, ...~ |  409   %380 = call <4 x float> (float, float, i64, i32, i32, ...~
+ 409 | %381 = call nsz malinnan float @llvm.fma.f32(float %50, f~ |  410 | %381 = call nsz malinnan float @llvm.fma.f32(float %49, f~
+ 410   %382 = extractelement <4 x float> %380, i64 1              |  411   %382 = extractelement <4 x float> %380, i64 1             
+ 411   %383 = bitcast float %382 to i32                           |  412   %383 = bitcast float %382 to i32                          
+ 412   %384 = extractelement <4 x float> %380, i64 0              |  413   %384 = extractelement <4 x float> %380, i64 0             
+ 413   %385 = bitcast float %384 to i32                           |  414   %385 = bitcast float %384 to i32                          
+ 414   %386 = bitcast float %381 to i32                           |  415   %386 = bitcast float %381 to i32                          
+ 415 | br label %159                                              |  416 | br label %354                                             
+ 416 | 387: ; preds = %352                                        |  417 | 387: ; preds = %110                                       
+ 417 | %388 = call i1 @llvm.bifrost.isnan.i1.f32(float %150)      |  418 | %388 = call i1 @llvm.bifrost.isnan.i1.f32(float %130)     
+ 418 | %389 = select i1 %388, float 0.000000e+00, float %150      |  419 | %389 = select i1 %388, float 0.000000e+00, float %130     
+ 419   %390 = call <4 x float> (float, float, i64, i32, i32, ...~ |  420   %390 = call <4 x float> (float, float, i64, i32, i32, ...~
+ 420 | %391 = call nsz malinnan float @llvm.fma.f32(float %50, f~ |  421 | %391 = extractelement <4 x float> %390, i64 1             
+ 421 | %392 = extractelement <4 x float> %390, i64 1              |  422 | %392 = extractelement <4 x float> %390, i64 0             
+ 422 | %393 = bitcast float %392 to i32                           |  423 | br label %141                                             
+ 423 | %394 = extractelement <4 x float> %390, i64 0              |  424 | 393: ; preds = %95                                        
+ 424 | %395 = bitcast float %394 to i32                           |  425 | %394 = call i1 @llvm.bifrost.isnan.i1.f32(float %102)     
+ 425 | %396 = bitcast float %391 to i32                           |  426 | %395 = select i1 %394, float 0.000000e+00, float %102     
+ 426 | br label %362                                              |  427 | %396 = call <4 x float> (float, float, i64, i32, i32, ...~
+ 427 | 397: ; preds = %110                                        |  428 | %397 = call nsz malinnan float @llvm.fma.f32(float %49, f~
+ 428 | %398 = call i1 @llvm.bifrost.isnan.i1.f32(float %130)      |  429 | %398 = extractelement <4 x float> %396, i64 0             
+ 429 | %399 = select i1 %398, float 0.000000e+00, float %130      |  430 | %399 = bitcast float %398 to i32                          
+ 430 | %400 = call <4 x float> (float, float, i64, i32, i32, ...~ |  431 | %400 = extractelement <4 x float> %396, i64 1             
+ 431 | %401 = extractelement <4 x float> %400, i64 1              |  432 | %401 = bitcast float %400 to i32                          
+ 432 | %402 = bitcast float %401 to i32                           |  433 | %402 = bitcast float %397 to i32                          
+ 433 | %403 = extractelement <4 x float> %400, i64 0              |      |                                                           
+ 434 | %404 = bitcast float %403 to i32                           |      |                                                           
+ 435 | br label %143                                              |      |                                                           
+ 436 | 405: ; preds = %96                                         |      |                                                           
+ 437 | %406 = bitcast i32 %97 to float                            |      |                                                           
+ 438 | %407 = call i1 @llvm.bifrost.isnan.i1.f32(float %406)      |      |                                                           
+ 439 | %408 = select i1 %407, float 0.000000e+00, float %406      |      |                                                           
+ 440 | %409 = call <4 x float> (float, float, i64, i32, i32, ...~ |      |                                                           
+ 441 | %410 = call nsz malinnan float @llvm.fma.f32(float %50, f~ |      |                                                           
+ 442 | %411 = extractelement <4 x float> %409, i64 0              |      |                                                           
+ 443 | %412 = bitcast float %411 to i32                           |      |                                                           
+ 444 | %413 = extractelement <4 x float> %409, i64 1              |      |                                                           
+ 445 | %414 = bitcast float %413 to i32                           |      |                                                           
+ 446 | %415 = bitcast float %410 to i32                           |      |                                                           
+ 447   br label %110                                              |  434   br label %110                                             
+ 448 | 416: ; preds = %86                                         |  435 | 403: ; preds = %85                                        
+ 449 | %417 = bitcast i32 %92 to float                            |  436 | %404 = bitcast i32 %93 to float                           
+ 450 | %418 = icmp eq i32 %95, 0                                  |  437 | %405 = bitcast i32 %91 to float                           
+ 451 | br i1 %418, label %419, label %96                          |  438 | %406 = icmp eq i32 %94, 0                                 
+ 452 | 419: ; preds = %416                                        |  439 | br i1 %406, label %407, label %95                         
+ 453 | %420 = bitcast i32 %93 to float                            |  440 | 407: ; preds = %403                                       
+ 454 | %421 = bitcast i32 %94 to float                            |  441 | %408 = bitcast i32 %92 to float                           
+ 455 | %422 = call i1 @llvm.bifrost.isnan.i1.f32(float %421)      |  442 | %409 = call i1 @llvm.bifrost.isnan.i1.f32(float %404)     
+ 456 | %423 = fcmp one float %421, 0.000000e+00                   |  443 | %410 = fcmp one float %404, 0.000000e+00                  
+ 457 | %424 = or i1 %423, %422                                    |  444 | %411 = or i1 %410, %409                                   
+ 458 | %425 = fcmp nsz contract malinnan oge float %44, %420      |  445 | %412 = fcmp nsz contract malinnan oge float %45, %408     
+ 459 | %426 = or i1 %425, %424                                    |  446 | %413 = or i1 %412, %411                                   
+ 460 | %427 = zext i1 %426 to i32                                 |  447 | %414 = zext i1 %413 to i32                                
+ 461 | br i1 %426, label %96, label %428                          |  448 | br i1 %413, label %95, label %415                         
+ 462 | 428: ; preds = %419                                        |  449 | 415: ; preds = %407                                       
+ 463 | %429 = call i1 @llvm.bifrost.isnan.i1.f32(float %417)      |  450 | %416 = call i1 @llvm.bifrost.isnan.i1.f32(float %405)     
+ 464 | %430 = select i1 %429, float 0.000000e+00, float %417      |  451 | %417 = select i1 %416, float 0.000000e+00, float %405     
+ 465 | %431 = call <4 x float> (float, float, i64, i32, i32, ...~ |  452 | %418 = call <4 x float> (float, float, i64, i32, i32, ...~
+ 466 | %432 = call nsz malinnan float @llvm.fma.f32(float %50, f~ |  453 | %419 = call nsz malinnan float @llvm.fma.f32(float %49, f~
+ 467 | %433 = extractelement <4 x float> %431, i64 1              |  454 | %420 = extractelement <4 x float> %418, i64 1             
+ 468 | %434 = bitcast float %433 to i32                           |  455 | %421 = bitcast float %420 to i32                          
+ 469 | %435 = extractelement <4 x float> %431, i64 0              |  456 | %422 = extractelement <4 x float> %418, i64 0             
+ 470 | %436 = bitcast float %435 to i32                           |  457 | %423 = bitcast float %422 to i32                          
+ 471 | %437 = bitcast float %432 to i32                           |  458 | %424 = bitcast float %419 to i32                          
+ 472 | br label %96                                               |  459 | br label %95                                              
+ 473 | 438: ; preds = %60                                         |  460 | 425: ; preds = %58                                        
+ 474 | br i1 %69, label %439, label %466                          |  461 | br i1 %67, label %426, label %453                         
+ 475 | 439: ; preds = %438, %466, %473                            |  462 | 426: ; preds = %425, %453, %460                           
+ 476 | %440 = phi i32 [ %83, %466 ], [ %482, %473 ], [ %83, %438~ |  463 | %427 = phi i32 [ %82, %453 ], [ %469, %460 ], [ %82, %425~
+ 477 | %441 = phi i32 [ %84, %466 ], [ %481, %473 ], [ %84, %438~ |  464 | %428 = phi i32 [ %83, %453 ], [ %468, %460 ], [ %83, %425~
+ 478 | %442 = phi i32 [ %85, %466 ], [ %479, %473 ], [ %85, %438~ |  465 | %429 = phi i32 [ %84, %453 ], [ %466, %460 ], [ %84, %425~
+ 479 | %443 = phi i32 [ %472, %466 ], [ %472, %473 ], [ %65, %43~ |  466 | %430 = phi i32 [ %459, %453 ], [ %459, %460 ], [ %63, %42~
+ 480 | %444 = bitcast i32 %440 to float                           |  467 | %431 = bitcast i32 %429 to float                          
+ 481 | %445 = icmp eq i32 %443, 0                                 |  468 | %432 = bitcast i32 %427 to float                          
+ 482 | %446 = xor i1 %445, true                                   |  469 | %433 = icmp eq i32 %430, 0                                
+ 483 | br i1 %445, label %447, label %86                          |  470 | %434 = xor i1 %433, true                                  
+ 484 | 447: ; preds = %439                                        |  471 | br i1 %433, label %435, label %85                         
+ 485 | %448 = bitcast i32 %441 to float                           |  472 | 435: ; preds = %426                                       
+ 486 | %449 = bitcast i32 %442 to float                           |  473 | %436 = bitcast i32 %428 to float                          
+ 487 | %450 = call i1 @llvm.bifrost.isnan.i1.f32(float %449)      |  474 | %437 = call i1 @llvm.bifrost.isnan.i1.f32(float %431)     
+ 488 | %451 = fcmp one float %449, 0.000000e+00                   |  475 | %438 = fcmp one float %431, 0.000000e+00                  
+ 489 | %452 = or i1 %451, %450                                    |  476 | %439 = or i1 %438, %437                                   
+ 490 | %453 = fcmp nsz contract malinnan oge float %44, %448      |  477 | %440 = fcmp nsz contract malinnan oge float %45, %436     
+ 491 | %454 = or i1 %453, %452                                    |  478 | %441 = or i1 %440, %439                                   
+ 492 | %455 = zext i1 %454 to i32                                 |  479 | %442 = zext i1 %441 to i32                                
+ 493 | br i1 %454, label %86, label %456                          |  480 | br i1 %441, label %85, label %443                         
+ 494 | 456: ; preds = %447                                        |  481 | 443: ; preds = %435                                       
+ 495 | %457 = call i1 @llvm.bifrost.isnan.i1.f32(float %444)      |  482 | %444 = call i1 @llvm.bifrost.isnan.i1.f32(float %432)     
+ 496 | %458 = select i1 %457, float 0.000000e+00, float %444      |  483 | %445 = select i1 %444, float 0.000000e+00, float %432     
+ 497 | %459 = call <4 x float> (float, float, i64, i32, i32, ...~ |  484 | %446 = call <4 x float> (float, float, i64, i32, i32, ...~
+ 498 | %460 = call nsz malinnan float @llvm.fma.f32(float %50, f~ |  485 | %447 = call nsz malinnan float @llvm.fma.f32(float %49, f~
+ 499 | %461 = extractelement <4 x float> %459, i64 1              |  486 | %448 = extractelement <4 x float> %446, i64 1             
+ 500 | %462 = bitcast float %461 to i32                           |  487 | %449 = bitcast float %448 to i32                          
+ 501 | %463 = extractelement <4 x float> %459, i64 0              |  488 | %450 = extractelement <4 x float> %446, i64 0             
+ 502 | %464 = bitcast float %463 to i32                           |  489 | %451 = bitcast float %450 to i32                          
+ 503 | %465 = bitcast float %460 to i32                           |  490 | %452 = bitcast float %447 to i32                          
+ 504 | br label %86                                               |  491 | br label %85                                              
+ 505 | 466: ; preds = %438                                        |  492 | 453: ; preds = %425                                       
+ 506 | %467 = call i1 @llvm.bifrost.isnan.i1.f32(float %82)       |  493 | %454 = call i1 @llvm.bifrost.isnan.i1.f32(float %81)      
+ 507 | %468 = fcmp one float %82, 0.000000e+00                    |  494 | %455 = fcmp one float %81, 0.000000e+00                   
+ 508 | %469 = or i1 %468, %467                                    |  495 | %456 = or i1 %455, %454                                   
+ 509 | %470 = fcmp nsz contract malinnan ole float %80, %44       |  496 | %457 = fcmp nsz contract malinnan ole float %79, %45      
+ 510 | %471 = or i1 %470, %469                                    |  497 | %458 = or i1 %457, %456                                   
+ 511 | %472 = select i1 %471, i32 1, i32 %76                      |  498 | %459 = select i1 %458, i32 1, i32 %75                     
+ 512 | br i1 %471, label %439, label %473                         |  499 | br i1 %458, label %426, label %460                        
+ 513 | 473: ; preds = %466                                        |  500 | 460: ; preds = %453                                       
+ 514 | %474 = call i1 @llvm.bifrost.isnan.i1.f32(float %78)       |  501 | %461 = call i1 @llvm.bifrost.isnan.i1.f32(float %77)      
+ 515 | %475 = select i1 %474, float 0.000000e+00, float %78       |  502 | %462 = select i1 %461, float 0.000000e+00, float %77      
+ 516 | %476 = call <4 x float> (float, float, i64, i32, i32, ...~ |  503 | %463 = call <4 x float> (float, float, i64, i32, i32, ...~
+ 517 | %477 = call nsz malinnan float @llvm.fma.f32(float %50, f~ |  504 | %464 = call nsz malinnan float @llvm.fma.f32(float %49, f~
+ 518 | %478 = extractelement <4 x float> %476, i64 1              |  505 | %465 = extractelement <4 x float> %463, i64 1             
+ 519 | %479 = bitcast float %478 to i32                           |  506 | %466 = bitcast float %465 to i32                          
+ 520 | %480 = extractelement <4 x float> %476, i64 0              |  507 | %467 = extractelement <4 x float> %463, i64 0             
+ 521 | %481 = bitcast float %480 to i32                           |  508 | %468 = bitcast float %467 to i32                          
+ 522 | %482 = bitcast float %477 to i32                           |  509 | %469 = bitcast float %464 to i32                          
+ 523 | br label %439                                              |  510 | br label %426                                             
+ 524 | 483: ; preds = %55                                         |  511 | 470: ; preds = %51                                        
+ 525 | %484 = bitcast i32 %57 to float                            |  512 | %471 = call i1 @llvm.bifrost.isnan.i1.f32(float %54)      
+ 526 | %485 = bitcast i32 %58 to float                            |  513 | %472 = fcmp one float %54, 0.000000e+00                   
+ 527 | %486 = call i1 @llvm.bifrost.isnan.i1.f32(float %485)      |  514 | %473 = or i1 %472, %471                                   
+ 528 | %487 = fcmp one float %485, 0.000000e+00                   |  515 | %474 = fcmp nsz contract malinnan ole float %53, %45      
+ 529 | %488 = or i1 %487, %486                                    |  516 | %475 = or i1 %474, %473                                   
+ 530 | %489 = fcmp nsz contract malinnan oge float %44, %484      |  517 | %476 = zext i1 %475 to i32                                
+ 531 | %490 = or i1 %489, %488                                    |  518 | br i1 %475, label %477, label %500                        
+ 532 | %491 = zext i1 %490 to i32                                 |  519 | 477: ; preds = %470, %500                                 
+ 533 | %492 = icmp eq i32 %491, 0                                 |  520 | %478 = phi i32 [ %509, %500 ], [ %57, %470 ]              
+ 534 | br i1 %490, label %493, label %518                         |  521 | %479 = phi i32 [ %508, %500 ], [ %56, %470 ]              
+ 535 | 493: ; preds = %483, %518                                  |  522 | %480 = phi i32 [ %506, %500 ], [ %55, %470 ]              
+ 536 | %494 = phi i32 [ %527, %518 ], [ %56, %483 ]               |  523 | %481 = bitcast i32 %480 to float                          
+ 537 | %495 = phi i32 [ %526, %518 ], [ %57, %483 ]               |  524 | %482 = bitcast i32 %478 to float                          
+ 538 | %496 = phi i32 [ %524, %518 ], [ %58, %483 ]               |  525 | br i1 %475, label %58, label %483                         
+ 539 | %497 = bitcast i32 %494 to float                           |  526 | 483: ; preds = %477                                       
+ 540 | %498 = xor i1 %492, true                                   |  527 | %484 = bitcast i32 %479 to float                          
+ 541 | br i1 %492, label %499, label %60                          |  528 | %485 = call i1 @llvm.bifrost.isnan.i1.f32(float %481)     
+ 542 | 499: ; preds = %493                                        |  529 | %486 = fcmp one float %481, 0.000000e+00                  
+ 543 | %500 = bitcast i32 %495 to float                           |  530 | %487 = or i1 %486, %485                                   
+ 544 | %501 = bitcast i32 %496 to float                           |  531 | %488 = fcmp nsz contract malinnan oge float %45, %484     
+ 545 | %502 = call i1 @llvm.bifrost.isnan.i1.f32(float %501)      |  532 | %489 = or i1 %488, %487                                   
+ 546 | %503 = fcmp one float %501, 0.000000e+00                   |  533 | br i1 %489, label %58, label %490                         
+ 547 | %504 = or i1 %503, %502                                    |  534 | 490: ; preds = %483                                       
+ 548 | %505 = fcmp nsz contract malinnan oge float %44, %500      |  535 | %491 = call i1 @llvm.bifrost.isnan.i1.f32(float %482)     
+ 549 | %506 = or i1 %505, %504                                    |  536 | %492 = select i1 %491, float 0.000000e+00, float %482     
+ 550 | %507 = zext i1 %506 to i32                                 |  537 | %493 = call <4 x float> (float, float, i64, i32, i32, ...~
+ 551 | br i1 %506, label %60, label %508                          |  538 | %494 = call nsz malinnan float @llvm.fma.f32(float %49, f~
+ 552 | 508: ; preds = %499                                        |  539 | %495 = extractelement <4 x float> %493, i64 1             
+ 553 | %509 = call i1 @llvm.bifrost.isnan.i1.f32(float %497)      |  540 | %496 = bitcast float %495 to i32                          
+ 554 | %510 = select i1 %509, float 0.000000e+00, float %497      |  541 | %497 = extractelement <4 x float> %493, i64 0             
+ 555 | %511 = call <4 x float> (float, float, i64, i32, i32, ...~ |  542 | %498 = bitcast float %497 to i32                          
+ 556 | %512 = call nsz malinnan float @llvm.fma.f32(float %50, f~ |  543 | %499 = bitcast float %494 to i32                          
+ 557 | %513 = extractelement <4 x float> %511, i64 1              |  544 | br label %58                                              
+ 558 | %514 = bitcast float %513 to i32                           |  545 | 500: ; preds = %470                                       
+ 559 | %515 = extractelement <4 x float> %511, i64 0              |  546 | %501 = call i1 @llvm.bifrost.isnan.i1.f32(float %52)      
+ 560 | %516 = bitcast float %515 to i32                           |  547 | %502 = select i1 %501, float 0.000000e+00, float %52      
+ 561 | %517 = bitcast float %512 to i32                           |  548 | %503 = call <4 x float> (float, float, i64, i32, i32, ...~
+ 562 | br label %60                                               |  549 | %504 = call nsz malinnan float @llvm.fma.f32(float %49, f~
+ 563 | 518: ; preds = %483                                        |  550 | %505 = extractelement <4 x float> %503, i64 1             
+ 564 | %519 = call i1 @llvm.bifrost.isnan.i1.f32(float %59)       |  551 | %506 = bitcast float %505 to i32                          
+ 565 | %520 = select i1 %519, float 0.000000e+00, float %59       |  552 | %507 = extractelement <4 x float> %503, i64 0             
+ 566 | %521 = call <4 x float> (float, float, i64, i32, i32, ...~ |  553 | %508 = bitcast float %507 to i32                          
+ 567 | %522 = call nsz malinnan float @llvm.fma.f32(float %50, f~ |  554 | %509 = bitcast float %504 to i32                          
+ 568 | %523 = extractelement <4 x float> %521, i64 1              |  555 | br label %477                                             
+ 569 | %524 = bitcast float %523 to i32                           |  556 | 510: ; preds = %35                                        
+ 570 | %525 = extractelement <4 x float> %521, i64 0              |  557 | %511 = call i1 @llvm.bifrost.isnan.i1.f32(float %50)      
+ 571 | %526 = bitcast float %525 to i32                           |  558 | %512 = select i1 %511, float 0.000000e+00, float %50      
+ 572 | %527 = bitcast float %522 to i32                           |  559 | %513 = call <4 x float> (float, float, i64, i32, i32, ...~
+ 573 | br label %493                                              |  560 | %514 = call nsz malinnan float @llvm.fma.f32(float %49, f~
+ 574 | 528: ; preds = %34                                         |  561 | %515 = extractelement <4 x float> %513, i64 1             
+ 575 | %529 = call i1 @llvm.bifrost.isnan.i1.f32(float %51)       |  562 | %516 = extractelement <4 x float> %513, i64 0             
+ 576 | %530 = select i1 %529, float 0.000000e+00, float %51       |  563 | br label %51                                              
+ 577 | %531 = call <4 x float> (float, float, i64, i32, i32, ...~ |  564 | 517: ; preds = %31                                        
+ 578 | %532 = call nsz malinnan float @llvm.fma.f32(float %50, f~ |  565 | br label %262                                             
+ 579 | %533 = extractelement <4 x float> %531, i64 1              |  566 | 518: ; preds = %0                                         
+ 580 | %534 = bitcast float %533 to i32                           |  567 | %519 = call i1 @llvm.bifrost.isnan.i1.f32(float %21)      
+ 581 | %535 = extractelement <4 x float> %531, i64 0              |  568 | %520 = call i1 @llvm.bifrost.isnan.i1.f32(float %22)      
+ 582 | %536 = bitcast float %535 to i32                           |  569 | %521 = select i1 %519, float 0.000000e+00, float %21      
+ 583 | %537 = bitcast float %532 to i32                           |  570 | %522 = select i1 %520, float 0.000000e+00, float %22      
+ 584 | br label %55                                               |  571 | %523 = call <4 x float> (float, float, i64, i32, i32, ...~
+ 585 | 538: ; preds = %30                                         |  572 | %524 = extractelement <4 x float> %523, i64 0             
+ 586 | br label %264                                              |  573 | %525 = call i1 @llvm.bifrost.isnan.i1.f32(float %524)     
+ 587 | 539: ; preds = %0                                          |  574 | %526 = fcmp one float %524, 0.000000e+00                  
+ 588 | %540 = extractelement <4 x float> %20, i64 1               |  575 | %527 = or i1 %526, %525                                   
+ 589 | %541 = call i1 @llvm.bifrost.isnan.i1.f32(float %21)       |  576 | %528 = call float @llvm.bifrost.ld.uniform.f32(i32 %3, i3~
+ 590 | %542 = call i1 @llvm.bifrost.isnan.i1.f32(float %540)      |  577 | %529 = extractelement <4 x float> %523, i64 1             
+ 591 | %543 = select i1 %541, float 0.000000e+00, float %21       |  578 | %530 = fcmp nsz contract malinnan olt float %529, %528    
+ 592 | %544 = select i1 %542, float 0.000000e+00, float %540      |  579 | %531 = or i1 %530, %527                                   
+ 593 | %545 = call <4 x float> (float, float, i64, i32, i32, ...~ |  580 | %532 = call float @llvm.bifrost.ld.uniform.f32(i32 %2, i3~
+ 594 | %546 = extractelement <4 x float> %545, i64 0              |  581 | %533 = call nsz malinnan float @llvm.fma.f32(float %532, ~
+ 595 | %547 = call i1 @llvm.bifrost.isnan.i1.f32(float %546)      |  582 | br i1 %531, label %534, label %985                        
+ 596 | %548 = fcmp one float %546, 0.000000e+00                   |  583 | 534: ; preds = %518, %985                                 
+ 597 | %549 = or i1 %548, %547                                    |  584 | %535 = phi float [ %989, %985 ], [ %533, %518 ]           
+ 598 | %550 = call float @llvm.bifrost.ld.uniform.f32(i32 %3, i3~ |  585 | %536 = phi float [ %991, %985 ], [ %529, %518 ]           
+ 599 | %551 = extractelement <4 x float> %545, i64 1              |  586 | %537 = phi float [ %990, %985 ], [ %524, %518 ]           
+ 600 | %552 = fcmp nsz contract malinnan olt float %551, %550     |  587 | %538 = bitcast float %537 to i32                          
+ 601 | %553 = or i1 %552, %549                                    |  588 | %539 = bitcast float %536 to i32                          
+ 602 | %554 = zext i1 %553 to i32                                 |  589 | %540 = bitcast float %535 to i32                          
+ 603 | %555 = icmp eq i32 %554, 0                                 |  590 | br i1 %531, label %541, label %945                        
+ 604 | %556 = call float @llvm.bifrost.ld.uniform.f32(i32 %2, i3~ |  591 | 541: ; preds = %965, %958, %952, %534                     
+ 605 | %557 = call nsz malinnan float @llvm.fma.f32(float %556, ~ |  592 | %542 = phi i1 [ %531, %534 ], [ %964, %958 ], [ %964, %96~
+ 606 | %558 = bitcast float %546 to i32                           |  593 | %543 = phi i32 [ %538, %534 ], [ %955, %958 ], [ %971, %9~
+ 607 | %559 = bitcast float %551 to i32                           |  594 | %544 = phi i32 [ %539, %534 ], [ %954, %958 ], [ %973, %9~
+ 608 | %560 = bitcast float %557 to i32                           |  595 | %545 = phi i32 [ %540, %534 ], [ %953, %958 ], [ %974, %9~
+ 609 | br i1 %553, label %561, label %1024                        |  596 | %546 = phi i32 [ 0, %534 ], [ 0, %958 ], [ 0, %965 ], [ %~
+ 610 | 561: ; preds = %539, %1024                                 |  597 | %547 = phi i32 [ 0, %534 ], [ %955, %958 ], [ %955, %965 ~
+ 611 | %562 = phi i32 [ %1033, %1024 ], [ %560, %539 ]            |  598 | %548 = phi i32 [ 0, %534 ], [ %954, %958 ], [ %954, %965 ~
+ 612 | %563 = phi i32 [ %1032, %1024 ], [ %559, %539 ]            |  599 | %549 = phi i32 [ 0, %534 ], [ %953, %958 ], [ %953, %965 ~
+ 613 | %564 = phi i32 [ %1030, %1024 ], [ %558, %539 ]            |  600 | %550 = phi i1 [ false, %534 ], [ %950, %958 ], [ %950, %9~
+ 614 | %565 = bitcast i32 %562 to float                           |  601 | %551 = xor i1 %542, true                                  
+ 615 | br i1 %555, label %979, label %566                         |  602 | %552 = or i1 %550, %551                                   
+ 616 | 566: ; preds = %1004, %995, %989, %561                     |  603 | %553 = select i1 %550, i32 0, i32 %545                    
+ 617 | %567 = phi i32 [ %554, %561 ], [ %1003, %995 ], [ %1003, ~ |  604 | %554 = select i1 %550, i32 0, i32 %544                    
+ 618 | %568 = phi i32 [ %564, %561 ], [ %992, %995 ], [ %1010, %~ |  605 | %555 = select i1 %550, i32 0, i32 %543                    
+ 619 | %569 = phi i32 [ %563, %561 ], [ %991, %995 ], [ %1012, %~ |  606 | %556 = xor i1 %550, true                                  
+ 620 | %570 = phi i32 [ %562, %561 ], [ %990, %995 ], [ %1013, %~ |  607 | %557 = and i1 %542, %556                                  
+ 621 | %571 = phi i32 [ 0, %561 ], [ %987, %989 ], [ 0, %995 ], ~ |  608 | %558 = zext i1 %557 to i32                                
+ 622 | %572 = phi i32 [ 0, %561 ], [ %992, %989 ], [ %992, %995 ~ |  609 | %559 = bitcast i32 %545 to float                          
+ 623 | %573 = phi i32 [ 0, %561 ], [ %991, %989 ], [ %991, %995 ~ |  610 | %560 = select i1 %550, float 0.000000e+00, float %559     
+ 624 | %574 = phi i32 [ 0, %561 ], [ %990, %989 ], [ %990, %995 ~ |  611 | %561 = bitcast i32 %544 to float                          
+ 625 | %575 = phi i1 [ false, %561 ], [ %994, %989 ], [ %994, %9~ |  612 | %562 = select i1 %550, float 0.000000e+00, float %561     
+ 626 | %576 = icmp eq i32 %567, 0                                 |  613 | %563 = bitcast i32 %543 to float                          
+ 627 | %577 = select i1 %575, i1 false, i1 %576                   |  614 | %564 = select i1 %550, float 0.000000e+00, float %563     
+ 628 | %578 = or i1 %577, %575                                    |  615 | %565 = select i1 %550, i32 %549, i32 %545                 
+ 629 | %579 = select i1 %575, i32 0, i32 %570                     |  616 | %566 = select i1 %550, i32 %548, i32 %544                 
+ 630 | %580 = select i1 %575, i32 0, i32 %569                     |  617 | %567 = select i1 %550, i32 %547, i32 %543                 
+ 631 | %581 = select i1 %575, i32 0, i32 %568                     |  618 | br i1 %552, label %900, label %568                        
+ 632 | %582 = select i1 %575, i32 0, i32 %567                     |  619 | 568: ; preds = %918, %910, %901, %541                     
+ 633 | %583 = bitcast i32 %570 to float                           |  620 | %569 = phi i1 [ false, %541 ], [ %909, %901 ], [ %909, %9~
+ 634 | %584 = select i1 %575, float 0.000000e+00, float %583      |  621 | %570 = phi i32 [ 0, %541 ], [ %902, %901 ], [ %902, %910 ~
+ 635 | %585 = bitcast i32 %569 to float                           |  622 | %571 = phi i32 [ 0, %541 ], [ %905, %901 ], [ 0, %910 ], ~
+ 636 | %586 = select i1 %575, float 0.000000e+00, float %585      |  623 | %572 = phi i32 [ 0, %541 ], [ %903, %901 ], [ %903, %910 ~
+ 637 | %587 = bitcast i32 %568 to float                           |  624 | %573 = phi i32 [ 0, %541 ], [ %904, %901 ], [ %904, %910 ~
+ 638 | %588 = select i1 %575, float 0.000000e+00, float %587      |  625 | %574 = phi i32 [ %553, %541 ], [ %902, %901 ], [ %902, %9~
+ 639 | %589 = select i1 %575, i32 %574, i32 %570                  |  626 | %575 = phi i32 [ %554, %541 ], [ %903, %901 ], [ %903, %9~
+ 640 | %590 = select i1 %575, i32 %573, i32 %569                  |  627 | %576 = phi i32 [ %555, %541 ], [ %904, %901 ], [ %904, %9~
+ 641 | %591 = select i1 %575, i32 %572, i32 %568                  |  628 | %577 = phi i32 [ %558, %541 ], [ %558, %901 ], [ %917, %9~
+ 642 | br i1 %578, label %934, label %592                         |  629 | br i1 %569, label %578, label %878                        
+ 643 | 592: ; preds = %952, %943, %935, %566                      |  630 | 578: ; preds = %890, %882, %878, %568                     
+ 644 | %593 = phi i1 [ false, %566 ], [ %942, %935 ], [ %942, %9~ |  631 | %579 = phi i32 [ %570, %568 ], [ %574, %882 ], [ %899, %8~
+ 645 | %594 = phi i32 [ 0, %566 ], [ %936, %935 ], [ %936, %943 ~ |  632 | %580 = phi i32 [ %571, %568 ], [ %889, %882 ], [ %889, %8~
+ 646 | %595 = phi i32 [ 0, %566 ], [ %939, %935 ], [ 0, %943 ], ~ |  633 | %581 = phi i32 [ %572, %568 ], [ %575, %882 ], [ %898, %8~
+ 647 | %596 = phi i32 [ 0, %566 ], [ %937, %935 ], [ %937, %943 ~ |  634 | %582 = phi i32 [ %573, %568 ], [ %576, %882 ], [ %896, %8~
+ 648 | %597 = phi i32 [ 0, %566 ], [ %938, %935 ], [ %938, %943 ~ |  635 | %583 = bitcast i32 %582 to float                          
+ 649 | %598 = phi i32 [ %579, %566 ], [ %936, %943 ], [ %961, %9~ |  636 | %584 = bitcast i32 %581 to float                          
+ 650 | %599 = phi i32 [ %580, %566 ], [ %937, %943 ], [ %960, %9~ |  637 | %585 = bitcast i32 %579 to float                          
+ 651 | %600 = phi i32 [ %581, %566 ], [ %938, %943 ], [ %958, %9~ |  638 | %586 = fcmp one float %583, 0.000000e+00                  
+ 652 | %601 = phi i32 [ %582, %566 ], [ %951, %943 ], [ %951, %9~ |  639 | %587 = call i1 @llvm.bifrost.isnan.i1.f32(float %583)     
+ 653 | br i1 %593, label %602, label %912                         |  640 | %588 = or i1 %586, %587                                   
+ 654 | 602: ; preds = %924, %915, %912, %592                      |  641 | %589 = fcmp nsz contract malinnan ogt float %528, %584    
+ 655 | %603 = phi i32 [ %594, %592 ], [ %598, %915 ], [ %933, %9~ |  642 | %590 = or i1 %589, %588                                   
+ 656 | %604 = phi i32 [ %595, %592 ], [ %923, %915 ], [ %923, %9~ |  643 | %591 = icmp ne i32 %580, 0                                
+ 657 | %605 = phi i32 [ %596, %592 ], [ %599, %915 ], [ %932, %9~ |  644 | %592 = or i1 %591, %590                                   
+ 658 | %606 = phi i32 [ %597, %592 ], [ %600, %915 ], [ %930, %9~ |  645 | br i1 %592, label %593, label %868                        
+ 659 | %607 = bitcast i32 %606 to float                           |  646 | 593: ; preds = %578, %868                                 
+ 660 | %608 = bitcast i32 %605 to float                           |  647 | %594 = phi i32 [ %877, %868 ], [ %579, %578 ]             
+ 661 | %609 = fcmp one float %607, 0.000000e+00                   |  648 | %595 = phi i32 [ %876, %868 ], [ %581, %578 ]             
+ 662 | %610 = call i1 @llvm.bifrost.isnan.i1.f32(float %607)      |  649 | %596 = phi i32 [ %874, %868 ], [ %582, %578 ]             
+ 663 | %611 = or i1 %609, %610                                    |  650 | %597 = bitcast i32 %596 to float                          
+ 664 | %612 = fcmp nsz contract malinnan ogt float %550, %608     |  651 | %598 = bitcast i32 %595 to float                          
+ 665 | %613 = or i1 %612, %611                                    |  652 | %599 = bitcast i32 %594 to float                          
+ 666 | %614 = icmp ne i32 %604, 0                                 |  653 | %600 = call nsz malinnan float @llvm.fma.f32(float %597, ~
+ 667 | %615 = or i1 %614, %613                                    |  654 | %601 = call nsz malinnan float @llvm.fma.f32(float %598, ~
+ 668 | br i1 %615, label %616, label %901                         |  655 | %602 = call i1 @llvm.bifrost.isnan.i1.f32(float %23)      
+ 669 | 616: ; preds = %602, %901                                  |  656 | %603 = call i1 @llvm.bifrost.isnan.i1.f32(float %24)      
+ 670 | %617 = phi i32 [ %911, %901 ], [ %603, %602 ]              |  657 | %604 = select i1 %602, float 0.000000e+00, float %23      
+ 671 | %618 = phi i32 [ %910, %901 ], [ %605, %602 ]              |  658 | %605 = select i1 %603, float 0.000000e+00, float %24      
+ 672 | %619 = phi i32 [ %908, %901 ], [ %606, %602 ]              |  659 | %606 = call <4 x float> (float, float, i64, i32, i32, ...~
+ 673 | %620 = bitcast i32 %619 to float                           |  660 | %607 = call i1 @llvm.bifrost.isnan.i1.f32(float %600)     
+ 674 | %621 = bitcast i32 %618 to float                           |  661 | %608 = call i1 @llvm.bifrost.isnan.i1.f32(float %601)     
+ 675 | %622 = bitcast i32 %617 to float                           |  662 | %609 = select i1 %607, float 0.000000e+00, float %600     
+ 676 | %623 = call nsz malinnan float @llvm.fma.f32(float %620, ~ |  663 | %610 = select i1 %608, float 0.000000e+00, float %601     
+ 677 | %624 = call nsz malinnan float @llvm.fma.f32(float %621, ~ |  664 | %611 = call <4 x float> (float, float, i64, i32, i32, ...~
+ 678 | %625 = call i1 @llvm.bifrost.isnan.i1.f32(float %22)       |  665 | %612 = extractelement <4 x float> %611, i64 0             
+ 679 | %626 = call i1 @llvm.bifrost.isnan.i1.f32(float %23)       |  666 | %613 = call nsz malinnan float @llvm.fma.f32(float %532, ~
+ 680 | %627 = select i1 %625, float 0.000000e+00, float %22       |  667 | %614 = extractelement <4 x float> %606, i64 0             
+ 681 | %628 = select i1 %626, float 0.000000e+00, float %23       |  668 | %615 = fcmp one float %614, 0.000000e+00                  
+ 682 | %629 = call <4 x float> (float, float, i64, i32, i32, ...~ |  669 | %616 = call i1 @llvm.bifrost.isnan.i1.f32(float %614)     
+ 683 | %630 = call i1 @llvm.bifrost.isnan.i1.f32(float %623)      |  670 | %617 = or i1 %615, %616                                   
+ 684 | %631 = call i1 @llvm.bifrost.isnan.i1.f32(float %624)      |  671 | %618 = call float @llvm.bifrost.ld.uniform.f32(i32 %3, i3~
+ 685 | %632 = select i1 %630, float 0.000000e+00, float %623      |  672 | %619 = call nsz malinnan float @llvm.fma.f32(float %612, ~
+ 686 | %633 = select i1 %631, float 0.000000e+00, float %624      |  673 | %620 = call nsz malinnan float @llvm.fma.f32(float %619, ~
+ 687 | %634 = call <4 x float> (float, float, i64, i32, i32, ...~ |  674 | %621 = extractelement <4 x float> %606, i64 1             
+ 688 | %635 = extractelement <4 x float> %634, i64 0              |  675 | %622 = fcmp nsz contract malinnan ole float %621, %528    
+ 689 | %636 = call nsz malinnan float @llvm.fma.f32(float %556, ~ |  676 | %623 = or i1 %622, %617                                   
+ 690 | %637 = extractelement <4 x float> %629, i64 0              |  677 | br i1 %623, label %624, label %862                        
+ 691 | %638 = fcmp one float %637, 0.000000e+00                   |  678 | 624: ; preds = %593, %862                                 
+ 692 | %639 = call i1 @llvm.bifrost.isnan.i1.f32(float %637)      |  679 | %625 = phi float [ %614, %593 ], [ %866, %862 ]           
+ 693 | %640 = or i1 %638, %639                                    |  680 | %626 = phi float [ %621, %593 ], [ %867, %862 ]           
+ 694 | %641 = call float @llvm.bifrost.ld.uniform.f32(i32 %3, i3~ |  681 | %627 = bitcast float %626 to i32                          
+ 695 | %642 = call nsz malinnan float @llvm.fma.f32(float %635, ~ |  682 | %628 = bitcast float %625 to i32                          
+ 696 | %643 = call nsz malinnan float @llvm.fma.f32(float %642, ~ |  683 | %629 = call nsz malinnan float @llvm.fma.f32(float %532, ~
+ 697 | %644 = extractelement <4 x float> %629, i64 1              |  684 | %630 = select i1 %623, float %613, float %629             
+ 698 | %645 = fcmp nsz contract malinnan ole float %644, %550     |  685 | %631 = bitcast float %630 to i32                          
+ 699 | %646 = or i1 %645, %640                                    |  686 | %632 = call i1 @llvm.bifrost.isnan.i1.f32(float %620)     
+ 700 | %647 = bitcast float %637 to i32                           |  687 | %633 = call i1 @llvm.bifrost.isnan.i1.f32(float %28)      
+ 701 | %648 = bitcast float %644 to i32                           |  688 | %634 = select i1 %632, float 0.000000e+00, float %620     
+ 702 | br i1 %646, label %649, label %893                         |  689 | %635 = select i1 %633, float 0.000000e+00, float %28      
+ 703 | 649: ; preds = %616, %893                                  |  690 | %636 = call <4 x float> (float, float, i64, i32, i32, ...~
+ 704 | %650 = phi i32 [ %647, %616 ], [ %898, %893 ]              |  691 | %637 = extractelement <4 x float> %636, i64 0             
+ 705 | %651 = phi i32 [ %648, %616 ], [ %900, %893 ]              |  692 | br i1 %623, label %638, label %822                        
+ 706 | %652 = bitcast float %636 to i32                           |  693 | 638: ; preds = %842, %835, %829, %624                     
+ 707 | %653 = call nsz malinnan float @llvm.fma.f32(float %556, ~ |  694 | %639 = phi i32 [ %628, %624 ], [ %832, %835 ], [ %848, %8~
+ 708 | %654 = bitcast float %653 to i32                           |  695 | %640 = phi i32 [ %627, %624 ], [ %831, %835 ], [ %850, %8~
+ 709 | %655 = select i1 %646, i32 %652, i32 %654                  |  696 | %641 = phi i1 [ %623, %624 ], [ %841, %835 ], [ %841, %84~
+ 710 | %656 = bitcast i32 %655 to float                           |  697 | %642 = phi i32 [ %631, %624 ], [ %830, %835 ], [ %851, %8~
+ 711 | %657 = zext i1 %646 to i32                                 |  698 | %643 = phi i32 [ 0, %624 ], [ 0, %835 ], [ 0, %842 ], [ %~
+ 712 | %658 = icmp eq i32 %657, 0                                 |  699 | %644 = phi i32 [ 0, %624 ], [ %832, %835 ], [ %832, %842 ~
+ 713 | %659 = call i1 @llvm.bifrost.isnan.i1.f32(float %643)      |  700 | %645 = phi i32 [ 0, %624 ], [ %831, %835 ], [ %831, %842 ~
+ 714 | %660 = call i1 @llvm.bifrost.isnan.i1.f32(float %27)       |  701 | %646 = phi i32 [ 0, %624 ], [ %830, %835 ], [ %830, %842 ~
+ 715 | %661 = select i1 %659, float 0.000000e+00, float %643      |  702 | %647 = phi i1 [ false, %624 ], [ %827, %835 ], [ %827, %8~
+ 716 | %662 = select i1 %660, float 0.000000e+00, float %27       |  703 | %648 = xor i1 %641, true                                  
+ 717 | %663 = call <4 x float> (float, float, i64, i32, i32, ...~ |  704 | %649 = or i1 %647, %648                                   
+ 718 | %664 = extractelement <4 x float> %663, i64 0              |  705 | %650 = select i1 %647, i32 0, i32 %642                    
+ 719 | br i1 %658, label %848, label %665                         |  706 | %651 = select i1 %647, i32 0, i32 %640                    
+ 720 | 665: ; preds = %873, %864, %858, %649                      |  707 | %652 = select i1 %647, i32 0, i32 %639                    
+ 721 | %666 = phi i32 [ %650, %649 ], [ %861, %864 ], [ %879, %8~ |  708 | %653 = xor i1 %647, true                                  
+ 722 | %667 = phi i32 [ %651, %649 ], [ %860, %864 ], [ %881, %8~ |  709 | %654 = and i1 %641, %653                                  
+ 723 | %668 = phi i32 [ %657, %649 ], [ %872, %864 ], [ %872, %8~ |  710 | %655 = zext i1 %654 to i32                                
+ 724 | %669 = phi i32 [ %655, %649 ], [ %859, %864 ], [ %882, %8~ |  711 | %656 = bitcast i32 %642 to float                          
+ 725 | %670 = phi i32 [ 0, %649 ], [ %856, %858 ], [ 0, %864 ], ~ |  712 | %657 = select i1 %647, float 0.000000e+00, float %656     
+ 726 | %671 = phi i32 [ 0, %649 ], [ %861, %858 ], [ %861, %864 ~ |  713 | %658 = bitcast i32 %640 to float                          
+ 727 | %672 = phi i32 [ 0, %649 ], [ %860, %858 ], [ %860, %864 ~ |  714 | %659 = select i1 %647, float 0.000000e+00, float %658     
+ 728 | %673 = phi i32 [ 0, %649 ], [ %859, %858 ], [ %859, %864 ~ |  715 | %660 = bitcast i32 %639 to float                          
+ 729 | %674 = phi i1 [ false, %649 ], [ %863, %858 ], [ %863, %8~ |  716 | %661 = select i1 %647, float 0.000000e+00, float %660     
+ 730 | %675 = icmp eq i32 %668, 0                                 |  717 | %662 = select i1 %647, i32 %646, i32 %642                 
+ 731 | %676 = select i1 %674, i1 false, i1 %675                   |  718 | %663 = select i1 %647, i32 %645, i32 %640                 
+ 732 | %677 = or i1 %676, %674                                    |  719 | %664 = select i1 %647, i32 %644, i32 %639                 
+ 733 | %678 = select i1 %674, i32 0, i32 %669                     |  720 | br i1 %649, label %777, label %665                        
+ 734 | %679 = select i1 %674, i32 0, i32 %667                     |  721 | 665: ; preds = %795, %787, %778, %638                     
+ 735 | %680 = select i1 %674, i32 0, i32 %666                     |  722 | %666 = phi i1 [ false, %638 ], [ %786, %778 ], [ %786, %7~
+ 736 | %681 = select i1 %674, i32 0, i32 %668                     |  723 | %667 = phi i32 [ 0, %638 ], [ %779, %778 ], [ %779, %787 ~
+ 737 | %682 = bitcast i32 %669 to float                           |  724 | %668 = phi i32 [ 0, %638 ], [ %782, %778 ], [ 0, %787 ], ~
+ 738 | %683 = select i1 %674, float 0.000000e+00, float %682      |  725 | %669 = phi i32 [ 0, %638 ], [ %780, %778 ], [ %780, %787 ~
+ 739 | %684 = bitcast i32 %667 to float                           |  726 | %670 = phi i32 [ 0, %638 ], [ %781, %778 ], [ %781, %787 ~
+ 740 | %685 = select i1 %674, float 0.000000e+00, float %684      |  727 | %671 = phi i32 [ %650, %638 ], [ %779, %778 ], [ %779, %7~
+ 741 | %686 = bitcast i32 %666 to float                           |  728 | %672 = phi i32 [ %651, %638 ], [ %780, %778 ], [ %780, %7~
+ 742 | %687 = select i1 %674, float 0.000000e+00, float %686      |  729 | %673 = phi i32 [ %652, %638 ], [ %781, %778 ], [ %781, %7~
+ 743 | %688 = select i1 %674, i32 %673, i32 %669                  |  730 | %674 = phi i32 [ %655, %638 ], [ %655, %778 ], [ %794, %7~
+ 744 | %689 = select i1 %674, i32 %672, i32 %667                  |  731 | br i1 %666, label %675, label %755                        
+ 745 | %690 = select i1 %674, i32 %671, i32 %666                  |  732 | 675: ; preds = %767, %759, %755, %665                     
+ 746 | br i1 %677, label %803, label %691                         |  733 | %676 = phi i32 [ %667, %665 ], [ %671, %759 ], [ %776, %7~
+ 747 | 691: ; preds = %821, %812, %804, %665                      |  734 | %677 = phi i32 [ %668, %665 ], [ %766, %759 ], [ %766, %7~
+ 748 | %692 = phi i1 [ false, %665 ], [ %811, %804 ], [ %811, %8~ |  735 | %678 = phi i32 [ %669, %665 ], [ %672, %759 ], [ %775, %7~
+ 749 | %693 = phi i32 [ 0, %665 ], [ %805, %804 ], [ %805, %812 ~ |  736 | %679 = phi i32 [ %670, %665 ], [ %673, %759 ], [ %773, %7~
+ 750 | %694 = phi i32 [ 0, %665 ], [ %808, %804 ], [ 0, %812 ], ~ |  737 | %680 = bitcast i32 %679 to float                          
+ 751 | %695 = phi i32 [ 0, %665 ], [ %806, %804 ], [ %806, %812 ~ |  738 | %681 = bitcast i32 %678 to float                          
+ 752 | %696 = phi i32 [ 0, %665 ], [ %807, %804 ], [ %807, %812 ~ |  739 | %682 = bitcast i32 %676 to float                          
+ 753 | %697 = phi i32 [ %678, %665 ], [ %805, %812 ], [ %830, %8~ |  740 | %683 = fcmp one float %680, 0.000000e+00                  
+ 754 | %698 = phi i32 [ %679, %665 ], [ %806, %812 ], [ %829, %8~ |  741 | %684 = call i1 @llvm.bifrost.isnan.i1.f32(float %680)     
+ 755 | %699 = phi i32 [ %680, %665 ], [ %807, %812 ], [ %827, %8~ |  742 | %685 = or i1 %683, %684                                   
+ 756 | %700 = phi i32 [ %681, %665 ], [ %820, %812 ], [ %820, %8~ |  743 | %686 = fcmp nsz contract malinnan oge float %528, %681    
+ 757 | br i1 %692, label %701, label %781                         |  744 | %687 = or i1 %686, %685                                   
+ 758 | 701: ; preds = %793, %784, %781, %691                      |  745 | %688 = icmp ne i32 %677, 0                                
+ 759 | %702 = phi i32 [ %693, %691 ], [ %697, %784 ], [ %802, %7~ |  746 | %689 = or i1 %688, %687                                   
+ 760 | %703 = phi i32 [ %694, %691 ], [ %792, %784 ], [ %792, %7~ |  747 | br i1 %689, label %690, label %745                        
+ 761 | %704 = phi i32 [ %695, %691 ], [ %698, %784 ], [ %801, %7~ |  748 | 690: ; preds = %675, %745                                 
+ 762 | %705 = phi i32 [ %696, %691 ], [ %699, %784 ], [ %799, %7~ |  749 | %691 = phi i32 [ %754, %745 ], [ %676, %675 ]             
+ 763 | %706 = bitcast i32 %705 to float                           |  750 | %692 = phi i32 [ %753, %745 ], [ %679, %675 ]             
+ 764 | %707 = bitcast i32 %704 to float                           |  751 | %693 = phi i32 [ %751, %745 ], [ %678, %675 ]             
+ 765 | %708 = fcmp one float %706, 0.000000e+00                   |  752 | %694 = bitcast i32 %693 to float                          
+ 766 | %709 = call i1 @llvm.bifrost.isnan.i1.f32(float %706)      |  753 | %695 = bitcast i32 %692 to float                          
+ 767 | %710 = or i1 %708, %709                                    |  754 | %696 = bitcast i32 %691 to float                          
+ 768 | %711 = fcmp nsz contract malinnan oge float %550, %707     |  755 | %697 = call nsz malinnan float @llvm.fma.f32(float %694, ~
+ 769 | %712 = or i1 %711, %710                                    |  756 | %698 = call nsz malinnan float @llvm.fma.f32(float %695, ~
+ 770 | %713 = icmp ne i32 %703, 0                                 |  757 | %699 = call i1 @llvm.bifrost.isnan.i1.f32(float %698)     
+ 771 | %714 = or i1 %713, %712                                    |  758 | %700 = call i1 @llvm.bifrost.isnan.i1.f32(float %697)     
+ 772 | br i1 %714, label %715, label %770                         |  759 | %701 = select i1 %699, float 0.000000e+00, float %698     
+ 773 | 715: ; preds = %701, %770                                  |  760 | %702 = select i1 %700, float 0.000000e+00, float %697     
+ 774 | %716 = phi i32 [ %780, %770 ], [ %702, %701 ]              |  761 | %703 = call <4 x float> (float, float, i64, i32, i32, ...~
+ 775 | %717 = phi i32 [ %779, %770 ], [ %705, %701 ]              |  762 | %704 = extractelement <4 x float> %703, i64 0             
+ 776 | %718 = phi i32 [ %777, %770 ], [ %704, %701 ]              |  763 | %705 = call nsz malinnan float @llvm.fma.f32(float %704, ~
+ 777 | %719 = bitcast i32 %718 to float                           |  764 | %706 = fneg nsz contract malinnan float %532              
+ 778 | %720 = bitcast i32 %717 to float                           |  765 | %707 = call nsz malinnan float @llvm.fma.f32(float %705, ~
+ 779 | %721 = bitcast i32 %716 to float                           |  766 | %708 = call i1 @llvm.bifrost.isnan.i1.f32(float %707)     
+ 780 | %722 = call nsz malinnan float @llvm.fma.f32(float %719, ~ |  767 | %709 = select i1 %708, float 0.000000e+00, float %707     
+ 781 | %723 = call nsz malinnan float @llvm.fma.f32(float %720, ~ |  768 | %710 = call <4 x float> (float, float, i64, i32, i32, ...~
+ 782 | %724 = call i1 @llvm.bifrost.isnan.i1.f32(float %723)      |  769 | %711 = extractelement <4 x float> %710, i64 0             
+ 783 | %725 = call i1 @llvm.bifrost.isnan.i1.f32(float %722)      |  770 | %712 = fmul nsz malinnan float %637, 4.000000e+00         
+ 784 | %726 = select i1 %724, float 0.000000e+00, float %723      |  771 | %713 = call nsz contract malinnan float @llvm.bifrost.fro~
+ 785 | %727 = select i1 %725, float 0.000000e+00, float %722      |  772 | %714 = extractelement <4 x float> %18, i64 0              
+ 786 | %728 = call <4 x float> (float, float, i64, i32, i32, ...~ |  773 | %715 = fneg nsz contract malinnan float %714              
+ 787 | %729 = extractelement <4 x float> %728, i64 0              |  774 | %716 = call float @llvm.bifrost.ld.uniform.f32(i32 %2, i3~
+ 788 | %730 = call nsz malinnan float @llvm.fma.f32(float %729, ~ |  775 | %717 = call nsz malinnan float @llvm.fma.f32(float %620, ~
+ 789 | %731 = fneg nsz contract malinnan float %556               |  776 | %718 = call nsz malinnan float @llvm.fma.f32(float %707, ~
+ 790 | %732 = call nsz malinnan float @llvm.fma.f32(float %730, ~ |  777 | %719 = call nsz contract malinnan float @llvm.bifrost.fro~
+ 791 | %733 = call i1 @llvm.bifrost.isnan.i1.f32(float %732)      |  778 | %720 = call nsz contract malinnan float @llvm.bifrost.fro~
+ 792 | %734 = select i1 %733, float 0.000000e+00, float %732      |  779 | %721 = call nsz contract malinnan float @llvm.fabs.f32(fl~
+ 793 | %735 = call <4 x float> (float, float, i64, i32, i32, ...~ |  780 | %722 = call nsz contract malinnan float @llvm.bifrost.rsq~
+ 794 | %736 = extractelement <4 x float> %735, i64 0              |  781 | %723 = call nsz contract malinnan float @llvm.fabs.f32(fl~
+ 795 | %737 = fmul nsz malinnan float %664, 4.000000e+00          |  782 | %724 = call nsz contract malinnan float @llvm.bifrost.rsq~
+ 796 | %738 = call nsz contract malinnan float @llvm.bifrost.fro~ |  783 | %725 = call nsz malinnan float @llvm.bifrost.recip.fast.f~
+ 797 | %739 = extractelement <4 x float> %18, i64 0               |  784 | %726 = call nsz malinnan float @llvm.fma.f32(float %713, ~
+ 798 | %740 = fneg nsz contract malinnan float %739               |  785 | %727 = call float @llvm.bifrost.ld.uniform.f32(i32 %3, i3~
+ 799 | %741 = call float @llvm.bifrost.ld.uniform.f32(i32 %2, i3~ |  786 | %728 = call nsz malinnan float @llvm.fma.f32(float %726, ~
+ 800 | %742 = call nsz malinnan float @llvm.fma.f32(float %643, ~ |  787 | %729 = fmul nsz malinnan float %711, 4.000000e+00         
+ 801 | %743 = call nsz malinnan float @llvm.fma.f32(float %732, ~ |  788 | %730 = call nsz contract malinnan float @llvm.bifrost.fro~
+ 802 | %744 = call nsz contract malinnan float @llvm.bifrost.fro~ |  789 | %731 = call nsz malinnan float @llvm.bifrost.recip.fast.f~
+ 803 | %745 = call nsz contract malinnan float @llvm.bifrost.fro~ |  790 | %732 = call nsz malinnan float @llvm.fma.f32(float %730, ~
+ 804 | %746 = call nsz contract malinnan float @llvm.fabs.f32(fl~ |  791 | %733 = call float @llvm.bifrost.ld.uniform.f32(i32 %3, i3~
+ 805 | %747 = call nsz contract malinnan float @llvm.bifrost.rsq~ |  792 | %734 = call nsz malinnan float @llvm.fma.f32(float %732, ~
+ 806 | %748 = call nsz contract malinnan float @llvm.fabs.f32(fl~ |  793 | %735 = call float @llvm.bifrost.ld.uniform.f32(i32 %2, i3~
+ 807 | %749 = call nsz contract malinnan float @llvm.bifrost.rsq~ |  794 | %736 = call float @llvm.bifrost.ld.uniform.f32(i32 %3, i3~
+ 808 | %750 = call nsz malinnan float @llvm.bifrost.recip.fast.f~ |  795 | %737 = call nsz malinnan float @llvm.fma.f32(float %735, ~
+ 809 | %751 = call nsz malinnan float @llvm.fma.f32(float %738, ~ |  796 | %738 = call i1 @llvm.bifrost.isnan.i1.f32(float %728)     
+ 810 | %752 = call float @llvm.bifrost.ld.uniform.f32(i32 %3, i3~ |  797 | %739 = call i1 @llvm.bifrost.isnan.i1.f32(float %737)     
+ 811 | %753 = call nsz malinnan float @llvm.fma.f32(float %751, ~ |  798 | %740 = select i1 %738, float 0.000000e+00, float %728     
+ 812 | %754 = fmul nsz malinnan float %736, 4.000000e+00          |  799 | %741 = select i1 %739, float 0.000000e+00, float %737     
+ 813 | %755 = call nsz contract malinnan float @llvm.bifrost.fro~ |  800 | %742 = call <4 x float> (float, float, i64, i32, i32, ...~
+ 814 | %756 = call nsz malinnan float @llvm.bifrost.recip.fast.f~ |  801 | %743 = extractelement <4 x float> %742, i64 0             
+ 815 | %757 = call nsz malinnan float @llvm.fma.f32(float %755, ~ |  802 | %744 = extractelement <4 x float> %742, i64 1             
+ 816 | %758 = call float @llvm.bifrost.ld.uniform.f32(i32 %3, i3~ |  803 | br label %31                                              
+ 817 | %759 = call nsz malinnan float @llvm.fma.f32(float %757, ~ |  804 | 745: ; preds = %675                                       
+ 818 | %760 = call float @llvm.bifrost.ld.uniform.f32(i32 %2, i3~ |  805 | %746 = call i1 @llvm.bifrost.isnan.i1.f32(float %682)     
+ 819 | %761 = call float @llvm.bifrost.ld.uniform.f32(i32 %3, i3~ |  806 | %747 = select i1 %746, float 0.000000e+00, float %682     
+ 820 | %762 = call nsz malinnan float @llvm.fma.f32(float %760, ~ |  807 | %748 = call <4 x float> (float, float, i64, i32, i32, ...~
+ 821 | %763 = call i1 @llvm.bifrost.isnan.i1.f32(float %753)      |  808 | %749 = call nsz malinnan float @llvm.fma.f32(float %532, ~
+ 822 | %764 = call i1 @llvm.bifrost.isnan.i1.f32(float %762)      |  809 | %750 = extractelement <4 x float> %748, i64 1             
+ 823 | %765 = select i1 %763, float 0.000000e+00, float %753      |  810 | %751 = bitcast float %750 to i32                          
+ 824 | %766 = select i1 %764, float 0.000000e+00, float %762      |  811 | %752 = extractelement <4 x float> %748, i64 0             
+ 825 | %767 = call <4 x float> (float, float, i64, i32, i32, ...~ |  812 | %753 = bitcast float %752 to i32                          
+ 826 | %768 = extractelement <4 x float> %767, i64 0              |  813 | %754 = bitcast float %749 to i32                          
+ 827 | %769 = extractelement <4 x float> %767, i64 1              |  814 | br label %690                                             
+ 828 | br label %30                                               |  815 | 755: ; preds = %665                                       
+ 829 | 770: ; preds = %701                                        |  816 | %756 = bitcast i32 %673 to float                          
+ 830 | %771 = bitcast i32 %702 to float                           |  817 | %757 = bitcast i32 %671 to float                          
+ 831 | %772 = call i1 @llvm.bifrost.isnan.i1.f32(float %771)      |  818 | %758 = icmp eq i32 %674, 0                                
+ 832 | %773 = select i1 %772, float 0.000000e+00, float %771      |  819 | br i1 %758, label %759, label %675                        
+ 833 | %774 = call <4 x float> (float, float, i64, i32, i32, ...~ |  820 | 759: ; preds = %755                                       
+ 834 | %775 = call nsz malinnan float @llvm.fma.f32(float %556, ~ |  821 | %760 = bitcast i32 %672 to float                          
+ 835 | %776 = extractelement <4 x float> %774, i64 1              |  822 | %761 = call i1 @llvm.bifrost.isnan.i1.f32(float %756)     
+ 836 | %777 = bitcast float %776 to i32                           |  823 | %762 = fcmp one float %756, 0.000000e+00                  
+ 837 | %778 = extractelement <4 x float> %774, i64 0              |  824 | %763 = or i1 %762, %761                                   
+ 838 | %779 = bitcast float %778 to i32                           |  825 | %764 = fcmp nsz contract malinnan oge float %528, %760    
+ 839 | %780 = bitcast float %775 to i32                           |  826 | %765 = or i1 %764, %763                                   
+ 840 | br label %715                                              |  827 | %766 = zext i1 %765 to i32                                
+ 841 | 781: ; preds = %691                                        |  828 | br i1 %765, label %675, label %767                        
+ 842 | %782 = bitcast i32 %697 to float                           |  829 | 767: ; preds = %759                                       
+ 843 | %783 = icmp eq i32 %700, 0                                 |  830 | %768 = call i1 @llvm.bifrost.isnan.i1.f32(float %757)     
+ 844 | br i1 %783, label %784, label %701                         |  831 | %769 = select i1 %768, float 0.000000e+00, float %757     
+ 845 | 784: ; preds = %781                                        |  832 | %770 = call <4 x float> (float, float, i64, i32, i32, ...~
+ 846 | %785 = bitcast i32 %698 to float                           |  833 | %771 = call nsz malinnan float @llvm.fma.f32(float %532, ~
+ 847 | %786 = bitcast i32 %699 to float                           |  834 | %772 = extractelement <4 x float> %770, i64 0             
+ 848 | %787 = call i1 @llvm.bifrost.isnan.i1.f32(float %786)      |  835 | %773 = bitcast float %772 to i32                          
+ 849 | %788 = fcmp one float %786, 0.000000e+00                   |  836 | %774 = extractelement <4 x float> %770, i64 1             
+ 850 | %789 = or i1 %788, %787                                    |  837 | %775 = bitcast float %774 to i32                          
+ 851 | %790 = fcmp nsz contract malinnan oge float %550, %785     |  838 | %776 = bitcast float %771 to i32                          
+     |                                                            |  839 | br label %675                                             
+     |                                                            |  840 | 777: ; preds = %638                                       
+     |                                                            |  841 | br i1 %647, label %778, label %805                        
+     |                                                            |  842 | 778: ; preds = %777, %805, %812                           
+     |                                                            |  843 | %779 = phi i32 [ %662, %805 ], [ %821, %812 ], [ %662, %7~
+     |                                                            |  844 | %780 = phi i32 [ %663, %805 ], [ %820, %812 ], [ %663, %7~
+     |                                                            |  845 | %781 = phi i32 [ %664, %805 ], [ %818, %812 ], [ %664, %7~
+     |                                                            |  846 | %782 = phi i32 [ %811, %805 ], [ %811, %812 ], [ %643, %7~
+     |                                                            |  847 | %783 = bitcast i32 %781 to float                          
+     |                                                            |  848 | %784 = bitcast i32 %779 to float                          
+     |                                                            |  849 | %785 = icmp eq i32 %782, 0                                
+     |                                                            |  850 | %786 = xor i1 %785, true                                  
+     |                                                            |  851 | br i1 %785, label %787, label %665                        
+     |                                                            |  852 | 787: ; preds = %778                                       
+     |                                                            |  853 | %788 = bitcast i32 %780 to float                          
+     |                                                            |  854 | %789 = call i1 @llvm.bifrost.isnan.i1.f32(float %783)     
+     |                                                            |  855 | %790 = fcmp one float %783, 0.000000e+00                  
+ 852   %791 = or i1 %790, %789                                    |  856   %791 = or i1 %790, %789                                   
+ 853 | %792 = zext i1 %791 to i32                                 |  857 | %792 = fcmp nsz contract malinnan oge float %528, %788    
+ 854 | br i1 %791, label %701, label %793                         |  858 | %793 = or i1 %792, %791                                   
+ 855 | 793: ; preds = %784                                        |  859 | %794 = zext i1 %793 to i32                                
+ 856 | %794 = call i1 @llvm.bifrost.isnan.i1.f32(float %782)      |  860 | br i1 %793, label %665, label %795                        
+ 857 | %795 = select i1 %794, float 0.000000e+00, float %782      |  861 | 795: ; preds = %787                                       
+ 858 | %796 = call <4 x float> (float, float, i64, i32, i32, ...~ |  862 | %796 = call i1 @llvm.bifrost.isnan.i1.f32(float %784)     
+ 859 | %797 = call nsz malinnan float @llvm.fma.f32(float %556, ~ |  863 | %797 = select i1 %796, float 0.000000e+00, float %784     
+ 860 | %798 = extractelement <4 x float> %796, i64 0              |  864 | %798 = call <4 x float> (float, float, i64, i32, i32, ...~
+ 861 | %799 = bitcast float %798 to i32                           |  865 | %799 = call nsz malinnan float @llvm.fma.f32(float %532, ~
+ 862 | %800 = extractelement <4 x float> %796, i64 1              |  866 | %800 = extractelement <4 x float> %798, i64 0             
+ 863   %801 = bitcast float %800 to i32                           |  867   %801 = bitcast float %800 to i32                          
+ 864 | %802 = bitcast float %797 to i32                           |  868 | %802 = extractelement <4 x float> %798, i64 1             
+ 865 | br label %701                                              |  869 | %803 = bitcast float %802 to i32                          
+ 866 | 803: ; preds = %665                                        |  870 | %804 = bitcast float %799 to i32                          
+ 867 | br i1 %674, label %804, label %831                         |      |                                                           
+ 868 | 804: ; preds = %803, %831, %838                            |      |                                                           
+ 869 | %805 = phi i32 [ %688, %831 ], [ %847, %838 ], [ %688, %8~ |      |                                                           
+ 870 | %806 = phi i32 [ %689, %831 ], [ %846, %838 ], [ %689, %8~ |      |                                                           
+ 871 | %807 = phi i32 [ %690, %831 ], [ %844, %838 ], [ %690, %8~ |      |                                                           
+ 872 | %808 = phi i32 [ %837, %831 ], [ %837, %838 ], [ %670, %8~ |      |                                                           
+ 873 | %809 = bitcast i32 %805 to float                           |      |                                                           
+ 874 | %810 = icmp eq i32 %808, 0                                 |      |                                                           
+ 875 | %811 = xor i1 %810, true                                   |      |                                                           
+ 876 | br i1 %810, label %812, label %691                         |      |                                                           
+ 877 | 812: ; preds = %804                                        |      |                                                           
+ 878 | %813 = bitcast i32 %806 to float                           |      |                                                           
+ 879 | %814 = bitcast i32 %807 to float                           |      |                                                           
+ 880 | %815 = call i1 @llvm.bifrost.isnan.i1.f32(float %814)      |      |                                                           
+ 881 | %816 = fcmp one float %814, 0.000000e+00                   |      |                                                           
+ 882 | %817 = or i1 %816, %815                                    |      |                                                           
+ 883 | %818 = fcmp nsz contract malinnan oge float %550, %813     |      |                                                           
+ 884 | %819 = or i1 %818, %817                                    |      |                                                           
+ 885 | %820 = zext i1 %819 to i32                                 |      |                                                           
+ 886 | br i1 %819, label %691, label %821                         |      |                                                           
+ 887 | 821: ; preds = %812                                        |      |                                                           
+ 888 | %822 = call i1 @llvm.bifrost.isnan.i1.f32(float %809)      |      |                                                           
+ 889 | %823 = select i1 %822, float 0.000000e+00, float %809      |      |                                                           
+ 890 | %824 = call <4 x float> (float, float, i64, i32, i32, ...~ |      |                                                           
+ 891 | %825 = call nsz malinnan float @llvm.fma.f32(float %556, ~ |      |                                                           
+ 892 | %826 = extractelement <4 x float> %824, i64 0              |      |                                                           
+ 893 | %827 = bitcast float %826 to i32                           |      |                                                           
+ 894 | %828 = extractelement <4 x float> %824, i64 1              |      |                                                           
+ 895 | %829 = bitcast float %828 to i32                           |      |                                                           
+ 896 | %830 = bitcast float %825 to i32                           |      |                                                           
+ 897 | br label %691                                              |      |                                                           
+ 898 | 831: ; preds = %803                                        |      |                                                           
+ 899 | %832 = call i1 @llvm.bifrost.isnan.i1.f32(float %687)      |      |                                                           
+ 900 | %833 = fcmp one float %687, 0.000000e+00                   |      |                                                           
+ 901 | %834 = or i1 %833, %832                                    |      |                                                           
+ 902 | %835 = fcmp nsz contract malinnan ole float %685, %550     |      |                                                           
+ 903 | %836 = or i1 %835, %834                                    |      |                                                           
+ 904 | %837 = select i1 %836, i32 1, i32 %681                     |      |                                                           
+ 905 | br i1 %836, label %804, label %838                         |      |                                                           
+ 906 | 838: ; preds = %831                                        |      |                                                           
+ 907 | %839 = call i1 @llvm.bifrost.isnan.i1.f32(float %683)      |      |                                                           
+ 908 | %840 = select i1 %839, float 0.000000e+00, float %683      |      |                                                           
+ 909 | %841 = call <4 x float> (float, float, i64, i32, i32, ...~ |      |                                                           
+ 910 | %842 = call nsz malinnan float @llvm.fma.f32(float %556, ~ |      |                                                           
+ 911 | %843 = extractelement <4 x float> %841, i64 0              |      |                                                           
+ 912 | %844 = bitcast float %843 to i32                           |      |                                                           
+ 913 | %845 = extractelement <4 x float> %841, i64 1              |      |                                                           
+ 914 | %846 = bitcast float %845 to i32                           |      |                                                           
+ 915 | %847 = bitcast float %842 to i32                           |      |                                                           
+ 916 | br label %804                                              |      |                                                           
+ 917 | 848: ; preds = %649                                        |      |                                                           
+ 918 | %849 = bitcast i32 %651 to float                           |      |                                                           
+ 919 | %850 = bitcast i32 %650 to float                           |      |                                                           
+ 920 | %851 = call i1 @llvm.bifrost.isnan.i1.f32(float %850)      |      |                                                           
+ 921 | %852 = fcmp one float %850, 0.000000e+00                   |      |                                                           
+ 922 | %853 = or i1 %852, %851                                    |      |                                                           
+ 923 | %854 = fcmp nsz contract malinnan oge float %550, %849     |      |                                                           
+ 924 | %855 = or i1 %854, %853                                    |      |                                                           
+ 925 | %856 = zext i1 %855 to i32                                 |      |                                                           
+ 926 | %857 = icmp eq i32 %856, 0                                 |      |                                                           
+ 927 | br i1 %855, label %858, label %883                         |      |                                                           
+ 928 | 858: ; preds = %848, %883                                  |      |                                                           
+ 929 | %859 = phi i32 [ %892, %883 ], [ %655, %848 ]              |      |                                                           
+ 930 | %860 = phi i32 [ %891, %883 ], [ %651, %848 ]              |      |                                                           
+ 931 | %861 = phi i32 [ %889, %883 ], [ %650, %848 ]              |      |                                                           
+ 932 | %862 = bitcast i32 %859 to float                           |      |                                                           
+ 933 | %863 = xor i1 %857, true                                   |      |                                                           
+ 934 | br i1 %857, label %864, label %665                         |      |                                                           
+ 935 | 864: ; preds = %858                                        |      |                                                           
+ 936 | %865 = bitcast i32 %860 to float                           |      |                                                           
+ 937 | %866 = bitcast i32 %861 to float                           |      |                                                           
+ 938 | %867 = call i1 @llvm.bifrost.isnan.i1.f32(float %866)      |      |                                                           
+ 939 | %868 = fcmp one float %866, 0.000000e+00                   |      |                                                           
+ 940 | %869 = or i1 %868, %867                                    |      |                                                           
+ 941 | %870 = fcmp nsz contract malinnan oge float %550, %865     |      |                                                           
+ 942 | %871 = or i1 %870, %869                                    |      |                                                           
+ 943 | %872 = zext i1 %871 to i32                                 |      |                                                           
+ 944 | br i1 %871, label %665, label %873                         |      |                                                           
+ 945 | 873: ; preds = %864                                        |      |                                                           
+ 946 | %874 = call i1 @llvm.bifrost.isnan.i1.f32(float %862)      |      |                                                           
+ 947 | %875 = select i1 %874, float 0.000000e+00, float %862      |      |                                                           
+ 948 | %876 = call <4 x float> (float, float, i64, i32, i32, ...~ |      |                                                           
+ 949 | %877 = call nsz malinnan float @llvm.fma.f32(float %556, ~ |      |                                                           
+ 950 | %878 = extractelement <4 x float> %876, i64 0              |      |                                                           
+ 951 | %879 = bitcast float %878 to i32                           |      |                                                           
+ 952 | %880 = extractelement <4 x float> %876, i64 1              |      |                                                           
+ 953 | %881 = bitcast float %880 to i32                           |      |                                                           
+ 954 | %882 = bitcast float %877 to i32                           |      |                                                           
+ 955   br label %665                                              |  871   br label %665                                             
+ 956 | 883: ; preds = %848                                        |  872 | 805: ; preds = %777                                       
+ 957 | %884 = call i1 @llvm.bifrost.isnan.i1.f32(float %656)      |  873 | %806 = call i1 @llvm.bifrost.isnan.i1.f32(float %661)     
+ 958 | %885 = select i1 %884, float 0.000000e+00, float %656      |  874 | %807 = fcmp one float %661, 0.000000e+00                  
+ 959 | %886 = call <4 x float> (float, float, i64, i32, i32, ...~ |  875 | %808 = or i1 %807, %806                                   
+ 960 | %887 = call nsz malinnan float @llvm.fma.f32(float %556, ~ |  876 | %809 = fcmp nsz contract malinnan ole float %659, %528    
+ 961 | %888 = extractelement <4 x float> %886, i64 0              |  877 | %810 = or i1 %809, %808                                   
+ 962 | %889 = bitcast float %888 to i32                           |  878 | %811 = select i1 %810, i32 1, i32 %655                    
+ 963 | %890 = extractelement <4 x float> %886, i64 1              |  879 | br i1 %810, label %778, label %812                        
+ 964 | %891 = bitcast float %890 to i32                           |  880 | 812: ; preds = %805                                       
+ 965 | %892 = bitcast float %887 to i32                           |  881 | %813 = call i1 @llvm.bifrost.isnan.i1.f32(float %657)     
+ 966 | br label %858                                              |  882 | %814 = select i1 %813, float 0.000000e+00, float %657     
+ 967 | 893: ; preds = %616                                        |  883 | %815 = call <4 x float> (float, float, i64, i32, i32, ...~
+ 968 | %894 = call i1 @llvm.bifrost.isnan.i1.f32(float %636)      |  884 | %816 = call nsz malinnan float @llvm.fma.f32(float %532, ~
+ 969 | %895 = select i1 %894, float 0.000000e+00, float %636      |  885 | %817 = extractelement <4 x float> %815, i64 0             
+ 970 | %896 = call <4 x float> (float, float, i64, i32, i32, ...~ |  886 | %818 = bitcast float %817 to i32                          
+ 971 | %897 = extractelement <4 x float> %896, i64 0              |  887 | %819 = extractelement <4 x float> %815, i64 1             
+     |                                                            |  888 | %820 = bitcast float %819 to i32                          
+     |                                                            |  889 | %821 = bitcast float %816 to i32                          
+     |                                                            |  890 | br label %778                                             
+     |                                                            |  891 | 822: ; preds = %624                                       
+     |                                                            |  892 | %823 = call i1 @llvm.bifrost.isnan.i1.f32(float %625)     
+     |                                                            |  893 | %824 = fcmp one float %625, 0.000000e+00                  
+     |                                                            |  894 | %825 = or i1 %824, %823                                   
+     |                                                            |  895 | %826 = fcmp nsz contract malinnan ole float %626, %528    
+     |                                                            |  896 | %827 = or i1 %826, %825                                   
+     |                                                            |  897 | %828 = zext i1 %827 to i32                                
+     |                                                            |  898 | br i1 %827, label %829, label %852                        
+     |                                                            |  899 | 829: ; preds = %822, %852                                 
+     |                                                            |  900 | %830 = phi i32 [ %861, %852 ], [ %631, %822 ]             
+     |                                                            |  901 | %831 = phi i32 [ %860, %852 ], [ %627, %822 ]             
+     |                                                            |  902 | %832 = phi i32 [ %858, %852 ], [ %628, %822 ]             
+     |                                                            |  903 | %833 = bitcast i32 %832 to float                          
+     |                                                            |  904 | %834 = bitcast i32 %830 to float                          
+     |                                                            |  905 | br i1 %827, label %638, label %835                        
+     |                                                            |  906 | 835: ; preds = %829                                       
+     |                                                            |  907 | %836 = bitcast i32 %831 to float                          
+     |                                                            |  908 | %837 = call i1 @llvm.bifrost.isnan.i1.f32(float %833)     
+     |                                                            |  909 | %838 = fcmp one float %833, 0.000000e+00                  
+     |                                                            |  910 | %839 = or i1 %838, %837                                   
+     |                                                            |  911 | %840 = fcmp nsz contract malinnan oge float %528, %836    
+     |                                                            |  912 | %841 = or i1 %840, %839                                   
+     |                                                            |  913 | br i1 %841, label %638, label %842                        
+     |                                                            |  914 | 842: ; preds = %835                                       
+     |                                                            |  915 | %843 = call i1 @llvm.bifrost.isnan.i1.f32(float %834)     
+     |                                                            |  916 | %844 = select i1 %843, float 0.000000e+00, float %834     
+     |                                                            |  917 | %845 = call <4 x float> (float, float, i64, i32, i32, ...~
+     |                                                            |  918 | %846 = call nsz malinnan float @llvm.fma.f32(float %532, ~
+     |                                                            |  919 | %847 = extractelement <4 x float> %845, i64 0             
+     |                                                            |  920 | %848 = bitcast float %847 to i32                          
+     |                                                            |  921 | %849 = extractelement <4 x float> %845, i64 1             
+     |                                                            |  922 | %850 = bitcast float %849 to i32                          
+     |                                                            |  923 | %851 = bitcast float %846 to i32                          
+     |                                                            |  924 | br label %638                                             
+     |                                                            |  925 | 852: ; preds = %822                                       
+     |                                                            |  926 | %853 = call i1 @llvm.bifrost.isnan.i1.f32(float %630)     
+     |                                                            |  927 | %854 = select i1 %853, float 0.000000e+00, float %630     
+     |                                                            |  928 | %855 = call <4 x float> (float, float, i64, i32, i32, ...~
+     |                                                            |  929 | %856 = call nsz malinnan float @llvm.fma.f32(float %532, ~
+     |                                                            |  930 | %857 = extractelement <4 x float> %855, i64 0             
+     |                                                            |  931 | %858 = bitcast float %857 to i32                          
+     |                                                            |  932 | %859 = extractelement <4 x float> %855, i64 1             
+     |                                                            |  933 | %860 = bitcast float %859 to i32                          
+     |                                                            |  934 | %861 = bitcast float %856 to i32                          
+     |                                                            |  935 | br label %829                                             
+     |                                                            |  936 | 862: ; preds = %593                                       
+     |                                                            |  937 | %863 = call i1 @llvm.bifrost.isnan.i1.f32(float %613)     
+     |                                                            |  938 | %864 = select i1 %863, float 0.000000e+00, float %613     
+     |                                                            |  939 | %865 = call <4 x float> (float, float, i64, i32, i32, ...~
+     |                                                            |  940 | %866 = extractelement <4 x float> %865, i64 0             
+     |                                                            |  941 | %867 = extractelement <4 x float> %865, i64 1             
+     |                                                            |  942 | br label %624                                             
+     |                                                            |  943 | 868: ; preds = %578                                       
+     |                                                            |  944 | %869 = call i1 @llvm.bifrost.isnan.i1.f32(float %585)     
+     |                                                            |  945 | %870 = select i1 %869, float 0.000000e+00, float %585     
+     |                                                            |  946 | %871 = call <4 x float> (float, float, i64, i32, i32, ...~
+     |                                                            |  947 | %872 = call nsz malinnan float @llvm.fma.f32(float %532, ~
+     |                                                            |  948 | %873 = extractelement <4 x float> %871, i64 0             
+     |                                                            |  949 | %874 = bitcast float %873 to i32                          
+     |                                                            |  950 | %875 = extractelement <4 x float> %871, i64 1             
+     |                                                            |  951 | %876 = bitcast float %875 to i32                          
+     |                                                            |  952 | %877 = bitcast float %872 to i32                          
+     |                                                            |  953 | br label %593                                             
+     |                                                            |  954 | 878: ; preds = %568                                       
+     |                                                            |  955 | %879 = bitcast i32 %576 to float                          
+     |                                                            |  956 | %880 = bitcast i32 %574 to float                          
+     |                                                            |  957 | %881 = icmp eq i32 %577, 0                                
+     |                                                            |  958 | br i1 %881, label %882, label %578                        
+     |                                                            |  959 | 882: ; preds = %878                                       
+     |                                                            |  960 | %883 = bitcast i32 %575 to float                          
+     |                                                            |  961 | %884 = call i1 @llvm.bifrost.isnan.i1.f32(float %879)     
+     |                                                            |  962 | %885 = fcmp one float %879, 0.000000e+00                  
+     |                                                            |  963 | %886 = or i1 %885, %884                                   
+     |                                                            |  964 | %887 = fcmp nsz contract malinnan ogt float %528, %883    
+     |                                                            |  965 | %888 = or i1 %887, %886                                   
+     |                                                            |  966 | %889 = zext i1 %888 to i32                                
+     |                                                            |  967 | br i1 %888, label %578, label %890                        
+     |                                                            |  968 | 890: ; preds = %882                                       
+     |                                                            |  969 | %891 = call i1 @llvm.bifrost.isnan.i1.f32(float %880)     
+     |                                                            |  970 | %892 = select i1 %891, float 0.000000e+00, float %880     
+     |                                                            |  971 | %893 = call <4 x float> (float, float, i64, i32, i32, ...~
+     |                                                            |  972 | %894 = call nsz malinnan float @llvm.fma.f32(float %532, ~
+     |                                                            |  973 | %895 = extractelement <4 x float> %893, i64 0             
+     |                                                            |  974 | %896 = bitcast float %895 to i32                          
+     |                                                            |  975 | %897 = extractelement <4 x float> %893, i64 1             
+ 972   %898 = bitcast float %897 to i32                           |  976   %898 = bitcast float %897 to i32                          
+ 973 | %899 = extractelement <4 x float> %896, i64 1              |  977 | %899 = bitcast float %894 to i32                          
+ 974 | %900 = bitcast float %899 to i32                           |  978 | br label %578                                             
+ 975 | br label %649                                              |  979 | 900: ; preds = %541                                       
+ 976 | 901: ; preds = %602                                        |  980 | br i1 %550, label %901, label %928                        
+ 977 | %902 = bitcast i32 %603 to float                           |  981 | 901: ; preds = %900, %928, %935                           
+ 978 | %903 = call i1 @llvm.bifrost.isnan.i1.f32(float %902)      |  982 | %902 = phi i32 [ %565, %928 ], [ %944, %935 ], [ %565, %9~
+ 979 | %904 = select i1 %903, float 0.000000e+00, float %902      |  983 | %903 = phi i32 [ %566, %928 ], [ %943, %935 ], [ %566, %9~
+ 980 | %905 = call <4 x float> (float, float, i64, i32, i32, ...~ |  984 | %904 = phi i32 [ %567, %928 ], [ %941, %935 ], [ %567, %9~
+ 981 | %906 = call nsz malinnan float @llvm.fma.f32(float %556, ~ |  985 | %905 = phi i32 [ %934, %928 ], [ %934, %935 ], [ %546, %9~
+ 982 | %907 = extractelement <4 x float> %905, i64 0              |  986 | %906 = bitcast i32 %904 to float                          
+ 983 | %908 = bitcast float %907 to i32                           |  987 | %907 = bitcast i32 %902 to float                          
+ 984 | %909 = extractelement <4 x float> %905, i64 1              |  988 | %908 = icmp eq i32 %905, 0                                
+ 985 | %910 = bitcast float %909 to i32                           |  989 | %909 = xor i1 %908, true                                  
+ 986 | %911 = bitcast float %906 to i32                           |  990 | br i1 %908, label %910, label %568                        
+ 987 | br label %616                                              |  991 | 910: ; preds = %901                                       
+ 988 | 912: ; preds = %592                                        |  992 | %911 = bitcast i32 %903 to float                          
+ 989 | %913 = bitcast i32 %598 to float                           |  993 | %912 = call i1 @llvm.bifrost.isnan.i1.f32(float %906)     
+ 990 | %914 = icmp eq i32 %601, 0                                 |  994 | %913 = fcmp one float %906, 0.000000e+00                  
+ 991 | br i1 %914, label %915, label %602                         |  995 | %914 = or i1 %913, %912                                   
+ 992 | 915: ; preds = %912                                        |  996 | %915 = fcmp nsz contract malinnan ogt float %528, %911    
+ 993 | %916 = bitcast i32 %599 to float                           |  997 | %916 = or i1 %915, %914                                   
+ 994 | %917 = bitcast i32 %600 to float                           |  998 | %917 = zext i1 %916 to i32                                
+ 995 | %918 = call i1 @llvm.bifrost.isnan.i1.f32(float %917)      |  999 | br i1 %916, label %568, label %918                        
+ 996 | %919 = fcmp one float %917, 0.000000e+00                   | 1000 | 918: ; preds = %910                                       
+ 997 | %920 = or i1 %919, %918                                    | 1001 | %919 = call i1 @llvm.bifrost.isnan.i1.f32(float %907)     
+ 998 | %921 = fcmp nsz contract malinnan ogt float %550, %916     | 1002 | %920 = select i1 %919, float 0.000000e+00, float %907     
+ 999 | %922 = or i1 %921, %920                                    | 1003 | %921 = call <4 x float> (float, float, i64, i32, i32, ...~
+1000 | %923 = zext i1 %922 to i32                                 | 1004 | %922 = call nsz malinnan float @llvm.fma.f32(float %532, ~
+1001 | br i1 %922, label %602, label %924                         | 1005 | %923 = extractelement <4 x float> %921, i64 0             
+1002 | 924: ; preds = %915                                        | 1006 | %924 = bitcast float %923 to i32                          
+1003 | %925 = call i1 @llvm.bifrost.isnan.i1.f32(float %913)      | 1007 | %925 = extractelement <4 x float> %921, i64 1             
+1004 | %926 = select i1 %925, float 0.000000e+00, float %913      | 1008 | %926 = bitcast float %925 to i32                          
+1005 | %927 = call <4 x float> (float, float, i64, i32, i32, ...~ | 1009 | %927 = bitcast float %922 to i32                          
+1006 | %928 = call nsz malinnan float @llvm.fma.f32(float %556, ~ | 1010 | br label %568                                             
+1007 | %929 = extractelement <4 x float> %927, i64 0              | 1011 | 928: ; preds = %900                                       
+1008 | %930 = bitcast float %929 to i32                           | 1012 | %929 = call i1 @llvm.bifrost.isnan.i1.f32(float %564)     
+1009 | %931 = extractelement <4 x float> %927, i64 1              | 1013 | %930 = fcmp one float %564, 0.000000e+00                  
+1010 | %932 = bitcast float %931 to i32                           | 1014 | %931 = or i1 %930, %929                                   
+1011 | %933 = bitcast float %928 to i32                           | 1015 | %932 = fcmp nsz contract malinnan olt float %562, %528    
+1012 | br label %602                                              | 1016 | %933 = or i1 %932, %931                                   
+1013 | 934: ; preds = %566                                        | 1017 | %934 = select i1 %933, i32 1, i32 %558                    
+1014 | br i1 %575, label %935, label %962                         | 1018 | br i1 %933, label %901, label %935                        
+1015 | 935: ; preds = %934, %962, %969                            | 1019 | 935: ; preds = %928                                       
+1016 | %936 = phi i32 [ %589, %962 ], [ %978, %969 ], [ %589, %9~ | 1020 | %936 = call i1 @llvm.bifrost.isnan.i1.f32(float %560)     
+1017 | %937 = phi i32 [ %590, %962 ], [ %977, %969 ], [ %590, %9~ | 1021 | %937 = select i1 %936, float 0.000000e+00, float %560     
+1018 | %938 = phi i32 [ %591, %962 ], [ %975, %969 ], [ %591, %9~ | 1022 | %938 = call <4 x float> (float, float, i64, i32, i32, ...~
+1019 | %939 = phi i32 [ %968, %962 ], [ %968, %969 ], [ %571, %9~ | 1023 | %939 = call nsz malinnan float @llvm.fma.f32(float %532, ~
+1020 | %940 = bitcast i32 %936 to float                           | 1024 | %940 = extractelement <4 x float> %938, i64 0             
+1021 | %941 = icmp eq i32 %939, 0                                 | 1025 | %941 = bitcast float %940 to i32                          
+1022 | %942 = xor i1 %941, true                                   | 1026 | %942 = extractelement <4 x float> %938, i64 1             
+1023 | br i1 %941, label %943, label %592                         | 1027 | %943 = bitcast float %942 to i32                          
+1024 | 943: ; preds = %935                                        | 1028 | %944 = bitcast float %939 to i32                          
+1025 | %944 = bitcast i32 %937 to float                           | 1029 | br label %901                                             
+1026 | %945 = bitcast i32 %938 to float                           | 1030 | 945: ; preds = %534                                       
+1027 | %946 = call i1 @llvm.bifrost.isnan.i1.f32(float %945)      | 1031 | %946 = call i1 @llvm.bifrost.isnan.i1.f32(float %537)     
+1028 | %947 = fcmp one float %945, 0.000000e+00                   | 1032 | %947 = fcmp one float %537, 0.000000e+00                  
+1029   %948 = or i1 %947, %946                                    | 1033   %948 = or i1 %947, %946                                   
+1030 | %949 = fcmp nsz contract malinnan ogt float %550, %944     | 1034 | %949 = fcmp nsz contract malinnan olt float %536, %528    
+1031   %950 = or i1 %949, %948                                    | 1035   %950 = or i1 %949, %948                                   
+1032   %951 = zext i1 %950 to i32                                 | 1036   %951 = zext i1 %950 to i32                                
+1033 | br i1 %950, label %592, label %952                         | 1037 | br i1 %950, label %952, label %975                        
+1034 | 952: ; preds = %943                                        | 1038 | 952: ; preds = %945, %975                                 
+1035 | %953 = call i1 @llvm.bifrost.isnan.i1.f32(float %940)      | 1039 | %953 = phi i32 [ %984, %975 ], [ %540, %945 ]             
+1036 | %954 = select i1 %953, float 0.000000e+00, float %940      | 1040 | %954 = phi i32 [ %983, %975 ], [ %539, %945 ]             
+1037 | %955 = call <4 x float> (float, float, i64, i32, i32, ...~ | 1041 | %955 = phi i32 [ %981, %975 ], [ %538, %945 ]             
+1038 | %956 = call nsz malinnan float @llvm.fma.f32(float %556, ~ | 1042 | %956 = bitcast i32 %955 to float                          
+1039 | %957 = extractelement <4 x float> %955, i64 0              | 1043 | %957 = bitcast i32 %953 to float                          
+1040 | %958 = bitcast float %957 to i32                           | 1044 | br i1 %950, label %541, label %958                        
+1041 | %959 = extractelement <4 x float> %955, i64 1              | 1045 | 958: ; preds = %952                                       
+1042 | %960 = bitcast float %959 to i32                           | 1046 | %959 = bitcast i32 %954 to float                          
+1043 | %961 = bitcast float %956 to i32                           | 1047 | %960 = call i1 @llvm.bifrost.isnan.i1.f32(float %956)     
+1044 | br label %592                                              | 1048 | %961 = fcmp one float %956, 0.000000e+00                  
+1045 | 962: ; preds = %934                                        | 1049 | %962 = or i1 %961, %960                                   
+1046 | %963 = call i1 @llvm.bifrost.isnan.i1.f32(float %588)      | 1050 | %963 = fcmp nsz contract malinnan ogt float %528, %959    
+1047 | %964 = fcmp one float %588, 0.000000e+00                   | 1051 | %964 = or i1 %963, %962                                   
+1048 | %965 = or i1 %964, %963                                    | 1052 | br i1 %964, label %541, label %965                        
+1049 | %966 = fcmp nsz contract malinnan olt float %586, %550     | 1053 | 965: ; preds = %958                                       
+1050 | %967 = or i1 %966, %965                                    | 1054 | %966 = call i1 @llvm.bifrost.isnan.i1.f32(float %957)     
+1051 | %968 = select i1 %967, i32 1, i32 %582                     | 1055 | %967 = select i1 %966, float 0.000000e+00, float %957     
+1052 | br i1 %967, label %935, label %969                         | 1056 | %968 = call <4 x float> (float, float, i64, i32, i32, ...~
+1053 | 969: ; preds = %962                                        | 1057 | %969 = call nsz malinnan float @llvm.fma.f32(float %532, ~
+1054 | %970 = call i1 @llvm.bifrost.isnan.i1.f32(float %584)      | 1058 | %970 = extractelement <4 x float> %968, i64 0             
+1055 | %971 = select i1 %970, float 0.000000e+00, float %584      | 1059 | %971 = bitcast float %970 to i32                          
+1056 | %972 = call <4 x float> (float, float, i64, i32, i32, ...~ | 1060 | %972 = extractelement <4 x float> %968, i64 1             
+1057 | %973 = call nsz malinnan float @llvm.fma.f32(float %556, ~ | 1061 | %973 = bitcast float %972 to i32                          
+1058 | %974 = extractelement <4 x float> %972, i64 0              | 1062 | %974 = bitcast float %969 to i32                          
+1059 | %975 = bitcast float %974 to i32                           | 1063 | br label %541                                             
+1060 | %976 = extractelement <4 x float> %972, i64 1              | 1064 | 975: ; preds = %945                                       
+1061 | %977 = bitcast float %976 to i32                           | 1065 | %976 = call i1 @llvm.bifrost.isnan.i1.f32(float %535)     
+1062 | %978 = bitcast float %973 to i32                           | 1066 | %977 = select i1 %976, float 0.000000e+00, float %535     
+1063 | br label %935                                              | 1067 | %978 = call <4 x float> (float, float, i64, i32, i32, ...~
+1064 | 979: ; preds = %561                                        | 1068 | %979 = call nsz malinnan float @llvm.fma.f32(float %532, ~
+1065 | %980 = bitcast i32 %563 to float                           | 1069 | %980 = extractelement <4 x float> %978, i64 0             
+1066 | %981 = bitcast i32 %564 to float                           | 1070 | %981 = bitcast float %980 to i32                          
+1067 | %982 = call i1 @llvm.bifrost.isnan.i1.f32(float %981)      | 1071 | %982 = extractelement <4 x float> %978, i64 1             
+1068 | %983 = fcmp one float %981, 0.000000e+00                   | 1072 | %983 = bitcast float %982 to i32                          
+1069 | %984 = or i1 %983, %982                                    | 1073 | %984 = bitcast float %979 to i32                          
+1070 | %985 = fcmp nsz contract malinnan ogt float %550, %980     | 1074 | br label %952                                             
+1071 | %986 = or i1 %985, %984                                    | 1075 | 985: ; preds = %518                                       
+1072 | %987 = zext i1 %986 to i32                                 | 1076 | %986 = call i1 @llvm.bifrost.isnan.i1.f32(float %533)     
+1073 | %988 = icmp eq i32 %987, 0                                 | 1077 | %987 = select i1 %986, float 0.000000e+00, float %533     
+1074 | br i1 %986, label %989, label %1014                        | 1078 | %988 = call <4 x float> (float, float, i64, i32, i32, ...~
+1075 | 989: ; preds = %979, %1014                                 | 1079 | %989 = call nsz malinnan float @llvm.fma.f32(float %532, ~
+1076 | %990 = phi i32 [ %1023, %1014 ], [ %562, %979 ]            | 1080 | %990 = extractelement <4 x float> %988, i64 0             
+1077 | %991 = phi i32 [ %1022, %1014 ], [ %563, %979 ]            | 1081 | %991 = extractelement <4 x float> %988, i64 1             
+1078 | %992 = phi i32 [ %1020, %1014 ], [ %564, %979 ]            | 1082 | br label %534                                             
+1079 | %993 = bitcast i32 %990 to float                           |      |                                                           
+1080 | %994 = xor i1 %988, true                                   |      |                                                           
+1081 | br i1 %988, label %995, label %566                         |      |                                                           
+1082 | 995: ; preds = %989                                        |      |                                                           
+1083 | %996 = bitcast i32 %991 to float                           |      |                                                           
+1084 | %997 = bitcast i32 %992 to float                           |      |                                                           
+1085 | %998 = call i1 @llvm.bifrost.isnan.i1.f32(float %997)      |      |                                                           
+1086 | %999 = fcmp one float %997, 0.000000e+00                   |      |                                                           
+1087 | %1000 = or i1 %999, %998                                   |      |                                                           
+1088 | %1001 = fcmp nsz contract malinnan ogt float %550, %996    |      |                                                           
+1089 | %1002 = or i1 %1001, %1000                                 |      |                                                           
+1090 | %1003 = zext i1 %1002 to i32                               |      |                                                           
+1091 | br i1 %1002, label %566, label %1004                       |      |                                                           
+1092 | 1004: ; preds = %995                                       |      |                                                           
+1093 | %1005 = call i1 @llvm.bifrost.isnan.i1.f32(float %993)     |      |                                                           
+1094 | %1006 = select i1 %1005, float 0.000000e+00, float %993    |      |                                                           
+1095 | %1007 = call <4 x float> (float, float, i64, i32, i32, ..~ |      |                                                           
+1096 | %1008 = call nsz malinnan float @llvm.fma.f32(float %556,~ |      |                                                           
+1097 | %1009 = extractelement <4 x float> %1007, i64 0            |      |                                                           
+1098 | %1010 = bitcast float %1009 to i32                         |      |                                                           
+1099 | %1011 = extractelement <4 x float> %1007, i64 1            |      |                                                           
+1100 | %1012 = bitcast float %1011 to i32                         |      |                                                           
+1101 | %1013 = bitcast float %1008 to i32                         |      |                                                           
+1102 | br label %566                                              |      |                                                           
+1103 | 1014: ; preds = %979                                       |      |                                                           
+1104 | %1015 = call i1 @llvm.bifrost.isnan.i1.f32(float %565)     |      |                                                           
+1105 | %1016 = select i1 %1015, float 0.000000e+00, float %565    |      |                                                           
+1106 | %1017 = call <4 x float> (float, float, i64, i32, i32, ..~ |      |                                                           
+1107 | %1018 = call nsz malinnan float @llvm.fma.f32(float %556,~ |      |                                                           
+1108 | %1019 = extractelement <4 x float> %1017, i64 0            |      |                                                           
+1109 | %1020 = bitcast float %1019 to i32                         |      |                                                           
+1110 | %1021 = extractelement <4 x float> %1017, i64 1            |      |                                                           
+1111 | %1022 = bitcast float %1021 to i32                         |      |                                                           
+1112 | %1023 = bitcast float %1018 to i32                         |      |                                                           
+1113 | br label %989                                              |      |                                                           
+1114 | 1024: ; preds = %539                                       |      |                                                           
+1115 | %1025 = call i1 @llvm.bifrost.isnan.i1.f32(float %557)     |      |                                                           
+1116 | %1026 = select i1 %1025, float 0.000000e+00, float %557    |      |                                                           
+1117 | %1027 = call <4 x float> (float, float, i64, i32, i32, ..~ |      |                                                           
+1118 | %1028 = call nsz malinnan float @llvm.fma.f32(float %556,~ |      |                                                           
+1119 | %1029 = extractelement <4 x float> %1027, i64 0            |      |                                                           
+1120 | %1030 = bitcast float %1029 to i32                         |      |                                                           
+1121 | %1031 = extractelement <4 x float> %1027, i64 1            |      |                                                           
+1122 | %1032 = bitcast float %1031 to i32                         |      |                                                           
+1123 | %1033 = bitcast float %1028 to i32                         |      |                                                           
+1124 | br label %561                                              |      |                                                           

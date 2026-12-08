@@ -467,8 +467,27 @@ def run_mali_scalarizer(ir_text: str) -> tuple[str, bool]:
         return lanes
 
     def emit_repack(dst: str, lanes: list[str], nlanes: int, elem_ty: str) -> None:
-        cur = "undef"
+        const_lanes = ["undef"] * nlanes
+        first_dyn = nlanes
         for k, lr in enumerate(lanes):
+            if lr.startswith("%"):
+                first_dyn = k
+                break
+            const_lanes[k] = lr
+        if first_dyn == nlanes:
+            if all(c == "undef" for c in const_lanes):
+                scalar_fwd[dst] = "undef"
+            elif all(c in ("0", "0.000000e+00", "false", "0xH0000") for c in const_lanes):
+                scalar_fwd[dst] = "zeroinitializer"
+            else:
+                scalar_fwd[dst] = "<" + ", ".join(f"{elem_ty} {c}" for c in const_lanes) + ">"
+            return
+        if all(c == "undef" for c in const_lanes):
+            cur = "undef"
+        else:
+            cur = "<" + ", ".join(f"{elem_ty} {c}" for c in const_lanes) + ">"
+        for k in range(first_dyn, nlanes):
+            lr = lanes[k]
             ins_t = dst if k == nlanes - 1 else alloc_tmp()
             out_lines.append(
                 f"  {ins_t} = insertelement <{nlanes} x {elem_ty}> {cur}, {elem_ty} {lr}, i32 {k}"

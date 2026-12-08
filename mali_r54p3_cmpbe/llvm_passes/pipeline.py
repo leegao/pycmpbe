@@ -21,6 +21,7 @@ from mali_r54p3_cmpbe.llvm_passes.mali_aux_passes import (
     run_mali_increase_alignment,
     run_mali_optimize_barrier,
     run_mali_per_fragment,
+    run_mali_uniform_allocation,
     run_valhall_promote_precision,
     run_valhall_simd_conv,
 )
@@ -118,7 +119,7 @@ NEWPM_PASS_REGISTRY: dict[str, NewPMPassFn] = {
     "MaliIndexAllocation": run_mali_index_allocation,
     "mali-sink-eos-intrinsics": _run_mali_sink_eos_intrinsics,
     "mali-expand-lib-calls": _noop_pass,
-    "MaliUniformAllocation": _noop_pass,
+    "MaliUniformAllocation": run_mali_uniform_allocation,
     "MaliLoadStoreVectorizer": run_mali_load_store_vectorizer,
     "MaliSplitSelects": _noop_pass,
     "SLPVectorizerPass": _noop_pass,

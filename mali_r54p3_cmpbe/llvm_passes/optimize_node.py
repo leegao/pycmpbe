@@ -94,12 +94,21 @@ def run_mali_optimize_node(ir_text: str) -> tuple[str, bool]:
             )
             has_nsz = "nsz" in fma_fmf.split()
             zero_lits = ("0.000000e+00", "-0.000000e+00", "0xH0000", "0xH8000")
+            one_lits = ("1.000000e+00", "0xH3C00")
             if has_nsz and (fa in zero_lits or fb in zero_lits):
                 replacements[dst] = fc
                 changed = True
                 continue
             if has_nsz and fc in zero_lits:
                 new_lines.append(f"  {dst} = fmul{fma_fmf} {fma_ty} {fa}, {fb}")
+                changed = True
+                continue
+            if fa in one_lits:
+                new_lines.append(f"  {dst} = fadd{fma_fmf} {fma_ty} {fb}, {fc}")
+                changed = True
+                continue
+            if fb in one_lits:
+                new_lines.append(f"  {dst} = fadd{fma_fmf} {fma_ty} {fa}, {fc}")
                 changed = True
                 continue
 
@@ -120,7 +129,7 @@ def run_mali_optimize_node(ir_text: str) -> tuple[str, bool]:
         kept = []
         dropped = False
         for l in new_lines:
-            ma = re.match(r"^\s*(%\d+)\s*=\s*(fneg|extractelement|insertelement)\b", l)
+            ma = re.match(r"^\s*(%\d+)\s*=\s*(extractelement|insertelement)\b", l)
             if ma and not re.search(rf"{re.escape(ma.group(1))}\b", all_rhs):
                 dropped = True
                 continue

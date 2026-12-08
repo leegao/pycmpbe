@@ -1009,3 +1009,38 @@ def run_mali_optimize_barrier(ir_text: str) -> tuple[str, bool]:
     if not changed:
         return ir_text, False
     return _rebuild_ir(ir_text, m, blocks, renumber=True), True
+
+
+def run_mali_uniform_allocation(ir_text: str) -> tuple[str, bool]:
+    """MaliUniformAllocation (slot_rva=0x02f737d0): bind resolved uniform buffer handles
+    (`@llvm.bifrost.get.buffer.of(metadata !M, i32 1)`) in `@llvm.bifrost.ld.uniform.*`
+    calls to constant buffer slot `i32 0`.
+    """
+    m = re.search(r"(define void @__start\(\)[^{]*\{\n)(.*?)(\n\})", ir_text, re.S)
+    if not m:
+        return ir_text, False
+    prefix, body, suffix = m.group(1), m.group(2), m.group(3)
+    buf_regs: set[str] = set()
+    for line in body.splitlines():
+        mb = re.match(r"^\s*(%\d+)\s*=\s*call\s+i32\s+@llvm\.bifrost\.get\.buffer\.of\(metadata\s+!\d+,\s*i32\s+1\)\s*$", line)
+        if mb:
+            buf_regs.add(mb.group(1))
+    if not buf_regs:
+        return ir_text, False
+    changed = False
+    out_lines: list[str] = []
+    ldu_re = re.compile(r"(@llvm\.bifrost\.ld\.uniform\.[a-z0-9_]+\(i32\s+)(%\d+)(,)")
+    for line in body.splitlines():
+        if "@llvm.bifrost.ld.uniform." in line:
+            def _sub(mm: re.Match[str]) -> str:
+                nonlocal changed
+                if mm.group(2) in buf_regs:
+                    changed = True
+                    return f"{mm.group(1)}0{mm.group(3)}"
+                return mm.group(0)
+            line = ldu_re.sub(_sub, line)
+        out_lines.append(line)
+    if not changed:
+        return ir_text, False
+    new_ir = ir_text[: m.start()] + prefix + "\n".join(out_lines) + suffix + ir_text[m.end() :]
+    return new_ir, True

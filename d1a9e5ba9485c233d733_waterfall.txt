@@ -51,18 +51,18 @@
   [MATCH] NewPM #04: GVNPass (occ=1)
   [MATCH] NewPM #05: MaliTexGatherOptimize (occ=1)
   [MATCH] NewPM #06: MaliOptimizeNode (occ=1)
-  [DIFF ] NewPM #07: MaliIC (occ=1)
-  [DIFF ] NewPM #08: mali-simplifycfg (occ=2)
-  [DIFF ] NewPM #09: MaliOptimizeDiscard (occ=1)
-  [DIFF ] NewPM #10: SLPVectorizerPass (occ=1)
-  [DIFF ] NewPM #11: GVNPass (occ=2)
-  [DIFF ] NewPM #12: mali-loop-schedule (occ=1)
-  [DIFF ] NewPM #13: LoopUnrollPass (occ=1)
-  [DIFF ] NewPM #14: MaliOptimizeNode (occ=2)
-  [DIFF ] NewPM #15: MaliIC (occ=2)
-  [DIFF ] NewPM #16: MaliPilotShader (occ=1)
-  [DIFF ] NewPM #17: mali-simplifycfg (occ=3)
-  [DIFF ] NewPM #18: ADCEPass (occ=1)
+  [MATCH] NewPM #07: MaliIC (occ=1)
+  [MATCH] NewPM #08: mali-simplifycfg (occ=2)
+  [MATCH] NewPM #09: MaliOptimizeDiscard (occ=1)
+  [MATCH] NewPM #10: SLPVectorizerPass (occ=1)
+  [MATCH] NewPM #11: GVNPass (occ=2)
+  [MATCH] NewPM #12: mali-loop-schedule (occ=1)
+  [MATCH] NewPM #13: LoopUnrollPass (occ=1)
+  [MATCH] NewPM #14: MaliOptimizeNode (occ=2)
+  [MATCH] NewPM #15: MaliIC (occ=2)
+  [MATCH] NewPM #16: MaliPilotShader (occ=1)
+  [MATCH] NewPM #17: mali-simplifycfg (occ=3)
+  [MATCH] NewPM #18: ADCEPass (occ=1)
   [DIFF ] NewPM #19: MaliIndexAllocation (occ=1)
   [DIFF ] NewPM #20: mali-sink-eos-intrinsics (occ=1)
   [DIFF ] NewPM #21: mali-expand-lib-calls (occ=1)
@@ -75,42 +75,16 @@
   [DIFF ] NewPM #28: DCEPass (occ=2)
   [DIFF ] NewPM #29: MaliSplitSelects (occ=1)
 
---- FIRST DIVERGENCE: NewPM #07: MaliIC (occ=1) ---
+--- FIRST DIVERGENCE: NewPM #19: MaliIndexAllocation (occ=1) ---
 LINE | Python pycmpbe                                             | LINE | Oracle r54p3                                              
 -----------------------------------------------------------------+-----------------------------------------------------------------
- 229   %229 = fadd nsz malinnan float %227, %228                  |  229   %229 = fadd nsz malinnan float %227, %228                 
- 230   %230 = call float @llvm.minnum.f32(float %229, float 1.00~ |  230   %230 = call float @llvm.minnum.f32(float %229, float 1.00~
- 231   %231 = call float @llvm.bifrost.ld.uniform.f32(i32 %5, i3~ |  231   %231 = call float @llvm.bifrost.ld.uniform.f32(i32 %5, i3~
- 232 | %232 = fneg nsz contract malinnan float %118               |  232 | %232 = fadd nsz malinnan float %231, %118                 
- 233 | %233 = fsub nsz malinnan float %232, %231                  |  233 | %233 = fneg nsz malinnan float %232                       
- 234   %234 = extractelement <4 x float> %205, i64 0              |  234   %234 = extractelement <4 x float> %205, i64 0             
- 235   %235 = extractelement <4 x float> %205, i64 1              |  235   %235 = extractelement <4 x float> %205, i64 1             
- 236   %236 = fneg nsz contract malinnan float %234               |  236   %236 = fneg nsz contract malinnan float %234              
- ... | ...                                                        |  ... | ...                                                       
- 241   %241 = fcmp nsz contract malinnan ole float %238, %240     |  241   %241 = fcmp nsz contract malinnan ole float %238, %240    
- 242   %242 = select nsz contract malinnan i1 %241, float 1.0000~ |  242   %242 = select nsz contract malinnan i1 %241, float 1.0000~
- 243   %243 = call float @llvm.bifrost.ld.uniform.f32(i32 %5, i3~ |  243   %243 = call float @llvm.bifrost.ld.uniform.f32(i32 %5, i3~
- 244 | %244 = fsub nsz malinnan float %232, %243                  |  244 | %244 = fadd nsz malinnan float %243, %118                 
- 245 | %245 = call float @llvm.bifrost.ld.uniform.f32(i32 %5, i3~ |  245 | %245 = fneg nsz malinnan float %244                       
- 246 | %246 = fmul nsz malinnan float %244, %245                  |  246 | %246 = call float @llvm.bifrost.ld.uniform.f32(i32 %5, i3~
- 247 | %247 = call float @llvm.maxnum.f32(float %246, float 0.00~ |  247 | %247 = fmul nsz malinnan float %246, %245                 
- 248 | %248 = call float @llvm.minnum.f32(float %247, float 1.00~ |  248 | %248 = call float @llvm.maxnum.f32(float %247, float 0.00~
- 249 | %249 = call nsz malinnan float @llvm.bifrost.recip.fast.f~ |  249 | %249 = call float @llvm.minnum.f32(float %248, float 1.00~
- 250 | %250 = fmul nsz malinnan float %237, %249                  |  250 | %250 = call nsz malinnan float @llvm.bifrost.recip.fast.f~
- 251 | %251 = call float @llvm.minnum.f32(float %250, float 1.00~ |  251 | %251 = fmul nsz malinnan float %237, %250                 
- 252 | %252 = call float @llvm.maxnum.f32(float %251, float %242) |  252 | %252 = call float @llvm.minnum.f32(float %251, float 1.00~
- 253 | %253 = call float @llvm.bifrost.ld.uniform.f32(i32 %5, i3~ |  253 | %253 = call float @llvm.maxnum.f32(float %252, float %242)
- 254 | %254 = fmul nsz malinnan float %233, %253                  |  254 | %254 = call float @llvm.bifrost.ld.uniform.f32(i32 %5, i3~
- 255 | %255 = call float @llvm.maxnum.f32(float %254, float 0.00~ |  255 | %255 = fmul nsz malinnan float %254, %233                 
- 256 | %256 = call float @llvm.minnum.f32(float %255, float 1.00~ |  256 | %256 = call float @llvm.maxnum.f32(float %255, float 0.00~
- 257 | %257 = fadd nsz malinnan float %252, %256                  |  257 | %257 = call float @llvm.minnum.f32(float %256, float 1.00~
- 258 | %258 = fadd nsz malinnan float %248, %215                  |  258 | %258 = fadd nsz malinnan float %253, %257                 
- 259 | %259 = call float @llvm.bifrost.ld.uniform.f32(i32 %5, i3~ |  259 | %259 = fadd nsz malinnan float %249, %215                 
- 260 | %260 = insertelement <4 x float> undef, float %221, i64 0  |  260 | %260 = call float @llvm.bifrost.ld.uniform.f32(i32 %5, i3~
- 261 | %261 = insertelement <4 x float> %260, float %258, i64 1   |  261 | %261 = insertelement <4 x float> undef, float %221, i64 0 
- 262 | %262 = insertelement <4 x float> %261, float %259, i64 2   |  262 | %262 = insertelement <4 x float> %261, float %259, i64 1  
- 263 | %263 = insertelement <4 x float> %262, float %257, i64 3   |  263 | %263 = insertelement <4 x float> %262, float %260, i64 2  
- 264 | %264 = call i64 @llvm.bifrost.get.internal.blend.descript~ |  264 | %264 = insertelement <4 x float> %263, float %258, i64 3  
- 265 | call void @llvm.bifrost.blend.v4f32(<4 x float> %263, i64~ |  265 | %265 = call i64 @llvm.bifrost.get.internal.blend.descript~
-     |                                                            |  266 | call void @llvm.bifrost.blend.v4f32(<4 x float> %264, i64~
- 266   ret void                                                   |  267   ret void                                                  
+  16   %16 = call <4 x float> @llvm.bifrost.ld.var.v4f32(i64 2, ~ |   16   %16 = call <4 x float> @llvm.bifrost.ld.var.v4f32(i64 2, ~
+  17   %17 = extractelement <4 x float> %16, i64 0                |   17   %17 = extractelement <4 x float> %16, i64 0               
+  18   %18 = extractelement <4 x float> %16, i64 1                |   18   %18 = extractelement <4 x float> %16, i64 1               
+  19 | %19 = call <4 x float> @llvm.bifrost.ld.var.v4f32(i64 2, ~ |   19 | %19 = call <4 x float> @llvm.bifrost.ld.var.v4f32(i64 2, ~
+  20   %20 = extractelement <4 x float> %19, i64 0                |   20   %20 = extractelement <4 x float> %19, i64 0               
+  21   %21 = extractelement <4 x float> %19, i64 1                |   21   %21 = extractelement <4 x float> %19, i64 1               
+  22 | %22 = call <4 x float> @llvm.bifrost.ld.var.v4f32(i64 2, ~ |   22 | %22 = call <4 x float> @llvm.bifrost.ld.var.v4f32(i64 2, ~
+  23   %23 = extractelement <4 x float> %22, i64 0                |   23   %23 = extractelement <4 x float> %22, i64 0               
+  24   %24 = extractelement <4 x float> %22, i64 1                |   24   %24 = extractelement <4 x float> %22, i64 1               
+  25   %25 = call float @llvm.bifrost.ld.uniform.f32(i32 %1, i32~ |   25   %25 = call float @llvm.bifrost.ld.uniform.f32(i32 %1, i32~

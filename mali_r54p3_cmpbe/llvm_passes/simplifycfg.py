@@ -155,6 +155,22 @@ def _try_speculatively_execute_bb(
         if t_lbl == f_lbl:
             continue
 
+        cond_is_fcmp = False
+        cond_is_not_fcmp = False
+        for _, bins in blocks:
+            for ins in bins:
+                if ins.startswith(f"{cond} = fcmp "):
+                    cond_is_fcmp = True
+                    break
+                m_x = re.match(rf"^{re.escape(cond)} = xor i1 (%\d+), true$", ins)
+                if m_x:
+                    inner_c = m_x.group(1)
+                    if any(i2.startswith(f"{inner_c} = fcmp ") for _, b2 in blocks for i2 in b2):
+                        cond_is_not_fcmp = True
+                    break
+            if cond_is_fcmp or cond_is_not_fcmp:
+                break
+
         # Check either (ThenBB = t_lbl, EndBB = f_lbl) or (ElseBB = f_lbl, EndBB = t_lbl)
         candidates = [(t_lbl, f_lbl, True), (f_lbl, t_lbl, False)]
         for side_lbl, end_lbl, is_true_side in candidates:
@@ -174,11 +190,21 @@ def _try_speculatively_execute_bb(
             if any(ins.startswith(f"{cond} = call") and "provably.uniform" in ins for _, bins in blocks for ins in bins):
                 continue
             is_two_pred = pred_counts[end_lbl] == 2
-            # For 2-pred EndBB (FoldTwoEntryPHINode / SpeculativelyExecuteBB): allow 0..3 pure ops or pure intrinsics.
-            # For 3+-pred EndBB: restrict to 1..2 zero-cost bitcasts.
+            non_free = sum(1 for ins in body if " = bitcast " not in ins)
+            # Mali SpeculativelyExecuteBB (0x2a64ed0..0x2a64ee8) rejects FCmpInst conditions
+            # (ValueID 0x51 = FCmp). FoldTwoEntryPHINode (2-pred EndBB with <= 1 non-free op)
+            # does not have this guard.
+            if (cond_is_fcmp and (not is_two_pred or non_free > 1)) or (cond_is_not_fcmp and not is_two_pred):
+                continue
             if is_two_pred:
                 if len(body) > 3:
-                    continue
+                    # Allow up to 6 cheap uniform-compare/logic/select ops (no transcendentals/ALU)
+                    cheap_ops = all(
+                        any(k in ins for k in (" = fcmp ", " = icmp ", " = or ", " = and ", " = xor ", " = select ", " = bitcast ", "@llvm.bifrost.ld.uniform."))
+                        for ins in body
+                    )
+                    if not (len(body) <= 6 and cheap_ops):
+                        continue
             else:
                 if len(body) > 2:
                     continue
@@ -326,10 +352,32 @@ def _try_simplify_empty_phi_block(
         succ_lbl = mu.group(1)
         if succ_lbl == b_lbl or succ_lbl not in by_lbl:
             continue
-        # Every instruction before the unconditional branch must be a PHI (at least 1 PHI)
+        # Every instruction before the unconditional branch must be a PHI (or 0-PHI empty block
+        # when its sole predecessor is not a provably.uniform branch and not a double-empty diamond)
         phis = b_insns[:-1]
-        if not phis or not all("= phi " in x for x in phis):
+        if not all("= phi " in x for x in phis):
             continue
+        if not phis:
+            bp_act = preds_map.get(b_lbl, [])
+            if len(bp_act) != 1 or bp_act[0] not in by_lbl:
+                continue
+            p_insns = blocks[by_lbl[bp_act[0]]][1]
+            if not p_insns:
+                continue
+            mc_p = _COND_BR_RE.match(p_insns[-1])
+            if not mc_p:
+                continue
+            p_cond, p_t, p_f = mc_p.group(1), mc_p.group(2), mc_p.group(3)
+            if any(ins.startswith(f"{p_cond} = call") and "provably.uniform" in ins for _, bins in blocks for ins in bins):
+                continue
+            other_arm = p_f if p_t == b_lbl else p_t
+            s_preds_cur = {p for p in preds_map.get(succ_lbl, []) if p != b_lbl}
+            if other_arm not in s_preds_cur:
+                continue
+            if other_arm in by_lbl:
+                oa_insns = blocks[by_lbl[other_arm]][1]
+                if len(oa_insns) == 1 and oa_insns[0] == f"br label %{succ_lbl}":
+                    continue
 
         b_preds_actual = preds_map.get(b_lbl, [])
         if not b_preds_actual:

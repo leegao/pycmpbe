@@ -12,7 +12,7 @@ _BLOCK_HDR_RE = re.compile(r"^\d+:\s*(?:;.*)?$")
 _BITCAST_RE = re.compile(r"^bitcast\s+(.+?)\s+(%\d+)\s+to\s+(.+)$")
 _BITCAST_CONST_RE = re.compile(r"^bitcast\s+(float|i32)\s+([^%\s]+)\s+to\s+(float|i32)$")
 _UNCOND_BR_RE = re.compile(r"^br\s+label\s+%(\d+)$")
-_COND_BR_RE = re.compile(r"^br\s+i1\s+(%\d+),\s*label\s+%(\d+),\s*label\s+%(\d+)$")
+_COND_BR_RE = re.compile(r"^br\s+i1\s+(%\d+|true|false),\s*label\s+%(\d+),\s*label\s+%(\d+)$")
 
 _PURE_OPCODES = (
     "add ", "sub ", "mul ", "udiv ", "sdiv ", "urem ", "srem ",
@@ -45,6 +45,7 @@ _PURE_CALL_PREFIXES = (
     "@llvm.bifrost.fptosi.",
     "@llvm.bifrost.fptoui.",
     "@llvm.bifrost.fround.",
+    "@llvm.bifrost.do.not.pilot.",
     "@llvm.fabs.",
     "@llvm.fma.",
     "@llvm.fmuladd.",
@@ -578,75 +579,141 @@ def run_gvn_pass(ir_text: str) -> tuple[str, bool]:
     preds: dict[str, list[str]] = {lbl: [] for lbl in block_order}
     # (pred_lbl, succ_lbl) -> (cond_reg, "true"|"false")
     edge_conds: dict[tuple[str, str], tuple[str, str]] = {}
-    for lbl, _, insns in blocks:
-        if not insns:
-            continue
-        term = insns[-1]
-        mu = _UNCOND_BR_RE.match(term)
-        if mu:
-            t = mu.group(1)
-            if t in preds and lbl not in preds[t]:
-                preds[t].append(lbl)
-            continue
-        mc = _COND_BR_RE.match(term)
-        if mc:
-            cond_reg, t_lbl, f_lbl = mc.group(1), mc.group(2), mc.group(3)
-            if t_lbl in preds and lbl not in preds[t_lbl]:
-                preds[t_lbl].append(lbl)
-            if f_lbl in preds and lbl not in preds[f_lbl]:
-                preds[f_lbl].append(lbl)
-            if t_lbl != f_lbl:
-                edge_conds[(lbl, t_lbl)] = (cond_reg, "true")
-                edge_conds[(lbl, f_lbl)] = (cond_reg, "false")
+    def _build_cfg_and_dom() -> tuple[dict[str, list[str]], dict[tuple[str, str], tuple[str, str]], dict[str, set[str]]]:
+        b_order = [lbl for lbl, _, _ in blocks]
+        p_map: dict[str, list[str]] = {lbl: [] for lbl in b_order}
+        e_conds: dict[tuple[str, str], tuple[str, str]] = {}
+        for lbl, _, insns in blocks:
+            if not insns:
+                continue
+            term = insns[-1]
+            mu = _UNCOND_BR_RE.match(term)
+            if mu:
+                t = mu.group(1)
+                if t in p_map and lbl not in p_map[t]:
+                    p_map[t].append(lbl)
+                continue
+            mc = _COND_BR_RE.match(term)
+            if mc:
+                cond_reg, t_lbl, f_lbl = mc.group(1), mc.group(2), mc.group(3)
+                if t_lbl in p_map and lbl not in p_map[t_lbl]:
+                    p_map[t_lbl].append(lbl)
+                if f_lbl in p_map and lbl not in p_map[f_lbl]:
+                    p_map[f_lbl].append(lbl)
+                if t_lbl != f_lbl and cond_reg.startswith("%"):
+                    e_conds[(lbl, t_lbl)] = (cond_reg, "true")
+                    e_conds[(lbl, f_lbl)] = (cond_reg, "false")
+                continue
+            if term == "]" or any(ins.startswith("switch ") for ins in insns):
+                in_sw = False
+                for ins in insns:
+                    if ins.startswith("switch "):
+                        in_sw = True
+                    if in_sw:
+                        for tm in re.finditer(r"label\s+%(\d+)", ins):
+                            t = tm.group(1)
+                            if t in p_map and lbl not in p_map[t]:
+                                p_map[t].append(lbl)
+        return p_map, e_conds, _compute_dominators(b_order, p_map)
 
-    dom = _compute_dominators(block_order, preds)
+    preds, edge_conds, dom = _build_cfg_and_dom()
+
     changed = False
 
-    # Step 1: Edge-condition propagation into PHI nodes (GVN::propagateEquality)
-    # Also collect `icmp eq/ne iN %x, C` so true/false edges propagate `%x == C` into dominated PHIs
-    icmp_eq_defs: dict[str, tuple[str, str, str]] = {}
-    for _, _, insns in blocks:
-        for ins in insns:
-            md = _DEF_RE.match(ins)
-            if md:
-                mic = _ICMP_SIMP_RE.match(md.group(2).strip())
+    def _propagate_equalities() -> bool:
+        nonlocal preds, edge_conds, dom
+        preds, edge_conds, dom = _build_cfg_and_dom()
+        b_order = [lbl for lbl, _, _ in blocks]
+        icmp_eq_defs: dict[str, tuple[str, str, str]] = {}
+        bool_op_defs: dict[str, tuple[str, str, str]] = {}
+        for _, _, insns in blocks:
+            for ins in insns:
+                md = _DEF_RE.match(ins)
+                if not md:
+                    continue
+                d_reg, d_rhs = md.group(1), md.group(2).strip()
+                mic = _ICMP_SIMP_RE.match(d_rhs)
                 if mic and mic.group(1) in ("eq", "ne") and mic.group(3).strip().startswith("%") and re.match(r"^-?\d+$", mic.group(4).strip()):
-                    icmp_eq_defs[md.group(1)] = (mic.group(1), mic.group(3).strip(), mic.group(4).strip())
+                    icmp_eq_defs[d_reg] = (mic.group(1), mic.group(3).strip(), mic.group(4).strip())
+                    continue
+                mb = re.match(r"^(or|and|xor)\s+i1\s+([^,]+),\s*(.+)$", d_rhs)
+                if mb:
+                    bool_op_defs[d_reg] = (mb.group(1), mb.group(2).strip(), mb.group(3).strip())
 
-    # Build dominated-block equality facts from conditional branches whose target has single pred
-    block_eq_facts: dict[str, list[tuple[str, str]]] = {lbl: [] for lbl in block_order}
-    for (p_lbl, s_lbl), (cond_reg, const_val) in edge_conds.items():
-        if len(preds.get(s_lbl, [])) == 1 and cond_reg in icmp_eq_defs:
-            ipred, x_reg, c_str = icmp_eq_defs[cond_reg]
-            if (ipred == "eq" and const_val == "true") or (ipred == "ne" and const_val == "false"):
-                for b_lbl in block_order:
-                    if s_lbl in dom.get(b_lbl, set()):
-                        block_eq_facts[b_lbl].append((x_reg, c_str))
+        def _expand_bool_facts(root_reg: str, root_val: str) -> list[tuple[str, str]]:
+            out: list[tuple[str, str]] = []
+            wl = [(root_reg, root_val)]
+            seen = set()
+            while wl:
+                r, v = wl.pop()
+                if (r, v) in seen or not r.startswith("%"):
+                    continue
+                seen.add((r, v))
+                out.append((r, v))
+                if r in icmp_eq_defs:
+                    ipred, x_reg, c_str = icmp_eq_defs[r]
+                    if (ipred == "eq" and v == "true") or (ipred == "ne" and v == "false"):
+                        out.append((x_reg, c_str))
+                if r in bool_op_defs:
+                    bop, ba, bb = bool_op_defs[r]
+                    if bop == "or" and v == "false":
+                        wl.append((ba, "false"))
+                        wl.append((bb, "false"))
+                    elif bop == "and" and v == "true":
+                        wl.append((ba, "true"))
+                        wl.append((bb, "true"))
 
-    for b_idx, (lbl, hdr, insns) in enumerate(blocks):
-        new_insns: list[str] = []
-        for ins in insns:
-            if "= phi " in ins:
-                updated = ins
-                if "= phi i1 " in updated:
+            return out
+
+        block_eq_facts: dict[str, list[tuple[str, str]]] = {lbl: [] for lbl in b_order}
+        for (p_lbl, s_lbl), (cond_reg, const_val) in edge_conds.items():
+            if len(preds.get(s_lbl, [])) == 1:
+                facts = _expand_bool_facts(cond_reg, const_val)
+                if facts:
+                    for b_lbl in b_order:
+                        if s_lbl in dom.get(b_lbl, set()):
+                            block_eq_facts[b_lbl].extend(facts)
+
+        local_changed = False
+        for b_idx, (lbl, hdr, insns) in enumerate(blocks):
+            new_insns: list[str] = []
+            for ins in insns:
+                if "= phi " in ins:
+                    updated = ins
                     for (p_lbl, s_lbl), (cond_reg, const_val) in edge_conds.items():
                         if s_lbl != lbl:
                             continue
-                        pat = re.compile(rf"\[\s*{re.escape(cond_reg)}\s*,\s*%{re.escape(p_lbl)}\s*\]")
-                        if pat.search(updated):
-                            updated = pat.sub(f"[ {const_val}, %{p_lbl} ]", updated)
-                            changed = True
-                # Propagate dominated edge equalities `[ %x, %p ] -> [ C, %p ]`
-                for p_lbl in preds.get(lbl, []):
-                    for x_reg, c_str in block_eq_facts.get(p_lbl, ()):
-                        pat = re.compile(rf"\[\s*{re.escape(x_reg)}\s*,\s*%{re.escape(p_lbl)}\s*\]")
-                        if pat.search(updated):
-                            updated = pat.sub(f"[ {c_str}, %{p_lbl} ]", updated)
-                            changed = True
-                new_insns.append(updated)
-            else:
-                new_insns.append(ins)
-        blocks[b_idx] = (lbl, hdr, new_insns)
+                        for x_reg, c_str in _expand_bool_facts(cond_reg, const_val):
+                            pat = re.compile(rf"\[\s*{re.escape(x_reg)}\s*,\s*%{re.escape(p_lbl)}\s*\]")
+                            if pat.search(updated):
+                                updated = pat.sub(f"[ {c_str}, %{p_lbl} ]", updated)
+                                local_changed = True
+                    for p_lbl in preds.get(lbl, []):
+                        for x_reg, c_str in block_eq_facts.get(p_lbl, ()):
+                            pat = re.compile(rf"\[\s*{re.escape(x_reg)}\s*,\s*%{re.escape(p_lbl)}\s*\]")
+                            if pat.search(updated):
+                                updated = pat.sub(f"[ {c_str}, %{p_lbl} ]", updated)
+                                local_changed = True
+                    new_insns.append(updated)
+                else:
+                    updated = ins
+                    eq_facts_here = [f for f in block_eq_facts.get(lbl, ()) if f[1] not in ("true", "false")]
+                    if eq_facts_here:
+                        md_i = _DEF_RE.match(updated)
+                        if md_i:
+                            lhs_i, rhs_i = md_i.group(1), md_i.group(2)
+                            for x_reg, c_str in eq_facts_here:
+                                if x_reg in rhs_i:
+                                    nr = re.sub(rf"(?<![A-Za-z0-9_]){re.escape(x_reg)}(?![A-Za-z0-9_])", c_str, rhs_i)
+                                    if nr != rhs_i:
+                                        rhs_i = nr
+                                        local_changed = True
+                            updated = f"{lhs_i} = {rhs_i}"
+                    new_insns.append(updated)
+            blocks[b_idx] = (lbl, hdr, new_insns)
+        return local_changed
+
+    # Upstream GVN::processBlock simplifies instructions before terminator propagateEquality.
 
     # Step 2: Dominator-scoped InstructionSimplify + GVN/CSE
     # Track per-block defined pure expressions so any dominated block can reuse them.
@@ -887,6 +954,67 @@ def run_gvn_pass(ir_text: str) -> tuple[str, bool]:
                             b_i += 1
                         changed = True
         b_i += 1
+
+    if _propagate_equalities():
+        changed = True
+    if changed:
+        # Post-split duplicate-PHI & dominated-expr CSE (matches GVNPass fixed-point iteration)
+        preds, edge_conds, dom = _build_cfg_and_dom()
+        b_order_post = [lbl for lbl, _, _ in blocks]
+        def_block: dict[str, str] = {}
+        for bl_d, _, insns_d in blocks:
+            for ins_d in insns_d:
+                md_d = _DEF_RE.match(ins_d)
+                if md_d:
+                    def_block[md_d.group(1)] = bl_d
+        post_exprs: dict[str, dict[str, str]] = {lbl: {} for lbl in b_order_post}
+        post_repl: dict[str, str] = {}
+        def _sub_post(s: str) -> str:
+            if not post_repl:
+                return s
+            return re.sub(r"%\d+", lambda mm: post_repl.get(mm.group(0), mm.group(0)), s)
+        for b_idx in range(len(blocks)):
+            lbl, hdr, insns = blocks[b_idx]
+            seen_phi: dict[str, str] = {}
+            new_insns_post: list[str] = []
+            for ins in insns:
+                md = _DEF_RE.match(ins)
+                if md:
+                    d_reg = md.group(1)
+                    d_rhs = _sub_post(md.group(2).strip())
+                    ins = f"{d_reg} = {d_rhs}"
+                    if d_rhs.startswith("phi "):
+                        inc_vals = [m_v.group(1).strip() for m_v in re.finditer(r"\[\s*([^,\]]+?)\s*,\s*%\d+\s*\]", d_rhs)]
+                        non_poison = [v for v in inc_vals if v not in ("poison", "undef", d_reg)]
+                        if non_poison and len(set(non_poison)) == 1:
+                            cand = non_poison[0]
+                            if (not cand.startswith("%")) or (def_block.get(cand) in dom.get(lbl, set()) and def_block.get(cand) != lbl):
+                                post_repl[d_reg] = cand
+                                replace_all(d_reg, cand)
+                                continue
+                        if d_rhs in seen_phi:
+                            post_repl[d_reg] = seen_phi[d_rhs]
+                            replace_all(d_reg, seen_phi[d_rhs])
+                            continue
+                        seen_phi[d_rhs] = d_reg
+                    elif _is_trivially_dead_rhs(d_rhs):
+                        existing = None
+                        if d_rhs in post_exprs[lbl]:
+                            existing = post_exprs[lbl][d_rhs]
+                        else:
+                            for db in b_order_post:
+                                if db != lbl and db in dom.get(lbl, set()) and d_rhs in post_exprs[db]:
+                                    existing = post_exprs[db][d_rhs]
+                                    break
+                        if existing is not None:
+                            post_repl[d_reg] = existing
+                            replace_all(d_reg, existing)
+                            continue
+                        post_exprs[lbl][d_rhs] = d_reg
+                else:
+                    ins = _sub_post(ins)
+                new_insns_post.append(ins)
+            blocks[b_idx] = (lbl, hdr, new_insns_post)
 
     if not changed:
         return ir_text, False
