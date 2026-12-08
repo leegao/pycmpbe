@@ -1531,7 +1531,8 @@ def _run_mali_ic_once(ir_text: str) -> tuple[str, bool]:
             _web_uses_map.setdefault(_rm.group(0), []).append((_wi, _w_dst))
 
     if _web_phis:
-        _web_nodes = set(_web_phis.keys()) | set(_web_sels.keys())
+        # Upstream foldPHIArgOpIntoPHI only converts PHINode webs (never SelectInsts).
+        _web_nodes = set(_web_phis.keys())
         _visited_web: set[str] = set()
         for _seed_phi in list(_web_phis.keys()):
             if _seed_phi in _visited_web:
@@ -1597,6 +1598,235 @@ def _run_mali_ic_once(ir_text: str) -> tuple[str, bool]:
                 new_work[_uli] = ""
                 new_work = _replace_ssa(new_work, _udst, _usrc)
             changed = True
+
+    # 2d. InstCombinerImpl::foldOpIntoPhi(BitCastInst):
+    #     For `%bc = bitcast i32 %phi to float` where `%phi` has single use `%bc`,
+    #     at least one incoming arm is poison/undef/const/bitcast(float->i32), and every
+    #     other incoming arm comes from an unconditional predecessor (`br label %merge`),
+    #     materialize `bitcast i32 %v to float` before that predecessor's terminator and
+    #     rewrite `%phi` to `phi float`.
+    _blk_ranges_2d: dict[str, tuple[int, int]] = {}
+    _cur_b2d = "0"
+    _cur_start2d = 0
+    for _i2d, _l2d in enumerate(new_work):
+        _s2d = _l2d.strip()
+        _mb2d = re.match(r"^(\d+):", _s2d)
+        if _mb2d:
+            _blk_ranges_2d[_cur_b2d] = (_cur_start2d, _i2d)
+            _cur_b2d = _mb2d.group(1)
+            _cur_start2d = _i2d
+    _blk_ranges_2d[_cur_b2d] = (_cur_start2d, len(new_work))
+
+    _2d_changed = False
+    for _bc_dst, (_bc_li, _bc_src) in list(_web_bc_i2f.items()):
+        if _bc_src not in _web_phis:
+            continue
+        _p_uses = _web_uses_map.get(_bc_src, [])
+        if len(_p_uses) != 1 or _p_uses[0][1] != _bc_dst:
+            continue
+        _p_li, _p_pairs = _web_phis[_bc_src]
+        if not _p_pairs or not new_work[_p_li].strip() or not new_work[_bc_li].strip():
+            continue
+        # Must have at least one cheap/constant arm (poison/undef/const/bitcast) AND at least one non-cheap arm
+        _has_cheap = False
+        _need_bc: list[tuple[int, str, str]] = []  # (arm_idx, val, pred_lbl)
+        _ok_2d = True
+        for _ai, (_av, _ab) in enumerate(_p_pairs):
+            if _av in _web_bc_f2i or _av in ("undef", "poison") or _i32_const_to_f32_str(_av) is not None:
+                _has_cheap = True
+            else:
+                # Check predecessor ends with unconditional `br label %...`
+                _brng = _blk_ranges_2d.get(_ab)
+                if _brng is None:
+                    _ok_2d = False
+                    break
+                _term_i = _brng[1] - 1
+                while _term_i > _brng[0] and not new_work[_term_i].strip():
+                    _term_i -= 1
+                if not new_work[_term_i].strip().startswith("br label %"):
+                    _ok_2d = False
+                    break
+                _need_bc.append((_ai, _av, _ab))
+        if not (_ok_2d and _has_cheap and _need_bc):
+            continue
+        # Materialize bitcast before each needed predecessor's terminator
+        _arm_map: dict[int, str] = {}
+        for _ai, _av, _ab in _need_bc:
+            _brng = _blk_ranges_2d[_ab]
+            _term_i = _brng[1] - 1
+            while _term_i > _brng[0] and not new_work[_term_i].strip():
+                _term_i -= 1
+            _new_bc = f"%_fop_bc_{_p_li}_{_ai}"
+            new_work[_term_i] = f"  {_new_bc} = bitcast i32 {_av} to float\n" + new_work[_term_i]
+            _arm_map[_ai] = _new_bc
+        _new_arms: list[str] = []
+        for _ai, (_av, _ab) in enumerate(_p_pairs):
+            if _ai in _arm_map:
+                _mv = _arm_map[_ai]
+            elif _av in _web_bc_f2i:
+                _mv = _web_bc_f2i[_av]
+            elif _av in ("undef", "poison"):
+                _mv = _av
+            else:
+                _mv = _i32_const_to_f32_str(_av) or _av
+            _new_arms.append(f"[ {_mv}, %{_ab} ]")
+        new_work[_p_li] = f"  {_bc_src} = phi float " + ", ".join(_new_arms)
+        new_work[_bc_li] = ""
+        new_work = _replace_ssa(new_work, _bc_dst, _bc_src)
+        _2d_changed = True
+        changed = True
+    if _2d_changed:
+        new_work = [sub for ln in new_work for sub in ln.split("\n") if sub]
+
+    # 2e. InstCombinerImpl::foldPHIArgOpIntoPHI(BitCastInst):
+    #     When all incoming values of `phi i32` are single-use `bitcast float %x to i32`
+    #     (or 0/undef/poison), rewrite the phi to `phi float` and insert a single
+    #     `bitcast float %phi to i32` right after the block's PHIs.
+    _bc_f2i_2e: dict[str, tuple[int, str]] = {}
+    _phi_i32_2e: dict[str, tuple[int, list[tuple[str, str]]]] = {}
+    _use_cnt_2e: dict[str, int] = {}
+    for _i2e, _l2e in enumerate(new_work):
+        _s2e = _l2e.strip()
+        if not _s2e:
+            continue
+        _mbf2 = re.match(r"^(%[a-zA-Z0-9_.]+)\s*=\s*bitcast\s+float\s+(%[a-zA-Z0-9_.]+)\s+to\s+i32$", _s2e)
+        if _mbf2:
+            _bc_f2i_2e[_mbf2.group(1)] = (_i2e, _mbf2.group(2))
+        _mwp2 = re.match(r"^(%[a-zA-Z0-9_.]+)\s*=\s*phi\s+i32\s+(.+)$", _s2e)
+        if _mwp2:
+            _phi_i32_2e[_mwp2.group(1)] = (
+                _i2e,
+                [(v.strip(), b) for v, b in re.findall(r"\[\s*([^,\]]+?)\s*,\s*%(\d+)\s*\]", _mwp2.group(2))],
+            )
+        _mwd2 = re.match(r"^(%[a-zA-Z0-9_.]+)\s*=(.*)$", _s2e)
+        _rhs2 = _mwd2.group(2) if _mwd2 else _s2e
+        for _rm2 in re.finditer(r"%[a-zA-Z0-9_.]+", _rhs2):
+            _use_cnt_2e[_rm2.group(0)] = _use_cnt_2e.get(_rm2.group(0), 0) + 1
+
+    _2e_changed = False
+    for _p_reg, (_p_li, _p_pairs) in _phi_i32_2e.items():
+        if not _p_pairs or not new_work[_p_li].strip():
+            continue
+        # Upstream foldPHIArgOpIntoPHI: all arms must be bitcast float->i32 (or const/undef/poison)
+        # with at least 2 bitcast arms and at least 1 single-use bitcast (zero net cost increase).
+        _n_bc_arms = 0
+        _n_single_bc = 0
+        _ok_2e = True
+        for _av, _ in _p_pairs:
+            if _av in _bc_f2i_2e:
+                _n_bc_arms += 1
+                if _use_cnt_2e.get(_av, 0) == 1:
+                    _n_single_bc += 1
+            elif _av in ("undef", "poison") or _i32_const_to_f32_str(_av) is not None:
+                pass
+            else:
+                _ok_2e = False
+                break
+        if not (_ok_2e and _n_bc_arms >= 2 and _n_single_bc >= 1):
+            continue
+        # Find end of PHI block right after _p_li
+        _phi_end = _p_li + 1
+        while _phi_end < len(new_work) and "= phi " in new_work[_phi_end]:
+            _phi_end += 1
+        _new_arms_2e: list[str] = []
+        for _av, _ab in _p_pairs:
+            if _av in _bc_f2i_2e:
+                _b_li, _f_src = _bc_f2i_2e[_av]
+                if _use_cnt_2e.get(_av, 0) == 1:
+                    new_work[_b_li] = ""
+                _new_arms_2e.append(f"[ {_f_src}, %{_ab} ]")
+            elif _av in ("undef", "poison"):
+                _new_arms_2e.append(f"[ {_av}, %{_ab} ]")
+            else:
+                _new_arms_2e.append(f"[ {_i32_const_to_f32_str(_av)}, %{_ab} ]")
+        _new_phi_r = f"%_fphi_f_{_p_li}"
+        new_work[_p_li] = f"  {_new_phi_r} = phi float " + ", ".join(_new_arms_2e)
+        # Insert `bitcast float %_new_phi_r to i32` right after block's PHIs
+        new_work[_phi_end - 1] = new_work[_phi_end - 1] + f"\n  {_p_reg} = bitcast float {_new_phi_r} to i32"
+        _2e_changed = True
+        changed = True
+    if _2e_changed:
+        new_work = [sub for ln in new_work for sub in ln.split("\n") if sub]
+
+    # 2f. InstCombinerImpl::visitICmpInst(zext i1, 0) + visitBranchInst(xor i1, true)
+    #     + foldPHIArgOpIntoPHI(zext i1 -> i32):
+    #     - `icmp eq i32 (zext i1 %X to i32), 0` -> `xor i1 %X, true`
+    #     - `icmp ne i32 (zext i1 %X to i32), 0` -> `%X`
+    #     - `br i1 (xor i1 %X, true), label %T, label %F` -> `br i1 %X, label %F, label %T`
+    #     - `phi i32 [ (zext i1 %a), %b1 ], [ 0/1, %b2 ]` -> `phi i1 [ %a, %b1 ], [ false/true, %b2 ]` + `zext i1`
+    _zext_i1_2f: dict[str, tuple[int, str]] = {}
+    _xor_true_2f: dict[str, tuple[int, str]] = {}
+    _use_2f: dict[str, int] = {}
+    for _i2f, _l2f in enumerate(new_work):
+        _s2f = _l2f.strip()
+        if not _s2f:
+            continue
+        _mz = re.match(r"^(%[a-zA-Z0-9_.]+)\s*=\s*zext\s+i1\s+(%[a-zA-Z0-9_.]+)\s+to\s+i32$", _s2f)
+        if _mz:
+            _zext_i1_2f[_mz.group(1)] = (_i2f, _mz.group(2))
+        # Only swap br i1 on xor i1 created from `icmp eq (zext i1), 0` above,
+        # avoiding unwanted branch inversions on pre-existing loop-exit `xor i1, true`.
+        _md2f = re.match(r"^(%[a-zA-Z0-9_.]+)\s*=(.*)$", _s2f)
+        _r2f = _md2f.group(2) if _md2f else _s2f
+        for _rm2f in re.finditer(r"%[a-zA-Z0-9_.]+", _r2f):
+            _use_2f[_rm2f.group(0)] = _use_2f.get(_rm2f.group(0), 0) + 1
+
+    _2f_changed = False
+    for _i2f, _l2f in enumerate(new_work):
+        _s2f = _l2f.strip()
+        _mic2 = re.match(r"^(%[a-zA-Z0-9_.]+)\s*=\s*icmp\s+(eq|ne)\s+i32\s+(%[a-zA-Z0-9_.]+),\s*0$", _s2f)
+        if _mic2 and _mic2.group(3) in _zext_i1_2f:
+            _idst, _ipred, _iz = _mic2.groups()
+            _xsrc = _zext_i1_2f[_iz][1]
+            if _ipred == "eq":
+                new_work[_i2f] = f"  {_idst} = xor i1 {_xsrc}, true"
+                _xor_true_2f[_idst] = (_i2f, _xsrc)
+            else:
+                new_work[_i2f] = ""
+                new_work = _replace_ssa(new_work, _idst, _xsrc)
+            _2f_changed = True
+            changed = True
+            continue
+        _mbr2 = re.match(r"^br\s+i1\s+(%[a-zA-Z0-9_.]+),\s*label\s+(%\d+),\s*label\s+(%\d+)$", _s2f)
+        if _mbr2 and _mbr2.group(1) in _xor_true_2f and _use_2f.get(_mbr2.group(1), 0) == 1:
+            _xreg, _lt, _lf = _mbr2.groups()
+            _xli, _xorig = _xor_true_2f[_xreg]
+            new_work[_i2f] = f"  br i1 {_xorig}, label {_lf}, label {_lt}"
+            new_work[_xli] = ""
+            _2f_changed = True
+            changed = True
+            continue
+        _mp2 = re.match(r"^(%[a-zA-Z0-9_.]+)\s*=\s*phi\s+i32\s+(.+)$", _s2f)
+        if _mp2:
+            _pr, _pbody = _mp2.group(1), _mp2.group(2)
+            _ppairs = [(v.strip(), b) for v, b in re.findall(r"\[\s*([^,\]]+?)\s*,\s*%(\d+)\s*\]", _pbody)]
+            if _ppairs:
+                _has_z = False
+                _ok_z = True
+                for _av, _ in _ppairs:
+                    if _av in _zext_i1_2f:
+                        _has_z = True
+                    elif _av in ("0", "1", "undef", "poison"):
+                        pass
+                    else:
+                        _ok_z = False
+                        break
+                if _ok_z and _has_z:
+                    _phi_end2 = _i2f + 1
+                    while _phi_end2 < len(new_work) and "= phi " in new_work[_phi_end2]:
+                        _phi_end2 += 1
+                    _zmap = {"0": "false", "1": "true", "undef": "undef", "poison": "poison"}
+                    _narms = []
+                    for _av, _ab in _ppairs:
+                        _mv = _zext_i1_2f[_av][1] if _av in _zext_i1_2f else _zmap[_av]
+                        _narms.append(f"[ {_mv}, %{_ab} ]")
+                    _npr = f"%_fphi_i1_{_i2f}"
+                    new_work[_i2f] = f"  {_npr} = phi i1 " + ", ".join(_narms)
+                    new_work[_phi_end2 - 1] = new_work[_phi_end2 - 1] + f"\n  {_pr} = zext i1 {_npr} to i32"
+                    _2f_changed = True
+                    changed = True
+    if _2f_changed:
+        new_work = [sub for ln in new_work for sub in ln.split("\n") if sub]
 
     # (h3) foldPHIArgOpIntoPHI for bitcast (InstCombinerImpl::visitPHINode):
     # If every incoming value of `phi T2` is `bitcast T1 %x to T2` (or 0/undef/poison for i32<->float),

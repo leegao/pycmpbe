@@ -1149,6 +1149,77 @@ _PLUMBING_EXACT: frozenset[str] = frozenset({"new", "delete", "long", "initializ
 def _is_plumbing(canonical: str) -> bool:
     return canonical in _PLUMBING_EXACT or any(canonical.startswith(p) for p in _PLUMBING_PREFIXES)
 
+# Unhooked LLVM NewPM passes/analyses that execute between DummyModulePass (LIR2LLVM
+# entry) and the first hooked NewPM pass (mali-simplifycfg). The tracing oracle folds
+# these into the #92 DummyModulePass slice; we explicitly reroute them to
+# `DummyModulePass::bridge::*` buckets so LIR2LLVM is not falsely charged with NewPM gaps.
+_DUMMY_MODULE_BRIDGE_PREFIXES: tuple[tuple[str, str], ...] = (
+    ("JumpThreadingPass::", "DummyModulePass::bridge::JumpThreadingPass"),
+    ("LazyValueInfoImpl::", "DummyModulePass::bridge::LazyValueInfo"),
+    ("SimplifyCFGOpt::", "DummyModulePass::bridge::SimplifyCFGOpt"),
+)
+
+_DUMMY_MODULE_BRIDGE_EXACT: dict[str, str] = {
+    # JumpThreadingPass helpers (NewPM)
+    "findMostPopularDest": "DummyModulePass::bridge::JumpThreadingPass",
+    "getJumpThreadDuplicationCost": "DummyModulePass::bridge::JumpThreadingPass",
+    "addPHINodeEntriesForMappedBlock": "DummyModulePass::bridge::JumpThreadingPass",
+    "SplitBlockPredecessorsImpl": "DummyModulePass::bridge::JumpThreadingPass",
+    "SplitBlockAndInsertIfThenImpl": "DummyModulePass::bridge::JumpThreadingPass",
+    "UpdateAnalysisInformation": "DummyModulePass::bridge::JumpThreadingPass",
+    "UpdatePHINodes": "DummyModulePass::bridge::JumpThreadingPass",
+    "simplifyAndDCEInstruction": "DummyModulePass::bridge::JumpThreadingPass",
+    # LazyValueInfo analysis helpers (NewPM)
+    "getImpl": "DummyModulePass::bridge::LazyValueInfo",
+    "getFromRangeMetadata": "DummyModulePass::bridge::LazyValueInfo",
+    "getPredicateResult": "DummyModulePass::bridge::LazyValueInfo",
+    "getValueFromCondition": "DummyModulePass::bridge::LazyValueInfo",
+    "matchICmpOperand": "DummyModulePass::bridge::LazyValueInfo",
+    "getConstantRangeOrFull": "DummyModulePass::bridge::LazyValueInfo",
+    "usesOperand": "DummyModulePass::bridge::LazyValueInfo",
+    "constantFoldUser": "DummyModulePass::bridge::LazyValueInfo",
+    "intersect": "DummyModulePass::bridge::LazyValueInfo",
+    # InstructionSimplify helpers (NewPM)
+    "SimplifyFCmpInst": "DummyModulePass::bridge::InstSimplify",
+    "SimplifyICmpInst": "DummyModulePass::bridge::InstSimplify",
+    "SimplifyOrInst": "DummyModulePass::bridge::InstSimplify",
+    "SimplifyXorInst": "DummyModulePass::bridge::InstSimplify",
+    "SimplifyBinOp": "DummyModulePass::bridge::InstSimplify",
+    "SimplifyAssociativeBinOp": "DummyModulePass::bridge::InstSimplify",
+    "SimplifyCastInst": "DummyModulePass::bridge::InstSimplify",
+    "simplifyOrLogic": "DummyModulePass::bridge::InstSimplify",
+    "simplifyLogicOfAddSub": "DummyModulePass::bridge::InstSimplify",
+    "simplifyAndOrOfCmps": "DummyModulePass::bridge::InstSimplify",
+    "simplifyICmpWithMinMax": "DummyModulePass::bridge::InstSimplify",
+    "simplifyICmpWithDominatingAssume": "DummyModulePass::bridge::InstSimplify",
+    "simplifyICmpWithBinOpOnLHS": "DummyModulePass::bridge::InstSimplify",
+    "ThreadCmpOverPHI": "DummyModulePass::bridge::InstSimplify",
+    "ThreadCmpOverSelect": "DummyModulePass::bridge::InstSimplify",
+    "ThreadBinOpOverPHI": "DummyModulePass::bridge::InstSimplify",
+    "expandCommutativeBinOp": "DummyModulePass::bridge::InstSimplify",
+    "expandBinOp": "DummyModulePass::bridge::InstSimplify",
+    # ValueTracking helpers (NewPM)
+    "isKnownNonZero": "DummyModulePass::bridge::ValueTracking",
+    "computeKnownBits": "DummyModulePass::bridge::ValueTracking",
+    "computeKnownBitsFromOperator": "DummyModulePass::bridge::ValueTracking",
+    "computeKnownBitsFromAssume": "DummyModulePass::bridge::ValueTracking",
+    "isNonZeroRecurrence": "DummyModulePass::bridge::ValueTracking",
+    "impliesPoison": "DummyModulePass::bridge::ValueTracking",
+    "isGuaranteedNotToBeUndefOrPoison": "DummyModulePass::bridge::ValueTracking",
+    "canCreateUndefOrPoison": "DummyModulePass::bridge::ValueTracking",
+}
+
+
+def _route_dummy_module_bridge(canonical: str) -> Optional[str]:
+    """Return the `DummyModulePass::bridge::*` NewPM bucket for an unhooked NewPM symbol."""
+    if canonical in _DUMMY_MODULE_BRIDGE_EXACT:
+        return _DUMMY_MODULE_BRIDGE_EXACT[canonical]
+    for pref, bucket in _DUMMY_MODULE_BRIDGE_PREFIXES:
+        if canonical.startswith(pref):
+            return bucket
+    return None
+
+
 
 def _flatten_calls(nodes: list[TraceCallNode]) -> list[TraceCallNode]:
     out: list[TraceCallNode] = []
@@ -1172,6 +1243,7 @@ class PassShapeMatch:
     unmodeled_helpers: list[tuple[str, Optional[str], int]] = field(default_factory=list)
     plumbing_helpers: list[tuple[str, int]] = field(default_factory=list)
     tracer_bleed_helpers: list[tuple[str, Optional[str], int]] = field(default_factory=list)
+    bridge_rerouted_helpers: list[tuple[str, str, Optional[str], int]] = field(default_factory=list)
     oracle_tree: list[TraceCallNode] = field(default_factory=list)
 
 
@@ -1530,12 +1602,19 @@ def analyze_trace(
         matched: list[tuple[str, str, int]] = []
         unmodeled: list[tuple[str, Optional[str], int]] = []
         plumbing: list[tuple[str, int]] = []
+        bridge_rerouted: list[tuple[str, str, Optional[str], int]] = []
 
         for cname, total_calls in agg_calls.items():
             if cname in spec.expected_helpers:
                 matched.append((cname, spec.expected_helpers[cname], total_calls))
             elif _is_plumbing(cname):
                 plumbing.append((cname, total_calls))
+            elif entry.pass_name == "DummyModulePass":
+                bucket = _route_dummy_module_bridge(cname)
+                if bucket is not None:
+                    bridge_rerouted.append((cname, bucket, agg_rva.get(cname), total_calls))
+                else:
+                    unmodeled.append((cname, agg_rva.get(cname), total_calls))
             else:
                 unmodeled.append((cname, agg_rva.get(cname), total_calls))
 
@@ -1554,6 +1633,7 @@ def analyze_trace(
                 unmodeled_helpers=unmodeled,
                 plumbing_helpers=plumbing,
                 tracer_bleed_helpers=[(b.canonical_name, b.rva, b.calls) for b in bleed_nodes],
+                bridge_rerouted_helpers=bridge_rerouted,
                 oracle_tree=real_roots,
             )
         )
@@ -1593,6 +1673,19 @@ def format_trace_shape_report(matches: list[PassShapeMatch], *, verbose: bool = 
                 for ofn, rva, cnt in m.unmodeled_helpers:
                     rva_s = f" [{rva}]" if rva else ""
                     lines.append(f"  [GAP  ] {ofn}{rva_s} (calls={cnt})  <-- unmodeled in Python")
+            if m.bridge_rerouted_helpers:
+                by_bucket: dict[str, list[tuple[str, Optional[str], int]]] = {}
+                for bsym, bbucket, brva, bcnt in m.bridge_rerouted_helpers:
+                    by_bucket.setdefault(bbucket, []).append((bsym, brva, bcnt))
+                for bbucket, bitems in by_bucket.items():
+                    tot_b = sum(c for _, _, c in bitems)
+                    lines.append(
+                        f"  [BRIDGE] {bbucket} ({len(bitems)} symbols, {tot_b} calls)  <-- rerouted to NewPM"
+                    )
+                    if verbose:
+                        for bsym, brva, bcnt in bitems:
+                            rva_s = f" [{brva}]" if brva else ""
+                            lines.append(f"      - {bsym}{rva_s} (calls={bcnt})")
             if m.tracer_bleed_helpers:
                 bleed_s = ", ".join(
                     f"{n}[{rva}]({c})" if rva else f"{n}({c})"

@@ -1045,13 +1045,33 @@ def _run_mali_find_best_block_pre_ua(ir_text: str) -> tuple[str, bool]:
 
     changed = False
 
-    # 1. hoistSingleInst: hoist constant-value st.cvt.f16.p9f16 chain from exit block to entry block
+    # 1. hoistSingleInst (0x244bca0): hoist st.cvt.* chains from a post-dominating exit
+    #    block into the entry block when every operand is either already defined in entry %0,
+    #    a constant, or a recursively hoistable pure instruction in the exit block.
     entry_lbl = block_order[0]
+    entry_defs: set[str] = set()
+    for _eins in blocks[0][2]:
+        _emd = _DEF_RE.match(_eins)
+        if _emd:
+            entry_defs.add(_emd.group(1))
+    _HOISTABLE_KEYS = (
+        "@llvm.bifrost.get.internal.vertex.id()",
+        "@llvm.bifrost.lea.attr.",
+        "@llvm.bifrost.sitofp.",
+        "@llvm.bifrost.uitofp.",
+        "= extractelement ",
+        "= insertelement ",
+        "= bitcast ",
+        "= inttoptr ",
+        "= fsub ",
+        "= fadd ",
+        "= fmul ",
+        "= fneg ",
+    )
     for b_idx in range(1, len(blocks)):
         b_lbl, b_hdr, b_insns = blocks[b_idx]
         if not b_insns or not b_insns[-1].startswith("ret "):
             continue
-        # Build def map within this exit block
         blk_defs: dict[str, int] = {}
         blk_uses: dict[str, int] = {}
         for ii, ins in enumerate(b_insns):
@@ -1061,12 +1081,11 @@ def _run_mali_find_best_block_pre_ua(ir_text: str) -> tuple[str, bool]:
             rhs = md.group(2) if md else ins
             for tok in _REG_USE_RE.findall(rhs):
                 blk_uses[tok] = blk_uses.get(tok, 0) + 1
-        # Check for st.cvt.f16.p9f16(half <const>, half addrspace(9)* %ptr, i32 %idx)
         hoist_indices: set[int] = set()
         hoist_order: list[int] = []
         for ii, ins in enumerate(b_insns):
             mst = re.match(
-                r"^call\s+void\s+@llvm\.bifrost\.st\.cvt\.f16\.p9f16\(half\s+(?!%)([^,]+),\s*half\s+addrspace\(9\)\*\s+(%\d+),\s*i32\s+(%\d+)\)(?:\s*,.*)?$",
+                r"^call\s+void\s+@llvm\.bifrost\.st\.cvt\.[a-z0-9]+\.p9[a-z0-9]+\(",
                 ins,
             )
             if not mst:
@@ -1082,22 +1101,14 @@ def _run_mali_find_best_block_pre_ua(ir_text: str) -> tuple[str, bool]:
                     return
                 visited_c.add(idx_i)
                 dins = b_insns[idx_i]
-                if idx_i != ii and not any(
-                    k in dins
-                    for k in (
-                        "@llvm.bifrost.get.internal.vertex.id()",
-                        "@llvm.bifrost.lea.attr.f16(",
-                        "= extractelement ",
-                        "= insertelement ",
-                        "= bitcast ",
-                        "= inttoptr ",
-                    )
-                ):
+                if idx_i != ii and not any(k in dins for k in _HOISTABLE_KEYS):
                     ok = False
                     return
                 md_c = _DEF_RE.match(dins)
                 rhs_c = md_c.group(2) if md_c else dins
                 for tok in _REG_USE_RE.findall(rhs_c):
+                    if tok in entry_defs:
+                        continue
                     if tok not in blk_defs:
                         ok = False
                         return
