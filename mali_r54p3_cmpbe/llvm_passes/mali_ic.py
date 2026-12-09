@@ -169,6 +169,112 @@ def _sweep_dead_arith(lines: list[str]) -> list[str]:
 
 
 
+def _simplify_bool_identities(work: list[str]) -> tuple[list[str], bool]:
+    """Mirror InstructionSimplify SimplifyOrInst / SimplifyAndInst / SimplifySelectInst
+    for universal boolean identities and complements:
+      - `or i1 %x, (xor i1 %x, true)` -> `true` (and commuted)
+      - `and i1 %x, (xor i1 %x, true)` -> `false` (and commuted)
+      - `or/and i1` with `true`/`false` constants
+      - `xor i1 true/false, true` -> `false`/`true`
+      - `select i1 %c, i1 true, i1 false` -> `%c`
+      - `select i1 %c, i1 false, i1 true` -> `xor i1 %c, true`
+      - `select i1 true/false, T %a, T %b` -> `%a`/`%b`
+    """
+    changed = False
+    cur = list(work)
+    for _ in range(8):
+        step = False
+        xor_not: dict[str, str] = {}
+        for idx, ln in enumerate(cur):
+            s = ln.strip()
+            if not s:
+                continue
+            mx = re.match(r"^(%[a-zA-Z0-9_.]+)\s*=\s*xor\s+i1\s+([^,]+),\s*(.+)$", s)
+            if mx:
+                d, a, b = mx.group(1), mx.group(2).strip(), mx.group(3).strip()
+                if b == "true":
+                    if a == "true":
+                        cur = _replace_ssa(cur, d, "false")
+                        cur[idx] = ""
+                        step = True
+                        continue
+                    if a == "false":
+                        cur = _replace_ssa(cur, d, "true")
+                        cur[idx] = ""
+                        step = True
+                        continue
+                    xor_not[d] = a
+                elif a == "true":
+                    if b == "false":
+                        cur = _replace_ssa(cur, d, "true")
+                        cur[idx] = ""
+                        step = True
+                        continue
+                    xor_not[d] = b
+                continue
+
+            mo = re.match(r"^(%[a-zA-Z0-9_.]+)\s*=\s*(or|and)\s+i1\s+([^,]+),\s*(.+)$", s)
+            if mo:
+                d, op, a, b = mo.group(1), mo.group(2), mo.group(3).strip(), mo.group(4).strip()
+                rep = None
+                if op == "or":
+                    if a == "true" or b == "true":
+                        rep = "true"
+                    elif a == "false":
+                        rep = b
+                    elif b == "false" or a == b:
+                        rep = a
+                    elif xor_not.get(a) == b or xor_not.get(b) == a:
+                        rep = "true"
+                else:
+                    if a == "false" or b == "false":
+                        rep = "false"
+                    elif a == "true":
+                        rep = b
+                    elif b == "true" or a == b:
+                        rep = a
+                    elif xor_not.get(a) == b or xor_not.get(b) == a:
+                        rep = "false"
+                if rep is not None:
+                    cur = _replace_ssa(cur, d, rep)
+                    cur[idx] = ""
+                    step = True
+                continue
+
+            ms = re.match(
+                r"^(%[a-zA-Z0-9_.]+)\s*=\s*select(?:\s+(?:nsz|contract|malinnan|nnan|ninf|arcp|afn|reassoc|fast))*\s+i1\s+([^,]+),\s*([a-z0-9_<> *]+?)\s+([^,]+),\s*([a-z0-9_<> *]+?)\s+(.+)$",
+                s,
+            )
+            if ms:
+                d, c, ty1, tv, ty2, fv = ms.groups()
+                c, ty1, tv, fv = c.strip(), ty1.strip(), tv.strip(), fv.strip()
+                if c == "true":
+                    cur = _replace_ssa(cur, d, tv)
+                    cur[idx] = ""
+                    step = True
+                elif c == "false":
+                    cur = _replace_ssa(cur, d, fv)
+                    cur[idx] = ""
+                    step = True
+                elif tv == fv:
+                    cur = _replace_ssa(cur, d, tv)
+                    cur[idx] = ""
+                    step = True
+                elif ty1 == "i1" and tv == "true" and fv == "false":
+                    cur = _replace_ssa(cur, d, c)
+                    cur[idx] = ""
+                    step = True
+                elif ty1 == "i1" and tv == "false" and fv == "true":
+                    cur[idx] = f"  {d} = xor i1 {c}, true"
+                    step = True
+                continue
+        if not step:
+            break
+        cur = _sweep_dead_arith([l for l in cur if l != ""])
+        changed = True
+    return cur, changed
+
+
 def _fold_dom_branch_selects(work: list[str]) -> tuple[list[str], bool]:
     """Simplify select i1 %C, TV, FV defined in B when B ends with `br i1 %C, T, F`
     and all uses of the select lie in a single-predecessor target T (or F).
@@ -262,6 +368,168 @@ def _fold_dom_branch_selects(work: list[str]) -> tuple[list[str], bool]:
     return out, True
 
 
+def _fold_select_to_phi(work: list[str]) -> tuple[list[str], bool]:
+    """Mirror InstCombinerImpl::foldSelectToPhi (0x22c7500) gated by
+    Mali::MaliInstCombiner::shouldFoldSelectToPhi (0x227cf30).
+
+    When `select i1 %C, T %TV, T %FV` lives in a multi-predecessor merge block BB
+    whose incoming edges all have a known constant truth value for `%C` (either
+    directly from `br i1 %C` in the predecessor or dominated by a single-pred
+    branch target of `br i1 %C`), and at least one arm is non-constant, replace
+    the select with a PHI node inserted at `BB.begin()`.
+    """
+    blocks: list[tuple[str, Optional[str], list[str]]] = []
+    cur_bid, cur_hdr, cur_body = "0", None, []
+    for ln in work:
+        ml = re.match(r"^(\d+):(?:\s*;.*)?$", ln.strip())
+        if ml:
+            blocks.append((cur_bid, cur_hdr, cur_body))
+            cur_bid, cur_hdr, cur_body = ml.group(1), ln, []
+        else:
+            cur_body.append(ln)
+    blocks.append((cur_bid, cur_hdr, cur_body))
+    if len(blocks) < 2:
+        return work, False
+
+    blk_order = [bid for bid, _, _ in blocks]
+    preds: dict[str, list[str]] = {bid: [] for bid in blk_order}
+    br_conds: dict[str, tuple[str, str, str]] = {}
+    def_blk: dict[str, str] = {}
+    phi_incomings: dict[tuple[str, str], dict[str, str]] = {}
+
+    for bid, hdr, body in blocks:
+        if hdr:
+            mp = re.search(r";\s*preds\s*=\s*(.+)$", hdr)
+            if mp:
+                preds[bid] = [p.strip().lstrip("%") for p in mp.group(1).split(",") if p.strip()]
+        for ln in body:
+            s = ln.strip()
+            md = re.match(r"^(%[a-zA-Z0-9_.]+)\s*=\s*(.+)$", s)
+            if md:
+                reg, rhs = md.group(1), md.group(2)
+                def_blk[reg] = bid
+                if rhs.startswith("phi "):
+                    inc_map: dict[str, str] = {}
+                    for pv, pb in re.findall(r"\[\s*([^,\]]+?)\s*,\s*%(\d+)\s*\]", rhs):
+                        inc_map[pb] = pv.strip()
+                    phi_incomings[(bid, reg)] = inc_map
+        if body:
+            term = body[-1].strip()
+            mc = re.match(r"^br\s+i1\s+(%[a-zA-Z0-9_.]+),\s*label\s+%(\d+),\s*label\s+%(\d+)$", term)
+            if mc and mc.group(2) != mc.group(3):
+                br_conds[bid] = (mc.group(1), mc.group(2), mc.group(3))
+
+    if not br_conds:
+        return work, False
+
+    all_set = set(blk_order)
+    dom: dict[str, set[str]] = {blk_order[0]: {blk_order[0]}}
+    for bid in blk_order[1:]:
+        dom[bid] = set(all_set)
+    dch = True
+    while dch:
+        dch = False
+        for bid in blk_order[1:]:
+            ps = [p for p in preds.get(bid, []) if p in dom]
+            nd = (set.intersection(*(dom[p] for p in ps)) | {bid}) if ps else {bid}
+            if nd != dom[bid]:
+                dom[bid] = nd
+                dch = True
+
+    cond_branches: dict[str, list[tuple[str, str, str]]] = {}
+    for b_bid, (c_reg, t_bid, f_bid) in br_conds.items():
+        cond_branches.setdefault(c_reg, []).append((b_bid, t_bid, f_bid))
+
+    def _edge_cond_truth(pred_bid: str, succ_bid: str, c_reg: str) -> Optional[bool]:
+        bc = br_conds.get(pred_bid)
+        if bc is not None and bc[0] == c_reg:
+            if bc[1] == succ_bid:
+                return True
+            if bc[2] == succ_bid:
+                return False
+        p_dom = dom.get(pred_bid, set())
+        for b_bid, t_bid, f_bid in cond_branches.get(c_reg, ()):
+            if preds.get(t_bid) == [b_bid] and t_bid in p_dom:
+                return True
+            if preds.get(f_bid) == [b_bid] and f_bid in p_dom:
+                return False
+        return None
+
+    sel_re = re.compile(
+        r"^(%[a-zA-Z0-9_.]+)\s*=\s*select(?:\s+(?:nsz|contract|malinnan|nnan|ninf|arcp|afn|reassoc|fast))*\s+i1\s+(%[a-zA-Z0-9_.]+),\s*([a-z0-9_<> *]+?)\s+([^,]+),\s*([a-z0-9_<> *]+?)\s+(.+)$"
+    )
+
+    changed = False
+    for bi, (bid, hdr, body) in enumerate(blocks):
+        ps = preds.get(bid, [])
+        if len(ps) < 2 or bid in ps:
+            continue
+        if not body or "= phi " not in body[0]:
+            continue
+        li = 0
+        while li < len(body):
+            s = body[li].strip()
+            ms = sel_re.match(s)
+            if not ms:
+                li += 1
+                continue
+            sreg, c_reg, ty1, tv, ty2, fv = ms.groups()
+            tv, fv = tv.strip(), fv.strip()
+            if not tv.startswith("%") and not fv.startswith("%"):
+                li += 1
+                continue
+            if c_reg not in cond_branches:
+                li += 1
+                continue
+            edge_vals: list[tuple[str, str]] = []
+            seen_t = seen_f = False
+            ok = True
+            for p_bid in ps:
+                truth = _edge_cond_truth(p_bid, bid, c_reg)
+                if truth is None:
+                    ok = False
+                    break
+                if truth:
+                    seen_t = True
+                    arm = tv
+                else:
+                    seen_f = True
+                    arm = fv
+                if (bid, arm) in phi_incomings:
+                    arm_val = phi_incomings[(bid, arm)].get(p_bid)
+                    if arm_val is None:
+                        ok = False
+                        break
+                    edge_vals.append((arm_val, p_bid))
+                elif arm.startswith("%"):
+                    arm_def = def_blk.get(arm)
+                    if arm_def is None or arm_def == bid or arm_def not in dom.get(p_bid, set()):
+                        ok = False
+                        break
+                    edge_vals.append((arm, p_bid))
+                else:
+                    edge_vals.append((arm, p_bid))
+            if ok and seen_t and seen_f:
+                phi_args = ", ".join(f"[ {v}, %{p} ]" for v, p in edge_vals)
+                phi_line = f"  {sreg} = phi {ty1.strip()} {phi_args}"
+                body.pop(li)
+                body.insert(0, phi_line)
+                phi_incomings[(bid, sreg)] = {p: v for v, p in edge_vals}
+                changed = True
+                li += 1
+            else:
+                li += 1
+
+    if not changed:
+        return work, False
+    out: list[str] = []
+    for _, hdr, body in blocks:
+        if hdr is not None:
+            out.append(hdr)
+        out.extend(body)
+    return out, True
+
+
 def _sink_single_bb_uses(work: list[str]) -> tuple[list[str], bool]:
     """Mirror InstCombinerImpl::TryToSinkInstruction for single-pred successor blocks.
 
@@ -336,7 +604,7 @@ def _sink_single_bb_uses(work: list[str]) -> tuple[list[str], bool]:
     changed = False
     pending_stack: list[str] = []
     sinkable_pure = ("add ", "sub ", "mul ", "shl ", "lshr ", "ashr ", "and ", "or ", "xor ",
-                     "zext ", "sext ", "trunc ", "bitcast ", "getelementptr ",
+                     "zext ", "sext ", "trunc ", "fpext ", "fptrunc ", "bitcast ", "getelementptr ",
                      "select ", "fmul ", "fadd ", "fsub ", "fneg ", "fcmp ", "icmp ")
 
     while True:
@@ -2745,6 +3013,7 @@ def _run_mali_ic_once(ir_text: str, allow_bc_commute: bool = True) -> tuple[str,
             continue
 
     _2i_changed = False
+    _deferred_fpext_sel: set[str] = set()
     for _i2i, _l2i in enumerate(new_work):
         _s2i = _l2i.strip()
         if not _s2i:
@@ -2774,6 +3043,12 @@ def _run_mali_ic_once(ir_text: str, allow_bc_commute: bool = True) -> tuple[str,
         if _mfp and _mfp.group(2) in _sel_h_2i and _use_2i.get(_mfp.group(2), 0) == 1:
             _fd, _fs = _mfp.groups()
             _si, _sc, _sa, _sb = _sel_h_2i[_fs]
+            if (
+                (_sb in _sel_h_2i and _sel_h_2i[_sb][2] == _sa and _use_2i.get(_sb, 0) == 1)
+                or (_sa in _sel_h_2i and _sel_h_2i[_sa][3] == _sb and _use_2i.get(_sa, 0) == 1)
+            ):
+                _deferred_fpext_sel.add(_fd)
+                continue
             _ca = _half_hex_to_f32_str(_sa)
             _cb = _half_hex_to_f32_str(_sb)
             if _ca is not None or _cb is not None:
@@ -2788,8 +3063,8 @@ def _run_mali_ic_once(ir_text: str, allow_bc_commute: bool = True) -> tuple[str,
                 else:
                     _fb = f"%_fpxb_{_i2i}"
                     _pre.append(f"  {_fb} = fpext half {_sb} to float")
-                new_work[_si] = "\n".join(_pre + [f"  {_fd} = select i1 {_sc}, float {_fa}, float {_fb}"])
-                new_work[_i2i] = ""
+                new_work[_si] = ""
+                new_work[_i2i] = "\n".join(_pre + [f"  {_fd} = select i1 {_sc}, float {_fa}, float {_fb}"])
                 _2i_changed = True
                 changed = True
                 continue
@@ -2976,7 +3251,7 @@ def _run_mali_ic_once(ir_text: str, allow_bc_commute: bool = True) -> tuple[str,
             _op_c = _mc.group(2)
             if _op_c in ("phi", "select"):
                 _phi_or_sel_regs.add(_mc.group(1))
-            if _op_c in ("bitcast", "zext", "sext", "trunc", "fpext", "fptrunc", "sitofp", "uitofp", "fptosi", "fptoui", "fneg"):
+            if _op_c in ("bitcast", "zext", "sext", "trunc", "fpext", "fptrunc", "sitofp", "uitofp", "fptosi", "fptoui", "fneg") and _mc.group(1) not in _deferred_fpext_sel:
                 _val_complexity[_mc.group(1)] = 2
                 if _op_c == "bitcast":
                     _mbps = re.match(r"^%[a-zA-Z0-9_.]+\s*=\s*bitcast\s+\S+\s+(%[a-zA-Z0-9_.]+)\s+to\s+\S+$", _sc)
@@ -3427,6 +3702,25 @@ def _run_mali_ic_once(ir_text: str, allow_bc_commute: bool = True) -> tuple[str,
                 changed = True
                 continue
             if ((~amask_u & 0xFFFFFFFF) & ~skz) == 0:
+                _low_m = (~amask_u) & 0xFFFFFFFF
+                if (
+                    asrc in _add_const
+                    and amask_s < 0
+                    and _low_m > 0
+                    and (_low_m & (_low_m + 1)) == 0
+                ):
+                    _ab_base, _ab_c = _add_const[asrc]
+                    _has_earlier_use = any(
+                        f"add i32 {asrc}," in _pl or f"add nuw i32 {asrc}," in _pl or f"add nsw i32 {asrc}," in _pl or f"add nuw nsw i32 {asrc}," in _pl
+                        for _pl in (new_work[:idx_h] + [el for _ei, _els in _extra_before.items() if _ei < idx_h for el in _els])
+                    )
+                    if _has_earlier_use and (_low_m & ~_kz.get(_ab_base, 0)) == 0 and (_ab_c & _low_m) == 0:
+                        new_work[idx_h] = f"  {adst} = add i32 {_ab_base}, {_ab_c}"
+                        _add_const[adst] = (_ab_base, _ab_c)
+                        _kz[adst] = skz
+                        _ko[adst] = sko
+                        changed = True
+                        continue
                 new_work = _replace_ssa(new_work, adst, asrc)
                 new_work[idx_h] = ""
                 changed = True
@@ -3949,8 +4243,10 @@ def _run_mali_ic_once(ir_text: str, allow_bc_commute: bool = True) -> tuple[str,
         if _mab0:
             _abs_only_users_h1c.setdefault(_mab0.group(2), []).append((_ia1c, _mab0.group(1)))
             continue
-        # sub 0, ashr(shl(%x, 31), 31) is materialized at the sub site in (h1d) below
-        # to match LLVM Negator::Negate instruction placement.
+        _msub0 = re.match(r"^(%[a-zA-Z0-9_.]+)\s*=\s*sub(?:\s+(?:nuw|nsw))*\s+i32\s+0,\s*(%[a-zA-Z0-9_.]+)$", _sa1c)
+        if _msub0:
+            _abs_only_users_h1c.setdefault(_msub0.group(2), []).append((_ia1c, _msub0.group(1)))
+            continue
     _extra_h1c: dict[int, list[str]] = {}
     for _i1c, _l1c in enumerate(new_work):
         _s1c = _l1c.strip()
@@ -4900,6 +5196,7 @@ def _run_mali_ic_once(ir_text: str, allow_bc_commute: bool = True) -> tuple[str,
             if sc in _icmp_ne_h and _uses_h2.get(sc, 0) >= 1:
                 _pat_ne = re.compile(rf"(?<![a-zA-Z0-9_.]){re.escape(sc)}(?![a-zA-Z0-9_.])")
                 _sel_use_idxs: list[tuple[int, str, str, str, str, str]] = []
+                _br_use_idxs: list[tuple[int, str, str]] = []
                 _all_sel_ne = True
                 for _ui, _ul in enumerate(new_work):
                     if _ui == _icmp_ne_h[sc][0] or not _ul:
@@ -4910,15 +5207,21 @@ def _run_mali_ic_once(ir_text: str, allow_bc_commute: bool = True) -> tuple[str,
                     _msu = _sel_any_re.match(_ul.strip())
                     if _msu and _msu.group(2) == sc:
                         _sel_use_idxs.append((_ui, _msu.group(1), _msu.group(3), _msu.group(4).strip(), _msu.group(5), _msu.group(6).strip()))
-                    else:
-                        _all_sel_ne = False
-                        break
+                        continue
+                    _mbru = re.match(r"^br\s+i1\s+(%[a-zA-Z0-9_.]+),\s*label\s+(%\d+),\s*label\s+(%\d+)$", _ul.strip())
+                    if _mbru and _mbru.group(1) == sc:
+                        _br_use_idxs.append((_ui, _mbru.group(2), _mbru.group(3)))
+                        continue
+                    _all_sel_ne = False
+                    break
                 if _all_sel_ne and _sel_use_idxs:
                     ne_idx, ne_ty, ne_src, ne_c = _icmp_ne_h[sc]
                     new_work[ne_idx] = f"  {sc} = icmp eq {ne_ty} {ne_src}, {ne_c}"
                     del _icmp_ne_h[sc]
                     for _ui, _usd, _ust1, _usv1, _ust2, _usv2 in _sel_use_idxs:
                         new_work[_ui] = f"  {_usd} = select i1 {sc}, {_ust2} {_usv2}, {_ust1} {_usv1}"
+                    for _ui, _bt, _bf in _br_use_idxs:
+                        new_work[_ui] = f"  br i1 {sc}, label {_bf}, label {_bt}"
                     changed = True
                     continue
     if _extra_h2:
@@ -5142,8 +5445,14 @@ def _run_mali_ic_once(ir_text: str, allow_bc_commute: bool = True) -> tuple[str,
 
     # Pass 3a5: Simplify select uses under dominating single-pred branch conditions
     if not single_bb:
+        new_work, bool_id_chg = _simplify_bool_identities(new_work)
+        if bool_id_chg:
+            changed = True
         new_work, dom_sel_chg = _fold_dom_branch_selects(new_work)
         if dom_sel_chg:
+            changed = True
+        new_work, s2p_chg = _fold_select_to_phi(new_work)
+        if s2p_chg:
             changed = True
 
     # Pass 3a4: InstCombinerImpl::visitSelectInst (1-hop BinaryOperator select-value equivalence, bitcast-transparent)

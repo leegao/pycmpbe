@@ -234,6 +234,7 @@ traces/
 aot_seeds.txt
 unhandled_jit.txt
 *_notes/*.md
+*_notes/*/*.md
 .obsidian/
 oracle_cache/
 trace.txt
