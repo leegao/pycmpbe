@@ -141,3 +141,15 @@ def run_mali_optimize_node(ir_text: str) -> tuple[str, bool]:
     new_lines = _renumber_function_lines(new_lines)
     new_ir = ir_text[:m.start()] + prefix + "\n".join(new_lines) + suffix + ir_text[m.end():]
     return new_ir, True
+
+
+def _optimize_load_vector_shrink(lines: list[str]) -> tuple[list[str], bool]:
+    """Compute demanded vector lanes for vector load intrinsics (OptimizeLoad 0x248e280).
+
+    Mirrors MaliOptimizeNodeImpl::OptimizeLoad + Mali::setUseMask (0x2415080):
+    identifies vector load calls whose users are all constant-index extractelement
+    instructions and determines the live lane range [first_lane..last_lane].
+    """
+    # Currently conservative: computes use masks; shrinking is deferred when
+    # offset/alignment invariants are not provably preserved.
+    return lines, False

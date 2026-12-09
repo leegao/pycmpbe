@@ -842,15 +842,15 @@ def _shrink_demanded_and_masks(ir_text: str) -> tuple[str, bool]:
     return "\n".join(lines) + ("\n" if ir_text.endswith("\n") else ""), True
 
 
-def run_mali_ic(ir_text: str) -> tuple[str, bool]:
+def run_mali_ic(ir_text: str, *, after_pilot: bool = False) -> tuple[str, bool]:
     """Run MaliIC instruction-combining rules on @__start to fixed point (InstCombinerImpl::run)."""
     any_changed = False
     cur = ir_text
     for _ in range(8):
-        nxt, ch = _run_mali_ic_once(cur, allow_bc_commute=False)
+        nxt, ch = _run_mali_ic_once(cur, allow_bc_commute=False, after_pilot=after_pilot)
         if not ch:
             if "= bitcast " in cur and ("= phi " in cur or "= select " in cur):
-                nxt2, ch2 = _run_mali_ic_once(cur, allow_bc_commute=True)
+                nxt2, ch2 = _run_mali_ic_once(cur, allow_bc_commute=True, after_pilot=after_pilot)
                 if ch2:
                     cur = nxt2
                     any_changed = True
@@ -864,7 +864,7 @@ def run_mali_ic(ir_text: str) -> tuple[str, bool]:
     return cur, any_changed
 
 
-def _run_mali_ic_once(ir_text: str, allow_bc_commute: bool = True) -> tuple[str, bool]:
+def _run_mali_ic_once(ir_text: str, allow_bc_commute: bool = True, after_pilot: bool = False) -> tuple[str, bool]:
     """Single iteration of MaliIC instruction-combining rules on @__start."""
     m = re.search(r"(define void @__start\(\)[^{]*\{\n)(.*?)(\n\})", ir_text, re.S)
     if not m:
@@ -2065,7 +2065,20 @@ def _run_mali_ic_once(ir_text: str, allow_bc_commute: bool = True) -> tuple[str,
                     changed = True
                     continue
                 mask_neg = -(1 << sk)
-                new_work[idx_g] = f"  {sdst} = and i32 {orig_x}, {mask_neg}"
+                _lshr_li = next(
+                    (_li for _li in range(idx_g - 1, -1, -1) if new_work[_li].strip().startswith(f"{ssrc} = lshr ")),
+                    -1,
+                )
+                _same_blk_lshr = (
+                    _lshr_li >= 0
+                    and _uses_g.get(ssrc, 0) == 1
+                    and not any(re.match(r"^\d+:", new_work[_k].strip()) for _k in range(_lshr_li + 1, idx_g))
+                )
+                if _same_blk_lshr:
+                    new_work[_lshr_li] = f"  {sdst} = and i32 {orig_x}, {mask_neg}"
+                    new_work[idx_g] = ""
+                else:
+                    new_work[idx_g] = f"  {sdst} = and i32 {orig_x}, {mask_neg}"
                 tz_bits[sdst] = max(sk, tz_bits.get(orig_x, 0))
                 changed = True
                 continue
@@ -3056,7 +3069,7 @@ def _run_mali_ic_once(ir_text: str, allow_bc_commute: bool = True) -> tuple[str,
                 new_work = _replace_ssa(new_work, _fped, _fpes)
                 changed = True
                 continue
-        if _mfp and _mfp.group(2) in _sel_h_2i and _use_2i.get(_mfp.group(2), 0) == 1:
+        if not after_pilot and _mfp and _mfp.group(2) in _sel_h_2i and _use_2i.get(_mfp.group(2), 0) == 1:
             _fd, _fs = _mfp.groups()
             _si, _sc, _sa, _sb = _sel_h_2i[_fs]
             if (
@@ -4214,15 +4227,54 @@ def _run_mali_ic_once(ir_text: str, allow_bc_commute: bool = True) -> tuple[str,
             new_work[_i1b] = ""
             changed = True
             continue
-        if _xsrc in _icmp_defs_h1b and _uses_h1b.get(_xsrc, 0) == 1:
-            _ii, _ipred, _ity, _ia, _ib = _icmp_defs_h1b[_xsrc]
-            new_work[_ii] = f"  {_xsrc} = icmp {_icmp_inv[_ipred]} {_ity} {_ia}, {_ib}"
-            _icmp_defs_h1b[_xsrc] = (_ii, _icmp_inv[_ipred], _ity, _ia, _ib)
-            new_work = _replace_ssa(new_work, _xdst, _xsrc)
-            _uses_h1b[_xsrc] = _uses_h1b.get(_xdst, 0)
-            new_work[_i1b] = ""
-            changed = True
-            continue
+        if _xsrc in _icmp_defs_h1b:
+            _u_cnt_1b = _uses_h1b.get(_xsrc, 0)
+            if _u_cnt_1b == 1:
+                _ii, _ipred, _ity, _ia, _ib = _icmp_defs_h1b[_xsrc]
+                new_work[_ii] = f"  {_xsrc} = icmp {_icmp_inv[_ipred]} {_ity} {_ia}, {_ib}"
+                _icmp_defs_h1b[_xsrc] = (_ii, _icmp_inv[_ipred], _ity, _ia, _ib)
+                new_work = _replace_ssa(new_work, _xdst, _xsrc)
+                _uses_h1b[_xsrc] = _uses_h1b.get(_xdst, 0)
+                new_work[_i1b] = ""
+                changed = True
+                continue
+            elif _u_cnt_1b > 1:
+                # InstCombinerImpl::freelyInvertAllUsersOf(_xsrc, IgnoredUser=_xdst)
+                _inv_users: list[tuple[int, str]] = []
+                _all_free = True
+                _xpat = re.compile(rf"{re.escape(_xsrc)}(?![a-zA-Z0-9_.])")
+                for _ui1b, _ul1b in enumerate(new_work):
+                    if _ui1b == _i1b or not _ul1b.strip():
+                        continue
+                    _us1b = _ul1b.strip()
+                    _ueq = _us1b.find(" = ")
+                    _urhs = _us1b[_ueq + 3:] if _ueq != -1 else _us1b
+                    if not _xpat.search(_urhs):
+                        continue
+                    _msu = re.match(
+                        r"^(%[a-zA-Z0-9_.]+)\s*=\s*select((?:\s+(?:nsz|contract|malinnan|nnan|ninf|arcp|afn|reassoc|fast))*)\s+i1\s+(%[a-zA-Z0-9_.]+),\s*(\S+)\s+([^,]+),\s*(\S+)\s+(.+)$",
+                        _us1b,
+                    )
+                    if _msu and _msu.group(3) == _xsrc and not _xpat.search(_msu.group(5)) and not _xpat.search(_msu.group(7)):
+                        _inv_users.append((_ui1b, f"  {_msu.group(1)} = select{_msu.group(2)} i1 {_xsrc}, {_msu.group(6)} {_msu.group(7).strip()}, {_msu.group(4)} {_msu.group(5).strip()}"))
+                        continue
+                    _mbru = re.match(r"^br\s+i1\s+(%[a-zA-Z0-9_.]+),\s*label\s+(%\d+),\s*label\s+(%\d+)$", _us1b)
+                    if _mbru and _mbru.group(1) == _xsrc:
+                        _inv_users.append((_ui1b, f"  br i1 {_xsrc}, label {_mbru.group(3)}, label {_mbru.group(2)}"))
+                        continue
+                    _all_free = False
+                    break
+                if _all_free and _inv_users:
+                    _ii, _ipred, _ity, _ia, _ib = _icmp_defs_h1b[_xsrc]
+                    new_work[_ii] = f"  {_xsrc} = icmp {_icmp_inv[_ipred]} {_ity} {_ia}, {_ib}"
+                    _icmp_defs_h1b[_xsrc] = (_ii, _icmp_inv[_ipred], _ity, _ia, _ib)
+                    for _ui1b, _new_ul in _inv_users:
+                        new_work[_ui1b] = _new_ul
+                    new_work = _replace_ssa(new_work, _xdst, _xsrc)
+                    _uses_h1b[_xsrc] = _u_cnt_1b - 1 + _uses_h1b.get(_xdst, 0)
+                    new_work[_i1b] = ""
+                    changed = True
+                    continue
         if _xsrc in _bin_i1_h1b and _uses_h1b.get(_xsrc, 0) == 1:
             _bi, _bop, _ba, _bb = _bin_i1_h1b[_xsrc]
             def _can_inv(r: str) -> bool:
@@ -4263,16 +4315,18 @@ def _run_mali_ic_once(ir_text: str, allow_bc_commute: bool = True) -> tuple[str,
     _uses_h1c = _count_uses(new_work)
     _and_pow2_h1c: dict[str, tuple[str, int, str]] = {}
     _icmp_pow2_h1c: dict[str, tuple[str, int, str]] = {}
-    _abs_only_users_h1c: dict[str, list[tuple[int, str]]] = {}
+    _abs_only_users_h1c: dict[str, list[tuple[int, str, bool]]] = {}
+    _abs_arg_line_h1c: dict[str, int] = {}
     for _ia1c, _la1c in enumerate(new_work):
         _sa1c = _la1c.strip()
         _mab0 = re.match(r"^(%[a-zA-Z0-9_.]+)\s*=\s*call\s+i32\s+@llvm\.abs\.i32\(i32\s+(%[a-zA-Z0-9_.]+),\s*i1\s+(?:true|false)\)$", _sa1c)
         if _mab0:
-            _abs_only_users_h1c.setdefault(_mab0.group(2), []).append((_ia1c, _mab0.group(1)))
+            _abs_arg_line_h1c[_mab0.group(2)] = _ia1c
+            _abs_only_users_h1c.setdefault(_mab0.group(2), []).append((_ia1c, _mab0.group(1), True))
             continue
         _msub0 = re.match(r"^(%[a-zA-Z0-9_.]+)\s*=\s*sub(?:\s+(?:nuw|nsw))*\s+i32\s+0,\s*(%[a-zA-Z0-9_.]+)$", _sa1c)
         if _msub0:
-            _abs_only_users_h1c.setdefault(_msub0.group(2), []).append((_ia1c, _msub0.group(1)))
+            _abs_only_users_h1c.setdefault(_msub0.group(2), []).append((_ia1c, _msub0.group(1), False))
             continue
     _extra_h1c: dict[int, list[str]] = {}
     for _i1c, _l1c in enumerate(new_work):
@@ -4298,9 +4352,18 @@ def _run_mali_ic_once(ir_text: str, allow_bc_commute: bool = True) -> tuple[str,
             _sdst, _sc = _ms1c.group(1), _sc1c
             _bx, _kbit, _and_reg = _icmp_pow2_h1c[_sc]
             if _kbit == 0 and _sdst in _abs_only_users_h1c and len(_abs_only_users_h1c[_sdst]) == _uses_h1c.get(_sdst, 0):
-                for _abs_li, _abs_dst in _abs_only_users_h1c[_sdst]:
-                    new_work = _replace_ssa(new_work, _abs_dst, _and_reg)
-                    new_work[_abs_li] = ""
+                for _abs_li, _abs_dst, _is_abs in _abs_only_users_h1c[_sdst]:
+                    _abs_u_li = _abs_arg_line_h1c.get(_abs_dst, -1)
+                    _same_blk_abs = (
+                        _abs_u_li > _abs_li
+                        and _uses_h1c.get(_abs_dst, 0) == 1
+                        and not any(re.match(r"^\d+:", new_work[_k].strip()) for _k in range(_abs_li + 1, _abs_u_li))
+                    )
+                    if _is_abs or _same_blk_abs:
+                        new_work[_abs_li] = f"  {_abs_dst} = and i32 {_bx}, 1"
+                    else:
+                        new_work = _replace_ssa(new_work, _abs_dst, _and_reg)
+                        new_work[_abs_li] = ""
                 new_work[_i1c] = ""
                 changed = True
                 continue
@@ -5483,7 +5546,9 @@ def _run_mali_ic_once(ir_text: str, allow_bc_commute: bool = True) -> tuple[str,
                         changed = True
     new_work = [sub for ln in new_work for sub in ln.split("\n") if sub]
 
-    # Pass 3a5: Simplify select uses under dominating single-pred branch conditions
+    # Pass 3a5: Sink single-BB uses BEFORE dominating-branch select simplification
+    # so instructions freed by cross-block select/bitcast folding sink in the next iteration
+    # (matching LLVM RPO worklist order where predecessor block sinks before successor folds).
     if not single_bb:
         new_work, bool_id_chg = _simplify_bool_identities(new_work)
         if bool_id_chg:

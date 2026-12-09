@@ -2325,3 +2325,34 @@ def p_simplify_nodes_upstream(mod: LIRModule, cfg: CompilerConfig) -> bool:
             changed = True
 
     return changed
+
+
+def are_equivalent_constants(
+    a: LIRNode, b: LIRNode, reject_zero_fp: bool = False
+) -> bool:
+    """Compare two CONST LIR nodes lane-by-lane (are_equivalent_constants 0x1d7e860).
+
+    For FP32 constants (base_type == 4): compares IEEE-754 float32 lanes where
+    +0.0 == -0.0 and NaN == NaN; when reject_zero_fp is True, equal zero lanes
+    return False. For all other types, compares raw integer lane payloads.
+    """
+    if a.op != "CONST" or b.op != "CONST" or a.ty != b.ty:
+        return False
+    a_vals = _parse_const_vals(a)
+    b_vals = _parse_const_vals(b)
+    if a_vals is None or b_vals is None or len(a_vals) != len(b_vals):
+        return False
+    is_f32 = a.ty == "f32" or a.ty.endswith("f32")
+    if is_f32:
+        for va, vb in zip(a_vals, b_vals):
+            fa = struct.unpack("<f", struct.pack("<I", va & 0xFFFFFFFF))[0]
+            fb = struct.unpack("<f", struct.pack("<I", vb & 0xFFFFFFFF))[0]
+            if fa == fb:
+                if reject_zero_fp and fa == 0.0:
+                    return False
+                continue
+            if math.isnan(fa) and math.isnan(fb):
+                continue
+            return False
+        return True
+    return all(va == vb for va, vb in zip(a_vals, b_vals))

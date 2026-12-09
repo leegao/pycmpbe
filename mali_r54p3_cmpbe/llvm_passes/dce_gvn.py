@@ -1128,8 +1128,31 @@ def run_gvn_pass(ir_text: str) -> tuple[str, bool]:
                             _op1, _op2 = _m_comm.group(2).strip(), _m_comm.group(3).strip()
                             if _op1 > _op2:
                                 expr_key = f"{_m_comm.group(1)}{_op2}, {_op1}"
+                        # Mirror LLVM GVN::ValueTable::createExpr: select FMF is not part of the VN key
+                        # (intersected on leader via andIRFlags when CSE replaces a duplicate).
+                        _sel_fmf_m = re.match(
+                            r"^select\s+((?:(?:nsz|contract|malinnan|nnan|ninf|arcp|afn|reassoc|fast)\s+)+)(i1\s+.+)$",
+                            expr_key,
+                        )
+                        if _sel_fmf_m:
+                            expr_key = "select " + _sel_fmf_m.group(2)
                         prev = lookup_dom_expr(lbl, expr_key)
                         if prev is not None:
+                            # andIRFlags: intersect fast-math flags on leader if select
+                            if rhs.startswith("select "):
+                                _cur_flags = set(_sel_fmf_m.group(1).split()) if _sel_fmf_m else set()
+                                for _bi_p, (_bl_p, _bh_p, _bins_p) in enumerate(blocks):
+                                    for _ii_p, _ins_p in enumerate(_bins_p):
+                                        if _ins_p.lstrip().startswith(prev + " = select "):
+                                            _pm = re.match(
+                                                r"^(\s*%\d+\s*=\s*select\s+)((?:(?:nsz|contract|malinnan|nnan|ninf|arcp|afn|reassoc|fast)\s+)*)(i1\s+.+)$",
+                                                _ins_p,
+                                            )
+                                            if _pm and _pm.group(2):
+                                                _pflags = [fl for fl in _pm.group(2).split() if fl in _cur_flags]
+                                                _fstr = (" ".join(_pflags) + " ") if _pflags else ""
+                                                _bins_p[_ii_p] = f"{_pm.group(1)}{_fstr}{_pm.group(3)}"
+                                            break
                             replace_all(reg, prev)
                             blocks[b_idx][2].pop(i)
                             changed = True

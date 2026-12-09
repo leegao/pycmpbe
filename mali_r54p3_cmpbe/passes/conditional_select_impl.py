@@ -22,6 +22,47 @@ _FORBIDDEN_IFCONV_OPS = frozenset({
     "op_252", "LD_BUF", "ST_BUF", "DISCARD", "CALL", "BARRIER",
 })
 
+
+_PILOT_REJECT_OPS = frozenset({
+    "op_188", "op_189", "op_190", "op_191", "op_192", "op_193", "op_59",
+})
+
+
+def can_pilot_ld_uniform(
+    node: LIRNode,
+    node_map: dict[int, LIRNode],
+    depth: int = 8,
+    visited: Optional[set[int]] = None,
+    rejected: Optional[set[int]] = None,
+) -> bool:
+    """Memoized DFS checking whether a uniform load address can be piloted (0x1d3aad0).
+
+    Mirrors libGLES_mali.so can_pilot_ld_uniform: returns True at depth 0,
+    rejects opcodes 0xbc..0xc1 (op_188..op_193) and 0x3b (op_59), and recurses
+    through node arguments up to `depth`.
+    """
+    if depth <= 0:
+        return True
+    if visited is None:
+        visited = set()
+    if rejected is None:
+        rejected = set()
+    if node.uid in visited:
+        return node.uid not in rejected
+    visited.add(node.uid)
+    if node.op in _PILOT_REJECT_OPS:
+        rejected.add(node.uid)
+        return False
+    for arg_uid in node.args:
+        child = node_map.get(arg_uid)
+        if child is not None and not can_pilot_ld_uniform(
+            child, node_map, depth - 1, visited, rejected
+        ):
+            rejected.add(node.uid)
+            return False
+    return True
+
+
 _TY_RE = re.compile(r"^(?:v(\d+))?([fib])(\d+)$")
 _MAX_NODES_IN_BB = 1024
 
