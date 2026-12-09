@@ -1899,7 +1899,14 @@ def _run_mali_ic_once(ir_text: str, allow_bc_commute: bool = True) -> tuple[str,
                 if sty == bsty:
                     def _unbc(v: str) -> Optional[str]:
                         if v in bc_defs and bc_defs[v][2] == sty and bc_defs[v][0] == bdty:
-                            return bc_defs[v][1]
+                            _orig = bc_defs[v][1]
+                            if sty == "float" and bdty == "i32" and _orig in sel_defs:
+                                _, _osty, _os1, _os2 = sel_defs[_orig]
+                                if (_osty == "i32" and _os1 in bc_defs and _os2 in bc_defs
+                                        and bc_defs[_os1][0] == "float" and bc_defs[_os2][0] == "float"
+                                        and _uses_g.get(_os1, 0) == 1 and _uses_g.get(_os2, 0) == 1):
+                                    return None
+                            return _orig
                         if v in ("undef", "poison"):
                             return v
                         if sty == "i32" and bdty == "float":
@@ -2726,6 +2733,8 @@ def _run_mali_ic_once(ir_text: str, allow_bc_commute: bool = True) -> tuple[str,
         if _mshf:
             _sel_f32_2h[_mshf.group(1)] = (_i2h, _mshf.group(2), _mshf.group(3).strip(), _mshf.group(4).strip())
     _2h_changed = False
+    _f2i_sel_2h: dict[str, str] = {}
+    _i2f_cancel_2h: dict[str, str] = {}
     for _i2h, _l2h in enumerate(new_work):
         _s2h0 = _l2h.strip()
         # InstCombinerImpl::visitBitCast -> foldOpIntoSelect:
@@ -2738,20 +2747,24 @@ def _run_mali_ic_once(ir_text: str, allow_bc_commute: bool = True) -> tuple[str,
             _bd, _bs = _mbcf.groups()
             _si, _sc, _sa, _sb = _sel_f32_2h[_bs]
             if _sa == "0.000000e+00" and _sb.startswith("%"):
+                _sb_eff = _i2f_cancel_2h.get(_sb, _sb)
                 _bcr = f"%_bcfs_{_i2h}"
                 new_work[_si] = ""
-                new_work[_i2h] = f"  {_bcr} = bitcast float {_sb} to i32\n  {_bd} = select i1 {_sc}, i32 0, i32 {_bcr}"
+                new_work[_i2h] = f"  {_bcr} = bitcast float {_sb_eff} to i32\n  {_bd} = select i1 {_sc}, i32 0, i32 {_bcr}"
                 _2h_changed = True
                 changed = True
                 continue
             if _sb == "0.000000e+00" and _sa.startswith("%"):
+                _sa_eff = _i2f_cancel_2h.get(_sa, _sa)
                 _bcr = f"%_bcfs_{_i2h}"
                 new_work[_si] = ""
-                new_work[_i2h] = f"  {_bcr} = bitcast float {_sa} to i32\n  {_bd} = select i1 {_sc}, i32 {_bcr}, i32 0"
+                new_work[_i2h] = f"  {_bcr} = bitcast float {_sa_eff} to i32\n  {_bd} = select i1 {_sc}, i32 {_bcr}, i32 0"
                 _2h_changed = True
                 changed = True
                 continue
         _mbcs = re.match(r"^(%[a-zA-Z0-9_.]+)\s*=\s*bitcast\s+i32\s+(%[a-zA-Z0-9_.]+)\s+to\s+float$", _s2h0)
+        if _mbcs and _mbcs.group(2) in _f2i_sel_2h:
+            _i2f_cancel_2h[_mbcs.group(1)] = _f2i_sel_2h[_mbcs.group(2)]
         if _mbcs and _mbcs.group(2) in _sel_i32_2h and _use_2h.get(_mbcs.group(2), 0) == 1:
             _bd, _bs = _mbcs.groups()
             _si, _sc, _sa, _sb = _sel_i32_2h[_bs]
@@ -2761,7 +2774,7 @@ def _run_mali_ic_once(ir_text: str, allow_bc_commute: bool = True) -> tuple[str,
             _b_1bc = _sb in _bc_f2i_2h and _use_2h.get(_sb, 0) == 1
             _a_phi = _sa in _phi_i32_2e and _use_2h.get(_sa, 0) == 1
             _b_phi = _sb in _phi_i32_2e and _use_2h.get(_sb, 0) == 1
-            if ((_a_const or _a_1bc) and (_b_const or _b_1bc)) or (_a_phi and (_b_const or _sb in _bc_f2i_2h)) or (_b_phi and (_a_const or _sa in _bc_f2i_2h)):
+            if ((_a_const or _sa in _bc_f2i_2h) and (_b_const or _sb in _bc_f2i_2h) and (_a_const or _a_1bc or _b_const or _b_1bc)) or (_a_phi and (_b_const or _sb in _bc_f2i_2h)) or (_b_phi and (_a_const or _sa in _bc_f2i_2h)):
                 _pre_bc: list[str] = []
                 if _sa in _bc_f2i_2h:
                     _fa = _bc_f2i_2h[_sa][1]
@@ -2793,11 +2806,14 @@ def _run_mali_ic_once(ir_text: str, allow_bc_commute: bool = True) -> tuple[str,
             if _sa in _bc_f2i_2h and _sb in _bc_f2i_2h and _use_2h.get(_sa, 0) == 1 and _use_2h.get(_sb, 0) == 1:
                 _ia, _fa = _bc_f2i_2h[_sa]
                 _ib, _fb = _bc_f2i_2h[_sb]
+                if (_fa in _sel_f32_2h and _sel_f32_2h[_fa][1] == _sc) or (_fb in _sel_f32_2h and _sel_f32_2h[_fb][1] == _sc):
+                    continue
                 if _use_2h.get(_sa, 0) == 1:
                     new_work[_ia] = ""
                 if _use_2h.get(_sb, 0) == 1:
                     new_work[_ib] = ""
                 _fsel = f"%_fsel_{_i2h}"
+                _f2i_sel_2h[_sd] = _fsel
                 new_work[_i2h] = (
                     f"  {_fsel} = select i1 {_sc}, float {_fa}, float {_fb}\n"
                     f"  {_sd} = bitcast float {_fsel} to i32"
@@ -3243,6 +3259,7 @@ def _run_mali_ic_once(ir_text: str, allow_bc_commute: bool = True) -> tuple[str,
     _extra_before: dict[int, list[str]] = {}
     _val_complexity: dict[str, int] = {}
     _phi_or_sel_regs: set[str] = set()
+    _cmp_regs_c: set[str] = set()
     _bc_of_phi_or_sel: set[str] = set()
     for _lc in new_work:
         _sc = _lc.strip()
@@ -3251,6 +3268,8 @@ def _run_mali_ic_once(ir_text: str, allow_bc_commute: bool = True) -> tuple[str,
             _op_c = _mc.group(2)
             if _op_c in ("phi", "select"):
                 _phi_or_sel_regs.add(_mc.group(1))
+            if _op_c in ("icmp", "fcmp"):
+                _cmp_regs_c.add(_mc.group(1))
             if _op_c in ("bitcast", "zext", "sext", "trunc", "fpext", "fptrunc", "sitofp", "uitofp", "fptosi", "fptoui", "fneg") and _mc.group(1) not in _deferred_fpext_sel:
                 _val_complexity[_mc.group(1)] = 2
                 if _op_c == "bitcast":
@@ -3258,7 +3277,11 @@ def _run_mali_ic_once(ir_text: str, allow_bc_commute: bool = True) -> tuple[str,
                     if _mbps and _mbps.group(1) in _phi_or_sel_regs:
                         _bc_of_phi_or_sel.add(_mc.group(1))
             elif _op_c == "xor" and (_sc.endswith(", true") or _sc.endswith(", -1")):
-                _val_complexity[_mc.group(1)] = 2
+                _mx_c = re.match(r"^%[a-zA-Z0-9_.]+\s*=\s*xor\s+i1\s+(%[a-zA-Z0-9_.]+),\s*true$", _sc)
+                if _mx_c and _mx_c.group(1) in _cmp_regs_c and _uses_h.get(_mx_c.group(1), 0) == 1:
+                    _val_complexity[_mc.group(1)] = 3
+                else:
+                    _val_complexity[_mc.group(1)] = 2
             else:
                 _val_complexity[_mc.group(1)] = 3
     _cur_b = "0"
@@ -4223,7 +4246,11 @@ def _run_mali_ic_once(ir_text: str, allow_bc_commute: bool = True) -> tuple[str,
                     new_work[_ii] = f"  {r} = icmp {_icmp_inv[_ipred]} {_ity} {_ia}, {_ib}"
                     _icmp_defs_h1b[r] = (_ii, _icmp_inv[_ipred], _ity, _ia, _ib)
                     return r
+                _ba_is_not = _ba in _xor_not_h1b
+                _bb_is_not = _bb in _xor_not_h1b
                 _nba, _nbb = _do_inv(_ba), _do_inv(_bb)
+                if _bb_is_not and not _ba_is_not:
+                    _nba, _nbb = _nbb, _nba
                 _invop = "and" if _bop == "or" else "or"
                 new_work[_i1b] = f"  {_xdst} = {_invop} i1 {_nba}, {_nbb}"
                 new_work[_bi] = ""
@@ -4910,6 +4937,17 @@ def _run_mali_ic_once(ir_text: str, allow_bc_commute: bool = True) -> tuple[str,
     _uses_e3 = _count_uses(new_work)
     _cur_b_e3 = "0"
     _e3_matches: list[tuple[int, int, str, str, list[tuple[str, str]]]] = []
+    _def_blk_e3: dict[str, str] = {}
+    _db_cur_e3 = "0"
+    for _le3_d in new_work:
+        _se3_d = _le3_d.strip()
+        _mb3_d = re.match(r"^(\d+):", _se3_d)
+        if _mb3_d:
+            _db_cur_e3 = _mb3_d.group(1)
+            continue
+        _md3_d = re.match(r"^(%[a-zA-Z0-9_.]+)\s*=", _se3_d)
+        if _md3_d:
+            _def_blk_e3[_md3_d.group(1)] = _db_cur_e3
     for _ie3, _le3 in enumerate(new_work):
         _se3 = _le3.strip()
         _mb3 = re.match(r"^(\d+):", _se3)
@@ -4925,6 +4963,8 @@ def _run_mali_ic_once(ir_text: str, allow_bc_commute: bool = True) -> tuple[str,
             continue
         for _phi_cand, _other_v, _phi_on_true in ((_sv13, _sv23, True), (_sv23, _sv13, False)):
             if _phi_cand not in _phi_e3 or _uses_e3.get(_phi_cand, 0) != 1:
+                continue
+            if _other_v.startswith("%") and _def_blk_e3.get(_other_v) == _cur_b_e3:
                 continue
             _pi3, _pblk3, _pty3, _ppairs3 = _phi_e3[_phi_cand]
             if _pblk3 != _cur_b_e3 or _pty3 != _st13 or len(_ppairs3) != 2:
@@ -5460,6 +5500,7 @@ def _run_mali_ic_once(ir_text: str, allow_bc_commute: bool = True) -> tuple[str,
     # whose operand is %X = select i1 %C, %A, %B (or bitcast thereof), replace %X with %A inside %TV.
     _uses_sve = _count_uses(new_work)
     _sel_sve: dict[str, tuple[str, str, str]] = {}
+    _sel_line_sve: dict[str, int] = {}
     _binop_sve: dict[str, tuple[int, str, str, str, str, str]] = {}
     _bc_sve: dict[str, tuple[str, str, str]] = {}  # dst -> (src_ty, src_val, dst_ty)
     _binop_sve_re = re.compile(
@@ -5474,6 +5515,7 @@ def _run_mali_ic_once(ir_text: str, allow_bc_commute: bool = True) -> tuple[str,
         _msv = _sel_sve_re.match(_ssv)
         if _msv:
             _sel_sve[_msv.group(1)] = (_msv.group(2), _msv.group(3).strip(), _msv.group(4).strip())
+            _sel_line_sve[_msv.group(1)] = _isv
             continue
         _mbv = _binop_sve_re.match(_ssv)
         if _mbv:
@@ -5498,10 +5540,46 @@ def _run_mali_ic_once(ir_text: str, allow_bc_commute: bool = True) -> tuple[str,
         if _uses_sve.get(_sreg_v, 0) == 0:
             continue
         for _arm_raw, _pick_idx in ((_stv_v, 1), (_sfv_v, 2)):
+            if _arm_raw in _bc_sve and _bc_sve[_arm_raw][1] in _sel_sve and _sel_sve[_bc_sve[_arm_raw][1]][0] == _sc_v:
+                _picked_arm = _sel_sve[_bc_sve[_arm_raw][1]][_pick_idx]
+                _bc_dty = _bc_sve[_arm_raw][2]
+                if _picked_arm in _bc_sve and _bc_sve[_picked_arm][0] == _bc_dty:
+                    _s_li_r = _sel_line_sve.get(_sreg_v, -1)
+                    if _s_li_r >= 0:
+                        _orig_line = new_work[_s_li_r]
+                        _ntv = _bc_sve[_picked_arm][1] if _pick_idx == 1 else _stv_v
+                        _nfv = _bc_sve[_picked_arm][1] if _pick_idx == 2 else _sfv_v
+                        _ms_rw = re.match(r"^(\s*%[a-zA-Z0-9_.]+\s*=\s*select(?:\s+(?:nsz|contract|malinnan|nnan|ninf|arcp|afn|reassoc|fast))*\s+i1\s+%[a-zA-Z0-9_.]+,\s*([a-z0-9_<> *]+?)\s+)[^,]+(,\s*[a-z0-9_<> *]+?\s+).+$", _orig_line)
+                        if _ms_rw:
+                            new_work[_s_li_r] = f"{_ms_rw.group(1)}{_ntv}{_ms_rw.group(3)}{_nfv}"
+                            _sel_sve[_sreg_v] = (_sc_v, _ntv, _nfv)
+                            changed = True
+                            continue
             _arm_v = _arm_raw
-            if _arm_v not in _binop_sve and _arm_v in _bc_sve and _uses_sve.get(_arm_v, 0) == 1:
-                _arm_v = _bc_sve[_arm_v][1]
-            if _arm_v in _binop_sve and _uses_sve.get(_arm_v, 0) == 1:
+            if _arm_v not in _binop_sve and _arm_v in _bc_sve:
+                _bc_u = _uses_sve.get(_arm_v, 0)
+                if _bc_u == 1 or (
+                    _bc_u > 1
+                    and sum(
+                        1 for _sr2, (_sc2, _tv2, _fv2) in _sel_sve.items()
+                        if _sc2 == _sc_v and ((_pick_idx == 1 and _tv2 == _arm_v) or (_pick_idx == 2 and _fv2 == _arm_v))
+                    ) == _bc_u
+                ):
+                    _arm_v = _bc_sve[_arm_v][1]
+            _all_same_arm_sve = (
+                _arm_v in _binop_sve
+                and (
+                    _uses_sve.get(_arm_v, 0) == 1
+                    or (
+                        _uses_sve.get(_arm_v, 0) > 1
+                        and sum(
+                            1 for _sr2, (_sc2, _tv2, _fv2) in _sel_sve.items()
+                            if _sc2 == _sc_v and ((_pick_idx == 1 and _tv2 == _arm_v) or (_pick_idx == 2 and _fv2 == _arm_v))
+                        ) == _uses_sve.get(_arm_v, 0)
+                    )
+                )
+            )
+            if _all_same_arm_sve:
                 _bi_v, _bop_v, _bfmf_v, _bty_v, _ba_v, _bb_v = _binop_sve[_arm_v]
                 _nba_v = _resolve_sel_op(_ba_v, _sc_v, _pick_idx, _bty_v)
                 _nbb_v = _resolve_sel_op(_bb_v, _sc_v, _pick_idx, _bty_v)
@@ -5509,6 +5587,78 @@ def _run_mali_ic_once(ir_text: str, allow_bc_commute: bool = True) -> tuple[str,
                     new_work[_bi_v] = f"  {_arm_v} = {_bop_v}{_bfmf_v} {_bty_v} {_nba_v}, {_nbb_v}"
                     _binop_sve[_arm_v] = (_bi_v, _bop_v, _bfmf_v, _bty_v, _nba_v, _nbb_v)
                     changed = True
+
+    # Pass 3a6: InstCombinerImpl::visitMul / visitShl on `zext i1 %c to iN`:
+    #   mul iN (zext i1 %c to iN), %x -> select i1 %c, iN %x, iN 0
+    #   shl iN (zext i1 %c to iN), C  -> select i1 %c, iN (1 << C), iN 0
+    _zext_i1_3a6: dict[str, tuple[str, str]] = {}
+    for _i3a6, _l3a6 in enumerate(new_work):
+        _s3a6 = _l3a6.strip()
+        _mz1 = re.match(r"^(%[a-zA-Z0-9_.]+)\s*=\s*zext\s+i1\s+(%[a-zA-Z0-9_.]+)\s+to\s+(i\d+)$", _s3a6)
+        if _mz1:
+            _zext_i1_3a6[_mz1.group(1)] = (_mz1.group(2), _mz1.group(3))
+            continue
+        _mm1 = re.match(r"^(%[a-zA-Z0-9_.]+)\s*=\s*mul(?:\s+(?:nuw|nsw))*\s+(i\d+)\s+([^,]+),\s*(.+)$", _s3a6)
+        if _mm1:
+            _md, _mty, _ma, _mb = _mm1.group(1), _mm1.group(2), _mm1.group(3).strip(), _mm1.group(4).strip()
+            if _ma in _zext_i1_3a6 and _zext_i1_3a6[_ma][1] == _mty:
+                new_work[_i3a6] = f"  {_md} = select i1 {_zext_i1_3a6[_ma][0]}, {_mty} {_mb}, {_mty} 0"
+                changed = True
+                continue
+            if _mb in _zext_i1_3a6 and _zext_i1_3a6[_mb][1] == _mty:
+                new_work[_i3a6] = f"  {_md} = select i1 {_zext_i1_3a6[_mb][0]}, {_mty} {_ma}, {_mty} 0"
+                changed = True
+                continue
+        _mlsh1 = re.match(r"^(%[a-zA-Z0-9_.]+)\s*=\s*(?:lshr|ashr)(?:\s+exact)?\s+(i\d+)\s+(%[a-zA-Z0-9_.]+),\s*(\d+)$", _s3a6)
+        if _mlsh1:
+            _ld, _lty, _la, _lk = _mlsh1.group(1), _mlsh1.group(2), _mlsh1.group(3), int(_mlsh1.group(4))
+            if _la in _zext_i1_3a6 and _zext_i1_3a6[_la][1] == _lty and _lk >= 1:
+                new_work[_i3a6] = ""
+                new_work = _replace_ssa(new_work, _ld, "0")
+                changed = True
+                continue
+        _mz0 = re.match(r"^(%[a-zA-Z0-9_.]+)\s*=\s*(?:zext|sext)\s+i\d+\s+0\s+to\s+i\d+$", _s3a6)
+        if _mz0:
+            new_work[_i3a6] = ""
+            new_work = _replace_ssa(new_work, _mz0.group(1), "0")
+            changed = True
+            continue
+        _mor0 = re.match(r"^(%[a-zA-Z0-9_.]+)\s*=\s*or\s+i\d+\s+([^,]+),\s*(.+)$", _s3a6)
+        if _mor0:
+            _oa, _ob = _mor0.group(2).strip(), _mor0.group(3).strip()
+            if _oa == "0":
+                new_work[_i3a6] = ""
+                new_work = _replace_ssa(new_work, _mor0.group(1), _ob)
+                changed = True
+                continue
+            if _ob == "0":
+                new_work[_i3a6] = ""
+                new_work = _replace_ssa(new_work, _mor0.group(1), _oa)
+                changed = True
+                continue
+        _mtr0 = re.match(r"^(%[a-zA-Z0-9_.]+)\s*=\s*trunc\s+i\d+\s+0\s+to\s+i\d+$", _s3a6)
+        if _mtr0:
+            new_work[_i3a6] = ""
+            new_work = _replace_ssa(new_work, _mtr0.group(1), "0")
+            changed = True
+            continue
+        _mmul0 = re.match(r"^(%[a-zA-Z0-9_.]+)\s*=\s*mul(?:\s+(?:nuw|nsw))*\s+i\d+\s+([^,]+),\s*(.+)$", _s3a6)
+        if _mmul0 and (_mmul0.group(2).strip() == "0" or _mmul0.group(3).strip() == "0"):
+            new_work[_i3a6] = ""
+            new_work = _replace_ssa(new_work, _mmul0.group(1), "0")
+            changed = True
+            continue
+        _msh1 = re.match(r"^(%[a-zA-Z0-9_.]+)\s*=\s*shl(?:\s+(?:nuw|nsw))*\s+(i\d+)\s+(%[a-zA-Z0-9_.]+),\s*(\d+)$", _s3a6)
+        if _msh1:
+            _sd, _sty, _sa, _sk = _msh1.group(1), _msh1.group(2), _msh1.group(3), int(_msh1.group(4))
+            _bw = int(_sty[1:])
+            if _sa in _zext_i1_3a6 and _zext_i1_3a6[_sa][1] == _sty and 0 <= _sk < _bw:
+                _sv = (1 << _sk)
+                if _sv >= (1 << (_bw - 1)):
+                    _sv -= (1 << _bw)
+                new_work[_i3a6] = f"  {_sd} = select i1 {_zext_i1_3a6[_sa][0]}, {_sty} {_sv}, {_sty} 0"
+                changed = True
+                continue
 
     # Pass 3b (post-fold/DCE): Sink single-block-used instructions into single-predecessor successor blocks
     if not single_bb:
