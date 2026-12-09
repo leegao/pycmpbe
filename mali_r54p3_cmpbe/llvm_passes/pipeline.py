@@ -71,6 +71,170 @@ def _run_mali_sink_eos_intrinsics(ir_text: str) -> tuple[str, bool]:
     return ir_text[: m.start()] + prefix + "\n".join(new_lines) + suffix + ir_text[m.end() :], True
 
 
+def _run_mali_loop_schedule(ir_text: str) -> tuple[str, bool]:
+    """LLVM LoopPassManager LCSSAPass (formLCSSA) before mali-loop-schedule / LoopUnrollPass.
+
+    For every natural loop (backedge P -> H where H dominates P), any SSA value defined
+    inside the loop body and used outside the loop is closed via a single-entry LCSSA PHI
+    at the top of the dominating loop exit block.
+    """
+    import re
+    from mali_r54p3_cmpbe.llvm_passes.dce_gvn import _renumber_function_lines
+
+    m = re.search(r"(define void @__start\(\)[^{]*\{\n)(.*?)(\n\})", ir_text, re.S)
+    if not m:
+        return ir_text, False
+    prefix, body, suffix = m.group(1), m.group(2), m.group(3)
+    lines = [l.rstrip() for l in body.splitlines() if l.strip()]
+    if not lines:
+        return ir_text, False
+
+    # Split into basic blocks: (lbl, hdr_or_None, insns)
+    blocks: list[tuple[str, Optional[str], list[str]]] = []
+    cur_lbl, cur_hdr, cur_ins = "0", None, []
+    for l in lines:
+        ml = re.match(r"^(\d+):(.*)$", l.strip())
+        if ml:
+            blocks.append((cur_lbl, cur_hdr, cur_ins))
+            cur_lbl, cur_hdr, cur_ins = ml.group(1), l, []
+        else:
+            cur_ins.append(l)
+    blocks.append((cur_lbl, cur_hdr, cur_ins))
+    if len(blocks) <= 1:
+        return ir_text, False
+
+    # Build CFG predecessors and dominators
+    blk_order = [b[0] for b in blocks]
+    by_lbl = {b[0]: idx for idx, b in enumerate(blocks)}
+    preds: dict[str, list[str]] = {b[0]: [] for b in blocks}
+    succs: dict[str, list[str]] = {b[0]: [] for b in blocks}
+    for lbl, _, insns in blocks:
+        if not insns:
+            continue
+        term = insns[-1].strip()
+        for tgt in re.findall(r"label\s+%(\d+)", term):
+            if tgt in by_lbl:
+                if tgt not in succs[lbl]:
+                    succs[lbl].append(tgt)
+                if lbl not in preds[tgt]:
+                    preds[tgt].append(lbl)
+
+    all_set = set(blk_order)
+    dom: dict[str, set[str]] = {blk_order[0]: {blk_order[0]}}
+    for lbl in blk_order[1:]:
+        dom[lbl] = set(all_set)
+    dch = True
+    while dch:
+        dch = False
+        for lbl in blk_order[1:]:
+            ps = [p for p in preds[lbl] if p in dom]
+            nd = (set.intersection(*(dom[p] for p in ps)) | {lbl}) if ps else {lbl}
+            if nd != dom[lbl]:
+                dom[lbl] = nd
+                dch = True
+
+    # Find natural loops: backedge p -> h where h dominates p
+    loops: list[tuple[str, set[str]]] = []
+    for h in blk_order:
+        body_set: set[str] = set()
+        for p in preds[h]:
+            if h in dom.get(p, set()):
+                body_set.add(h)
+                stk = [p]
+                while stk:
+                    c = stk.pop()
+                    if c not in body_set:
+                        body_set.add(c)
+                        for pp in preds[c]:
+                            stk.append(pp)
+        if body_set:
+            loops.append((h, body_set))
+
+    if not loops:
+        return ir_text, False
+
+    # Map SSA def -> (blk_lbl, llvm_type)
+    def_info: dict[str, tuple[str, str]] = {}
+    for lbl, _, insns in blocks:
+        for ins in insns:
+            s = ins.strip()
+            md = re.match(r"^(%\d+)\s*=\s*(.+)$", s)
+            if not md:
+                continue
+            reg, rhs = md.group(1), md.group(2)
+            m_ty = re.match(
+                r"^(?:phi|fadd|fsub|fmul|fdiv|fneg|add|sub|mul|shl|lshr|ashr|and|or|xor|select)\s+(?:(?:nsz|contract|malinnan|nnan|ninf|arcp|afn|reassoc|fast|nuw|nsw|exact)\s+)*(?:i1\s+%\d+,\s*)?(<[^>]+>|float|half|double|i\d+)",
+                rhs,
+            )
+            if not m_ty:
+                m_ty = re.match(r"^call\s+(?:(?:nsz|contract|malinnan|nnan|ninf|arcp|afn|reassoc|fast)\s+)*(<[^>]+>|float|half|double|i\d+)\s+@", rhs)
+            if m_ty:
+                def_info[reg] = (lbl, m_ty.group(1))
+
+    changed = False
+    tmp_id = 0
+    for _, lbody in loops:
+        # Find dedicated single-pred exit blocks (exit not in lbody, sole pred in lbody)
+        exit_blks: list[tuple[str, str]] = []
+        for b in lbody:
+            for s_lbl in succs[b]:
+                if s_lbl not in lbody and len(preds[s_lbl]) == 1:
+                    exit_blks.append((s_lbl, b))
+        if len(exit_blks) != 1:
+            continue
+        exit_lbl, exit_pred = exit_blks[0]
+        # Find values defined in lbody and used in blocks outside lbody (and not already closed by a PHI in exit_lbl)
+        e_idx = by_lbl[exit_lbl]
+        _, _, e_insns = blocks[e_idx]
+        already_closed = set()
+        for ins in e_insns:
+            mp = re.match(r"^%\d+\s*=\s*phi\s+\S+\s+\[\s*(%\d+),\s*%" + re.escape(exit_pred) + r"\s*\]$", ins.strip())
+            if mp:
+                already_closed.add(mp.group(1))
+
+        used_outside: list[str] = []
+        for lbl, _, insns in blocks:
+            if lbl in lbody:
+                continue
+            for ins in insns:
+                s = ins.strip()
+                rhs = s.split("=", 1)[1] if "=" in s else s
+                for r in re.findall(r"%\d+", rhs):
+                    if r in def_info and def_info[r][0] in lbody and r not in already_closed and r not in used_outside:
+                        if exit_lbl in dom.get(lbl, set()):
+                            used_outside.append(r)
+        if not used_outside:
+            continue
+        # Insert LCSSA PHIs at top of exit_lbl and rewrite outside uses
+        for r in used_outside:
+            _, rty = def_info[r]
+            tmp_id += 1
+            lcssa_reg = f"%_lcssa_{tmp_id}"
+            e_insns.insert(0, f"  {lcssa_reg} = phi {rty} [ {r}, %{exit_pred} ]")
+            rpat = re.compile(rf"{re.escape(r)}(?![a-zA-Z0-9_.])")
+            for bi, (lbl, hdr, insns) in enumerate(blocks):
+                if lbl in lbody:
+                    continue
+                new_ins = []
+                for ins in insns:
+                    if ins.strip().startswith(f"{lcssa_reg} ="):
+                        new_ins.append(ins)
+                    else:
+                        new_ins.append(rpat.sub(lcssa_reg, ins))
+                blocks[bi] = (lbl, hdr, new_ins)
+            changed = True
+
+    if not changed:
+        return ir_text, False
+    out_lines: list[str] = []
+    for _, hdr, insns in blocks:
+        if hdr is not None:
+            out_lines.append(hdr)
+        out_lines.extend(insns)
+    new_lines = _renumber_function_lines(out_lines)
+    return ir_text[: m.start()] + prefix + "\n".join(new_lines) + suffix + ir_text[m.end() :], True
+
+
 def _noop_pass(ir_text: str) -> tuple[str, bool]:
     return ir_text, False
 
@@ -122,7 +286,7 @@ NEWPM_PASS_REGISTRY: dict[str, NewPMPassFn] = {
     "MaliTexGatherOptimize": run_mali_invariant_contract,
     "MaliOptimizeNode": run_mali_optimize_node,
     "MaliIC": run_mali_ic,
-    "mali-loop-schedule": _noop_pass,
+    "mali-loop-schedule": _run_mali_loop_schedule,
     "LoopUnrollPass": _noop_pass,
     "MaliPilotShader": run_mali_pilot_shader,
     "MaliIDVSVariants": _noop_pass,

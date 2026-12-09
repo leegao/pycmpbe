@@ -169,14 +169,6 @@ LINE | Python pycmpbe                                             | LINE | Oracl
  639   %628 = select i1 %613, float -1.000000e+00, float %627     |  639   %628 = select i1 %613, float -1.000000e+00, float %627    
  640   %629 = select i1 %612, float 1.000000e+00, float %628      |  640   %629 = select i1 %612, float 1.000000e+00, float %628     
  ... | ...                                                        |  ... | ...                                                       
- 755   %744 = call float @llvm.maxnum.f32(float %743, float 0.00~ |  755   %744 = call float @llvm.maxnum.f32(float %743, float 0.00~
- 756   %745 = call float @llvm.minnum.f32(float %744, float 1.00~ |  756   %745 = call float @llvm.minnum.f32(float %744, float 1.00~
- 757   %746 = fneg nsz contract malinnan float %722               |  757   %746 = fneg nsz contract malinnan float %722              
- 758 | %747 = fmul nsz contract malinnan float %735, %746         |  758 | %747 = fmul nsz contract malinnan float %746, %735        
- 759   %748 = call nsz malinnan float @llvm.fma.f32(float %721, ~ |  759   %748 = call nsz malinnan float @llvm.fma.f32(float %721, ~
- 760   %749 = call float @llvm.bifrost.ld.uniform.f32(i32 %15, i~ |  760   %749 = call float @llvm.bifrost.ld.uniform.f32(i32 %15, i~
- 761   %750 = call float @llvm.minnum.f32(float %265, float %749) |  761   %750 = call float @llvm.minnum.f32(float %265, float %749)
- ... | ...                                                        |  ... | ...                                                       
 1041   %1028 = fmul nsz malinnan float %447, 5.000000e-01         | 1041   %1028 = fmul nsz malinnan float %447, 5.000000e-01        
 1042   %1029 = call nsz malinnan float @llvm.fma.f32(float %1027~ | 1042   %1029 = call nsz malinnan float @llvm.fma.f32(float %1027~
 1043   br label %1030                                             | 1043   br label %1030                                            
@@ -221,14 +213,6 @@ LINE | Python pycmpbe                                             | LINE | Oracl
 1082   %1068 = insertelement <4 x float> %1067, float %1057, i64~ | 1082   %1068 = insertelement <4 x float> %1067, float %1057, i64~
 1083   %1069 = insertelement <4 x float> %1068, float %1058, i64~ | 1083   %1069 = insertelement <4 x float> %1068, float %1058, i64~
  ... | ...                                                        |  ... | ...                                                       
-1346   %1315 = call float @llvm.bifrost.ld.uniform.f32(i32 %15, ~ | 1346   %1315 = call float @llvm.bifrost.ld.uniform.f32(i32 %15, ~
-1347   %1316 = fneg nsz contract malinnan float %1314             | 1347   %1316 = fneg nsz contract malinnan float %1314            
-1348   %1317 = fmul nsz contract malinnan float %1315, %1316      | 1348   %1317 = fmul nsz contract malinnan float %1315, %1316     
-1349 | %1318 = fmul nsz contract malinnan float %381, %1317       | 1349 | %1318 = fmul nsz contract malinnan float %1317, %381      
-1350   %1319 = call nsz malinnan float @llvm.fma.f32(float %1300~ | 1350   %1319 = call nsz malinnan float @llvm.fma.f32(float %1300~
-1351   br label %1024                                             | 1351   br label %1024                                            
-1352   1320: ; preds = %372                                       | 1352   1320: ; preds = %372                                      
- ... | ...                                                        |  ... | ...                                                       
 1359   br label %519                                              | 1359   br label %519                                             
 1360   1327: ; preds = %364                                       | 1360   1327: ; preds = %364                                      
 1361   %1328 = call float @llvm.bifrost.ld.uniform.f32(i32 %13, ~ | 1361   %1328 = call float @llvm.bifrost.ld.uniform.f32(i32 %13, ~
@@ -248,7 +232,7 @@ LINE | Python pycmpbe                                             | LINE | Oracl
 1375 | %1341 = fmul nsz malinnan float %331, %1335                | 1375 | %1341 = fmul nsz malinnan float %322, %1334               
 1376 | %1342 = fmul nsz malinnan float %322, %1335                | 1376 | %1342 = fmul nsz malinnan float %46, %1329                
 1377 | %1343 = xor i1 %1329, true                                 | 1377 | %1343 = call float @llvm.bifrost.ld.uniform.f32(i32 %14, ~
-1378 | %1344 = or i1 %1343, %1329                                 | 1378 | %1344 = fmul nsz malinnan float %1339, %1343              
+1378 | %1344 = or i1 %1329, %1343                                 | 1378 | %1344 = fmul nsz malinnan float %1339, %1343              
 1379 | %1345 = fmul nsz malinnan float %46, %1330                 | 1379 | %1345 = call nsz malinnan float @llvm.bifrost.rsqrt.fast.~
 1380 | %1346 = select i1 %1344, float %1345, float %1334          | 1380 | %1346 = fmul nsz malinnan float %1338, %1343              
 1381 | %1347 = call float @llvm.bifrost.ld.uniform.f32(i32 %14, ~ | 1381 | %1347 = fmul nsz malinnan float %60, %1345                
@@ -261,7 +245,7 @@ LINE | Python pycmpbe                                             | LINE | Oracl
 1388 | %1354 = fmul nsz malinnan float %1342, %1351               | 1388 | %1354 = call nsz malinnan float @llvm.fma.f32(float %1352~
 1389 | %1355 = call nsz malinnan float @llvm.fma.f32(float %1341~ | 1389 | %1355 = call nsz malinnan float @llvm.fma.f32(float %1352~
 1390 | %1356 = call nsz malinnan float @llvm.fma.f32(float %1338~ | 1390 | %1356 = call nsz malinnan float @llvm.fma.f32(float %1352~
-1391 | %1357 = fmul nsz malinnan float %1347, %1346               |      |                                                           
+1391 | %1357 = fmul nsz malinnan float %1346, %1347               |      |                                                           
 1392 | %1358 = call nsz malinnan float @llvm.fma.f32(float %1356~ |      |                                                           
 1393 | %1359 = call nsz malinnan float @llvm.fma.f32(float %1356~ |      |                                                           
 1394 | %1360 = call nsz malinnan float @llvm.fma.f32(float %1356~ |      |                                                           
