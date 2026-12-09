@@ -19,6 +19,15 @@ jobs:
         with:
           python-version: "3.11"
 
+      - name: Download and extract prebuilt oracle
+        run: |
+          mkdir -p predownloaded oracle_cache waterfall_logs
+          curl -fsSL -o predownloaded/pycmpbe-prebuilts-r54p3-bookworm.tar.xz \
+            "https://github.com/leegao/pycmpbe/releases/download/ddk-r54p3-compiler-x86-64/pycmpbe-prebuilts-r54p3-bookworm.tar.xz"
+          tar -xf predownloaded/pycmpbe-prebuilts-r54p3-bookworm.tar.xz -C .
+          chmod +x third_party/prebuilts/r54p3/ddk_google_r54p3_compiler \
+                   third_party/prebuilts/r54p3/ddk_google_r54p3_compiler_tracing
+
       - name: Restore oracle cache
         uses: actions/cache@v4
         with:
@@ -26,35 +35,6 @@ jobs:
           key: pycmpbe-oracle-cache-slp-${{ hashFiles('third_party/prebuilts/ddk/libGLES_mali.so', 'shaders/sweep-200/*.spv') }}
           restore-keys: |
             pycmpbe-oracle-cache-slp-
-
-      - name: Download prebuilt oracle tarballs
-        run: |
-          mkdir -p predownloaded
-          curl -fsSL -o predownloaded/ddk_google_r54p3_compiler-bookworm-optimized.tar.xz \
-            "https://github.com/leegao/pycmpbe/releases/download/ddk-r54p3-compiler-x86-64/ddk_google_r54p3_compiler-bookworm-optimized.tar.xz"
-          curl -fsSL -o predownloaded/ddk_google_r54p3_compiler-bookworm-tracing-jit.tar.xz \
-            "https://github.com/leegao/pycmpbe/releases/download/ddk-r54p3-compiler-x86-64/ddk_google_r54p3_compiler-bookworm-tracing-jit.tar.xz"
-
-      - name: Extract prebuilt oracle if archived
-        run: |
-          mkdir -p third_party/prebuilts/ddk third_party/prebuilts/r54p3 oracle_cache waterfall_logs
-          opt_tmp=$(mktemp -d)
-          trace_tmp=$(mktemp -d)
-          if [ ! -x third_party/prebuilts/r54p3/ddk_google_r54p3_compiler ] && [ -f predownloaded/ddk_google_r54p3_compiler-bookworm-optimized.tar.xz ]; then
-            tar -m -xf predownloaded/ddk_google_r54p3_compiler-bookworm-optimized.tar.xz -C "$opt_tmp"
-            cp "$opt_tmp/ddk_google_r54p3_compiler" third_party/prebuilts/r54p3/ddk_google_r54p3_compiler
-            chmod +x third_party/prebuilts/r54p3/ddk_google_r54p3_compiler
-          fi
-          if [ ! -f third_party/prebuilts/ddk/libGLES_mali.so ] && [ -f predownloaded/ddk_google_r54p3_compiler-bookworm-tracing-jit.tar.xz ]; then
-            tar -m -xf predownloaded/ddk_google_r54p3_compiler-bookworm-tracing-jit.tar.xz -C "$trace_tmp"
-            cp "$trace_tmp/libGLES_mali.so" third_party/prebuilts/ddk/libGLES_mali.so
-            cp "$trace_tmp/libc++_shared.so" third_party/prebuilts/ddk/libc++_shared.so
-            cp "$trace_tmp/ddk_google_r54p3_compiler" third_party/prebuilts/r54p3/ddk_google_r54p3_compiler_tracing
-            chmod +x third_party/prebuilts/r54p3/ddk_google_r54p3_compiler_tracing
-            cp "$trace_tmp/libLLVM.so.21.1" third_party/prebuilts/r54p3/libLLVM.so.21.1
-            cp "$trace_tmp/libmali_jit.so" third_party/prebuilts/r54p3/libmali_jit.so
-          fi
-          rm -rf "$opt_tmp" "$trace_tmp"
 
       - name: Run unit tests
         id: unittests
