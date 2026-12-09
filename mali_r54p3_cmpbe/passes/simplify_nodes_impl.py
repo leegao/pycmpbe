@@ -2338,8 +2338,8 @@ def are_equivalent_constants(
     """
     if a.op != "CONST" or b.op != "CONST" or a.ty != b.ty:
         return False
-    a_vals = _parse_const_vals(a)
-    b_vals = _parse_const_vals(b)
+    a_vals = list(a.const_lanes) if a.const_lanes is not None else _parse_const_lane_bits(a.imm_text, a.ty)
+    b_vals = list(b.const_lanes) if b.const_lanes is not None else _parse_const_lane_bits(b.imm_text, b.ty)
     if a_vals is None or b_vals is None or len(a_vals) != len(b_vals):
         return False
     is_f32 = a.ty == "f32" or a.ty.endswith("f32")

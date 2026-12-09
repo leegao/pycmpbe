@@ -335,7 +335,7 @@ def _fold_dom_branch_selects(work: list[str]) -> tuple[list[str], bool]:
 
     repl_map: dict[str, str] = {}
     for sreg, (def_bid, c_reg, tv, fv) in sels.items():
-        if sreg in phi_used or def_bid not in br_conds or len(user_insts.get(sreg, ())) != 1:
+        if sreg in phi_used or def_bid not in br_conds:
             continue
         bc, t_bid, f_bid = br_conds[def_bid]
         if bc != c_reg:
@@ -1942,6 +1942,23 @@ def _run_mali_ic_once(ir_text: str, allow_bc_commute: bool = True, after_pilot: 
                         bc_defs.pop(bdst, None)
                         changed = True
                         continue
+                    # Upstream foldOpIntoSelect (0x2260d50): bitcast i32 (select c, bitcast float A, B) to float
+                    # when one arm is a single-use inverse bitcast and the other arm is a plain i32 SSA reg.
+                    if same_blk_sel and sty == "i32" and bdty == "float":
+                        if r1 is not None and r2 is None and sv1 in bc_defs and _uses_g.get(sv1, 0) == 1 and sv2.startswith("%"):
+                            _bc_arm = f"%_bcarm_{idx_g}"
+                            new_work[s_li_g] = f"  {_bc_arm} = bitcast {sty} {sv2} to {bdty}"
+                            new_work[idx_g] = f"  {bdst} = select i1 {scond}, {bdty} {r1}, {bdty} {_bc_arm}"
+                            bc_defs.pop(bdst, None)
+                            changed = True
+                            continue
+                        if r2 is not None and r1 is None and sv2 in bc_defs and _uses_g.get(sv2, 0) == 1 and sv1.startswith("%"):
+                            _bc_arm = f"%_bcarm_{idx_g}"
+                            new_work[s_li_g] = f"  {_bc_arm} = bitcast {sty} {sv1} to {bdty}"
+                            new_work[idx_g] = f"  {bdst} = select i1 {scond}, {bdty} {_bc_arm}, {bdty} {r2}"
+                            bc_defs.pop(bdst, None)
+                            changed = True
+                            continue
             # 2b. Upstream InstCombinerImpl::foldOpIntoPhi for bitcast i32 (phi i32 ...) to float
             if bsrc in phi_defs_g and _uses_g.get(bsrc, 0) == 1 and bsty == "i32" and bdty == "float":
                 p_idx, p_ty, p_pairs = phi_defs_g[bsrc]
@@ -3213,6 +3230,8 @@ def _run_mali_ic_once(ir_text: str, allow_bc_commute: bool = True, after_pilot: 
                 changed = True
 
 
+    new_work = _sweep_dead_arith(new_work)
+
     # (h) v53 InstCombine folds:
     #   1. canonicalizeConstantArg0ToArg1 (0x2311d20): commutative min/max intrinsics with const arg0
     #   2. SimplifySelectInst (0x2b56150): nested select with same condition, select c, x, x -> x,
@@ -3274,6 +3293,7 @@ def _run_mali_ic_once(ir_text: str, allow_bc_commute: bool = True, after_pilot: 
     _phi_or_sel_regs: set[str] = set()
     _cmp_regs_c: set[str] = set()
     _bc_of_phi_or_sel: set[str] = set()
+    _sext_i1_c: set[str] = set()
     for _lc in new_work:
         _sc = _lc.strip()
         _mc = re.match(r"^(%[a-zA-Z0-9_.]+)\s*=\s*(\S+)", _sc)
@@ -3281,6 +3301,10 @@ def _run_mali_ic_once(ir_text: str, allow_bc_commute: bool = True, after_pilot: 
             _op_c = _mc.group(2)
             if _op_c in ("phi", "select"):
                 _phi_or_sel_regs.add(_mc.group(1))
+                if _op_c == "select" and re.match(r"^%[a-zA-Z0-9_.]+\s*=\s*select\s+i1\s+%[a-zA-Z0-9_.]+,\s*i\d+\s+-1,\s*i\d+\s+0$", _sc):
+                    _sext_i1_c.add(_mc.group(1))
+            if _op_c == "sext" and " i1 " in _sc:
+                _sext_i1_c.add(_mc.group(1))
             if _op_c in ("icmp", "fcmp"):
                 _cmp_regs_c.add(_mc.group(1))
             if _op_c in ("bitcast", "zext", "sext", "trunc", "fpext", "fptrunc", "sitofp", "uitofp", "fptosi", "fptoui", "fneg") and _mc.group(1) not in _deferred_fpext_sel:
@@ -3295,6 +3319,12 @@ def _run_mali_ic_once(ir_text: str, allow_bc_commute: bool = True, after_pilot: 
                     _val_complexity[_mc.group(1)] = 3
                 else:
                     _val_complexity[_mc.group(1)] = 2
+            elif _op_c == "and":
+                _ma_c = re.match(r"^%[a-zA-Z0-9_.]+\s*=\s*and\s+i\d+\s+(%[a-zA-Z0-9_.]+),\s*1$", _sc)
+                if _ma_c and _ma_c.group(1) in _sext_i1_c:
+                    _val_complexity[_mc.group(1)] = 2
+                else:
+                    _val_complexity[_mc.group(1)] = 3
             else:
                 _val_complexity[_mc.group(1)] = 3
     _cur_b = "0"
@@ -3940,8 +3970,12 @@ def _run_mali_ic_once(ir_text: str, allow_bc_commute: bool = True, after_pilot: 
                 new_work[_i1a] = f"  {_mabs.group(1)} = call {_mabs.group(2)} {_mabs.group(3)}({_mabs.group(4)} {_inner_s}, {_mabs.group(6)})"
                 changed = True
 
-    # (h1a2) InstCombinerImpl::foldICmpAndConstConst (pow2) + foldICmpIntrinsicWithConstant (abs == 0) + double-not
+    # (h1a2) InstCombinerImpl::foldICmpWithZextOrSext + foldICmpShlConstant + foldICmpAndConstConst (pow2)
+    #        + foldICmpIntrinsicWithConstant (abs == 0) + double-not
+    _uses_dm = _count_uses(new_work)
     _and_pow2_dm: dict[str, tuple[str, int]] = {}
+    _zext_defs_dm: dict[str, tuple[str, str, str]] = {}
+    _shl_defs_dm: dict[str, tuple[int, str, str, int]] = {}
     _abs_defs_dm: dict[str, tuple[str, str]] = {}
     _xor_not_dm: dict[str, str] = {}
     for _idm, _ldm in enumerate(new_work):
@@ -3952,13 +3986,42 @@ def _run_mali_ic_once(ir_text: str, allow_bc_commute: bool = True, after_pilot: 
             if _pm > 0 and (_pm & (_pm - 1)) == 0:
                 _and_pow2_dm[_madm.group(1)] = (_madm.group(2), _pm)
             continue
+        _mzdm = re.match(r"^(%[a-zA-Z0-9_.]+)\s*=\s*zext\s+(i\d+)\s+(%[a-zA-Z0-9_.]+)\s+to\s+(i\d+)$", _sdm)
+        if _mzdm:
+            _zext_defs_dm[_mzdm.group(1)] = (_mzdm.group(2), _mzdm.group(3), _mzdm.group(4))
+            continue
+        _mshdm = re.match(r"^(%[a-zA-Z0-9_.]+)\s*=\s*shl(?:\s+(?:nuw|nsw))*\s+(i\d+)\s+(%[a-zA-Z0-9_.]+),\s*(\d+)$", _sdm)
+        if _mshdm:
+            _shl_defs_dm[_mshdm.group(1)] = (_idm, _mshdm.group(2), _mshdm.group(3), int(_mshdm.group(4)))
+            continue
         _mabs = re.match(r"^(%[a-zA-Z0-9_.]+)\s*=\s*call\s+(i\d+)\s+@llvm\.abs\.i\d+\(i\d+\s+(%[a-zA-Z0-9_.]+),\s*i1\s+(?:true|false)\)$", _sdm)
         if _mabs:
             _abs_defs_dm[_mabs.group(1)] = (_mabs.group(2), _mabs.group(3))
             continue
+        _mshcmp = re.match(r"^(%[a-zA-Z0-9_.]+)\s*=\s*icmp\s+(ugt|ule)\s+i32\s+(%[a-zA-Z0-9_.]+),\s*2147483647$", _sdm)
+        if _mshcmp:
+            _idst, _ipr, _isrc = _mshcmp.groups()
+            if _isrc in _shl_defs_dm and _uses_dm.get(_isrc, 0) == 1:
+                _shi, _shty, _shx, _shk = _shl_defs_dm[_isrc]
+                if _shty == "i32" and 1 <= _shk <= 31:
+                    _bitmask = 1 << (31 - _shk)
+                    _new_pred = "ne" if _ipr == "ugt" else "eq"
+                    new_work[_shi] = f"  {_isrc} = and i32 {_shx}, {_bitmask}"
+                    new_work[_idm] = f"  {_idst} = icmp {_new_pred} i32 {_isrc}, 0"
+                    _and_pow2_dm[_isrc] = ("i32", _bitmask)
+                    changed = True
+                    continue
         _midm = re.match(r"^(%[a-zA-Z0-9_.]+)\s*=\s*icmp\s+(eq|ne)\s+(i\d+)\s+(%[a-zA-Z0-9_.]+),\s*(\d+)$", _sdm)
         if _midm:
             _idst, _ipr, _ity, _isrc, _icv = _midm.group(1), _midm.group(2), _midm.group(3), _midm.group(4), int(_midm.group(5))
+            if _isrc in _zext_defs_dm:
+                _zsrc_ty, _zsrc_reg, _zdst_ty = _zext_defs_dm[_isrc]
+                _zw = int(_zsrc_ty[1:])
+                if _zdst_ty == _ity and _zw >= 8 and 0 <= _icv < (1 << _zw):
+                    _ity = _zsrc_ty
+                    _isrc = _zsrc_reg
+                    new_work[_idm] = f"  {_idst} = icmp {_ipr} {_ity} {_isrc}, {_icv}"
+                    changed = True
             if _isrc in _and_pow2_dm and _and_pow2_dm[_isrc] == (_ity, _icv):
                 _invp = "ne" if _ipr == "eq" else "eq"
                 new_work[_idm] = f"  {_idst} = icmp {_invp} {_ity} {_isrc}, 0"
@@ -3968,6 +4031,23 @@ def _run_mali_ic_once(ir_text: str, allow_bc_commute: bool = True, after_pilot: 
                 new_work[_idm] = f"  {_idst} = icmp {_ipr} {_ity} {_abs_defs_dm[_isrc][1]}, 0"
                 changed = True
                 continue
+            if _ipr == "ne" and _icv == 0 and _isrc in _and_pow2_dm and _uses_dm.get(_idst, 0) == 1:
+                _cpat = re.compile(rf"{re.escape(_idst)}(?![a-zA-Z0-9_.])")
+                for _us_i in range(_idm + 1, len(new_work)):
+                    _us_s = new_work[_us_i].strip()
+                    if not _us_s or not _cpat.search(_us_s):
+                        continue
+                    _ms_c = re.match(
+                        r"^(%[a-zA-Z0-9_.]+)\s*=\s*select((?:\s+(?:nsz|contract|malinnan|nnan|ninf|arcp|afn|reassoc|fast))*)\s+i1\s+(%[a-zA-Z0-9_.]+),\s*(\S+)\s+([^,]+),\s*(\S+)\s+(.+)$",
+                        _us_s,
+                    )
+                    if _ms_c and _ms_c.group(3) == _idst:
+                        _tv_c, _fv_c = _ms_c.group(5).strip(), _ms_c.group(7).strip()
+                        if (not _tv_c.startswith("%")) and _fv_c.startswith("%"):
+                            new_work[_idm] = f"  {_idst} = icmp eq {_ity} {_isrc}, 0"
+                            new_work[_us_i] = f"  {_ms_c.group(1)} = select{_ms_c.group(2)} i1 {_idst}, {_ms_c.group(6)} {_fv_c}, {_ms_c.group(4)} {_tv_c}"
+                            changed = True
+                    break
             continue
         _mxdm = re.match(r"^(%[a-zA-Z0-9_.]+)\s*=\s*xor\s+i1\s+(%[a-zA-Z0-9_.]+),\s*true$", _sdm)
         if _mxdm:
@@ -4239,42 +4319,72 @@ def _run_mali_ic_once(ir_text: str, allow_bc_commute: bool = True, after_pilot: 
                 changed = True
                 continue
             elif _u_cnt_1b > 1:
-                # InstCombinerImpl::freelyInvertAllUsersOf(_xsrc, IgnoredUser=_xdst)
-                _inv_users: list[tuple[int, str]] = []
-                _all_free = True
-                _xpat = re.compile(rf"{re.escape(_xsrc)}(?![a-zA-Z0-9_.])")
-                for _ui1b, _ul1b in enumerate(new_work):
-                    if _ui1b == _i1b or not _ul1b.strip():
+                # InstCombinerImpl::freelyInvertAllUsersOf (0x22608a0):
+                # Do not invert _xsrc if all users of _xdst (`xor i1 _xsrc, true`) are selects
+                # (visitSelectInst absorbs `not` into those selects without touching _xsrc).
+                _xdst_pat = re.compile(rf"{re.escape(_xdst)}(?![a-zA-Z0-9_.])")
+                _xdst_sel_users: list[tuple[int, str]] = []
+                _xdst_all_sel = True
+                for _ux, _ulx in enumerate(new_work):
+                    if _ux == _i1b or not _ulx.strip():
                         continue
-                    _us1b = _ul1b.strip()
-                    _ueq = _us1b.find(" = ")
-                    _urhs = _us1b[_ueq + 3:] if _ueq != -1 else _us1b
-                    if not _xpat.search(_urhs):
+                    _usx = _ulx.strip()
+                    _ueqx = _usx.find(" = ")
+                    _urhsx = _usx[_ueqx + 3:] if _ueqx != -1 else _usx
+                    if not _xdst_pat.search(_urhsx):
                         continue
-                    _msu = re.match(
+                    _msx = re.match(
                         r"^(%[a-zA-Z0-9_.]+)\s*=\s*select((?:\s+(?:nsz|contract|malinnan|nnan|ninf|arcp|afn|reassoc|fast))*)\s+i1\s+(%[a-zA-Z0-9_.]+),\s*(\S+)\s+([^,]+),\s*(\S+)\s+(.+)$",
-                        _us1b,
+                        _usx,
                     )
-                    if _msu and _msu.group(3) == _xsrc and not _xpat.search(_msu.group(5)) and not _xpat.search(_msu.group(7)):
-                        _inv_users.append((_ui1b, f"  {_msu.group(1)} = select{_msu.group(2)} i1 {_xsrc}, {_msu.group(6)} {_msu.group(7).strip()}, {_msu.group(4)} {_msu.group(5).strip()}"))
+                    if _msx and _msx.group(3) == _xdst and not _xdst_pat.search(_msx.group(5)) and not _xdst_pat.search(_msx.group(7)):
+                        _xdst_sel_users.append((_ux, f"  {_msx.group(1)} = select{_msx.group(2)} i1 {_xsrc}, {_msx.group(6)} {_msx.group(7).strip()}, {_msx.group(4)} {_msx.group(5).strip()}"))
                         continue
-                    _mbru = re.match(r"^br\s+i1\s+(%[a-zA-Z0-9_.]+),\s*label\s+(%\d+),\s*label\s+(%\d+)$", _us1b)
-                    if _mbru and _mbru.group(1) == _xsrc:
-                        _inv_users.append((_ui1b, f"  br i1 {_xsrc}, label {_mbru.group(3)}, label {_mbru.group(2)}"))
-                        continue
-                    _all_free = False
+                    _xdst_all_sel = False
                     break
-                if _all_free and _inv_users:
-                    _ii, _ipred, _ity, _ia, _ib = _icmp_defs_h1b[_xsrc]
-                    new_work[_ii] = f"  {_xsrc} = icmp {_icmp_inv[_ipred]} {_ity} {_ia}, {_ib}"
-                    _icmp_defs_h1b[_xsrc] = (_ii, _icmp_inv[_ipred], _ity, _ia, _ib)
-                    for _ui1b, _new_ul in _inv_users:
-                        new_work[_ui1b] = _new_ul
-                    new_work = _replace_ssa(new_work, _xdst, _xsrc)
-                    _uses_h1b[_xsrc] = _u_cnt_1b - 1 + _uses_h1b.get(_xdst, 0)
+                if _xdst_all_sel and _xdst_sel_users:
+                    for _ux, _new_usx in _xdst_sel_users:
+                        new_work[_ux] = _new_usx
                     new_work[_i1b] = ""
+                    _uses_h1b[_xsrc] = _u_cnt_1b - 1 + len(_xdst_sel_users)
                     changed = True
                     continue
+                _ii, _ipred, _ity, _ia, _ib = _icmp_defs_h1b[_xsrc]
+                if True:
+                    _inv_users: list[tuple[int, str]] = []
+                    _all_free = True
+                    _xpat = re.compile(rf"{re.escape(_xsrc)}(?![a-zA-Z0-9_.])")
+                    for _ui1b, _ul1b in enumerate(new_work):
+                        if _ui1b == _i1b or not _ul1b.strip():
+                            continue
+                        _us1b = _ul1b.strip()
+                        _ueq = _us1b.find(" = ")
+                        _urhs = _us1b[_ueq + 3:] if _ueq != -1 else _us1b
+                        if not _xpat.search(_urhs):
+                            continue
+                        _msu = re.match(
+                            r"^(%[a-zA-Z0-9_.]+)\s*=\s*select((?:\s+(?:nsz|contract|malinnan|nnan|ninf|arcp|afn|reassoc|fast))*)\s+i1\s+(%[a-zA-Z0-9_.]+),\s*(\S+)\s+([^,]+),\s*(\S+)\s+(.+)$",
+                            _us1b,
+                        )
+                        if _msu and _msu.group(3) == _xsrc and not _xpat.search(_msu.group(5)) and not _xpat.search(_msu.group(7)):
+                            _inv_users.append((_ui1b, f"  {_msu.group(1)} = select{_msu.group(2)} i1 {_xsrc}, {_msu.group(6)} {_msu.group(7).strip()}, {_msu.group(4)} {_msu.group(5).strip()}"))
+                            continue
+                        _mbru = re.match(r"^br\s+i1\s+(%[a-zA-Z0-9_.]+),\s*label\s+(%\d+),\s*label\s+(%\d+)$", _us1b)
+                        if _mbru and _mbru.group(1) == _xsrc:
+                            _inv_users.append((_ui1b, f"  br i1 {_xsrc}, label {_mbru.group(3)}, label {_mbru.group(2)}"))
+                            continue
+                        _all_free = False
+                        break
+                    if _all_free and _inv_users:
+                        new_work[_ii] = f"  {_xsrc} = icmp {_icmp_inv[_ipred]} {_ity} {_ia}, {_ib}"
+                        _icmp_defs_h1b[_xsrc] = (_ii, _icmp_inv[_ipred], _ity, _ia, _ib)
+                        for _ui1b, _new_ul in _inv_users:
+                            new_work[_ui1b] = _new_ul
+                        new_work = _replace_ssa(new_work, _xdst, _xsrc)
+                        _uses_h1b[_xsrc] = _u_cnt_1b - 1 + _uses_h1b.get(_xdst, 0)
+                        new_work[_i1b] = ""
+                        changed = True
+                        continue
         if _xsrc in _bin_i1_h1b and _uses_h1b.get(_xsrc, 0) == 1:
             _bi, _bop, _ba, _bb = _bin_i1_h1b[_xsrc]
             def _can_inv(r: str) -> bool:

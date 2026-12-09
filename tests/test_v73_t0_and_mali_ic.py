@@ -3,6 +3,7 @@ import unittest
 
 from mali_r54p3_cmpbe.llvm_passes.dce_gvn import run_gvn_pass
 from mali_r54p3_cmpbe.llvm_passes.mali_ic import run_mali_ic
+from mali_r54p3_cmpbe.ir import LIRNode
 from mali_r54p3_cmpbe.passes.simplify_nodes_impl import are_equivalent_constants
 
 
@@ -17,11 +18,13 @@ def _wrap_ir(body: str) -> str:
 
 class TestV73Fixes(unittest.TestCase):
     def test_are_equivalent_constants_fp32_rules(self) -> None:
-        self.assertTrue(are_equivalent_constants(0x00000000, 0x80000000, base_type=4, reject_zero_fp=False))
-        self.assertFalse(are_equivalent_constants(0x00000000, 0x80000000, base_type=4, reject_zero_fp=True))
-        self.assertTrue(are_equivalent_constants(0x7FC00000, 0x7FC00001, base_type=4, reject_zero_fp=False))
-        self.assertTrue(are_equivalent_constants(42, 42, base_type=2))
-        self.assertFalse(are_equivalent_constants(0, 0x80000000, base_type=2))
+        def _c(val: int, ty: str) -> LIRNode:
+            return LIRNode(uid=1, op="CONST", ty=ty, const_lanes=[val])
+        self.assertTrue(are_equivalent_constants(_c(0x00000000, "f32"), _c(0x80000000, "f32"), reject_zero_fp=False))
+        self.assertFalse(are_equivalent_constants(_c(0x00000000, "f32"), _c(0x80000000, "f32"), reject_zero_fp=True))
+        self.assertTrue(are_equivalent_constants(_c(0x7FC00000, "f32"), _c(0x7FC00001, "f32"), reject_zero_fp=False))
+        self.assertTrue(are_equivalent_constants(_c(42, "i32"), _c(42, "i32")))
+        self.assertFalse(are_equivalent_constants(_c(0, "i32"), _c(0x80000000, "i32")))
 
     def test_gvn_select_ignores_fmf_and_intersects_leader_flags(self) -> None:
         ir = _wrap_ir(
