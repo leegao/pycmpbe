@@ -169,6 +169,40 @@ def _sweep_dead_arith(lines: list[str]) -> list[str]:
 
 
 
+
+def _sweep_newly_dead(lines: list[str], initially_live: set[str]) -> list[str]:
+    """Recursively delete instructions that were live at pass entry and became dead
+    after InstCombine rewrites (mirrors llvm::RecursivelyDeleteTriviallyDeadInstructions
+    without disturbing intentionally-unsunk instructions in synthetic unit tests)."""
+    pure_ops = (
+        "shl ", "lshr ", "ashr ", "add ", "sub ", "mul ", "and ", "or ", "xor ",
+        "zext ", "sext ", "trunc ", "fneg ", "fadd ", "fsub ", "fmul ", "bitcast ",
+        "getelementptr ",
+    )
+    while True:
+        uses = _count_uses(lines)
+        kept: list[str] = []
+        dropped = False
+        for l in lines:
+            s = l.strip()
+            md = re.match(r"^(%[a-zA-Z0-9_.]+)\s*=\s*(.+)$", s)
+            if md and md.group(1) in initially_live and uses.get(md.group(1), 0) == 0:
+                rhs = md.group(2)
+                is_dead = rhs.startswith(pure_ops)
+                if not is_dead and rhs.startswith("load ") and not rhs.startswith("load volatile ") and not rhs.startswith("load atomic "):
+                    is_dead = True
+                if not is_dead and rhs.startswith("call ") and (
+                    "@llvm.bifrost.ld.uniform." in rhs or "@llvm.bifrost.get.buffer.of(" in rhs
+                ):
+                    is_dead = True
+                if is_dead:
+                    dropped = True
+                    continue
+            kept.append(l)
+        lines = kept
+        if not dropped:
+            return lines
+
 def _simplify_bool_identities(work: list[str]) -> tuple[list[str], bool]:
     """Mirror InstructionSimplify SimplifyOrInst / SimplifyAndInst / SimplifySelectInst
     for universal boolean identities and complements:
@@ -335,7 +369,7 @@ def _fold_dom_branch_selects(work: list[str]) -> tuple[list[str], bool]:
 
     repl_map: dict[str, str] = {}
     for sreg, (def_bid, c_reg, tv, fv) in sels.items():
-        if sreg in phi_used or def_bid not in br_conds:
+        if sreg in phi_used or def_bid not in br_conds or len(user_insts.get(sreg, ())) != 1:
             continue
         bc, t_bid, f_bid = br_conds[def_bid]
         if bc != c_reg:
@@ -876,6 +910,7 @@ def _run_mali_ic_once(ir_text: str, allow_bc_commute: bool = True, after_pilot: 
 
     changed = False
     work = list(raw_lines)
+    _initially_live = {r for r, cnt in _count_uses(work).items() if cnt > 0}
 
     # Pass 1: Canonicalize extractelement / insertelement constant i32 indices to i64
     for i, l in enumerate(work):
@@ -1942,23 +1977,6 @@ def _run_mali_ic_once(ir_text: str, allow_bc_commute: bool = True, after_pilot: 
                         bc_defs.pop(bdst, None)
                         changed = True
                         continue
-                    # Upstream foldOpIntoSelect (0x2260d50): bitcast i32 (select c, bitcast float A, B) to float
-                    # when one arm is a single-use inverse bitcast and the other arm is a plain i32 SSA reg.
-                    if same_blk_sel and sty == "i32" and bdty == "float":
-                        if r1 is not None and r2 is None and sv1 in bc_defs and _uses_g.get(sv1, 0) == 1 and sv2.startswith("%"):
-                            _bc_arm = f"%_bcarm_{idx_g}"
-                            new_work[s_li_g] = f"  {_bc_arm} = bitcast {sty} {sv2} to {bdty}"
-                            new_work[idx_g] = f"  {bdst} = select i1 {scond}, {bdty} {r1}, {bdty} {_bc_arm}"
-                            bc_defs.pop(bdst, None)
-                            changed = True
-                            continue
-                        if r2 is not None and r1 is None and sv2 in bc_defs and _uses_g.get(sv2, 0) == 1 and sv1.startswith("%"):
-                            _bc_arm = f"%_bcarm_{idx_g}"
-                            new_work[s_li_g] = f"  {_bc_arm} = bitcast {sty} {sv1} to {bdty}"
-                            new_work[idx_g] = f"  {bdst} = select i1 {scond}, {bdty} {_bc_arm}, {bdty} {r2}"
-                            bc_defs.pop(bdst, None)
-                            changed = True
-                            continue
             # 2b. Upstream InstCombinerImpl::foldOpIntoPhi for bitcast i32 (phi i32 ...) to float
             if bsrc in phi_defs_g and _uses_g.get(bsrc, 0) == 1 and bsty == "i32" and bdty == "float":
                 p_idx, p_ty, p_pairs = phi_defs_g[bsrc]
@@ -3230,7 +3248,7 @@ def _run_mali_ic_once(ir_text: str, allow_bc_commute: bool = True, after_pilot: 
                 changed = True
 
 
-    new_work = _sweep_dead_arith(new_work)
+    new_work = _sweep_newly_dead(_sweep_dead_arith(new_work), _initially_live)
 
     # (h) v53 InstCombine folds:
     #   1. canonicalizeConstantArg0ToArg1 (0x2311d20): commutative min/max intrinsics with const arg0
@@ -5664,6 +5682,7 @@ def _run_mali_ic_once(ir_text: str, allow_bc_commute: bool = True, after_pilot: 
         if bool_id_chg:
             changed = True
         new_work, dom_sel_chg = _fold_dom_branch_selects(new_work)
+        new_work = _sweep_newly_dead(new_work, _initially_live)
         if dom_sel_chg:
             changed = True
         new_work, s2p_chg = _fold_select_to_phi(new_work)

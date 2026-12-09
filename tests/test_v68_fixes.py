@@ -62,7 +62,8 @@ class TestV68Fixes(unittest.TestCase):
         self.assertTrue(changed)
         self.assertNotIn("select i1", out)
         self.assertIn("ld.uniform.f32(i32 0, i32 0, i32 4)", out)
-        self.assertIn("call void @use(float %4)", out)
+        self.assertNotIn("ld.uniform.f32(i32 0, i32 4, i32 4)", out)
+        self.assertIn("call void @use(float %3)", out)
 
     def test_mali_ic_redundant_fcmp_or_reuses_existing(self):
         """or i1 %cmp, %cmp where %cmp is fcmp reuses %cmp instead of emitting a flagless fcmp."""
