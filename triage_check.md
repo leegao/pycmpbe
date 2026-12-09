@@ -1,6 +1,6 @@
 # LIR Early-Exit Divergence Triage (`sweep-200`)
 
-**Total:** 100 | **Runnable:** 98 | **LIR Exact:** 71/98 (72.4%) | **Diffs:** 27 | **Errors:** 2 | **Elapsed:** 325.32s
+**Total:** 100 | **Runnable:** 98 | **LIR Exact:** 69/98 (70.4%) | **Diffs:** 29 | **Errors:** 2 | **Elapsed:** 393.78s
 
 ## First-Divergence Clusters
 
@@ -30,6 +30,8 @@
 | 1 | `MaliIC` (occ=1) | `operand-diff(phi)` | `dd6b215ad2f18720637a` |
 | 1 | `MaliIC` (occ=1) | `ssa-id-shift(extractelement)` | `ddf8f19c87b32a9e0f3d` |
 | 1 | `MaliIndexAllocation` (occ=1) | `operand-diff(call)` | `d2195b26a9d5b48b5d85` |
+| 1 | `MaliOptimizeNode` (occ=2) | `line-diff(br i1 %72, label %2347, labe vs br i1 %72, label %2348, labe)` | `d78314fe884a13099fd0` |
+| 1 | `MaliUniformAllocation` (occ=1) | `op-mismatch(call vs lshr)` | `df40b355a86137389825` |
 | 1 | `MaliUniformAllocation` (occ=1) | `operand-diff(call)` | `d3e7ef59deb977ccbd6c` |
 
 ## Per-Pass First-Divergence Totals
@@ -37,5 +39,6 @@
 | Pass (occ) | First-Divergence Count |
 | :--- | ---: |
 | `MaliIC` (occ=1) | 25 |
+| `MaliUniformAllocation` (occ=1) | 2 |
 | `MaliIndexAllocation` (occ=1) | 1 |
-| `MaliUniformAllocation` (occ=1) | 1 |
+| `MaliOptimizeNode` (occ=2) | 1 |
