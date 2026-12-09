@@ -72,218 +72,218 @@
   [DIFF ] NewPM #27: MaliSplitSelects (occ=1)
 
 --- FIRST DIVERGENCE: NewPM #07: MaliIC (occ=1) ---
-LINE | Python pycmpbe                                             | LINE | Oracle r54p3                                              
------------------------------------------------------------------+-----------------------------------------------------------------
-  24   %24 = call i32 @llvm.bifrost.get.attribute.index(metadata~ |   24   %24 = call i32 @llvm.bifrost.get.attribute.index(metadata~
-  25   %25 = call <4 x float> @llvm.bifrost.ld.attr.v4f32(i32 %2~ |   25   %25 = call <4 x float> @llvm.bifrost.ld.attr.v4f32(i32 %2~
-  26   %26 = call i32 @llvm.bifrost.get.attribute.index(metadata~ |   26   %26 = call i32 @llvm.bifrost.get.attribute.index(metadata~
-  27 | br i1 %10, label %1389, label %27                          |   27 | br i1 %10, label %1385, label %27                         
-  28   27: ; preds = %0                                           |   28   27: ; preds = %0                                          
-  29   %28 = call i32 @llvm.bifrost.get.attribute.index(metadata~ |   29   %28 = call i32 @llvm.bifrost.get.attribute.index(metadata~
-  30   %29 = call <4 x float> @llvm.bifrost.ld.attr.v4f32(i32 %2~ |   30   %29 = call <4 x float> @llvm.bifrost.ld.attr.v4f32(i32 %2~
- ... | ...                                                        |  ... | ...                                                       
-  34   %33 = fcmp nsz malinnan oge float %32, %8                  |   34   %33 = fcmp nsz malinnan oge float %32, %8                 
-  35   %34 = fcmp nsz malinnan ogt float %31, %30                 |   35   %34 = fcmp nsz malinnan ogt float %31, %30                
-  36   %35 = or i1 %34, %33                                       |   36   %35 = or i1 %34, %33                                      
-  37 | br i1 %35, label %1386, label %36                          |   37 | br i1 %35, label %1382, label %36                         
-  38   36: ; preds = %27                                          |   38   36: ; preds = %27                                         
-  39   %37 = call float @llvm.bifrost.ld.uniform.f32(i32 %13, i3~ |   39   %37 = call float @llvm.bifrost.ld.uniform.f32(i32 %13, i3~
-  40   %38 = call float @llvm.bifrost.ld.uniform.f32(i32 %13, i3~ |   40   %38 = call float @llvm.bifrost.ld.uniform.f32(i32 %13, i3~
- ... | ...                                                        |  ... | ...                                                       
-  74   %72 = extractelement <4 x float> %21, i64 0                |   74   %72 = extractelement <4 x float> %21, i64 0               
-  75   %73 = extractelement <4 x float> %23, i64 0                |   75   %73 = extractelement <4 x float> %23, i64 0               
-  76   %74 = fcmp nsz contract malinnan ogt float %71, 0.000000e~ |   76   %74 = fcmp nsz contract malinnan ogt float %71, 0.000000e~
-  77 | br i1 %74, label %1378, label %75                          |   77 | br i1 %74, label %1374, label %75                         
-  78   75: ; preds = %36                                          |   78   75: ; preds = %36                                         
-  79   %76 = call nsz malinnan float @llvm.bifrost.recip.fast.f3~ |   79   %76 = call nsz malinnan float @llvm.bifrost.recip.fast.f3~
-  80   %77 = fmul nsz malinnan float %32, %76                     |   80   %77 = fmul nsz malinnan float %32, %76                    
-  81   br label %78                                               |   81   br label %78                                              
-  82 | 78: ; preds = %1378, %75                                   |   82 | 78: ; preds = %1374, %75                                  
-  83 | %79 = phi float [ %77, %75 ], [ %1385, %1378 ]             |   83 | %79 = phi float [ %77, %75 ], [ %1381, %1374 ]            
-  84   %80 = call float @llvm.bifrost.ld.uniform.f32(i32 %14, i3~ |   84   %80 = call float @llvm.bifrost.ld.uniform.f32(i32 %14, i3~
-  85   %81 = call float @llvm.bifrost.ld.uniform.f32(i32 %14, i3~ |   85   %81 = call float @llvm.bifrost.ld.uniform.f32(i32 %14, i3~
-  86   %82 = fsub nsz malinnan float %81, %80                     |   86   %82 = fsub nsz malinnan float %81, %80                    
- ... | ...                                                        |  ... | ...                                                       
- 205   %201 = extractelement <4 x float> %23, i64 1               |  205   %201 = extractelement <4 x float> %23, i64 1              
- 206   %202 = fmul nsz malinnan float %199, %201                  |  206   %202 = fmul nsz malinnan float %199, %201                 
- 207   %203 = fcmp nsz contract malinnan ogt float %191, 0.00000~ |  207   %203 = fcmp nsz contract malinnan ogt float %191, 0.00000~
- 208 | br i1 %203, label %1370, label %204                        |  208 | br i1 %203, label %1366, label %204                       
- 209   204: ; preds = %78                                         |  209   204: ; preds = %78                                        
- 210   %205 = call nsz malinnan float @llvm.bifrost.recip.fast.f~ |  210   %205 = call nsz malinnan float @llvm.bifrost.recip.fast.f~
- 211   %206 = fmul nsz malinnan float %32, %205                   |  211   %206 = fmul nsz malinnan float %32, %205                  
- 212   br label %207                                              |  212   br label %207                                             
- 213 | 207: ; preds = %1370, %204                                 |  213 | 207: ; preds = %1366, %204                                
- 214 | %208 = phi float [ %206, %204 ], [ %1377, %1370 ]          |  214 | %208 = phi float [ %206, %204 ], [ %1373, %1366 ]         
- 215   %209 = call float @llvm.bifrost.ld.uniform.f32(i32 %14, i~ |  215   %209 = call float @llvm.bifrost.ld.uniform.f32(i32 %14, i~
- 216   %210 = fcmp nsz contract malinnan oge float %208, %209     |  216   %210 = fcmp nsz contract malinnan oge float %208, %209    
- 217   %211 = select nsz contract malinnan i1 %210, float 1.0000~ |  217   %211 = select nsz contract malinnan i1 %210, float 1.0000~
- ... | ...                                                        |  ... | ...                                                       
- 262   %256 = call float @llvm.bifrost.ld.uniform.f32(i32 %13, i~ |  262   %256 = call float @llvm.bifrost.ld.uniform.f32(i32 %13, i~
- 263   %257 = fmul nsz malinnan float %253, %256                  |  263   %257 = fmul nsz malinnan float %253, %256                 
- 264   %258 = fcmp nsz contract malinnan ogt float %228, 0.00000~ |  264   %258 = fcmp nsz contract malinnan ogt float %228, 0.00000~
- 265 | br i1 %258, label %1362, label %259                        |  265 | br i1 %258, label %1358, label %259                       
- 266   259: ; preds = %207                                        |  266   259: ; preds = %207                                       
- 267   %260 = call nsz malinnan float @llvm.bifrost.recip.fast.f~ |  267   %260 = call nsz malinnan float @llvm.bifrost.recip.fast.f~
- 268   %261 = fmul nsz malinnan float %32, %260                   |  268   %261 = fmul nsz malinnan float %32, %260                  
- 269   br label %262                                              |  269   br label %262                                             
- 270 | 262: ; preds = %1362, %259                                 |  270 | 262: ; preds = %1358, %259                                
- 271 | %263 = phi float [ %1369, %1362 ], [ %261, %259 ]          |  271 | %263 = phi float [ %1365, %1358 ], [ %261, %259 ]         
- 272   %264 = call float @llvm.bifrost.ld.uniform.f32(i32 %14, i~ |  272   %264 = call float @llvm.bifrost.ld.uniform.f32(i32 %14, i~
- 273   %265 = call float @llvm.bifrost.ld.uniform.f32(i32 %11, i~ |  273   %265 = call float @llvm.bifrost.ld.uniform.f32(i32 %11, i~
- 274   %266 = extractelement <4 x float> %6, i64 0                |  274   %266 = extractelement <4 x float> %6, i64 0               
- ... | ...                                                        |  ... | ...                                                       
- 369   %361 = bitcast i8 addrspace(1)* %360 to float addrspace(1~ |  369   %361 = bitcast i8 addrspace(1)* %360 to float addrspace(1~
- 370   %362 = load float, float addrspace(1)* %361, align 4       |  370   %362 = load float, float addrspace(1)* %361, align 4      
- 371   %363 = call nsz malinnan float @llvm.bifrost.recip.fast.f~ |  371   %363 = call nsz malinnan float @llvm.bifrost.recip.fast.f~
- 372 | br i1 %294, label %364, label %1361                        |  372 | br i1 %294, label %364, label %1357                       
- 373 | 364: ; preds = %1361, %262                                 |  373 | 364: ; preds = %1357, %262                                
- 374   %365 = bitcast i32 %302 to float                           |  374   %365 = bitcast i32 %302 to float                          
- 375   %366 = bitcast i32 %301 to float                           |  375   %366 = bitcast i32 %301 to float                          
- 376   %367 = bitcast i32 %299 to float                           |  376   %367 = bitcast i32 %299 to float                          
- ... | ...                                                        |  ... | ...                                                       
- 379   %370 = fadd nsz malinnan float %272, %331                  |  379   %370 = fadd nsz malinnan float %272, %331                 
- 380   %371 = fadd nsz malinnan float %286, %340                  |  380   %371 = fadd nsz malinnan float %286, %340                 
- 381   br i1 %343, label %1327, label %372                        |  381   br i1 %343, label %1327, label %372                       
- 382 | 372: ; preds = %364, %1327, %1337                          |  382 | 372: ; preds = %364, %1327, %1336                         
- 383 | %373 = phi float [ %369, %364 ], [ %1358, %1337 ], [ %369~ |  383 | %373 = phi float [ %369, %364 ], [ %1354, %1336 ], [ %369~
- 384 | %374 = phi float [ %370, %364 ], [ %1359, %1337 ], [ %370~ |  384 | %374 = phi float [ %370, %364 ], [ %1355, %1336 ], [ %370~
- 385 | %375 = phi float [ %371, %364 ], [ %1360, %1337 ], [ %371~ |  385 | %375 = phi float [ %371, %364 ], [ %1356, %1336 ], [ %371~
- 386   %376 = call float @llvm.bifrost.ld.uniform.f32(i32 %15, i~ |  386   %376 = call float @llvm.bifrost.ld.uniform.f32(i32 %15, i~
- 387   %377 = call float @llvm.bifrost.ld.uniform.f32(i32 %15, i~ |  387   %377 = call float @llvm.bifrost.ld.uniform.f32(i32 %15, i~
- 388   %378 = fsub nsz malinnan float %375, %286                  |  388   %378 = fsub nsz malinnan float %375, %286                 
- ... | ...                                                        |  ... | ...                                                       
- 625   %614 = icmp eq i32 %62, 1                                  |  625   %614 = icmp eq i32 %62, 1                                 
- 626   %615 = call float @llvm.bifrost.ld.uniform.f32(i32 %14, i~ |  626   %615 = call float @llvm.bifrost.ld.uniform.f32(i32 %14, i~
- 627   %616 = fcmp nsz contract malinnan oge float %263, %615     |  627   %616 = fcmp nsz contract malinnan oge float %263, %615    
- 628 | %617 = select i1 %616, float 1.000000e+00, float 0.000000~ |  628 | %617 = icmp eq i32 %62, 0                                 
- 629 | %618 = icmp eq i32 %62, 0                                  |  629 | %618 = icmp ult i32 %62, 2                                
- 630 | %619 = icmp ult i32 %62, 2                                 |  630 | %619 = and i32 %62, -2                                    
- 631 | %620 = select i1 %619, float -1.000000e+00, float %617     |  631 | %620 = icmp eq i32 %619, 2                                
- 632 | %621 = and i32 %62, -2                                     |  632 | %621 = select i1 %616, float 1.000000e+00, float 0.000000~
- 633 | %622 = icmp eq i32 %621, 2                                 |  633 | %622 = select i1 %618, float -1.000000e+00, float %621    
- 634 | %623 = select i1 %622, float 1.000000e+00, float %620      |  634 | %623 = select i1 %620, float 1.000000e+00, float %622     
- 635   %624 = fmul nsz malinnan float %623, %600                  |  635   %624 = fmul nsz malinnan float %623, %600                 
- 636   %625 = fmul nsz malinnan float %624, %311                  |  636   %625 = fmul nsz malinnan float %624, %311                 
- 637 | %626 = select i1 %618, float -1.000000e+00, float %573     |  637 | %626 = select i1 %617, float -1.000000e+00, float %573    
- 638   %627 = select i1 %614, float 1.000000e+00, float %626      |  638   %627 = select i1 %614, float 1.000000e+00, float %626     
- 639   %628 = select i1 %613, float -1.000000e+00, float %627     |  639   %628 = select i1 %613, float -1.000000e+00, float %627    
- 640   %629 = select i1 %612, float 1.000000e+00, float %628      |  640   %629 = select i1 %612, float 1.000000e+00, float %628     
- ... | ...                                                        |  ... | ...                                                       
-1041   %1028 = fmul nsz malinnan float %447, 5.000000e-01         | 1041   %1028 = fmul nsz malinnan float %447, 5.000000e-01        
-1042   %1029 = call nsz malinnan float @llvm.fma.f32(float %1027~ | 1042   %1029 = call nsz malinnan float @llvm.fma.f32(float %1027~
-1043   br label %1030                                             | 1043   br label %1030                                            
-1044 | 1030: ; preds = %1389, %1386, %1293, %1026                 | 1044 | 1030: ; preds = %1385, %1382, %1293, %1026                
-1045 | %1031 = phi float [ %934, %1026 ], [ %934, %1293 ], [ 0.0~ | 1045 | %1031 = phi float [ %934, %1026 ], [ %934, %1293 ], [ 0.0~
-1046 | %1032 = phi float [ %1012, %1026 ], [ %1012, %1293 ], [ 0~ | 1046 | %1032 = phi float [ %1012, %1026 ], [ %1012, %1293 ], [ 0~
-1047 | %1033 = phi float [ %956, %1026 ], [ %956, %1293 ], [ 0.0~ | 1047 | %1033 = phi float [ %956, %1026 ], [ %956, %1293 ], [ 0.0~
-1048 | %1034 = phi float [ %1009, %1026 ], [ %1009, %1293 ], [ 0~ | 1048 | %1034 = phi float [ %1009, %1026 ], [ %1009, %1293 ], [ 0~
-1049 | %1035 = phi float [ %898, %1026 ], [ %898, %1293 ], [ 0.0~ | 1049 | %1035 = phi float [ %898, %1026 ], [ %898, %1293 ], [ 0.0~
-1050 | %1036 = phi float [ %1008, %1026 ], [ %1008, %1293 ], [ 0~ | 1050 | %1036 = phi float [ %1008, %1026 ], [ %1008, %1293 ], [ 0~
-1051 | %1037 = phi float [ %1010, %1026 ], [ %1010, %1293 ], [ 0~ | 1051 | %1037 = phi float [ %1010, %1026 ], [ %1010, %1293 ], [ 0~
-1052 | %1038 = phi float [ %632, %1026 ], [ %632, %1293 ], [ 0.0~ | 1052 | %1038 = phi float [ %632, %1026 ], [ %632, %1293 ], [ 0.0~
-1053 | %1039 = phi float [ %635, %1026 ], [ %635, %1293 ], [ 0.0~ | 1053 | %1039 = phi float [ %635, %1026 ], [ %635, %1293 ], [ 0.0~
-1054 | %1040 = phi float [ %638, %1026 ], [ %638, %1293 ], [ 0.0~ | 1054 | %1040 = phi float [ %638, %1026 ], [ %638, %1293 ], [ 0.0~
-1055 | %1041 = phi float [ %771, %1026 ], [ %771, %1293 ], [ 0.0~ | 1055 | %1041 = phi float [ %771, %1026 ], [ %771, %1293 ], [ 0.0~
-1056 | %1042 = phi float [ %785, %1026 ], [ %785, %1293 ], [ 0.0~ | 1056 | %1042 = phi float [ %785, %1026 ], [ %785, %1293 ], [ 0.0~
-1057 | %1043 = phi float [ %781, %1026 ], [ %781, %1293 ], [ 0.0~ | 1057 | %1043 = phi float [ %781, %1026 ], [ %781, %1293 ], [ 0.0~
-1058 | %1044 = phi float [ %1003, %1026 ], [ %1003, %1293 ], [ 0~ | 1058 | %1044 = phi float [ %1003, %1026 ], [ %1003, %1293 ], [ 0~
-1059 | %1045 = phi float [ %710, %1026 ], [ %710, %1293 ], [ 0.0~ | 1059 | %1045 = phi float [ %710, %1026 ], [ %710, %1293 ], [ 0.0~
-1060 | %1046 = phi float [ %1025, %1026 ], [ %1025, %1293 ], [ 0~ | 1060 | %1046 = phi float [ %1025, %1026 ], [ %1025, %1293 ], [ 0~
-1061 | %1047 = phi float [ %1011, %1026 ], [ %1011, %1293 ], [ 0~ | 1061 | %1047 = phi float [ %1011, %1026 ], [ %1011, %1293 ], [ 0~
-1062 | %1048 = phi float [ %932, %1026 ], [ %932, %1293 ], [ 0.0~ | 1062 | %1048 = phi float [ %932, %1026 ], [ %932, %1293 ], [ 0.0~
-1063 | %1049 = phi float [ %448, %1026 ], [ %448, %1293 ], [ 0.0~ | 1063 | %1049 = phi float [ %448, %1026 ], [ %448, %1293 ], [ 0.0~
-1064 | %1050 = phi float [ %447, %1026 ], [ %447, %1293 ], [ 0.0~ | 1064 | %1050 = phi float [ %447, %1026 ], [ %447, %1293 ], [ 0.0~
-1065 | %1051 = phi float [ %252, %1026 ], [ %252, %1293 ], [ 0.0~ | 1065 | %1051 = phi float [ %252, %1026 ], [ %252, %1293 ], [ 0.0~
-1066 | %1052 = phi float [ %254, %1026 ], [ %254, %1293 ], [ 0.0~ | 1066 | %1052 = phi float [ %254, %1026 ], [ %254, %1293 ], [ 0.0~
-1067 | %1053 = phi float [ %255, %1026 ], [ %255, %1293 ], [ 0.0~ | 1067 | %1053 = phi float [ %255, %1026 ], [ %255, %1293 ], [ 0.0~
-1068 | %1054 = phi float [ %257, %1026 ], [ %257, %1293 ], [ 0.0~ | 1068 | %1054 = phi float [ %257, %1026 ], [ %257, %1293 ], [ 0.0~
-1069 | %1055 = phi float [ 0.000000e+00, %1026 ], [ %1005, %1293~ | 1069 | %1055 = phi float [ 0.000000e+00, %1026 ], [ %1005, %1293~
-1070 | %1056 = phi float [ 0.000000e+00, %1026 ], [ %430, %1293 ~ | 1070 | %1056 = phi float [ 0.000000e+00, %1026 ], [ %430, %1293 ~
-1071 | %1057 = phi float [ 0.000000e+00, %1026 ], [ %518, %1293 ~ | 1071 | %1057 = phi float [ 0.000000e+00, %1026 ], [ %518, %1293 ~
-1072 | %1058 = phi float [ %1029, %1026 ], [ %1295, %1293 ], [ %~ | 1072 | %1058 = phi float [ %1029, %1026 ], [ %1295, %1293 ], [ %~
-1073 | %1059 = phi float [ %447, %1026 ], [ %447, %1293 ], [ 1.0~ | 1073 | %1059 = phi float [ %447, %1026 ], [ %447, %1293 ], [ 1.0~
-1074 | %1060 = phi float [ %1021, %1026 ], [ %1021, %1293 ], [ 0~ | 1074 | %1060 = phi float [ %1021, %1026 ], [ %1021, %1293 ], [ 0~
-1075 | %1061 = phi float [ %1022, %1026 ], [ %1022, %1293 ], [ 0~ | 1075 | %1061 = phi float [ %1022, %1026 ], [ %1022, %1293 ], [ 0~
-1076 | %1062 = phi float [ %1023, %1026 ], [ %1023, %1293 ], [ 0~ | 1076 | %1062 = phi float [ %1023, %1026 ], [ %1023, %1293 ], [ 0~
-1077 | %1063 = phi float [ %1020, %1026 ], [ %1020, %1293 ], [ 0~ | 1077 | %1063 = phi float [ %1020, %1026 ], [ %1020, %1293 ], [ 0~
-1078 | %1064 = phi float [ %1015, %1026 ], [ %1015, %1293 ], [ 0~ | 1078 | %1064 = phi float [ %1015, %1026 ], [ %1015, %1293 ], [ 0~
-1079 | %1065 = phi float [ %1007, %1026 ], [ %1007, %1293 ], [ 0~ | 1079 | %1065 = phi float [ %1007, %1026 ], [ %1007, %1293 ], [ 0~
-1080 | %1066 = phi float [ %949, %1026 ], [ %949, %1293 ], [ 0.0~ | 1080 | %1066 = phi float [ %949, %1026 ], [ %949, %1293 ], [ 0.0~
-1081   %1067 = insertelement <4 x float> undef, float %1056, i64~ | 1081   %1067 = insertelement <4 x float> undef, float %1056, i64~
-1082   %1068 = insertelement <4 x float> %1067, float %1057, i64~ | 1082   %1068 = insertelement <4 x float> %1067, float %1057, i64~
-1083   %1069 = insertelement <4 x float> %1068, float %1058, i64~ | 1083   %1069 = insertelement <4 x float> %1068, float %1058, i64~
- ... | ...                                                        |  ... | ...                                                       
-1359   br label %519                                              | 1359   br label %519                                             
-1360   1327: ; preds = %364                                       | 1360   1327: ; preds = %364                                      
-1361   %1328 = call float @llvm.bifrost.ld.uniform.f32(i32 %13, ~ | 1361   %1328 = call float @llvm.bifrost.ld.uniform.f32(i32 %13, ~
-1362 | %1329 = fcmp nsz malinnan ogt float %1328, 0.000000e+00    | 1362 | %1329 = call nsz malinnan float @llvm.bifrost.recip.fast.~
-1363 | %1330 = call nsz malinnan float @llvm.bifrost.recip.fast.~ | 1363 | %1330 = fmul nsz malinnan float %60, %60                  
-1364 | %1331 = fmul nsz malinnan float %60, %60                   | 1364 | %1331 = call nsz malinnan float @llvm.fma.f32(float %53, ~
-1365 | %1332 = call nsz malinnan float @llvm.fma.f32(float %53, ~ | 1365 | %1332 = call nsz malinnan float @llvm.fma.f32(float %46, ~
-1366 | %1333 = call nsz malinnan float @llvm.fma.f32(float %46, ~ | 1366 | %1333 = call nsz malinnan float @llvm.bifrost.sqrt.fast.f~
-1367 | %1334 = call nsz malinnan float @llvm.bifrost.sqrt.fast.f~ | 1367 | %1334 = call nsz malinnan float @llvm.bifrost.rsqrt.fast.~
-1368 | %1335 = call nsz malinnan float @llvm.bifrost.rsqrt.fast.~ | 1368 | %1335 = fcmp nsz contract malinnan ogt float %1333, 0.000~
-1369 | %1336 = fcmp nsz contract malinnan ogt float %1334, 0.000~ | 1369 | br i1 %1335, label %1336, label %372                      
-1370 | br i1 %1336, label %1337, label %372                       | 1370 | 1336: ; preds = %1327                                     
-1371 | 1337: ; preds = %1327                                      | 1371 | %1337 = fmul nsz malinnan float %340, %1334               
-1372 | %1338 = fmul nsz malinnan float %340, %1335                | 1372 | %1338 = fmul nsz malinnan float %53, %1329                
-1373 | %1339 = fmul nsz malinnan float %53, %1330                 | 1373 | %1339 = fmul nsz malinnan float %60, %1329                
-1374 | %1340 = fmul nsz malinnan float %60, %1330                 | 1374 | %1340 = fmul nsz malinnan float %331, %1334               
-1375 | %1341 = fmul nsz malinnan float %331, %1335                | 1375 | %1341 = fmul nsz malinnan float %322, %1334               
-1376 | %1342 = fmul nsz malinnan float %322, %1335                | 1376 | %1342 = fmul nsz malinnan float %46, %1329                
-1377 | %1343 = xor i1 %1329, true                                 | 1377 | %1343 = call float @llvm.bifrost.ld.uniform.f32(i32 %14, ~
-1378 | %1344 = or i1 %1329, %1343                                 | 1378 | %1344 = fmul nsz malinnan float %1339, %1343              
-1379 | %1345 = fmul nsz malinnan float %46, %1330                 | 1379 | %1345 = call nsz malinnan float @llvm.bifrost.rsqrt.fast.~
-1380 | %1346 = select i1 %1344, float %1345, float %1334          | 1380 | %1346 = fmul nsz malinnan float %1338, %1343              
-1381 | %1347 = call float @llvm.bifrost.ld.uniform.f32(i32 %14, ~ | 1381 | %1347 = fmul nsz malinnan float %60, %1345                
-1382 | %1348 = fmul nsz malinnan float %1340, %1347               | 1382 | %1348 = fmul nsz malinnan float %53, %1345                
-1383 | %1349 = call nsz malinnan float @llvm.bifrost.rsqrt.fast.~ | 1383 | %1349 = fmul nsz malinnan float %46, %1345                
-1384 | %1350 = fmul nsz malinnan float %1339, %1347               | 1384 | %1350 = fmul nsz malinnan float %1341, %1347              
-1385 | %1351 = fmul nsz malinnan float %60, %1349                 | 1385 | %1351 = call nsz malinnan float @llvm.fma.f32(float %1340~
-1386 | %1352 = fmul nsz malinnan float %53, %1349                 | 1386 | %1352 = call nsz malinnan float @llvm.fma.f32(float %1337~
-1387 | %1353 = fmul nsz malinnan float %46, %1349                 | 1387 | %1353 = fmul nsz malinnan float %1342, %1343              
-1388 | %1354 = fmul nsz malinnan float %1342, %1351               | 1388 | %1354 = call nsz malinnan float @llvm.fma.f32(float %1352~
-1389 | %1355 = call nsz malinnan float @llvm.fma.f32(float %1341~ | 1389 | %1355 = call nsz malinnan float @llvm.fma.f32(float %1352~
-1390 | %1356 = call nsz malinnan float @llvm.fma.f32(float %1338~ | 1390 | %1356 = call nsz malinnan float @llvm.fma.f32(float %1352~
-1391 | %1357 = fmul nsz malinnan float %1346, %1347               |      |                                                           
-1392 | %1358 = call nsz malinnan float @llvm.fma.f32(float %1356~ |      |                                                           
-1393 | %1359 = call nsz malinnan float @llvm.fma.f32(float %1356~ |      |                                                           
-1394 | %1360 = call nsz malinnan float @llvm.fma.f32(float %1356~ |      |                                                           
-1395   br label %372                                              | 1391   br label %372                                             
-1396 | 1361: ; preds = %262                                       | 1392 | 1357: ; preds = %262                                      
-1397   br label %364                                              | 1393   br label %364                                             
-1398 | 1362: ; preds = %207                                       | 1394 | 1358: ; preds = %207                                      
-1399 | %1363 = call float @llvm.bifrost.ld.uniform.f32(i32 %14, ~ | 1395 | %1359 = call float @llvm.bifrost.ld.uniform.f32(i32 %14, ~
-1400 | %1364 = fmul nsz malinnan float %72, %1363                 | 1396 | %1360 = fmul nsz malinnan float %72, %1359                
-1401 | %1365 = call nsz malinnan float @llvm.fma.f32(float %1364~ | 1397 | %1361 = call nsz malinnan float @llvm.fma.f32(float %1360~
-1402 | %1366 = call nsz malinnan float @llvm.bifrost.recip.fast.~ | 1398 | %1362 = call nsz malinnan float @llvm.bifrost.recip.fast.~
-1403 | %1367 = fmul nsz malinnan float %1365, %1366               | 1399 | %1363 = fmul nsz malinnan float %1361, %1362              
-1404 | %1368 = call nsz contract malinnan float @llvm.floor.f32(~ | 1400 | %1364 = call nsz contract malinnan float @llvm.floor.f32(~
-1405 | %1369 = fsub nsz malinnan float %1367, %1368               | 1401 | %1365 = fsub nsz malinnan float %1363, %1364              
-1406   br label %262                                              | 1402   br label %262                                             
-1407 | 1370: ; preds = %78                                        | 1403 | 1366: ; preds = %78                                       
-1408 | %1371 = call float @llvm.bifrost.ld.uniform.f32(i32 %14, ~ | 1404 | %1367 = call float @llvm.bifrost.ld.uniform.f32(i32 %14, ~
-1409 | %1372 = fmul nsz malinnan float %72, %1371                 | 1405 | %1368 = fmul nsz malinnan float %72, %1367                
-1410 | %1373 = call nsz malinnan float @llvm.fma.f32(float %1372~ | 1406 | %1369 = call nsz malinnan float @llvm.fma.f32(float %1368~
-1411 | %1374 = call nsz malinnan float @llvm.bifrost.recip.fast.~ | 1407 | %1370 = call nsz malinnan float @llvm.bifrost.recip.fast.~
-1412 | %1375 = fmul nsz malinnan float %1373, %1374               | 1408 | %1371 = fmul nsz malinnan float %1369, %1370              
-1413 | %1376 = call nsz contract malinnan float @llvm.floor.f32(~ | 1409 | %1372 = call nsz contract malinnan float @llvm.floor.f32(~
-1414 | %1377 = fsub nsz malinnan float %1375, %1376               | 1410 | %1373 = fsub nsz malinnan float %1371, %1372              
-1415   br label %207                                              | 1411   br label %207                                             
-1416 | 1378: ; preds = %36                                        | 1412 | 1374: ; preds = %36                                       
-1417 | %1379 = call float @llvm.bifrost.ld.uniform.f32(i32 %14, ~ | 1413 | %1375 = call float @llvm.bifrost.ld.uniform.f32(i32 %14, ~
-1418 | %1380 = fmul nsz malinnan float %72, %1379                 | 1414 | %1376 = fmul nsz malinnan float %72, %1375                
-1419 | %1381 = call nsz malinnan float @llvm.fma.f32(float %1380~ | 1415 | %1377 = call nsz malinnan float @llvm.fma.f32(float %1376~
-1420 | %1382 = call nsz malinnan float @llvm.bifrost.recip.fast.~ | 1416 | %1378 = call nsz malinnan float @llvm.bifrost.recip.fast.~
-1421 | %1383 = fmul nsz malinnan float %1381, %1382               | 1417 | %1379 = fmul nsz malinnan float %1377, %1378              
-1422 | %1384 = call nsz malinnan float @llvm.floor.f32(float %13~ | 1418 | %1380 = call nsz malinnan float @llvm.floor.f32(float %13~
-1423 | %1385 = fsub nsz malinnan float %1383, %1384               | 1419 | %1381 = fsub nsz malinnan float %1379, %1380              
-1424   br label %78                                               | 1420   br label %78                                              
-1425 | 1386: ; preds = %27                                        | 1421 | 1382: ; preds = %27                                       
-1426 | %1387 = fmul nsz malinnan float %12, 5.000000e+00          | 1422 | %1383 = fmul nsz malinnan float %12, 5.000000e+00         
-1427 | %1388 = call nsz malinnan float @llvm.fma.f32(float %1387~ | 1423 | %1384 = call nsz malinnan float @llvm.fma.f32(float %1383~
-1428   br label %1030                                             | 1424   br label %1030                                            
-1429 | 1389: ; preds = %0                                         | 1425 | 1385: ; preds = %0                                        
-1430 | %1390 = fmul nsz malinnan float %12, 5.000000e+00          | 1426 | %1386 = fmul nsz malinnan float %12, 5.000000e+00         
-1431 | %1391 = call nsz malinnan float @llvm.fma.f32(float %1390~ | 1427 | %1387 = call nsz malinnan float @llvm.fma.f32(float %1386~
-1432   br label %1030                                             | 1428   br label %1030                                            
+LINE | Python pycmpbe                                                                                                 | LINE | Oracle r54p3                                                                                                  
+---------------------------------------------------------------------------------------------------------------------+---------------------------------------------------------------------------------------------------------------------
+  24   %24 = call i32 @llvm.bifrost.get.attribute.index(metadata !4)                                                  |   24   %24 = call i32 @llvm.bifrost.get.attribute.index(metadata !4)                                                 
+  25   %25 = call <4 x float> @llvm.bifrost.ld.attr.v4f32(i32 %2, i32 %5, i32 %24, i32 1)                             |   25   %25 = call <4 x float> @llvm.bifrost.ld.attr.v4f32(i32 %2, i32 %5, i32 %24, i32 1)                            
+  26   %26 = call i32 @llvm.bifrost.get.attribute.index(metadata !23)                                                 |   26   %26 = call i32 @llvm.bifrost.get.attribute.index(metadata !23)                                                
+  27 | br i1 %10, label %1389, label %27                                                                              |   27 | br i1 %10, label %1385, label %27                                                                             
+  28   27: ; preds = %0                                                                                               |   28   27: ; preds = %0                                                                                              
+  29   %28 = call i32 @llvm.bifrost.get.attribute.index(metadata !3)                                                  |   29   %28 = call i32 @llvm.bifrost.get.attribute.index(metadata !3)                                                 
+  30   %29 = call <4 x float> @llvm.bifrost.ld.attr.v4f32(i32 %2, i32 %5, i32 %28, i32 1)                             |   30   %29 = call <4 x float> @llvm.bifrost.ld.attr.v4f32(i32 %2, i32 %5, i32 %28, i32 1)                            
+ ... | ...                                                                                                            |  ... | ...                                                                                                           
+  34   %33 = fcmp nsz malinnan oge float %32, %8                                                                      |   34   %33 = fcmp nsz malinnan oge float %32, %8                                                                     
+  35   %34 = fcmp nsz malinnan ogt float %31, %30                                                                     |   35   %34 = fcmp nsz malinnan ogt float %31, %30                                                                    
+  36   %35 = or i1 %34, %33                                                                                           |   36   %35 = or i1 %34, %33                                                                                          
+  37 | br i1 %35, label %1386, label %36                                                                              |   37 | br i1 %35, label %1382, label %36                                                                             
+  38   36: ; preds = %27                                                                                              |   38   36: ; preds = %27                                                                                             
+  39   %37 = call float @llvm.bifrost.ld.uniform.f32(i32 %13, i32 108, i32 4)                                         |   39   %37 = call float @llvm.bifrost.ld.uniform.f32(i32 %13, i32 108, i32 4)                                        
+  40   %38 = call float @llvm.bifrost.ld.uniform.f32(i32 %13, i32 104, i32 4)                                         |   40   %38 = call float @llvm.bifrost.ld.uniform.f32(i32 %13, i32 104, i32 4)                                        
+ ... | ...                                                                                                            |  ... | ...                                                                                                           
+  74   %72 = extractelement <4 x float> %21, i64 0                                                                    |   74   %72 = extractelement <4 x float> %21, i64 0                                                                   
+  75   %73 = extractelement <4 x float> %23, i64 0                                                                    |   75   %73 = extractelement <4 x float> %23, i64 0                                                                   
+  76   %74 = fcmp nsz contract malinnan ogt float %71, 0.000000e+00                                                   |   76   %74 = fcmp nsz contract malinnan ogt float %71, 0.000000e+00                                                  
+  77 | br i1 %74, label %1378, label %75                                                                              |   77 | br i1 %74, label %1374, label %75                                                                             
+  78   75: ; preds = %36                                                                                              |   78   75: ; preds = %36                                                                                             
+  79   %76 = call nsz malinnan float @llvm.bifrost.recip.fast.f32(float %8)                                           |   79   %76 = call nsz malinnan float @llvm.bifrost.recip.fast.f32(float %8)                                          
+  80   %77 = fmul nsz malinnan float %32, %76                                                                         |   80   %77 = fmul nsz malinnan float %32, %76                                                                        
+  81   br label %78                                                                                                   |   81   br label %78                                                                                                  
+  82 | 78: ; preds = %1378, %75                                                                                       |   82 | 78: ; preds = %1374, %75                                                                                      
+  83 | %79 = phi float [ %77, %75 ], [ %1385, %1378 ]                                                                 |   83 | %79 = phi float [ %77, %75 ], [ %1381, %1374 ]                                                                
+  84   %80 = call float @llvm.bifrost.ld.uniform.f32(i32 %14, i32 2268, i32 4)                                        |   84   %80 = call float @llvm.bifrost.ld.uniform.f32(i32 %14, i32 2268, i32 4)                                       
+  85   %81 = call float @llvm.bifrost.ld.uniform.f32(i32 %14, i32 2284, i32 4)                                        |   85   %81 = call float @llvm.bifrost.ld.uniform.f32(i32 %14, i32 2284, i32 4)                                       
+  86   %82 = fsub nsz malinnan float %81, %80                                                                         |   86   %82 = fsub nsz malinnan float %81, %80                                                                        
+ ... | ...                                                                                                            |  ... | ...                                                                                                           
+ 205   %201 = extractelement <4 x float> %23, i64 1                                                                   |  205   %201 = extractelement <4 x float> %23, i64 1                                                                  
+ 206   %202 = fmul nsz malinnan float %199, %201                                                                      |  206   %202 = fmul nsz malinnan float %199, %201                                                                     
+ 207   %203 = fcmp nsz contract malinnan ogt float %191, 0.000000e+00                                                 |  207   %203 = fcmp nsz contract malinnan ogt float %191, 0.000000e+00                                                
+ 208 | br i1 %203, label %1370, label %204                                                                            |  208 | br i1 %203, label %1366, label %204                                                                           
+ 209   204: ; preds = %78                                                                                             |  209   204: ; preds = %78                                                                                            
+ 210   %205 = call nsz malinnan float @llvm.bifrost.recip.fast.f32(float %8)                                          |  210   %205 = call nsz malinnan float @llvm.bifrost.recip.fast.f32(float %8)                                         
+ 211   %206 = fmul nsz malinnan float %32, %205                                                                       |  211   %206 = fmul nsz malinnan float %32, %205                                                                      
+ 212   br label %207                                                                                                  |  212   br label %207                                                                                                 
+ 213 | 207: ; preds = %1370, %204                                                                                     |  213 | 207: ; preds = %1366, %204                                                                                    
+ 214 | %208 = phi float [ %206, %204 ], [ %1377, %1370 ]                                                              |  214 | %208 = phi float [ %206, %204 ], [ %1373, %1366 ]                                                             
+ 215   %209 = call float @llvm.bifrost.ld.uniform.f32(i32 %14, i32 1820, i32 4)                                       |  215   %209 = call float @llvm.bifrost.ld.uniform.f32(i32 %14, i32 1820, i32 4)                                      
+ 216   %210 = fcmp nsz contract malinnan oge float %208, %209                                                         |  216   %210 = fcmp nsz contract malinnan oge float %208, %209                                                        
+ 217   %211 = select nsz contract malinnan i1 %210, float 1.000000e+00, float 0.000000e+00                            |  217   %211 = select nsz contract malinnan i1 %210, float 1.000000e+00, float 0.000000e+00                           
+ ... | ...                                                                                                            |  ... | ...                                                                                                           
+ 262   %256 = call float @llvm.bifrost.ld.uniform.f32(i32 %13, i32 12, i32 4)                                         |  262   %256 = call float @llvm.bifrost.ld.uniform.f32(i32 %13, i32 12, i32 4)                                        
+ 263   %257 = fmul nsz malinnan float %253, %256                                                                      |  263   %257 = fmul nsz malinnan float %253, %256                                                                     
+ 264   %258 = fcmp nsz contract malinnan ogt float %228, 0.000000e+00                                                 |  264   %258 = fcmp nsz contract malinnan ogt float %228, 0.000000e+00                                                
+ 265 | br i1 %258, label %1362, label %259                                                                            |  265 | br i1 %258, label %1358, label %259                                                                           
+ 266   259: ; preds = %207                                                                                            |  266   259: ; preds = %207                                                                                           
+ 267   %260 = call nsz malinnan float @llvm.bifrost.recip.fast.f32(float %8)                                          |  267   %260 = call nsz malinnan float @llvm.bifrost.recip.fast.f32(float %8)                                         
+ 268   %261 = fmul nsz malinnan float %32, %260                                                                       |  268   %261 = fmul nsz malinnan float %32, %260                                                                      
+ 269   br label %262                                                                                                  |  269   br label %262                                                                                                 
+ 270 | 262: ; preds = %1362, %259                                                                                     |  270 | 262: ; preds = %1358, %259                                                                                    
+ 271 | %263 = phi float [ %1369, %1362 ], [ %261, %259 ]                                                              |  271 | %263 = phi float [ %1365, %1358 ], [ %261, %259 ]                                                             
+ 272   %264 = call float @llvm.bifrost.ld.uniform.f32(i32 %14, i32 3152, i32 4)                                       |  272   %264 = call float @llvm.bifrost.ld.uniform.f32(i32 %14, i32 3152, i32 4)                                      
+ 273   %265 = call float @llvm.bifrost.ld.uniform.f32(i32 %11, i32 468, i32 4)                                        |  273   %265 = call float @llvm.bifrost.ld.uniform.f32(i32 %11, i32 468, i32 4)                                       
+ 274   %266 = extractelement <4 x float> %6, i64 0                                                                    |  274   %266 = extractelement <4 x float> %6, i64 0                                                                   
+ ... | ...                                                                                                            |  ... | ...                                                                                                           
+ 369   %361 = bitcast i8 addrspace(1)* %360 to float addrspace(1)*                                                    |  369   %361 = bitcast i8 addrspace(1)* %360 to float addrspace(1)*                                                   
+ 370   %362 = load float, float addrspace(1)* %361, align 4                                                           |  370   %362 = load float, float addrspace(1)* %361, align 4                                                          
+ 371   %363 = call nsz malinnan float @llvm.bifrost.recip.fast.f32(float %264)                                        |  371   %363 = call nsz malinnan float @llvm.bifrost.recip.fast.f32(float %264)                                       
+ 372 | br i1 %294, label %364, label %1361                                                                            |  372 | br i1 %294, label %364, label %1357                                                                           
+ 373 | 364: ; preds = %1361, %262                                                                                     |  373 | 364: ; preds = %1357, %262                                                                                    
+ 374   %365 = bitcast i32 %302 to float                                                                               |  374   %365 = bitcast i32 %302 to float                                                                              
+ 375   %366 = bitcast i32 %301 to float                                                                               |  375   %366 = bitcast i32 %301 to float                                                                              
+ 376   %367 = bitcast i32 %299 to float                                                                               |  376   %367 = bitcast i32 %299 to float                                                                              
+ ... | ...                                                                                                            |  ... | ...                                                                                                           
+ 379   %370 = fadd nsz malinnan float %272, %331                                                                      |  379   %370 = fadd nsz malinnan float %272, %331                                                                     
+ 380   %371 = fadd nsz malinnan float %286, %340                                                                      |  380   %371 = fadd nsz malinnan float %286, %340                                                                     
+ 381   br i1 %343, label %1327, label %372                                                                            |  381   br i1 %343, label %1327, label %372                                                                           
+ 382 | 372: ; preds = %364, %1327, %1337                                                                              |  382 | 372: ; preds = %364, %1327, %1336                                                                             
+ 383 | %373 = phi float [ %369, %364 ], [ %1358, %1337 ], [ %369, %1327 ]                                             |  383 | %373 = phi float [ %369, %364 ], [ %1354, %1336 ], [ %369, %1327 ]                                            
+ 384 | %374 = phi float [ %370, %364 ], [ %1359, %1337 ], [ %370, %1327 ]                                             |  384 | %374 = phi float [ %370, %364 ], [ %1355, %1336 ], [ %370, %1327 ]                                            
+ 385 | %375 = phi float [ %371, %364 ], [ %1360, %1337 ], [ %371, %1327 ]                                             |  385 | %375 = phi float [ %371, %364 ], [ %1356, %1336 ], [ %371, %1327 ]                                            
+ 386   %376 = call float @llvm.bifrost.ld.uniform.f32(i32 %15, i32 840, i32 4)                                        |  386   %376 = call float @llvm.bifrost.ld.uniform.f32(i32 %15, i32 840, i32 4)                                       
+ 387   %377 = call float @llvm.bifrost.ld.uniform.f32(i32 %15, i32 836, i32 4)                                        |  387   %377 = call float @llvm.bifrost.ld.uniform.f32(i32 %15, i32 836, i32 4)                                       
+ 388   %378 = fsub nsz malinnan float %375, %286                                                                      |  388   %378 = fsub nsz malinnan float %375, %286                                                                     
+ ... | ...                                                                                                            |  ... | ...                                                                                                           
+ 625   %614 = icmp eq i32 %62, 1                                                                                      |  625   %614 = icmp eq i32 %62, 1                                                                                     
+ 626   %615 = call float @llvm.bifrost.ld.uniform.f32(i32 %14, i32 2092, i32 4)                                       |  626   %615 = call float @llvm.bifrost.ld.uniform.f32(i32 %14, i32 2092, i32 4)                                      
+ 627   %616 = fcmp nsz contract malinnan oge float %263, %615                                                         |  627   %616 = fcmp nsz contract malinnan oge float %263, %615                                                        
+ 628 | %617 = select i1 %616, float 1.000000e+00, float 0.000000e+00                                                  |  628 | %617 = icmp eq i32 %62, 0                                                                                     
+ 629 | %618 = icmp eq i32 %62, 0                                                                                      |  629 | %618 = icmp ult i32 %62, 2                                                                                    
+ 630 | %619 = icmp ult i32 %62, 2                                                                                     |  630 | %619 = and i32 %62, -2                                                                                        
+ 631 | %620 = select i1 %619, float -1.000000e+00, float %617                                                         |  631 | %620 = icmp eq i32 %619, 2                                                                                    
+ 632 | %621 = and i32 %62, -2                                                                                         |  632 | %621 = select i1 %616, float 1.000000e+00, float 0.000000e+00                                                 
+ 633 | %622 = icmp eq i32 %621, 2                                                                                     |  633 | %622 = select i1 %618, float -1.000000e+00, float %621                                                        
+ 634 | %623 = select i1 %622, float 1.000000e+00, float %620                                                          |  634 | %623 = select i1 %620, float 1.000000e+00, float %622                                                         
+ 635   %624 = fmul nsz malinnan float %623, %600                                                                      |  635   %624 = fmul nsz malinnan float %623, %600                                                                     
+ 636   %625 = fmul nsz malinnan float %624, %311                                                                      |  636   %625 = fmul nsz malinnan float %624, %311                                                                     
+ 637 | %626 = select i1 %618, float -1.000000e+00, float %573                                                         |  637 | %626 = select i1 %617, float -1.000000e+00, float %573                                                        
+ 638   %627 = select i1 %614, float 1.000000e+00, float %626                                                          |  638   %627 = select i1 %614, float 1.000000e+00, float %626                                                         
+ 639   %628 = select i1 %613, float -1.000000e+00, float %627                                                         |  639   %628 = select i1 %613, float -1.000000e+00, float %627                                                        
+ 640   %629 = select i1 %612, float 1.000000e+00, float %628                                                          |  640   %629 = select i1 %612, float 1.000000e+00, float %628                                                         
+ ... | ...                                                                                                            |  ... | ...                                                                                                           
+1041   %1028 = fmul nsz malinnan float %447, 5.000000e-01                                                             | 1041   %1028 = fmul nsz malinnan float %447, 5.000000e-01                                                            
+1042   %1029 = call nsz malinnan float @llvm.fma.f32(float %1027, float 5.000000e-01, float %1028)                    | 1042   %1029 = call nsz malinnan float @llvm.fma.f32(float %1027, float 5.000000e-01, float %1028)                   
+1043   br label %1030                                                                                                 | 1043   br label %1030                                                                                                
+1044 | 1030: ; preds = %1389, %1386, %1293, %1026                                                                     | 1044 | 1030: ; preds = %1385, %1382, %1293, %1026                                                                    
+1045 | %1031 = phi float [ %934, %1026 ], [ %934, %1293 ], [ 0.000000e+00, %1386 ], [ 0.000000e+00, %1389 ]           | 1045 | %1031 = phi float [ %934, %1026 ], [ %934, %1293 ], [ 0.000000e+00, %1382 ], [ 0.000000e+00, %1385 ]          
+1046 | %1032 = phi float [ %1012, %1026 ], [ %1012, %1293 ], [ 0.000000e+00, %1386 ], [ 0.000000e+00, %1389 ]         | 1046 | %1032 = phi float [ %1012, %1026 ], [ %1012, %1293 ], [ 0.000000e+00, %1382 ], [ 0.000000e+00, %1385 ]        
+1047 | %1033 = phi float [ %956, %1026 ], [ %956, %1293 ], [ 0.000000e+00, %1386 ], [ 0.000000e+00, %1389 ]           | 1047 | %1033 = phi float [ %956, %1026 ], [ %956, %1293 ], [ 0.000000e+00, %1382 ], [ 0.000000e+00, %1385 ]          
+1048 | %1034 = phi float [ %1009, %1026 ], [ %1009, %1293 ], [ 0.000000e+00, %1386 ], [ 0.000000e+00, %1389 ]         | 1048 | %1034 = phi float [ %1009, %1026 ], [ %1009, %1293 ], [ 0.000000e+00, %1382 ], [ 0.000000e+00, %1385 ]        
+1049 | %1035 = phi float [ %898, %1026 ], [ %898, %1293 ], [ 0.000000e+00, %1386 ], [ 0.000000e+00, %1389 ]           | 1049 | %1035 = phi float [ %898, %1026 ], [ %898, %1293 ], [ 0.000000e+00, %1382 ], [ 0.000000e+00, %1385 ]          
+1050 | %1036 = phi float [ %1008, %1026 ], [ %1008, %1293 ], [ 0.000000e+00, %1386 ], [ 0.000000e+00, %1389 ]         | 1050 | %1036 = phi float [ %1008, %1026 ], [ %1008, %1293 ], [ 0.000000e+00, %1382 ], [ 0.000000e+00, %1385 ]        
+1051 | %1037 = phi float [ %1010, %1026 ], [ %1010, %1293 ], [ 0.000000e+00, %1386 ], [ 0.000000e+00, %1389 ]         | 1051 | %1037 = phi float [ %1010, %1026 ], [ %1010, %1293 ], [ 0.000000e+00, %1382 ], [ 0.000000e+00, %1385 ]        
+1052 | %1038 = phi float [ %632, %1026 ], [ %632, %1293 ], [ 0.000000e+00, %1386 ], [ 0.000000e+00, %1389 ]           | 1052 | %1038 = phi float [ %632, %1026 ], [ %632, %1293 ], [ 0.000000e+00, %1382 ], [ 0.000000e+00, %1385 ]          
+1053 | %1039 = phi float [ %635, %1026 ], [ %635, %1293 ], [ 0.000000e+00, %1386 ], [ 0.000000e+00, %1389 ]           | 1053 | %1039 = phi float [ %635, %1026 ], [ %635, %1293 ], [ 0.000000e+00, %1382 ], [ 0.000000e+00, %1385 ]          
+1054 | %1040 = phi float [ %638, %1026 ], [ %638, %1293 ], [ 0.000000e+00, %1386 ], [ 0.000000e+00, %1389 ]           | 1054 | %1040 = phi float [ %638, %1026 ], [ %638, %1293 ], [ 0.000000e+00, %1382 ], [ 0.000000e+00, %1385 ]          
+1055 | %1041 = phi float [ %771, %1026 ], [ %771, %1293 ], [ 0.000000e+00, %1386 ], [ 0.000000e+00, %1389 ]           | 1055 | %1041 = phi float [ %771, %1026 ], [ %771, %1293 ], [ 0.000000e+00, %1382 ], [ 0.000000e+00, %1385 ]          
+1056 | %1042 = phi float [ %785, %1026 ], [ %785, %1293 ], [ 0.000000e+00, %1386 ], [ 0.000000e+00, %1389 ]           | 1056 | %1042 = phi float [ %785, %1026 ], [ %785, %1293 ], [ 0.000000e+00, %1382 ], [ 0.000000e+00, %1385 ]          
+1057 | %1043 = phi float [ %781, %1026 ], [ %781, %1293 ], [ 0.000000e+00, %1386 ], [ 0.000000e+00, %1389 ]           | 1057 | %1043 = phi float [ %781, %1026 ], [ %781, %1293 ], [ 0.000000e+00, %1382 ], [ 0.000000e+00, %1385 ]          
+1058 | %1044 = phi float [ %1003, %1026 ], [ %1003, %1293 ], [ 0.000000e+00, %1386 ], [ 0.000000e+00, %1389 ]         | 1058 | %1044 = phi float [ %1003, %1026 ], [ %1003, %1293 ], [ 0.000000e+00, %1382 ], [ 0.000000e+00, %1385 ]        
+1059 | %1045 = phi float [ %710, %1026 ], [ %710, %1293 ], [ 0.000000e+00, %1386 ], [ 0.000000e+00, %1389 ]           | 1059 | %1045 = phi float [ %710, %1026 ], [ %710, %1293 ], [ 0.000000e+00, %1382 ], [ 0.000000e+00, %1385 ]          
+1060 | %1046 = phi float [ %1025, %1026 ], [ %1025, %1293 ], [ 0.000000e+00, %1386 ], [ 0.000000e+00, %1389 ]         | 1060 | %1046 = phi float [ %1025, %1026 ], [ %1025, %1293 ], [ 0.000000e+00, %1382 ], [ 0.000000e+00, %1385 ]        
+1061 | %1047 = phi float [ %1011, %1026 ], [ %1011, %1293 ], [ 0.000000e+00, %1386 ], [ 0.000000e+00, %1389 ]         | 1061 | %1047 = phi float [ %1011, %1026 ], [ %1011, %1293 ], [ 0.000000e+00, %1382 ], [ 0.000000e+00, %1385 ]        
+1062 | %1048 = phi float [ %932, %1026 ], [ %932, %1293 ], [ 0.000000e+00, %1386 ], [ 0.000000e+00, %1389 ]           | 1062 | %1048 = phi float [ %932, %1026 ], [ %932, %1293 ], [ 0.000000e+00, %1382 ], [ 0.000000e+00, %1385 ]          
+1063 | %1049 = phi float [ %448, %1026 ], [ %448, %1293 ], [ 0.000000e+00, %1386 ], [ 0.000000e+00, %1389 ]           | 1063 | %1049 = phi float [ %448, %1026 ], [ %448, %1293 ], [ 0.000000e+00, %1382 ], [ 0.000000e+00, %1385 ]          
+1064 | %1050 = phi float [ %447, %1026 ], [ %447, %1293 ], [ 0.000000e+00, %1386 ], [ 0.000000e+00, %1389 ]           | 1064 | %1050 = phi float [ %447, %1026 ], [ %447, %1293 ], [ 0.000000e+00, %1382 ], [ 0.000000e+00, %1385 ]          
+1065 | %1051 = phi float [ %252, %1026 ], [ %252, %1293 ], [ 0.000000e+00, %1386 ], [ 0.000000e+00, %1389 ]           | 1065 | %1051 = phi float [ %252, %1026 ], [ %252, %1293 ], [ 0.000000e+00, %1382 ], [ 0.000000e+00, %1385 ]          
+1066 | %1052 = phi float [ %254, %1026 ], [ %254, %1293 ], [ 0.000000e+00, %1386 ], [ 0.000000e+00, %1389 ]           | 1066 | %1052 = phi float [ %254, %1026 ], [ %254, %1293 ], [ 0.000000e+00, %1382 ], [ 0.000000e+00, %1385 ]          
+1067 | %1053 = phi float [ %255, %1026 ], [ %255, %1293 ], [ 0.000000e+00, %1386 ], [ 0.000000e+00, %1389 ]           | 1067 | %1053 = phi float [ %255, %1026 ], [ %255, %1293 ], [ 0.000000e+00, %1382 ], [ 0.000000e+00, %1385 ]          
+1068 | %1054 = phi float [ %257, %1026 ], [ %257, %1293 ], [ 0.000000e+00, %1386 ], [ 0.000000e+00, %1389 ]           | 1068 | %1054 = phi float [ %257, %1026 ], [ %257, %1293 ], [ 0.000000e+00, %1382 ], [ 0.000000e+00, %1385 ]          
+1069 | %1055 = phi float [ 0.000000e+00, %1026 ], [ %1005, %1293 ], [ 0.000000e+00, %1386 ], [ 0.000000e+00, %1389 ]  | 1069 | %1055 = phi float [ 0.000000e+00, %1026 ], [ %1005, %1293 ], [ 0.000000e+00, %1382 ], [ 0.000000e+00, %1385 ] 
+1070 | %1056 = phi float [ 0.000000e+00, %1026 ], [ %430, %1293 ], [ 0.000000e+00, %1386 ], [ 0.000000e+00, %1389 ]   | 1070 | %1056 = phi float [ 0.000000e+00, %1026 ], [ %430, %1293 ], [ 0.000000e+00, %1382 ], [ 0.000000e+00, %1385 ]  
+1071 | %1057 = phi float [ 0.000000e+00, %1026 ], [ %518, %1293 ], [ 0.000000e+00, %1386 ], [ 0.000000e+00, %1389 ]   | 1071 | %1057 = phi float [ 0.000000e+00, %1026 ], [ %518, %1293 ], [ 0.000000e+00, %1382 ], [ 0.000000e+00, %1385 ]  
+1072 | %1058 = phi float [ %1029, %1026 ], [ %1295, %1293 ], [ %1388, %1386 ], [ %1391, %1389 ]                       | 1072 | %1058 = phi float [ %1029, %1026 ], [ %1295, %1293 ], [ %1384, %1382 ], [ %1387, %1385 ]                      
+1073 | %1059 = phi float [ %447, %1026 ], [ %447, %1293 ], [ 1.000000e+00, %1386 ], [ 1.000000e+00, %1389 ]           | 1073 | %1059 = phi float [ %447, %1026 ], [ %447, %1293 ], [ 1.000000e+00, %1382 ], [ 1.000000e+00, %1385 ]          
+1074 | %1060 = phi float [ %1021, %1026 ], [ %1021, %1293 ], [ 0.000000e+00, %1386 ], [ 0.000000e+00, %1389 ]         | 1074 | %1060 = phi float [ %1021, %1026 ], [ %1021, %1293 ], [ 0.000000e+00, %1382 ], [ 0.000000e+00, %1385 ]        
+1075 | %1061 = phi float [ %1022, %1026 ], [ %1022, %1293 ], [ 0.000000e+00, %1386 ], [ 0.000000e+00, %1389 ]         | 1075 | %1061 = phi float [ %1022, %1026 ], [ %1022, %1293 ], [ 0.000000e+00, %1382 ], [ 0.000000e+00, %1385 ]        
+1076 | %1062 = phi float [ %1023, %1026 ], [ %1023, %1293 ], [ 0.000000e+00, %1386 ], [ 0.000000e+00, %1389 ]         | 1076 | %1062 = phi float [ %1023, %1026 ], [ %1023, %1293 ], [ 0.000000e+00, %1382 ], [ 0.000000e+00, %1385 ]        
+1077 | %1063 = phi float [ %1020, %1026 ], [ %1020, %1293 ], [ 0.000000e+00, %1386 ], [ 0.000000e+00, %1389 ]         | 1077 | %1063 = phi float [ %1020, %1026 ], [ %1020, %1293 ], [ 0.000000e+00, %1382 ], [ 0.000000e+00, %1385 ]        
+1078 | %1064 = phi float [ %1015, %1026 ], [ %1015, %1293 ], [ 0.000000e+00, %1386 ], [ 0.000000e+00, %1389 ]         | 1078 | %1064 = phi float [ %1015, %1026 ], [ %1015, %1293 ], [ 0.000000e+00, %1382 ], [ 0.000000e+00, %1385 ]        
+1079 | %1065 = phi float [ %1007, %1026 ], [ %1007, %1293 ], [ 0.000000e+00, %1386 ], [ 0.000000e+00, %1389 ]         | 1079 | %1065 = phi float [ %1007, %1026 ], [ %1007, %1293 ], [ 0.000000e+00, %1382 ], [ 0.000000e+00, %1385 ]        
+1080 | %1066 = phi float [ %949, %1026 ], [ %949, %1293 ], [ 0.000000e+00, %1386 ], [ 0.000000e+00, %1389 ]           | 1080 | %1066 = phi float [ %949, %1026 ], [ %949, %1293 ], [ 0.000000e+00, %1382 ], [ 0.000000e+00, %1385 ]          
+1081   %1067 = insertelement <4 x float> undef, float %1056, i64 0                                                    | 1081   %1067 = insertelement <4 x float> undef, float %1056, i64 0                                                   
+1082   %1068 = insertelement <4 x float> %1067, float %1057, i64 1                                                    | 1082   %1068 = insertelement <4 x float> %1067, float %1057, i64 1                                                   
+1083   %1069 = insertelement <4 x float> %1068, float %1058, i64 2                                                    | 1083   %1069 = insertelement <4 x float> %1068, float %1058, i64 2                                                   
+ ... | ...                                                                                                            |  ... | ...                                                                                                           
+1359   br label %519                                                                                                  | 1359   br label %519                                                                                                 
+1360   1327: ; preds = %364                                                                                           | 1360   1327: ; preds = %364                                                                                          
+1361   %1328 = call float @llvm.bifrost.ld.uniform.f32(i32 %13, i32 40, i32 4)                                        | 1361   %1328 = call float @llvm.bifrost.ld.uniform.f32(i32 %13, i32 40, i32 4)                                       
+1362 | %1329 = fcmp nsz malinnan ogt float %1328, 0.000000e+00                                                        | 1362 | %1329 = call nsz malinnan float @llvm.bifrost.recip.fast.f32(float %1328)                                     
+1363 | %1330 = call nsz malinnan float @llvm.bifrost.recip.fast.f32(float %1328)                                      | 1363 | %1330 = fmul nsz malinnan float %60, %60                                                                      
+1364 | %1331 = fmul nsz malinnan float %60, %60                                                                       | 1364 | %1331 = call nsz malinnan float @llvm.fma.f32(float %53, float %53, float %1330)                              
+1365 | %1332 = call nsz malinnan float @llvm.fma.f32(float %53, float %53, float %1331)                               | 1365 | %1332 = call nsz malinnan float @llvm.fma.f32(float %46, float %46, float %1331)                              
+1366 | %1333 = call nsz malinnan float @llvm.fma.f32(float %46, float %46, float %1332)                               | 1366 | %1333 = call nsz malinnan float @llvm.bifrost.sqrt.fast.f32(float %1332)                                      
+1367 | %1334 = call nsz malinnan float @llvm.bifrost.sqrt.fast.f32(float %1333)                                       | 1367 | %1334 = call nsz malinnan float @llvm.bifrost.rsqrt.fast.f32(float %341)                                      
+1368 | %1335 = call nsz malinnan float @llvm.bifrost.rsqrt.fast.f32(float %341)                                       | 1368 | %1335 = fcmp nsz contract malinnan ogt float %1333, 0.000000e+00                                              
+1369 | %1336 = fcmp nsz contract malinnan ogt float %1334, 0.000000e+00                                               | 1369 | br i1 %1335, label %1336, label %372                                                                          
+1370 | br i1 %1336, label %1337, label %372                                                                           | 1370 | 1336: ; preds = %1327                                                                                         
+1371 | 1337: ; preds = %1327                                                                                          | 1371 | %1337 = fmul nsz malinnan float %340, %1334                                                                   
+1372 | %1338 = fmul nsz malinnan float %340, %1335                                                                    | 1372 | %1338 = fmul nsz malinnan float %53, %1329                                                                    
+1373 | %1339 = fmul nsz malinnan float %53, %1330                                                                     | 1373 | %1339 = fmul nsz malinnan float %60, %1329                                                                    
+1374 | %1340 = fmul nsz malinnan float %60, %1330                                                                     | 1374 | %1340 = fmul nsz malinnan float %331, %1334                                                                   
+1375 | %1341 = fmul nsz malinnan float %331, %1335                                                                    | 1375 | %1341 = fmul nsz malinnan float %322, %1334                                                                   
+1376 | %1342 = fmul nsz malinnan float %322, %1335                                                                    | 1376 | %1342 = fmul nsz malinnan float %46, %1329                                                                    
+1377 | %1343 = xor i1 %1329, true                                                                                     | 1377 | %1343 = call float @llvm.bifrost.ld.uniform.f32(i32 %14, i32 2240, i32 4)                                     
+1378 | %1344 = or i1 %1329, %1343                                                                                     | 1378 | %1344 = fmul nsz malinnan float %1339, %1343                                                                  
+1379 | %1345 = fmul nsz malinnan float %46, %1330                                                                     | 1379 | %1345 = call nsz malinnan float @llvm.bifrost.rsqrt.fast.f32(float %1332)                                     
+1380 | %1346 = select i1 %1344, float %1345, float %1334                                                              | 1380 | %1346 = fmul nsz malinnan float %1338, %1343                                                                  
+1381 | %1347 = call float @llvm.bifrost.ld.uniform.f32(i32 %14, i32 2240, i32 4)                                      | 1381 | %1347 = fmul nsz malinnan float %60, %1345                                                                    
+1382 | %1348 = fmul nsz malinnan float %1340, %1347                                                                   | 1382 | %1348 = fmul nsz malinnan float %53, %1345                                                                    
+1383 | %1349 = call nsz malinnan float @llvm.bifrost.rsqrt.fast.f32(float %1333)                                      | 1383 | %1349 = fmul nsz malinnan float %46, %1345                                                                    
+1384 | %1350 = fmul nsz malinnan float %1339, %1347                                                                   | 1384 | %1350 = fmul nsz malinnan float %1341, %1347                                                                  
+1385 | %1351 = fmul nsz malinnan float %60, %1349                                                                     | 1385 | %1351 = call nsz malinnan float @llvm.fma.f32(float %1340, float %1348, float %1350)                          
+1386 | %1352 = fmul nsz malinnan float %53, %1349                                                                     | 1386 | %1352 = call nsz malinnan float @llvm.fma.f32(float %1337, float %1349, float %1351)                          
+1387 | %1353 = fmul nsz malinnan float %46, %1349                                                                     | 1387 | %1353 = fmul nsz malinnan float %1342, %1343                                                                  
+1388 | %1354 = fmul nsz malinnan float %1342, %1351                                                                   | 1388 | %1354 = call nsz malinnan float @llvm.fma.f32(float %1352, float %1344, float %369)                           
+1389 | %1355 = call nsz malinnan float @llvm.fma.f32(float %1341, float %1352, float %1354)                           | 1389 | %1355 = call nsz malinnan float @llvm.fma.f32(float %1352, float %1346, float %370)                           
+1390 | %1356 = call nsz malinnan float @llvm.fma.f32(float %1338, float %1353, float %1355)                           | 1390 | %1356 = call nsz malinnan float @llvm.fma.f32(float %1352, float %1353, float %371)                           
+1391 | %1357 = fmul nsz malinnan float %1346, %1347                                                                   |      |                                                                                                               
+1392 | %1358 = call nsz malinnan float @llvm.fma.f32(float %1356, float %1348, float %369)                            |      |                                                                                                               
+1393 | %1359 = call nsz malinnan float @llvm.fma.f32(float %1356, float %1350, float %370)                            |      |                                                                                                               
+1394 | %1360 = call nsz malinnan float @llvm.fma.f32(float %1356, float %1357, float %371)                            |      |                                                                                                               
+1395   br label %372                                                                                                  | 1391   br label %372                                                                                                 
+1396 | 1361: ; preds = %262                                                                                           | 1392 | 1357: ; preds = %262                                                                                          
+1397   br label %364                                                                                                  | 1393   br label %364                                                                                                 
+1398 | 1362: ; preds = %207                                                                                           | 1394 | 1358: ; preds = %207                                                                                          
+1399 | %1363 = call float @llvm.bifrost.ld.uniform.f32(i32 %14, i32 208, i32 4)                                       | 1395 | %1359 = call float @llvm.bifrost.ld.uniform.f32(i32 %14, i32 208, i32 4)                                      
+1400 | %1364 = fmul nsz malinnan float %72, %1363                                                                     | 1396 | %1360 = fmul nsz malinnan float %72, %1359                                                                    
+1401 | %1365 = call nsz malinnan float @llvm.fma.f32(float %1364, float %228, float %32)                              | 1397 | %1361 = call nsz malinnan float @llvm.fma.f32(float %1360, float %228, float %32)                             
+1402 | %1366 = call nsz malinnan float @llvm.bifrost.recip.fast.f32(float %228)                                       | 1398 | %1362 = call nsz malinnan float @llvm.bifrost.recip.fast.f32(float %228)                                      
+1403 | %1367 = fmul nsz malinnan float %1365, %1366                                                                   | 1399 | %1363 = fmul nsz malinnan float %1361, %1362                                                                  
+1404 | %1368 = call nsz contract malinnan float @llvm.floor.f32(float %1367)                                          | 1400 | %1364 = call nsz contract malinnan float @llvm.floor.f32(float %1363)                                         
+1405 | %1369 = fsub nsz malinnan float %1367, %1368                                                                   | 1401 | %1365 = fsub nsz malinnan float %1363, %1364                                                                  
+1406   br label %262                                                                                                  | 1402   br label %262                                                                                                 
+1407 | 1370: ; preds = %78                                                                                            | 1403 | 1366: ; preds = %78                                                                                           
+1408 | %1371 = call float @llvm.bifrost.ld.uniform.f32(i32 %14, i32 200, i32 4)                                       | 1404 | %1367 = call float @llvm.bifrost.ld.uniform.f32(i32 %14, i32 200, i32 4)                                      
+1409 | %1372 = fmul nsz malinnan float %72, %1371                                                                     | 1405 | %1368 = fmul nsz malinnan float %72, %1367                                                                    
+1410 | %1373 = call nsz malinnan float @llvm.fma.f32(float %1372, float %191, float %32)                              | 1406 | %1369 = call nsz malinnan float @llvm.fma.f32(float %1368, float %191, float %32)                             
+1411 | %1374 = call nsz malinnan float @llvm.bifrost.recip.fast.f32(float %191)                                       | 1407 | %1370 = call nsz malinnan float @llvm.bifrost.recip.fast.f32(float %191)                                      
+1412 | %1375 = fmul nsz malinnan float %1373, %1374                                                                   | 1408 | %1371 = fmul nsz malinnan float %1369, %1370                                                                  
+1413 | %1376 = call nsz contract malinnan float @llvm.floor.f32(float %1375)                                          | 1409 | %1372 = call nsz contract malinnan float @llvm.floor.f32(float %1371)                                         
+1414 | %1377 = fsub nsz malinnan float %1375, %1376                                                                   | 1410 | %1373 = fsub nsz malinnan float %1371, %1372                                                                  
+1415   br label %207                                                                                                  | 1411   br label %207                                                                                                 
+1416 | 1378: ; preds = %36                                                                                            | 1412 | 1374: ; preds = %36                                                                                           
+1417 | %1379 = call float @llvm.bifrost.ld.uniform.f32(i32 %14, i32 212, i32 4)                                       | 1413 | %1375 = call float @llvm.bifrost.ld.uniform.f32(i32 %14, i32 212, i32 4)                                      
+1418 | %1380 = fmul nsz malinnan float %72, %1379                                                                     | 1414 | %1376 = fmul nsz malinnan float %72, %1375                                                                    
+1419 | %1381 = call nsz malinnan float @llvm.fma.f32(float %1380, float %71, float %32)                               | 1415 | %1377 = call nsz malinnan float @llvm.fma.f32(float %1376, float %71, float %32)                              
+1420 | %1382 = call nsz malinnan float @llvm.bifrost.recip.fast.f32(float %71)                                        | 1416 | %1378 = call nsz malinnan float @llvm.bifrost.recip.fast.f32(float %71)                                       
+1421 | %1383 = fmul nsz malinnan float %1381, %1382                                                                   | 1417 | %1379 = fmul nsz malinnan float %1377, %1378                                                                  
+1422 | %1384 = call nsz malinnan float @llvm.floor.f32(float %1383)                                                   | 1418 | %1380 = call nsz malinnan float @llvm.floor.f32(float %1379)                                                  
+1423 | %1385 = fsub nsz malinnan float %1383, %1384                                                                   | 1419 | %1381 = fsub nsz malinnan float %1379, %1380                                                                  
+1424   br label %78                                                                                                   | 1420   br label %78                                                                                                  
+1425 | 1386: ; preds = %27                                                                                            | 1421 | 1382: ; preds = %27                                                                                           
+1426 | %1387 = fmul nsz malinnan float %12, 5.000000e+00                                                              | 1422 | %1383 = fmul nsz malinnan float %12, 5.000000e+00                                                             
+1427 | %1388 = call nsz malinnan float @llvm.fma.f32(float %1387, float 5.000000e-01, float 5.000000e-01)             | 1423 | %1384 = call nsz malinnan float @llvm.fma.f32(float %1383, float 5.000000e-01, float 5.000000e-01)            
+1428   br label %1030                                                                                                 | 1424   br label %1030                                                                                                
+1429 | 1389: ; preds = %0                                                                                             | 1425 | 1385: ; preds = %0                                                                                            
+1430 | %1390 = fmul nsz malinnan float %12, 5.000000e+00                                                              | 1426 | %1386 = fmul nsz malinnan float %12, 5.000000e+00                                                             
+1431 | %1391 = call nsz malinnan float @llvm.fma.f32(float %1390, float 5.000000e-01, float 5.000000e-01)             | 1427 | %1387 = call nsz malinnan float @llvm.fma.f32(float %1386, float 5.000000e-01, float 5.000000e-01)            
+1432   br label %1030                                                                                                 | 1428   br label %1030                                                                                                

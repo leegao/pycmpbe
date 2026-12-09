@@ -946,8 +946,8 @@ def run_jump_threading(ir_text: str) -> tuple[str, bool]:
                             new_tins.append(f"{pdst} = phi {pty} {ptxt}")
                     new_tins.extend(tins)
                 cur_preds = [p for p in re.findall(r"%(\d+)", th or "") if p != b_lbl]
-                # Prepend new preds in reverse or append matching LLVM
-                for np_l in reversed(ordered_np):
+                # LLVM Value::UseList prepends each newly redirected predecessor at head
+                for np_l in ordered_np:
                     if np_l not in cur_preds:
                         cur_preds.insert(0, np_l)
                 new_th = f"{tl}: ; preds = " + ", ".join(f"%{p}" for p in cur_preds)
@@ -1022,6 +1022,7 @@ def run_jump_threading(ir_text: str) -> tuple[str, bool]:
             # Map values in Tail when cond_c == true vs cond_c == false
             true_val_map: dict[str, str] = {}
             false_val_map: dict[str, str] = {}
+            tail_defs: list[tuple[str, str, str]] = []
             new_tail_ins: list[str] = []
             for ins in tail_ins[:-1]:
                 mp = _PHI_RE.match(ins)
@@ -1034,12 +1035,14 @@ def run_jump_threading(ir_text: str) -> tuple[str, bool]:
                     if fv is not None:
                         # Keep single-entry PHI in Tail matching LLVM JumpThreading
                         new_tail_ins.append(f"{mp.group(1)} = phi {mp.group(2)} [ {fv}, %{b_lbl} ]")
+                        tail_defs.append((mp.group(1), mp.group(2).strip(), mp.group(1)))
                     continue
                 ms = _SEL_RE_JT.match(ins)
                 if ms and ms.group(2) == cond_c:
-                    sdst, _, _, stv, sfv = ms.groups()
+                    sdst, _, sty, stv, sfv = ms.groups()
                     true_val_map[sdst] = stv.strip()
                     false_val_map[sdst] = sfv.strip()
+                    tail_defs.append((sdst, sty.strip(), sfv.strip()))
                     continue
                 new_tail_ins.append(ins)
 
@@ -1081,7 +1084,90 @@ def run_jump_threading(ir_text: str) -> tuple[str, bool]:
             # Update PHIs in F2: replace incoming edge from Guard (bt_lbl) with tail_lbl
             _jt_replace_phi_pred(blocks, f2_lbl, bt_lbl, tail_lbl)
 
-            # Substitute false_val_map across all blocks
+            # Emit SSAUpdater single-entry PHIs in F2 for Tail-defined values used in
+            # F2, blocks dominated by F2, or PHI incoming edges from F2-dominated blocks.
+            f2_dom: set[str] = {f2_lbl}
+            changed_dom = True
+            while changed_dom:
+                changed_dom = False
+                for dl, _, _ in blocks:
+                    if dl in f2_dom or dl == b_lbl or dl == tail_lbl:
+                        continue
+                    dpreds = [p for p in preds_all.get(dl, []) if p != bt_lbl]
+                    if dpreds and all(p in f2_dom for p in dpreds):
+                        f2_dom.add(dl)
+                        changed_dom = True
+
+            def _used_in_f2_region(reg: str) -> bool:
+                pat = re.compile(re.escape(reg) + r"(?!\d)")
+                for bl, _, bins in blocks:
+                    if bl in f2_dom:
+                        for ins in bins:
+                            if pat.search(ins):
+                                return True
+                    else:
+                        for ins in bins:
+                            mp = _PHI_RE.match(ins)
+                            if not mp:
+                                break
+                            for v, pl in _PHI_PAIR_RE.findall(mp.group(3)):
+                                if pl in f2_dom and v.strip() == reg:
+                                    return True
+                return False
+
+            live_f2 = [td for td in tail_defs if _used_in_f2_region(td[0])]
+            if live_f2:
+                # Upstream JumpThreading/SSAUpdater PHI order for N live-out defs:
+                # odd indices descending, then even indices ascending.
+                n_live = len(live_f2)
+                ordered_live = (
+                    [live_f2[i] for i in range(n_live - 1, -1, -1) if i % 2 == 1]
+                    + [live_f2[i] for i in range(n_live) if i % 2 == 0]
+                )
+                f2_new_phis: list[str] = []
+                f2_reg_map: dict[str, str] = {}
+                for orig_reg, ty, false_val in ordered_live:
+                    phi_reg = f"%jtssa{_next_synth_lbl}"
+                    _next_synth_lbl += 1
+                    f2_new_phis.append(f"{phi_reg} = phi {ty} [ {false_val}, %{tail_lbl} ]")
+                    f2_reg_map[orig_reg] = phi_reg
+                f2_idx = by_lbl[f2_lbl]
+                f2_l, f2_h, f2_ins = blocks[f2_idx]
+                # Rewrite uses in f2_dom blocks and PHI edges coming from f2_dom
+                for bi, (bl, bh, bins) in enumerate(blocks):
+                    if bl in f2_dom:
+                        new_bins = list(bins)
+                        for orig_reg, phi_reg in f2_reg_map.items():
+                            pat = re.compile(re.escape(orig_reg) + r"(?!\d)")
+                            new_bins = [pat.sub(phi_reg, ins) for ins in new_bins]
+                        if bl == f2_lbl:
+                            new_bins = f2_new_phis + new_bins
+                        blocks[bi] = (bl, bh, new_bins)
+                    else:
+                        new_bins = []
+                        mod_b = False
+                        for ins in bins:
+                            mp = _PHI_RE.match(ins)
+                            if mp:
+                                pairs = [(v.strip(), pl) for v, pl in _PHI_PAIR_RE.findall(mp.group(3))]
+                                new_pairs = []
+                                for v, pl in pairs:
+                                    if pl in f2_dom and v in f2_reg_map:
+                                        new_pairs.append((f2_reg_map[v], pl))
+                                        mod_b = True
+                                    else:
+                                        new_pairs.append((v, pl))
+                                if mod_b:
+                                    ptxt = ", ".join(f"[ {v}, %{pl} ]" for v, pl in new_pairs)
+                                    new_bins.append(f"{mp.group(1)} = phi {mp.group(2)} {ptxt}")
+                                else:
+                                    new_bins.append(ins)
+                            else:
+                                new_bins.append(ins)
+                        if mod_b:
+                            blocks[bi] = (bl, bh, new_bins)
+
+            # Substitute false_val_map across remaining uses outside F2
             for old_s, new_fv in false_val_map.items():
                 _jt_replace_reg(blocks, old_s, new_fv)
 
@@ -2006,3 +2092,314 @@ def run_mali_uniform_allocation(ir_text: str) -> tuple[str, bool]:
         return ir_text, False
     new_ir = ir_text[: m.start()] + prefix + "\n".join(out_lines) + suffix + ir_text[m.end() :]
     return new_ir, True
+
+
+_INDVAR_PHI_I32_RE = re.compile(
+    r"^(%\d+)\s*=\s*phi\s+i32\s+\[\s*0\s*,\s*%(\d+)\s*\],\s*\[\s*(%\d+)\s*,\s*%(\d+)\s*\]$"
+)
+_INDVAR_ADD_I32_RE = re.compile(
+    r"^(%\d+)\s*=\s*add(?:\s+nuw)?(?:\s+nsw)?\s+i32\s+(%\d+),\s*(\d+)$"
+)
+_INDVAR_SHL_I32_RE = re.compile(
+    r"^(%\d+)\s*=\s*shl(?:\s+nuw)?(?:\s+nsw)?\s+i32\s+(%\d+),\s*(\d+)$"
+)
+_INDVAR_ICMP_RE = re.compile(
+    r"^(%\d+)\s*=\s*icmp\s+(slt|ult)\s+i32\s+(%\d+),\s*(\d+)$"
+)
+_PURE_SINK_OP_RE = re.compile(
+    r"^(%\d+)\s*=\s*(?:fadd|fsub|fmul|fdiv|add|sub|mul|shl|lshr|ashr|and|or|xor|select|fcmp|icmp|bitcast|zext|sext|trunc|sitofp|uitofp|fptosi|fptoui|fpext|fptrunc|call\s+(?:[a-z]+\s+)*[a-z0-9_<> *]+\s+@llvm\.(?:fma|fabs|minnum|maxnum|floor|ceil|trunc|rint|round|sqrt|sin|cos|exp2|log2|pow)\.)"
+)
+
+
+def run_loop_unroll_and_indvars(ir_text: str) -> tuple[str, bool]:
+    """LLVM LoopPassManager IndVarSimplify + preheader-to-exit SinkingPass before LoopUnrollPass.
+
+    Implements:
+    1. Sinking pure preheader instructions whose only uses are in a loop's dedicated exit block.
+    2. Canonical i32 IV deduplication, `add nuw nsw` overflow-flag strengthening, and LFTR
+       (`icmp slt/ult %inc, N` -> `icmp ne %inc, N` at the latch branch).
+    """
+    from mali_r54p3_cmpbe.llvm_passes.dce_gvn import _renumber_function_lines
+
+    m = re.search(r"(define void @__start\(\)[^{]*\{\n)(.*?)(\n\})", ir_text, re.S)
+    if not m:
+        return ir_text, False
+    prefix, body, suffix = m.group(1), m.group(2), m.group(3)
+    lines = [l.strip() for l in body.splitlines() if l.strip()]
+    if not lines:
+        return ir_text, False
+
+    blocks: list[tuple[str, Optional[str], list[str]]] = []
+    cur_lbl, cur_hdr, cur_ins = "0", None, []
+    for l in lines:
+        ml = re.match(r"^(\d+):(?:\s*;.*)?$", l)
+        if ml:
+            blocks.append((cur_lbl, cur_hdr, cur_ins))
+            cur_lbl, cur_hdr, cur_ins = ml.group(1), l, []
+        else:
+            cur_ins.append(l)
+    blocks.append((cur_lbl, cur_hdr, cur_ins))
+
+    by_lbl = {lbl: idx for idx, (lbl, _, _) in enumerate(blocks)}
+    succs: dict[str, list[str]] = {}
+    preds: dict[str, list[str]] = {lbl: [] for lbl, _, _ in blocks}
+    for lbl, _, insns in blocks:
+        term = insns[-1] if insns else ""
+        s_list = re.findall(r"label\s+%(\d+)", term)
+        succs[lbl] = s_list
+        for s in s_list:
+            if s in preds and lbl not in preds[s]:
+                preds[s].append(lbl)
+
+    # Compute dominators
+    all_lbls = [lbl for lbl, _, _ in blocks]
+    dom: dict[str, set[str]] = {lbl: set(all_lbls) for lbl in all_lbls}
+    dom["0"] = {"0"}
+    dom_changed = True
+    while dom_changed:
+        dom_changed = False
+        for lbl in all_lbls[1:]:
+            ps = [p for p in preds[lbl] if p in dom]
+            if not ps:
+                continue
+            new_d = set.intersection(*(dom[p] for p in ps)) | {lbl}
+            if new_d != dom[lbl]:
+                dom[lbl] = new_d
+                dom_changed = True
+
+    def _replace_reg_all(old_r: str, new_r: str) -> None:
+        pat = re.compile(re.escape(old_r) + r"(?!\d)")
+        for bi, (bl, bh, bins) in enumerate(blocks):
+            blocks[bi] = (bl, bh, [
+                ins[:ins.find(" = ") + 3] + pat.sub(new_r, ins[ins.find(" = ") + 3:])
+                if " = " in ins else pat.sub(new_r, ins)
+                for ins in bins
+            ])
+
+    changed = False
+
+    # Identify natural loops with header H, latch L (H in dom[L]), preheader P, exit E
+    for h_lbl, _, _ in blocks:
+        h_preds = preds.get(h_lbl, [])
+        if len(h_preds) != 2:
+            continue
+        backedges = [p for p in h_preds if h_lbl in dom.get(p, set())]
+        preheaders = [p for p in h_preds if h_lbl not in dom.get(p, set())]
+        if len(backedges) != 1 or len(preheaders) != 1:
+            continue
+        l_lbl, p_lbl = backedges[0], preheaders[0]
+        # Collect natural loop body
+        loop_body = {h_lbl, l_lbl}
+        wl = [l_lbl]
+        while wl:
+            cur = wl.pop()
+            if cur == h_lbl:
+                continue
+            for pr in preds.get(cur, []):
+                if pr not in loop_body:
+                    loop_body.add(pr)
+                    wl.append(pr)
+
+        l_idx = by_lbl[l_lbl]
+        l_ins = blocks[l_idx][2]
+        if not l_ins:
+            continue
+        mc_l = _COND_BR_RE.match(l_ins[-1])
+        if not mc_l:
+            continue
+        cond_r, bt_lbl, bf_lbl = mc_l.group(1), mc_l.group(2), mc_l.group(3)
+        if bt_lbl == h_lbl and bf_lbl not in loop_body:
+            e_lbl = bf_lbl
+        else:
+            continue
+        if e_lbl not in by_lbl or preds.get(e_lbl) != [l_lbl]:
+            continue
+
+        # 1. Preheader-to-exit SinkingPass: sink pure instructions from P used only in E
+        p_idx = by_lbl[p_lbl]
+        e_idx = by_lbl[e_lbl]
+        sunk_any = True
+        while sunk_any:
+            sunk_any = False
+            p_l, p_h, p_ins = blocks[p_idx]
+            e_l, e_h, e_ins = blocks[e_idx]
+            # Build use map across all blocks
+            reg_use_blocks: dict[str, set[str]] = {}
+            for bl, _, bins in blocks:
+                for ins in bins:
+                    eq_pos = ins.find(" = ")
+                    rhs = ins[eq_pos + 3:] if eq_pos != -1 else ins
+                    for r in re.findall(r"%\d+", rhs):
+                        reg_use_blocks.setdefault(r, set()).add(bl)
+            for ii in range(len(p_ins) - 2, -1, -1):
+                ins = p_ins[ii]
+                mpure = _PURE_SINK_OP_RE.match(ins)
+                if not mpure:
+                    continue
+                def_r = mpure.group(1)
+                ublks = reg_use_blocks.get(def_r, set())
+                if ublks == {e_lbl}:
+                    # Move ins from P to E right after E's PHIs
+                    first_non_phi = 0
+                    while first_non_phi < len(e_ins) and _PHI_RE.match(e_ins[first_non_phi]):
+                        first_non_phi += 1
+                    new_p_ins = p_ins[:ii] + p_ins[ii + 1:]
+                    new_e_ins = e_ins[:first_non_phi] + [ins] + e_ins[first_non_phi:]
+                    blocks[p_idx] = (p_l, p_h, new_p_ins)
+                    blocks[e_idx] = (e_l, e_h, new_e_ins)
+                    changed = True
+                    sunk_any = True
+                    break
+
+        # 2. IndVarSimplify: find canonical {0, +, 1} i32 IVs in H
+        h_idx = by_lbl[h_lbl]
+        h_l, h_h, h_ins = blocks[h_idx]
+        # Map reg -> (block_lbl, inst_idx, inst_str) for loop_body
+        add1_by_base: dict[str, list[tuple[str, int, str]]] = {}
+        for bl in loop_body:
+            b_i = by_lbl[bl]
+            for ii, ins in enumerate(blocks[b_i][2]):
+                ma = _INDVAR_ADD_I32_RE.match(ins)
+                if ma and ma.group(3) == "1":
+                    add1_by_base.setdefault(ma.group(2), []).append((bl, ii, ma.group(1)))
+
+        canon_ivs: list[tuple[str, str, str, int]] = []  # (phi_reg, inc_reg, inc_blk, inc_idx)
+        for ii, ins in enumerate(h_ins):
+            mp = _INDVAR_PHI_I32_RE.match(ins)
+            if not mp:
+                continue
+            phi_r, init_p, inc_r, back_p = mp.groups()
+            if init_p == p_lbl and back_p == l_lbl:
+                for abl, aii, adst in add1_by_base.get(phi_r, []):
+                    if adst == inc_r:
+                        canon_ivs.append((phi_r, inc_r, abl, aii))
+                        break
+
+        if not canon_ivs:
+            continue
+
+        # Deduplicate multiple identical {0, +, 1} IVs
+        primary_phi = canon_ivs[0][0]
+        primary_inc = canon_ivs[0][1]
+        if len(canon_ivs) >= 2:
+            # Prefer an increment already in header H so it dominates all loop uses
+            hdr_incs = [c for c in canon_ivs if c[2] == h_lbl]
+            kept_inc_info = hdr_incs[0] if hdr_incs else canon_ivs[0]
+            kept_inc_reg = kept_inc_info[1]
+            # Rewrite kept_inc_reg's base to primary_phi
+            ki_blk_idx = by_lbl[kept_inc_info[2]]
+            kb_l, kb_h, kb_ins = blocks[ki_blk_idx]
+            kb_ins = list(kb_ins)
+            kb_ins[kept_inc_info[3]] = f"{kept_inc_reg} = add i32 {primary_phi}, 1"
+            blocks[ki_blk_idx] = (kb_l, kb_h, kb_ins)
+            # Rewrite primary_phi's backedge to kept_inc_reg
+            h_l, h_h, h_ins = blocks[h_idx]
+            h_ins = [
+                f"{primary_phi} = phi i32 [ 0, %{p_lbl} ], [ {kept_inc_reg}, %{l_lbl} ]"
+                if ins.startswith(f"{primary_phi} = phi ")
+                else ins
+                for ins in h_ins
+            ]
+            blocks[h_idx] = (h_l, h_h, h_ins)
+            # Remove duplicate IV PHIs and duplicate increments, substituting uses
+            rem_regs: set[str] = set()
+            for c_phi, c_inc, c_bl, _ in canon_ivs:
+                if c_phi != primary_phi:
+                    rem_regs.add(c_phi)
+                    _replace_reg_all(c_phi, primary_phi)
+                if c_inc != kept_inc_reg:
+                    rem_regs.add(c_inc)
+                    _replace_reg_all(c_inc, kept_inc_reg)
+            for bi, (bl, bh, bins) in enumerate(blocks):
+                if bl in loop_body:
+                    new_bins = [
+                        ins for ins in bins
+                        if not any(ins.startswith(f"{rr} = ") for rr in rem_regs)
+                    ]
+                    if len(new_bins) != len(bins):
+                        blocks[bi] = (bl, bh, new_bins)
+            primary_inc = kept_inc_reg
+            changed = True
+
+        # Find latch exit compare `icmp slt/ult i32 %primary_inc, N`
+        trip_n: Optional[int] = None
+        cmp_loc: Optional[tuple[int, int]] = None
+        for bl in loop_body:
+            bi = by_lbl[bl]
+            for ii, ins in enumerate(blocks[bi][2]):
+                mic = _INDVAR_ICMP_RE.match(ins)
+                if mic and mic.group(1) == cond_r and mic.group(3) == primary_inc:
+                    trip_n = int(mic.group(4))
+                    cmp_loc = (bi, ii)
+                    break
+            if trip_n is not None:
+                break
+
+        if trip_n is None or trip_n <= 0 or trip_n >= (1 << 30):
+            continue
+
+        # LFTR: replace icmp slt/ult with icmp ne right before latch br if single-use
+        cond_uses = 0
+        pat_cond = re.compile(re.escape(cond_r) + r"(?!\d)")
+        for _, _, bins in blocks:
+            for ins in bins:
+                eq_pos = ins.find(" = ")
+                rhs = ins[eq_pos + 3:] if eq_pos != -1 else ins
+                cond_uses += len(pat_cond.findall(rhs))
+        if cond_uses == 1 and cmp_loc is not None:
+            cbi, cii = cmp_loc
+            cb_l, cb_h, cb_ins = blocks[cbi]
+            cb_ins = cb_ins[:cii] + cb_ins[cii + 1:]
+            blocks[cbi] = (cb_l, cb_h, cb_ins)
+            l_l, l_h, l_ins = blocks[l_idx]
+            new_cmp = f"{cond_r} = icmp ne i32 {primary_inc}, {trip_n}"
+            blocks[l_idx] = (l_l, l_h, l_ins[:-1] + [new_cmp, l_ins[-1]])
+            changed = True
+
+        # Strengthen `add nuw nsw` on bounded IV increment and `shl %iv, K` + C
+        shl_bounds: dict[str, int] = {}
+        for bl in loop_body:
+            bi = by_lbl[bl]
+            for ins in blocks[bi][2]:
+                ms = _INDVAR_SHL_I32_RE.match(ins)
+                if ms and ms.group(2) == primary_phi:
+                    shift_k = int(ms.group(3))
+                    if shift_k < 31:
+                        max_v = (trip_n - 1) << shift_k
+                        if max_v < (1 << 31):
+                            shl_bounds[ms.group(1)] = max_v
+
+        for bl in loop_body:
+            bi = by_lbl[bl]
+            b_l, b_h, bins = blocks[bi]
+            new_bins = []
+            bmod = False
+            for ins in bins:
+                ma = _INDVAR_ADD_I32_RE.match(ins)
+                if ma:
+                    adst, abase, aconst_s = ma.groups()
+                    aconst = int(aconst_s)
+                    can_nuw_nsw = False
+                    if abase == primary_phi and (trip_n - 1) + aconst < (1 << 31):
+                        can_nuw_nsw = True
+                    elif abase in shl_bounds and shl_bounds[abase] + aconst < (1 << 31):
+                        can_nuw_nsw = True
+                    if can_nuw_nsw and " nuw nsw " not in ins:
+                        new_bins.append(f"{adst} = add nuw nsw i32 {abase}, {aconst}")
+                        bmod = True
+                        changed = True
+                        continue
+                new_bins.append(ins)
+            if bmod:
+                blocks[bi] = (b_l, b_h, new_bins)
+
+    if not changed:
+        return ir_text, False
+
+    out_lines: list[str] = []
+    for _, hdr, insns in blocks:
+        if hdr is not None:
+            out_lines.append(hdr)
+        out_lines.extend(insns)
+    new_lines = _renumber_function_lines([l if re.match(r"^\d+:", l) else "  " + l for l in out_lines])
+    return ir_text[: m.start()] + prefix + "\n".join(new_lines) + suffix + ir_text[m.end() :], True

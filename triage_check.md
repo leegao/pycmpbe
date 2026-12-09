@@ -1,15 +1,14 @@
 # LIR Early-Exit Divergence Triage (`sweep-200`)
 
-**Total:** 100 | **Runnable:** 98 | **LIR Exact:** 63/98 (64.3%) | **Diffs:** 35 | **Errors:** 2 | **Elapsed:** 316.52s
+**Total:** 100 | **Runnable:** 98 | **LIR Exact:** 65/98 (66.3%) | **Diffs:** 33 | **Errors:** 2 | **Elapsed:** 309.32s
 
 ## First-Divergence Clusters
 
 | Count | Pass (occ) | Signature | Example Shaders |
 | ---: | :--- | :--- | :--- |
-| 1 | `MaliIC` (occ=1) | `line-diff(%955 = call i1 @llvm.bifrost vs br i1 %821, label %955, labe)` | `d90c47d76044d6c0a832` |
 | 1 | `MaliIC` (occ=1) | `line-diff(br i1 %10, label %1054, labe vs br i1 %10, label %1045, labe)` | `dd3c9bd492514a475783` |
 | 1 | `MaliIC` (occ=1) | `line-diff(br i1 %10, label %1081, labe vs br i1 %10, label %1074, labe)` | `dcf460352fb36d09f137` |
-| 1 | `MaliIC` (occ=1) | `line-diff(br i1 %10, label %1291, labe vs br i1 %10, label %1286, labe)` | `d3e7ef59deb977ccbd6c` |
+| 1 | `MaliIC` (occ=1) | `line-diff(br i1 %10, label %1287, labe vs br i1 %10, label %1286, labe)` | `d3e7ef59deb977ccbd6c` |
 | 1 | `MaliIC` (occ=1) | `line-diff(br i1 %10, label %1314, labe vs br i1 %10, label %1305, labe)` | `d5ded472ef9ec78262d9` |
 | 1 | `MaliIC` (occ=1) | `line-diff(br i1 %10, label %1317, labe vs br i1 %10, label %1312, labe)` | `d9a46f3e22bdceb5268f` |
 | 1 | `MaliIC` (occ=1) | `line-diff(br i1 %10, label %1336, labe vs br i1 %10, label %1331, labe)` | `d0fb34a5c15f3160138c` |
@@ -23,28 +22,27 @@
 | 1 | `MaliIC` (occ=1) | `line-diff(br i1 %10, label %2211, labe vs br i1 %10, label %2193, labe)` | `d2195b26a9d5b48b5d85` |
 | 1 | `MaliIC` (occ=1) | `line-diff(br i1 %10, label %2245, labe vs br i1 %10, label %2227, labe)` | `d98ec91cbe451460f744` |
 | 1 | `MaliIC` (occ=1) | `line-diff(br i1 %10, label %734, label vs br i1 %10, label %746, label)` | `d8e271e1c6ec042afb76` |
-| 1 | `MaliIC` (occ=1) | `line-diff(br i1 %10, label %911, label vs br i1 %10, label %907, label)` | `d125b0d0946c17e79339` |
 | 1 | `MaliIC` (occ=1) | `line-diff(br i1 %10, label %937, label vs br i1 %10, label %954, label)` | `df11858037b5515813ea` |
 | 1 | `MaliIC` (occ=1) | `line-diff(br i1 %10, label %940, label vs br i1 %10, label %926, label)` | `d7b05c5b0805a28195a4` |
 | 1 | `MaliIC` (occ=1) | `line-diff(br i1 %10, label %976, label vs br i1 %10, label %980, label)` | `d7d2e24f9273a77896e2` |
 | 1 | `MaliIC` (occ=1) | `line-diff(br i1 %109, label %1163, lab vs br i1 %109, label %1162, lab)` | `df40b355a86137389825` |
-| 1 | `MaliIC` (occ=1) | `line-diff(br i1 %169, label %1867, lab vs br i1 %169, label %1865, lab)` | `ddd2441fa924d0a8ad3f` |
+| 1 | `MaliIC` (occ=1) | `line-diff(br i1 %169, label %1866, lab vs br i1 %169, label %1865, lab)` | `ddd2441fa924d0a8ad3f` |
 | 1 | `MaliIC` (occ=1) | `line-diff(br i1 %47, label %1006, labe vs br i1 %47, label %1004, labe)` | `d1c1ab8d7e2ee8e377dc` |
-| 1 | `MaliIC` (occ=1) | `line-diff(br i1 %78, label %1741, labe vs br i1 %78, label %1738, labe)` | `dbac90337112bccea125` |
-| 1 | `MaliIC` (occ=1) | `line-diff(br i1 %81, label %1893, labe vs br i1 %81, label %1891, labe)` | `d8dc896d356ab0b979c3` |
+| 1 | `MaliIC` (occ=1) | `line-diff(br i1 %78, label %1740, labe vs br i1 %78, label %1738, labe)` | `dbac90337112bccea125` |
+| 1 | `MaliIC` (occ=1) | `line-diff(br i1 %81, label %1892, labe vs br i1 %81, label %1891, labe)` | `d8dc896d356ab0b979c3` |
 | 1 | `MaliIC` (occ=1) | `line-diff(br i1 %9, label %1000, label vs br i1 %9, label %1005, label)` | `d7da6b6ccece3ef064df` |
 | 1 | `MaliIC` (occ=1) | `op-mismatch(and vs call)` | `dc598756df88c4ad60fd` |
 | 1 | `MaliIC` (occ=1) | `op-mismatch(call vs and)` | `d03a8d734aacb72cc79e` |
-| 1 | `MaliIC` (occ=1) | `op-mismatch(lshr vs zext)` | `da91e6b05b31dbd8ad5d` |
+| 1 | `MaliIC` (occ=1) | `op-mismatch(select vs fsub)` | `da91e6b05b31dbd8ad5d` |
 | 1 | `MaliIC` (occ=1) | `op-mismatch(shl vs fsub)` | `da706756bc1854f674c3` |
 | 1 | `MaliIC` (occ=1) | `operand-diff(icmp)` | `d7d2b692f1100b1f5558` |
 | 1 | `MaliIC` (occ=1) | `ssa-id-shift(extractelement)` | `ddf8f19c87b32a9e0f3d` |
 | 1 | `MaliIC` (occ=1) | `ssa-id-shift(phi)` | `d5acb972ed425d0a1a15` |
-| 1 | `MaliIC` (occ=2) | `operand-diff(call)` | `d2557752eca9c972cf5e` |
+| 1 | `MaliIC` (occ=2) | `op-mismatch(call vs select)` | `d125b0d0946c17e79339` |
 
 ## Per-Pass First-Divergence Totals
 
 | Pass (occ) | First-Divergence Count |
 | :--- | ---: |
-| `MaliIC` (occ=1) | 34 |
+| `MaliIC` (occ=1) | 32 |
 | `MaliIC` (occ=2) | 1 |

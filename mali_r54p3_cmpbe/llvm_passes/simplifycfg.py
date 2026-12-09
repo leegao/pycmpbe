@@ -517,7 +517,12 @@ def _try_thread_phi_cond_br(
                 break
         if not can_thread:
             continue
-        # Redirect predecessors in reverse block order (matching LLVM use-list prepend order)
+        # Redirect predecessors in reverse block order (matching LLVM use-list prepend order).
+        # Track which predecessors now branch to true_tgt / false_tgt and whether a single
+        # non-constant unconditional predecessor inherits t_lbl's terminator in-place
+        # (MergeBlockIntoPredecessor preserves the terminator's position in successor use-lists).
+        tgt_new_preds: dict[str, list[str]] = {true_tgt: [], false_tgt: []}
+        inplace_pred: Optional[str] = None
         for b_i in range(len(blocks) - 1, -1, -1):
             b_lbl, b_insns = blocks[b_i]
             if b_i == t_idx or not b_insns:
@@ -532,23 +537,64 @@ def _try_thread_phi_cond_br(
                 if val == "true":
                     new_term = f"br label %{true_tgt}"
                     _prepend_pred(orig_preds, true_tgt, f"%{b_lbl}")
+                    tgt_new_preds[true_tgt].append(b_lbl)
                 elif val == "false":
                     new_term = f"br label %{false_tgt}"
                     _prepend_pred(orig_preds, false_tgt, f"%{b_lbl}")
+                    tgt_new_preds[false_tgt].append(b_lbl)
                 else:
                     new_term = f"br i1 {val}, label %{true_tgt}, label %{false_tgt}"
-                    _prepend_pred(orig_preds, true_tgt, f"%{b_lbl}")
-                    _prepend_pred(orig_preds, false_tgt, f"%{b_lbl}")
+                    if inplace_pred is None:
+                        inplace_pred = b_lbl
+                    else:
+                        _prepend_pred(orig_preds, true_tgt, f"%{b_lbl}")
+                        _prepend_pred(orig_preds, false_tgt, f"%{b_lbl}")
+                    tgt_new_preds[true_tgt].append(b_lbl)
+                    tgt_new_preds[false_tgt].append(b_lbl)
                 blocks[b_i] = (b_lbl, b_insns[:-1] + [new_term])
             elif mc_p and val in ("true", "false"):
                 repl_tgt = true_tgt if val == "true" else false_tgt
                 new_term = re.sub(rf"label\s+%{re.escape(t_lbl)}\b", f"label %{repl_tgt}", term)
                 blocks[b_i] = (b_lbl, b_insns[:-1] + [new_term])
                 _prepend_pred(orig_preds, repl_tgt, f"%{b_lbl}")
+                tgt_new_preds[repl_tgt].append(b_lbl)
+        # Update PHIs in true_tgt and false_tgt that reference t_lbl.
+        for b_i, (b_lbl, b_insns) in enumerate(blocks):
+            if b_lbl not in tgt_new_preds:
+                continue
+            new_ps = tgt_new_preds[b_lbl]
+            updated_insns: list[str] = []
+            changed_phi = False
+            for ins in b_insns:
+                if " = phi " in ins and f"%{t_lbl} ]" in ins:
+                    m_ph = re.match(r"^(%\d+\s*=\s*phi\s+\S+\s+)(.+)$", ins)
+                    if m_ph:
+                        pairs = _PHI_PAIR_RE.findall(m_ph.group(2))
+                        new_pairs: list[tuple[str, str]] = []
+                        for pv, pl in pairs:
+                            if pl == t_lbl:
+                                for np in new_ps:
+                                    new_pairs.append((pv.strip(), np))
+                            else:
+                                new_pairs.append((pv.strip(), pl))
+                        if new_pairs:
+                            ins = m_ph.group(1) + ", ".join(
+                                f"[ {pv}, %{pl} ]" for pv, pl in new_pairs
+                            )
+                        changed_phi = True
+                updated_insns.append(ins)
+            if changed_phi:
+                blocks[b_i] = (b_lbl, updated_insns)
         blocks.pop(t_idx)
         orig_preds.pop(t_lbl, None)
         for k in list(orig_preds.keys()):
-            orig_preds[k] = [x for x in orig_preds[k] if x != f"%{t_lbl}"]
+            if inplace_pred is not None and k in (true_tgt, false_tgt):
+                orig_preds[k] = [
+                    f"%{inplace_pred}" if x == f"%{t_lbl}" else x
+                    for x in orig_preds[k]
+                ]
+            else:
+                orig_preds[k] = [x for x in orig_preds[k] if x != f"%{t_lbl}"]
         return True
     return False
 

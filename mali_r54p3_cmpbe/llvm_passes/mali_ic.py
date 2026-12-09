@@ -155,6 +155,101 @@ def _sweep_dead_arith(lines: list[str]) -> list[str]:
     return lines
 
 
+
+
+def _fold_dom_branch_selects(work: list[str]) -> tuple[list[str], bool]:
+    """Simplify select i1 %C, TV, FV defined in B when B ends with `br i1 %C, T, F`
+    and all uses of the select lie in a single-predecessor target T (or F).
+
+    Mirrors InstCombinerImpl::replacedSelectWithOperand / TryToSinkInstruction
+    followed by SimplifySelectInst for same-block branch conditions.
+    """
+    blocks: list[tuple[str, Optional[str], list[str]]] = []
+    cur_bid, cur_hdr, cur_body = "0", None, []
+    for ln in work:
+        ml = re.match(r"^(\d+):(?:\s*;.*)?$", ln.strip())
+        if ml:
+            blocks.append((cur_bid, cur_hdr, cur_body))
+            cur_bid, cur_hdr, cur_body = ml.group(1), ln, []
+        else:
+            cur_body.append(ln)
+    blocks.append((cur_bid, cur_hdr, cur_body))
+    if len(blocks) < 2:
+        return work, False
+
+    preds: dict[str, list[str]] = {bid: [] for bid, _, _ in blocks}
+    br_conds: dict[str, tuple[str, str, str]] = {}
+    sels: dict[str, tuple[str, str, str, str]] = {}  # sel_reg -> (def_bid, cond, tv, fv)
+    use_blks: dict[str, set[str]] = {}
+    user_insts: dict[str, set[tuple[str, int]]] = {}
+    phi_used: set[str] = set()
+    for bid, _, body in blocks:
+        for li, ln in enumerate(body):
+            s = ln.strip()
+            ms = re.match(
+                r"^(%[a-zA-Z0-9_.]+)\s*=\s*select\s+i1\s+(%[a-zA-Z0-9_.]+),\s*(?:[a-z0-9_<> *]+?)\s+([^,]+),\s*(?:[a-z0-9_<> *]+?)\s+(.+)$",
+                s,
+            )
+            if ms:
+                sels[ms.group(1)] = (bid, ms.group(2), ms.group(3).strip(), ms.group(4).strip())
+            eq_pos = s.find(" = ")
+            rhs = s[eq_pos + 3:] if eq_pos != -1 else s
+            if "= phi " in s:
+                for tok in _REG_RE.findall(rhs):
+                    phi_used.add(tok)
+                    use_blks.setdefault(tok, set()).add(bid)
+                    user_insts.setdefault(tok, set()).add((bid, li))
+            else:
+                for tok in _REG_RE.findall(rhs):
+                    use_blks.setdefault(tok, set()).add(bid)
+                    user_insts.setdefault(tok, set()).add((bid, li))
+        if body:
+            term = body[-1].strip()
+            for tgt in re.findall(r"label\s+%(\d+)", term):
+                if tgt in preds and bid not in preds[tgt]:
+                    preds[tgt].append(bid)
+            mc = re.match(r"^br\s+i1\s+(%[a-zA-Z0-9_.]+),\s*label\s+%(\d+),\s*label\s+%(\d+)$", term)
+            if mc and mc.group(2) != mc.group(3):
+                br_conds[bid] = (mc.group(1), mc.group(2), mc.group(3))
+
+    if not sels or not br_conds:
+        return work, False
+
+    repl_map: dict[str, str] = {}
+    for sreg, (def_bid, c_reg, tv, fv) in sels.items():
+        if sreg in phi_used or def_bid not in br_conds or len(user_insts.get(sreg, ())) != 1:
+            continue
+        bc, t_bid, f_bid = br_conds[def_bid]
+        if bc != c_reg:
+            continue
+        ub = use_blks.get(sreg, set())
+        if ub == {t_bid} and preds.get(t_bid) == [def_bid]:
+            repl_map[sreg] = tv
+        elif ub == {f_bid} and preds.get(f_bid) == [def_bid]:
+            repl_map[sreg] = fv
+
+    if not repl_map:
+        return work, False
+
+    out: list[str] = []
+    for _, hdr, body in blocks:
+        if hdr is not None:
+            out.append(hdr)
+        for ln in body:
+            s = ln.strip()
+            md = re.match(r"^(%[a-zA-Z0-9_.]+)\s*=", s)
+            if md and md.group(1) in repl_map:
+                continue
+            eq_pos = ln.find(" = ")
+            lhs_p, rhs_p = (ln[:eq_pos + 3], ln[eq_pos + 3:]) if eq_pos != -1 else ("", ln)
+            new_rhs = rhs_p
+            for sreg, rep in repl_map.items():
+                if sreg in new_rhs:
+                    new_rhs = re.sub(re.escape(sreg) + r"(?![a-zA-Z0-9_.])", rep, new_rhs)
+            out.append(lhs_p + new_rhs)
+    return out, True
+
+
 def _sink_single_bb_uses(work: list[str]) -> tuple[list[str], bool]:
     """Mirror InstCombinerImpl::TryToSinkInstruction for single-pred successor blocks.
 
@@ -285,6 +380,8 @@ def _sink_single_bb_uses(work: list[str]) -> tuple[list[str], bool]:
             "@llvm.bifrost.exp2.fast.",
             "@llvm.bifrost.sitofp.te.",
             "@llvm.bifrost.uitofp.te.",
+            "@llvm.bifrost.isnan.",
+            "@llvm.bifrost.texture.",
         )
 
         def _try_sink_at(bi: int, li: int) -> Optional[list[str]]:
@@ -308,7 +405,7 @@ def _sink_single_bb_uses(work: list[str]) -> tuple[list[str], bool]:
             is_load = rhs.startswith("load ") and reg not in phi_used_regs and len(user_locs.get(reg, ())) == 1
             if not (is_pure or is_load or is_pure_call):
                 return None
-            if is_load:
+            if is_load or (is_pure_call and "@llvm.bifrost.texture." in rhs):
                 later = body[li + 1 :]
                 if any(x.strip().startswith("store ") or "call void " in x for x in later):
                     return None
@@ -2491,6 +2588,17 @@ def _run_mali_ic_once(ir_text: str, allow_bc_commute: bool = True) -> tuple[str,
         _mm32 = re.match(r"^(%[a-zA-Z0-9_.]+)\s*=\s*mul(?:\s+(?:nuw|nsw))*\s+i32\s+(%[a-zA-Z0-9_.]+),\s*(%[a-zA-Z0-9_.]+)$", _s2i)
         if _mm32:
             _mul_i32_2i[_mm32.group(1)] = (_i2i, _mm32.group(2), _mm32.group(3))
+            _tzm = min(32, _tz_2i.get(_mm32.group(2), 0) + _tz_2i.get(_mm32.group(3), 0))
+            if _tzm > 0:
+                _tz_2i[_mm32.group(1)] = _tzm
+            continue
+        _mm32c = re.match(r"^(%[a-zA-Z0-9_.]+)\s*=\s*mul(?:\s+(?:nuw|nsw))*\s+i32\s+(%[a-zA-Z0-9_.]+),\s*(-?\d+)$", _s2i)
+        if _mm32c:
+            _mcv = int(_mm32c.group(3)) & 0xFFFFFFFF
+            _tzc = 32 if _mcv == 0 else ((_mcv & -_mcv).bit_length() - 1)
+            _tzm = min(32, _tz_2i.get(_mm32c.group(2), 0) + _tzc)
+            if _tzm > 0:
+                _tz_2i[_mm32c.group(1)] = _tzm
             continue
 
     _2i_changed = False
@@ -2871,7 +2979,10 @@ def _run_mali_ic_once(ir_text: str, allow_bc_commute: bool = True) -> tuple[str,
                 new_work[idx_h] = ""
                 changed = True
                 continue
-            elif fop == "fmul" and fa in ("0.000000e+00", "-0.000000e+00", "0xH0000", "0xH8000") and fb in ("0.000000e+00", "-0.000000e+00", "0xH0000", "0xH8000"):
+            elif fop == "fmul" and (
+                (fa in ("0.000000e+00", "-0.000000e+00", "0xH0000", "0xH8000") and fb in ("0.000000e+00", "-0.000000e+00", "0xH0000", "0xH8000"))
+                or (has_nsz and "malinnan" in ffmf.split() and (fa in ("0.000000e+00", "-0.000000e+00", "0xH0000", "0xH8000") or fb in ("0.000000e+00", "-0.000000e+00", "0xH0000", "0xH8000")))
+            ):
                 zero_res = "0xH0000" if fty == "half" else "0.000000e+00"
                 new_work = _replace_ssa(new_work, fdst, zero_res)
                 new_work[idx_h] = ""
@@ -2898,6 +3009,11 @@ def _run_mali_ic_once(ir_text: str, allow_bc_commute: bool = True) -> tuple[str,
             _fa_m, _fb_m, _fc_m = _fa_m.strip(), _fb_m.strip(), _fc_m.strip()
             _has_nsz_m = "nsz" in _ffmf_m.split()
             _z_lits_m = ("0.000000e+00", "-0.000000e+00", "0xH0000", "0xH8000")
+            if _has_nsz_m and "malinnan" in _ffmf_m.split() and (_fa_m in _z_lits_m or _fb_m in _z_lits_m):
+                new_work = _replace_ssa(new_work, _fdst_m, _fc_m)
+                new_work[idx_h] = ""
+                changed = True
+                continue
             if _has_nsz_m and _fc_m in _z_lits_m:
                 if _fa_m in _fneg_h and _fb_m in _fneg_h:
                     _fa_m, _fb_m = _fneg_h[_fa_m], _fneg_h[_fb_m]
@@ -3387,7 +3503,15 @@ def _run_mali_ic_once(ir_text: str, allow_bc_commute: bool = True) -> tuple[str,
             if _t1 == _t2 and _a1 == _a2 and _b1 == _b2:
                 _m1, _m2 = _FCMP_TO_MASK[_p1], _FCMP_TO_MASK[_p2]
                 _cm = (_m1 | _m2) if _mbf.group(2) == "or" else (_m1 & _m2)
-                if _cm in _MASK_TO_FCMP:
+                if _cm == _m1:
+                    new_work = _replace_ssa(new_work, _mbf.group(1), _mbf.group(3))
+                    new_work[_ifc] = ""
+                    changed = True
+                elif _cm == _m2:
+                    new_work = _replace_ssa(new_work, _mbf.group(1), _mbf.group(4))
+                    new_work[_ifc] = ""
+                    changed = True
+                elif _cm in _MASK_TO_FCMP:
                     new_work[_ifc] = f"  {_mbf.group(1)} = fcmp {_MASK_TO_FCMP[_cm]} {_t1} {_a1}, {_b1}"
                     _fcmp_ops_h[_mbf.group(1)] = (_MASK_TO_FCMP[_cm], _t1, _a1, _b1)
                     changed = True
@@ -4476,6 +4600,12 @@ def _run_mali_ic_once(ir_text: str, allow_bc_commute: bool = True) -> tuple[str,
                         _xor_dm[_ddm] = _tmp_dm
                         changed = True
     new_work = [sub for ln in new_work for sub in ln.split("\n") if sub]
+
+    # Pass 3a5: Simplify select uses under dominating single-pred branch conditions
+    if not single_bb:
+        new_work, dom_sel_chg = _fold_dom_branch_selects(new_work)
+        if dom_sel_chg:
+            changed = True
 
     # Pass 3b (post-fold/DCE): Sink single-block-used instructions into single-predecessor successor blocks
     if not single_bb:
