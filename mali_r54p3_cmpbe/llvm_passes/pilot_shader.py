@@ -227,7 +227,11 @@ def run_mali_pilot_shader(ir_text: str) -> tuple[str, bool]:
                             new_nsw = True
                         urange[dst] = (lo << imm, hi << imm, w)
                 elif op == "add" and imm >= 0:
-                    if hi + imm <= u_max:
+                    _is_disjoint_ldu = (hi & imm) == 0 and any(
+                        "@llvm.bifrost.ld.uniform." in ln and re.search(rf"(?<![A-Za-z0-9_]){re.escape(dst)}(?![A-Za-z0-9_])", ln)
+                        for ln in lines
+                    )
+                    if not _is_disjoint_ldu and hi + imm <= u_max:
                         new_nuw = True
                         if hi + imm <= s_max:
                             new_nsw = True

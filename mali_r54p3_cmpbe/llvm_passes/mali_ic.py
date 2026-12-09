@@ -466,6 +466,8 @@ def _sink_single_bb_uses(work: list[str]) -> tuple[list[str], bool]:
     return out, True
 
 
+
+
 def _shrink_demanded_and_masks(ir_text: str) -> tuple[str, bool]:
     """Mirror InstCombinerImpl::ShrinkDemandedConstant (0x22931d0) on `and i32 %x, -M`
     using LLVM's exact depth-6 recursive computeKnownBits + KnownBits::computeForAddCarry.
@@ -1648,7 +1650,20 @@ def _run_mali_ic_once(ir_text: str, allow_bc_commute: bool = True) -> tuple[str,
                     arm1_ok = (not sv1.startswith("%")) or _uses_g.get(sv1, 0) == 1
                     arm2_ok = (not sv2.startswith("%")) or _uses_g.get(sv2, 0) == 1
                     if same_blk_sel and r1 is not None and r2 is not None and (arm1_ok or arm2_ok):
-                        new_work[idx_g] = f"  {bdst} = select i1 {scond}, {bdty} {r1}, {bdty} {r2}"
+                        # Upstream InstCombine visitSelectInst (foldSelectOpOp) runs before visitBitCast
+                        # when both arms are single-use bitcasts from the same type, placing the new
+                        # select at the select's position (s_li_g) rather than the trailing bitcast's.
+                        both_single_use_bc = (
+                            sv1 in bc_defs
+                            and sv2 in bc_defs
+                            and _uses_g.get(sv1, 0) == 1
+                            and _uses_g.get(sv2, 0) == 1
+                        )
+                        if both_single_use_bc and s_li_g >= 0:
+                            new_work[s_li_g] = f"  {bdst} = select i1 {scond}, {bdty} {r1}, {bdty} {r2}"
+                            new_work[idx_g] = ""
+                        else:
+                            new_work[idx_g] = f"  {bdst} = select i1 {scond}, {bdty} {r1}, {bdty} {r2}"
                         bc_defs.pop(bdst, None)
                         changed = True
                         continue
