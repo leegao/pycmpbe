@@ -1119,6 +1119,15 @@ def run_gvn_pass(ir_text: str) -> tuple[str, bool]:
                             )
                     if _is_trivially_dead_rhs(rhs):
                         expr_key = re.sub(r"(?:,\s*!(?:invariant\.load|alias\.scope|noalias|tbaa)\s+!\d+)+$", "", rhs) if rhs.startswith("load ") else rhs
+                        # Mirror LLVM GVNPass::ValueTable::createExpr operand canonicalization for commutative binops
+                        _m_comm = re.match(
+                            r"^((?:add|mul|and|or|xor|fadd|fmul)(?:\s+(?:nuw|nsw|nsz|contract|malinnan|nnan|ninf|arcp|afn|reassoc|fast))*\s+\S+\s+)([^,]+),\s*(.+)$",
+                            expr_key,
+                        )
+                        if _m_comm:
+                            _op1, _op2 = _m_comm.group(2).strip(), _m_comm.group(3).strip()
+                            if _op1 > _op2:
+                                expr_key = f"{_m_comm.group(1)}{_op2}, {_op1}"
                         prev = lookup_dom_expr(lbl, expr_key)
                         if prev is not None:
                             replace_all(reg, prev)

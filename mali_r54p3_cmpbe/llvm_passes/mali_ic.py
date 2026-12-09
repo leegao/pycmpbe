@@ -126,6 +126,18 @@ def _compute_leading_zeros(lines: list[str]) -> dict[str, int]:
         if ma:
             dst, w, imm = ma.group(1), int(ma.group(2)), int(ma.group(3))
             lz[dst] = max(0, w - imm.bit_length())
+            continue
+        m_ar = re.match(r"^(%[a-zA-Z0-9_.]+)\s*=\s*add(?:\s+(?:nuw|nsw))*\s+i(\d+)\s+(%[a-zA-Z0-9_.]+),\s*(%[a-zA-Z0-9_.]+)$", s)
+        if m_ar:
+            dst, w, a, b = m_ar.group(1), int(m_ar.group(2)), m_ar.group(3), m_ar.group(4)
+            if a in lz and b in lz:
+                res_bits = max(w - lz[a], w - lz[b]) + 1
+                lz[dst] = max(0, w - res_bits)
+            continue
+        m_ls = re.match(r"^(%[a-zA-Z0-9_.]+)\s*=\s*lshr(?:\s+exact)?\s+i(\d+)\s+(%[a-zA-Z0-9_.]+),\s*(\d+)$", s)
+        if m_ls:
+            dst, w, a, imm = m_ls.group(1), int(m_ls.group(2)), m_ls.group(3), int(m_ls.group(4))
+            lz[dst] = min(w, lz.get(a, 0) + imm)
     return lz
 
 
@@ -382,6 +394,7 @@ def _sink_single_bb_uses(work: list[str]) -> tuple[list[str], bool]:
             "@llvm.bifrost.uitofp.te.",
             "@llvm.bifrost.isnan.",
             "@llvm.bifrost.texture.",
+            "@llvm.abs.",
         )
 
         def _try_sink_at(bi: int, li: int) -> Optional[list[str]]:
@@ -453,6 +466,112 @@ def _sink_single_bb_uses(work: list[str]) -> tuple[list[str], bool]:
     return out, True
 
 
+def _shrink_demanded_and_masks(ir_text: str) -> tuple[str, bool]:
+    """Mirror InstCombinerImpl::ShrinkDemandedConstant (0x22931d0) on `and i32 %x, -M`
+    using LLVM's exact depth-6 recursive computeKnownBits + KnownBits::computeForAddCarry.
+    Runs post-fixed-point so in-place constant narrowing does not spuriously re-trigger
+    nuw/nsw inference on downstream `add` users.
+    """
+    if " = and i32 " not in ir_text:
+        return ir_text, False
+    lines = ir_text.splitlines()
+    _M32 = 0xFFFFFFFF
+    kb_defs: dict[str, tuple] = {}
+
+    def _kb_add(kz_a: int, ko_a: int, kz_b: int, ko_b: int) -> tuple[int, int]:
+        max_a = (~kz_a) & _M32
+        max_b = (~kz_b) & _M32
+        min_a = ko_a & _M32
+        min_b = ko_b & _M32
+        carry_max = ((max_a + max_b) ^ max_a ^ max_b) & _M32
+        carry_min = ((min_a + min_b) ^ min_a ^ min_b) & _M32
+        ckz = (~carry_max) & _M32
+        cko = carry_min & _M32
+        kz = ((kz_a & kz_b & ckz) | (ko_a & ko_b & ckz) | (kz_a & ko_b & cko) | (ko_a & kz_b & cko)) & _M32
+        ko = ((ko_a & kz_b & ckz) | (kz_a & ko_b & ckz) | (kz_a & kz_b & cko) | (ko_a & ko_b & cko)) & _M32
+        return kz, ko
+
+    def _compute_kb(reg: str, depth: int = 0) -> tuple[int, int]:
+        if depth >= 6:
+            return 0, 0
+        info = kb_defs.get(reg)
+        if info is None:
+            return 0, 0
+        kind = info[0]
+        if kind == "zext":
+            w = info[1]
+            return (~((1 << w) - 1)) & _M32, 0
+        if kind == "shl":
+            _, sx, sk = info
+            kzx, kox = _compute_kb(sx, depth + 1)
+            if sk == 0:
+                return kzx, kox
+            return (((kzx << sk) | ((1 << sk) - 1)) & _M32), ((kox << sk) & _M32)
+        if kind == "lshr":
+            _, sx, sk = info
+            kzx, kox = _compute_kb(sx, depth + 1)
+            if sk == 0:
+                return kzx, kox
+            top = (~((1 << (32 - sk)) - 1)) & _M32
+            return ((kzx >> sk) | top) & _M32, (kox >> sk) & _M32
+        if kind == "add_c":
+            _, sx, c = info
+            kzx, kox = _compute_kb(sx, depth + 1)
+            return _kb_add(kzx, kox, (~c) & _M32, c)
+        if kind == "add_r":
+            _, sa, sb = info
+            kza, koa = _compute_kb(sa, depth + 1)
+            kzb, kob = _compute_kb(sb, depth + 1)
+            return _kb_add(kza, koa, kzb, kob)
+        if kind == "and_c":
+            _, sx, m = info
+            kzx, kox = _compute_kb(sx, depth + 1)
+            return (kzx | ((~m) & _M32)) & _M32, (kox & m) & _M32
+        return 0, 0
+
+    changed = False
+    for idx, ln in enumerate(lines):
+        s = ln.strip()
+        mz = re.match(r"^(%[a-zA-Z0-9_.]+)\s*=\s*zext\s+i(1|8|16)\s+(%[a-zA-Z0-9_.]+)\s+to\s+i32$", s)
+        if mz:
+            kb_defs[mz.group(1)] = ("zext", int(mz.group(2)))
+            continue
+        mls = re.match(r"^(%[a-zA-Z0-9_.]+)\s*=\s*lshr(?:\s+exact)?\s+i32\s+(%[a-zA-Z0-9_.]+),\s*(\d+)$", s)
+        if mls and 0 <= int(mls.group(3)) < 32:
+            kb_defs[mls.group(1)] = ("lshr", mls.group(2), int(mls.group(3)))
+            continue
+        mar = re.match(r"^(%[a-zA-Z0-9_.]+)\s*=\s*add(?:\s+(?:nuw|nsw))*\s+i32\s+(%[a-zA-Z0-9_.]+),\s*(%[a-zA-Z0-9_.]+)$", s)
+        if mar:
+            kb_defs[mar.group(1)] = ("add_r", mar.group(2), mar.group(3))
+            continue
+        msh = re.match(r"^(%[a-zA-Z0-9_.]+)\s*=\s*shl(?:\s+(?:nuw|nsw))*\s+i32\s+(%[a-zA-Z0-9_.]+),\s*(\d+)$", s)
+        if msh and 0 <= int(msh.group(3)) < 32:
+            kb_defs[msh.group(1)] = ("shl", msh.group(2), int(msh.group(3)))
+            continue
+        mad = re.match(r"^(%[a-zA-Z0-9_.]+)\s*=\s*add(?:\s+(?:nuw|nsw))*\s+i32\s+(%[a-zA-Z0-9_.]+),\s*(\d+)$", s)
+        if mad:
+            kb_defs[mad.group(1)] = ("add_c", mad.group(2), int(mad.group(3)) & _M32)
+            continue
+        man = re.match(r"^(%[a-zA-Z0-9_.]+)\s*=\s*and\s+i32\s+(%[a-zA-Z0-9_.]+),\s*(-?\d+)$", s)
+        if man:
+            nd, nx, nm = man.group(1), man.group(2), int(man.group(3))
+            um = nm & _M32
+            kb_defs[nd] = ("and_c", nx, um)
+            if nm < 0:
+                kzx, _ = _compute_kb(nx, 1)
+                if kzx:
+                    new_u = um & (~kzx) & _M32
+                    if new_u != um:
+                        new_s = new_u - 0x100000000 if new_u >= 0x80000000 else new_u
+                        lines[idx] = f"  {nd} = and i32 {nx}, {new_s}"
+                        kb_defs[nd] = ("and_c", nx, new_u)
+                        changed = True
+            continue
+    if not changed:
+        return ir_text, False
+    return "\n".join(lines) + ("\n" if ir_text.endswith("\n") else ""), True
+
+
 def run_mali_ic(ir_text: str) -> tuple[str, bool]:
     """Run MaliIC instruction-combining rules on @__start to fixed point (InstCombinerImpl::run)."""
     any_changed = False
@@ -468,6 +587,9 @@ def run_mali_ic(ir_text: str) -> tuple[str, bool]:
                     continue
             break
         cur = nxt
+        any_changed = True
+    cur, shrunk = _shrink_demanded_and_masks(cur)
+    if shrunk:
         any_changed = True
     return cur, any_changed
 
@@ -525,10 +647,16 @@ def _run_mali_ic_once(ir_text: str, allow_bc_commute: bool = True) -> tuple[str,
                         if and_m:
                             break
                     if and_m and int(and_m.group(1)) <= 0xFFFF:
-                        new_line = f"  {dst} = add nuw nsw {ty} {lhs}, {imm}"
-                        if new_line != l:
-                            work[i] = new_line
-                            changed = True
+                        _and_c = int(and_m.group(1))
+                        _ldu_only = (_and_c & imm) == 0 and any(
+                            "@llvm.bifrost.ld.uniform." in w and re.search(rf"(?<![A-Za-z0-9_]){re.escape(dst)}(?![A-Za-z0-9_])", w)
+                            for w in work
+                        )
+                        if not _ldu_only:
+                            new_line = f"  {dst} = add nuw nsw {ty} {lhs}, {imm}"
+                            if new_line != l:
+                                work[i] = new_line
+                                changed = True
 
     # Pass 3: Fold nested zext(zext x) -> zext x
     zext_src: dict[str, tuple[int, str]] = {}
@@ -2989,8 +3117,15 @@ def _run_mali_ic_once(ir_text: str, allow_bc_commute: bool = True) -> tuple[str,
                 changed = True
                 continue
             elif fop == "fmul" and fb in ("1.000000e+00", "0xH3C00") and fa.startswith("%"):
-                # Note: MaliIC keeps `fmul nsz malinnan %recip, 1.0` when %recip is recip.fast; only fold non-recip or skip!
-                pass
+                new_work = _replace_ssa(new_work, fdst, fa)
+                new_work[idx_h] = ""
+                changed = True
+                continue
+            elif fop == "fmul" and fa in ("1.000000e+00", "0xH3C00") and fb.startswith("%"):
+                new_work = _replace_ssa(new_work, fdst, fb)
+                new_work[idx_h] = ""
+                changed = True
+                continue
 
         # Track fneg definitions for visitCallInst(Intrinsic::fma): fma(-a, -b, c) -> fma(a, b, c)
         _mfn_h = _FNEG_RE.match(sh)
@@ -3427,18 +3562,38 @@ def _run_mali_ic_once(ir_text: str, allow_bc_commute: bool = True) -> tuple[str,
                     new_work[_i0] = ""
                     changed = True
 
-    # (h1a) InstCombinerImpl::visitCallInst(@llvm.abs): abs(sub 0, %x) -> abs(%x)
+    # (h1a) InstCombinerImpl::visitCallInst(@llvm.abs):
+    # - abs(sub 0, sext/select(-1,0)) -> sub 0, sext (known non-negative {0, 1})
+    # - abs(sub 0, %x) -> abs(%x)
     _sub0_h1a: dict[str, str] = {}
+    _sext_h1a: set[str] = set()
+    _sel_m1_h1a: set[str] = set()
     for _i1a, _l1a in enumerate(new_work):
         _s1a = _l1a.strip()
+        _msx_a = re.match(r"^(%[a-zA-Z0-9_.]+)\s*=\s*sext\s+i1\s+%[a-zA-Z0-9_.]+\s+to\s+i\d+$", _s1a)
+        if _msx_a:
+            _sext_h1a.add(_msx_a.group(1))
+            continue
+        _msl_a = re.match(r"^(%[a-zA-Z0-9_.]+)\s*=\s*select\s+i1\s+%[a-zA-Z0-9_.]+,\s*i\d+\s+-1,\s*i\d+\s+0$", _s1a)
+        if _msl_a:
+            _sel_m1_h1a.add(_msl_a.group(1))
+            continue
         _ms0 = re.match(r"^(%[a-zA-Z0-9_.]+)\s*=\s*sub(?:\s+(?:nuw|nsw))*\s+i(\d+)\s+0,\s*(%[a-zA-Z0-9_.]+)$", _s1a)
         if _ms0:
             _sub0_h1a[_ms0.group(1)] = _ms0.group(3)
             continue
         _mabs = re.match(r"^(%[a-zA-Z0-9_.]+)\s*=\s*call\s+(i\d+)\s+(@llvm\.abs\.i\d+)\((i\d+)\s+(%[a-zA-Z0-9_.]+),\s*(i1\s+(?:true|false))\)$", _s1a)
         if _mabs and _mabs.group(5) in _sub0_h1a:
-            new_work[_i1a] = f"  {_mabs.group(1)} = call {_mabs.group(2)} {_mabs.group(3)}({_mabs.group(4)} {_sub0_h1a[_mabs.group(5)]}, {_mabs.group(6)})"
-            changed = True
+            _inner_s = _sub0_h1a[_mabs.group(5)]
+            if _inner_s in _sel_m1_h1a:
+                # Defer until (h1c) classifies select(-1, 0) as bit-extract ashr vs sext
+                continue
+            if _inner_s in _sext_h1a:
+                # Defer until (h1c) classifies sext(icmp(and X, pow2), 0) as shl+ashr vs genuine sext
+                continue
+            else:
+                new_work[_i1a] = f"  {_mabs.group(1)} = call {_mabs.group(2)} {_mabs.group(3)}({_mabs.group(4)} {_inner_s}, {_mabs.group(6)})"
+                changed = True
 
     # (h1a2) InstCombinerImpl::foldICmpAndConstConst (pow2) + foldICmpIntrinsicWithConstant (abs == 0) + double-not
     _and_pow2_dm: dict[str, tuple[str, int]] = {}
@@ -3779,9 +3934,8 @@ def _run_mali_ic_once(ir_text: str, allow_bc_commute: bool = True) -> tuple[str,
         if _mab0:
             _abs_only_users_h1c.setdefault(_mab0.group(2), []).append((_ia1c, _mab0.group(1)))
             continue
-        _msub0 = re.match(r"^(%[a-zA-Z0-9_.]+)\s*=\s*sub(?:\s+(?:nuw|nsw))*\s+i32\s+0,\s*(%[a-zA-Z0-9_.]+)$", _sa1c)
-        if _msub0:
-            _abs_only_users_h1c.setdefault(_msub0.group(2), []).append((_ia1c, _msub0.group(1)))
+        # sub 0, ashr(shl(%x, 31), 31) is materialized at the sub site in (h1d) below
+        # to match LLVM Negator::Negate instruction placement.
     _extra_h1c: dict[int, list[str]] = {}
     for _i1c, _l1c in enumerate(new_work):
         _s1c = _l1c.strip()
@@ -3825,6 +3979,356 @@ def _run_mali_ic_once(ir_text: str, allow_bc_commute: bool = True) -> tuple[str,
             _rebuilt_h1c.append(_l1c)
         new_work = _rebuilt_h1c
 
+    # (h1c2) InstCombinerImpl::visitAnd / FoldShiftByConstant / visitSub / visitMul / visitSelectInst:
+    # - and i32 (ashr i32 %x, 31), C (1-use ashr) -> select (icmp slt %x, 0), C, 0 (or lshr %x, 31 if C==1)
+    # - shl i32 (ashr/lshr i32 %x, C1), C2 (1-use inner shift, 0 < C1 < C2 < 32) -> and (shl %x, C2-C1), (-1<<C2)
+    # - sub [nsw] iN 0, (sext i1 %c to iN) (1-use sext) -> zext i1 %c to iN
+    # - select i1 (icmp sge i32 %x, 0), i32 0, i32 1 (1-use icmp) -> lshr i32 %x, 31
+    # - select i1 (icmp slt i32 %x, 0), i32 1, i32 0 (1-use icmp) -> lshr i32 %x, 31
+    # - select i1 (icmp ne i32 %x, 0), i32 0, i32 1 (1-use icmp) -> icmp eq %x, 0 + zext i1 to i32
+    _uses_c2 = _count_uses(new_work)
+    _ashr31_c2: dict[str, tuple[int, str]] = {}
+    _rshr_c2: dict[str, tuple[int, str, int]] = {}
+    _sext1_c2: dict[str, tuple[int, str, str]] = {}
+    _icmp_sge0_c2: dict[str, tuple[int, str]] = {}
+    _icmp_slt0_c2: dict[str, tuple[int, str]] = {}
+    _icmp_ne0_c2: dict[str, tuple[int, str]] = {}
+    _sub0_c2: dict[str, tuple[int, str]] = {}
+    _sub_sub0_c2: dict[str, tuple[int, int, str, str]] = {}
+    _zext1_c2: dict[str, tuple[int, str]] = {}
+    _and_nonneg_c2: set[str] = set()
+    _add_m1_nonneg_c2: dict[str, str] = {}
+    _small_signed_c2: set[str] = set()
+    for _ic2 in range(len(new_work)):
+        _sc2 = new_work[_ic2].strip()
+        if not _sc2:
+            continue
+        _m_and_nn = re.match(r"^(%[a-zA-Z0-9_.]+)\s*=\s*and\s+i32\s+%[a-zA-Z0-9_.]+,\s*(\d+)$", _sc2)
+        if _m_and_nn and int(_m_and_nn.group(2)) <= 0x7FFF0000:
+            _and_nonneg_c2.add(_m_and_nn.group(1))
+        _m_a31 = re.match(r"^(%[a-zA-Z0-9_.]+)\s*=\s*ashr\s+i32\s+(%[a-zA-Z0-9_.]+),\s*31$", _sc2)
+        if _m_a31:
+            _ashr31_c2[_m_a31.group(1)] = (_ic2, _m_a31.group(2))
+            continue
+        _m_rsh = re.match(r"^(%[a-zA-Z0-9_.]+)\s*=\s*(?:ashr|lshr)(?:\s+exact)?\s+i32\s+(%[a-zA-Z0-9_.]+),\s*(\d+)$", _sc2)
+        if _m_rsh:
+            _shv = int(_m_rsh.group(3))
+            if 0 < _shv < 32:
+                _rshr_c2[_m_rsh.group(1)] = (_ic2, _m_rsh.group(2), _shv)
+            if _shv == 31 and "lshr" in _sc2:
+                _small_signed_c2.add(_m_rsh.group(1))
+            continue
+        _m_and_a31 = re.match(r"^(%[a-zA-Z0-9_.]+)\s*=\s*and\s+i32\s+(%[a-zA-Z0-9_.]+),\s*(-?\d+)$", _sc2)
+        if _m_and_a31 and _m_and_a31.group(2) in _ashr31_c2 and _uses_c2.get(_m_and_a31.group(2), 0) == 1:
+            _adst, _asrc, _ac_s = _m_and_a31.groups()
+            _ac_v = int(_ac_s)
+            _a_li, _ax = _ashr31_c2[_asrc]
+            if _ac_v == 1:
+                new_work[_a_li] = ""
+                new_work[_ic2] = f"  {_adst} = lshr i32 {_ax}, 31"
+                changed = True
+                continue
+            elif _ac_v not in (0, -1):
+                _cmp_r = f"%_aslt_{_ic2}"
+                new_work[_a_li] = ""
+                new_work[_ic2] = (
+                    f"  {_cmp_r} = icmp slt i32 {_ax}, 0\n"
+                    f"  {_adst} = select i1 {_cmp_r}, i32 {_ac_v}, i32 0"
+                )
+                changed = True
+                continue
+        _m_shl_r = re.match(r"^(%[a-zA-Z0-9_.]+)\s*=\s*shl\s+i32\s+(%[a-zA-Z0-9_.]+),\s*(\d+)$", _sc2)
+        if _m_shl_r and _m_shl_r.group(2) in _rshr_c2 and _uses_c2.get(_m_shl_r.group(2), 0) == 1:
+            _sdst, _ssrc, _c2_s = _m_shl_r.groups()
+            _c2_v = int(_c2_s)
+            _r_li, _rx, _c1_v = _rshr_c2[_ssrc]
+            if 0 < _c1_v < _c2_v < 32:
+                _diff_sh = _c2_v - _c1_v
+                _mask_v = -((1 << _c2_v))
+                _sh_tmp = f"%_shc_{_ic2}"
+                new_work[_r_li] = ""
+                new_work[_ic2] = (
+                    f"  {_sh_tmp} = shl i32 {_rx}, {_diff_sh}\n"
+                    f"  {_sdst} = and i32 {_sh_tmp}, {_mask_v}"
+                )
+                changed = True
+                continue
+        _m_add_neg = re.match(r"^(%[a-zA-Z0-9_.]+)\s*=\s*add(?:\s+(?:nuw|nsw))*\s+i32\s+(%[a-zA-Z0-9_.]+),\s*(-\d+)$", _sc2)
+        if _m_add_neg and _m_add_neg.group(2) in _and_nonneg_c2:
+            _adst_n, _ax_n, _ac_n = _m_add_neg.groups()
+            _ac_ni = int(_ac_n)
+            if -0x7FFF0000 <= _ac_ni < 0:
+                if "nsw" not in _sc2:
+                    new_work[_ic2] = f"  {_adst_n} = add nsw i32 {_ax_n}, {_ac_ni}"
+                    changed = True
+                if _ac_ni == -1:
+                    _add_m1_nonneg_c2[_adst_n] = _ax_n
+            continue
+        _m_ic_nn = re.match(r"^(%[a-zA-Z0-9_.]+)\s*=\s*icmp\s+(sgt|sge)\s+i32\s+(%[a-zA-Z0-9_.]+),\s*0$", _sc2)
+        if _m_ic_nn:
+            _idst_n, _ipred_n, _ix_n = _m_ic_nn.groups()
+            if _ipred_n == "sgt" and _ix_n in _and_nonneg_c2:
+                new_work[_ic2] = f"  {_idst_n} = icmp ne i32 {_ix_n}, 0"
+                _icmp_ne0_c2[_idst_n] = (_ic2, _ix_n)
+                changed = True
+                continue
+            if _ix_n in _add_m1_nonneg_c2:
+                _base_x = _add_m1_nonneg_c2[_ix_n]
+                if _ipred_n == "sgt":
+                    new_work[_ic2] = f"  {_idst_n} = icmp ugt i32 {_base_x}, 1"
+                    changed = True
+                    continue
+                elif _ipred_n == "sge":
+                    new_work[_ic2] = f"  {_idst_n} = icmp ne i32 {_base_x}, 0"
+                    _icmp_ne0_c2[_idst_n] = (_ic2, _base_x)
+                    changed = True
+                    continue
+            if _ipred_n == "sge":
+                _icmp_sge0_c2[_idst_n] = (_ic2, _ix_n)
+                continue
+        _m_ic_slt = re.match(r"^(%[a-zA-Z0-9_.]+)\s*=\s*icmp\s+slt\s+i32\s+(%[a-zA-Z0-9_.]+),\s*0$", _sc2)
+        if _m_ic_slt:
+            _icmp_slt0_c2[_m_ic_slt.group(1)] = (_ic2, _m_ic_slt.group(2))
+            continue
+        _m_ic_ne0 = re.match(r"^(%[a-zA-Z0-9_.]+)\s*=\s*icmp\s+ne\s+i32\s+(%[a-zA-Z0-9_.]+),\s*0$", _sc2)
+        if _m_ic_ne0:
+            _icmp_ne0_c2[_m_ic_ne0.group(1)] = (_ic2, _m_ic_ne0.group(2))
+            continue
+        _m_sx1 = re.match(r"^(%[a-zA-Z0-9_.]+)\s*=\s*sext\s+i1\s+(%[a-zA-Z0-9_.]+)\s+to\s+(i\d+)$", _sc2)
+        if _m_sx1:
+            _sext1_c2[_m_sx1.group(1)] = (_ic2, _m_sx1.group(2), _m_sx1.group(3))
+            if _m_sx1.group(3) == "i32":
+                _small_signed_c2.add(_m_sx1.group(1))
+            continue
+        _m_zx1 = re.match(r"^(%[a-zA-Z0-9_.]+)\s*=\s*zext\s+i1\s+(%[a-zA-Z0-9_.]+)\s+to\s+i32$", _sc2)
+        if _m_zx1:
+            _zext1_c2[_m_zx1.group(1)] = (_ic2, _m_zx1.group(2))
+            _small_signed_c2.add(_m_zx1.group(1))
+            continue
+        _m_sel01 = re.match(r"^(%[a-zA-Z0-9_.]+)\s*=\s*select\s+i1\s+(%[a-zA-Z0-9_.]+),\s*i32\s+(0|1),\s*i32\s+(0|1)$", _sc2)
+        if _m_sel01:
+            _sd_01, _sc_01, _tv_01, _fv_01 = _m_sel01.groups()
+            if _tv_01 == "0" and _fv_01 == "1":
+                if _sc_01 in _icmp_sge0_c2 and _uses_c2.get(_sc_01, 0) == 1:
+                    _ili, _ix = _icmp_sge0_c2[_sc_01]
+                    new_work[_ili] = ""
+                    new_work[_ic2] = f"  {_sd_01} = lshr i32 {_ix}, 31"
+                    _small_signed_c2.add(_sd_01)
+                    changed = True
+                    continue
+                if _sc_01 in _icmp_ne0_c2 and _uses_c2.get(_sc_01, 0) == 1:
+                    _ili, _ix = _icmp_ne0_c2[_sc_01]
+                    _eq_r = f"%_ieq_{_ic2}"
+                    new_work[_ili] = ""
+                    new_work[_ic2] = (
+                        f"  {_eq_r} = icmp eq i32 {_ix}, 0\n"
+                        f"  {_sd_01} = zext i1 {_eq_r} to i32"
+                    )
+                    _zext1_c2[_sd_01] = (_ic2, _eq_r)
+                    _small_signed_c2.add(_sd_01)
+                    changed = True
+                    continue
+            elif _tv_01 == "1" and _fv_01 == "0":
+                if _sc_01 in _icmp_slt0_c2 and _uses_c2.get(_sc_01, 0) == 1:
+                    _ili, _ix = _icmp_slt0_c2[_sc_01]
+                    new_work[_ili] = ""
+                    new_work[_ic2] = f"  {_sd_01} = lshr i32 {_ix}, 31"
+                    _small_signed_c2.add(_sd_01)
+                    changed = True
+                    continue
+        _m_sub0 = re.match(r"^(%[a-zA-Z0-9_.]+)\s*=\s*sub(?:\s+(?:nuw|nsw))*\s+(i\d+)\s+0,\s*(%[a-zA-Z0-9_.]+)$", _sc2)
+        if _m_sub0:
+            _sd0, _sty0, _ssrc0 = _m_sub0.groups()
+            if _sty0 == "i32":
+                _sub0_c2[_sd0] = (_ic2, _ssrc0)
+            continue
+        _m_sub_ab = re.match(r"^(%[a-zA-Z0-9_.]+)\s*=\s*sub(?:\s+(?:nuw|nsw))*\s+i32\s+(%[a-zA-Z0-9_.]+),\s*(%[a-zA-Z0-9_.]+)$", _sc2)
+        if _m_sub_ab and _m_sub_ab.group(2) in _sub0_c2 and _uses_c2.get(_m_sub_ab.group(2), 0) == 1:
+            _s0_li, _s0_a = _sub0_c2[_m_sub_ab.group(2)]
+            _sub_sub0_c2[_m_sub_ab.group(1)] = (_ic2, _s0_li, _s0_a, _m_sub_ab.group(3))
+            continue
+        _m_abs_c2 = re.match(r"^(%[a-zA-Z0-9_.]+)\s*=\s*call\s+i32\s+@llvm\.abs\.i32\(i32\s+(%[a-zA-Z0-9_.]+),\s*i1\s+(true|false)\)$", _sc2)
+        if _m_abs_c2:
+            _ab_d, _ab_s, _ab_p = _m_abs_c2.groups()
+            if _ab_s in _zext1_c2 or _ab_s in _and_nonneg_c2:
+                new_work = _replace_ssa(new_work, _ab_d, _ab_s)
+                new_work[_ic2] = ""
+                changed = True
+                continue
+            if _ab_s in _sub0_c2 and _sub0_c2[_ab_s][1] in _sext1_c2:
+                new_work = _replace_ssa(new_work, _ab_d, _ab_s)
+                new_work[_ic2] = ""
+                changed = True
+                continue
+            if _ab_s in _sub_sub0_c2 and _uses_c2.get(_ab_s, 0) == 1:
+                _ss_li, _s0_li, _s0_a, _s0_b = _sub_sub0_c2[_ab_s]
+                _nsw_f = " nsw" if (_s0_a in _small_signed_c2 and _s0_b in _small_signed_c2) else ""
+                new_work[_s0_li] = ""
+                new_work[_ss_li] = f"  {_ab_s} = add{_nsw_f} i32 {_s0_a}, {_s0_b}"
+                changed = True
+                continue
+        _m_sub1 = re.match(r"^(%[a-zA-Z0-9_.]+)\s*=\s*sub(?:\s+(?:nuw|nsw))*\s+i32\s+1,\s*(%[a-zA-Z0-9_.]+)$", _sc2)
+        if _m_sub1 and _m_sub1.group(2) in _sub0_c2 and _uses_c2.get(_m_sub1.group(2), 0) == 1:
+            _s0_li1, _s0_src1 = _sub0_c2[_m_sub1.group(2)]
+            if _s0_src1 in _sext1_c2 and _sext1_c2[_s0_src1][2] == "i32" and _uses_c2.get(_s0_src1, 0) == 1:
+                _sx_li1, _sx_c1, _ = _sext1_c2[_s0_src1]
+                if _sx_c1 in _icmp_ne0_c2 and _uses_c2.get(_sx_c1, 0) == 1:
+                    _ili1, _ix1 = _icmp_ne0_c2[_sx_c1]
+                    new_work[_ili1] = f"  {_sx_c1} = icmp eq i32 {_ix1}, 0"
+                    new_work[_sx_li1] = ""
+                    new_work[_s0_li1] = ""
+                    new_work[_ic2] = f"  {_m_sub1.group(1)} = zext i1 {_sx_c1} to i32"
+                    _zext1_c2[_m_sub1.group(1)] = (_ic2, _sx_c1)
+                    changed = True
+                    continue
+        if _m_sub1 and _m_sub1.group(2) in _zext1_c2 and _uses_c2.get(_m_sub1.group(2), 0) == 1:
+            _z_li, _z_c = _zext1_c2[_m_sub1.group(2)]
+            if _z_c in _icmp_ne0_c2 and _uses_c2.get(_z_c, 0) == 1:
+                _ili, _ix = _icmp_ne0_c2[_z_c]
+                new_work[_ili] = f"  {_z_c} = icmp eq i32 {_ix}, 0"
+                new_work[_z_li] = ""
+                new_work[_ic2] = f"  {_m_sub1.group(1)} = zext i1 {_z_c} to i32"
+                _zext1_c2[_m_sub1.group(1)] = (_ic2, _z_c)
+                changed = True
+                continue
+        _m_mul_z = re.match(r"^(%[a-zA-Z0-9_.]+)\s*=\s*mul(?:\s+(?:nuw|nsw))*\s+i32\s+(%[a-zA-Z0-9_.]+),\s*(%[a-zA-Z0-9_.]+)$", _sc2)
+        if _m_mul_z:
+            _md, _ma, _mb = _m_mul_z.groups()
+            if _ma in _zext1_c2 and _uses_c2.get(_ma, 0) == 1:
+                _z_li, _z_c = _zext1_c2[_ma]
+                new_work[_z_li] = ""
+                new_work[_ic2] = f"  {_md} = select i1 {_z_c}, i32 {_mb}, i32 0"
+                changed = True
+                continue
+            if _mb in _zext1_c2 and _uses_c2.get(_mb, 0) == 1:
+                _z_li, _z_c = _zext1_c2[_mb]
+                new_work[_z_li] = ""
+                new_work[_ic2] = f"  {_md} = select i1 {_z_c}, i32 {_ma}, i32 0"
+                changed = True
+                continue
+    new_work = [sub for ln in new_work for sub in ln.split('\n') if sub]
+
+    # (h1c3) computeKnownBits (exact LLVM MaxAnalysisRecursionDepth=6, KnownBits::computeForAddCarry)
+    #        -> shl/add nuw nsw + InstCombinerImpl::ShrinkDemandedConstant (0x22931d0):
+    _M32 = 0xFFFFFFFF
+    _kb_defs_c3: dict[str, tuple] = {}
+    _shl_nuw_c3: set[str] = set()
+
+    def _kb_add(kz_a: int, ko_a: int, kz_b: int, ko_b: int) -> tuple[int, int]:
+        max_a = (~kz_a) & _M32
+        max_b = (~kz_b) & _M32
+        min_a = ko_a & _M32
+        min_b = ko_b & _M32
+        carry_max = ((max_a + max_b) ^ max_a ^ max_b) & _M32
+        carry_min = ((min_a + min_b) ^ min_a ^ min_b) & _M32
+        ckz = (~carry_max) & _M32
+        cko = carry_min & _M32
+        kz = ((kz_a & kz_b & ckz) | (ko_a & ko_b & ckz) | (kz_a & ko_b & cko) | (ko_a & kz_b & cko)) & _M32
+        ko = ((ko_a & kz_b & ckz) | (kz_a & ko_b & ckz) | (kz_a & kz_b & cko) | (ko_a & ko_b & cko)) & _M32
+        return kz, ko
+
+    def _compute_kb(reg: str, depth: int = 0) -> tuple[int, int]:
+        if depth >= 6:
+            return 0, 0
+        info = _kb_defs_c3.get(reg)
+        if info is None:
+            return 0, 0
+        kind = info[0]
+        if kind == "zext":
+            w = info[1]
+            return (~((1 << w) - 1)) & _M32, 0
+        if kind == "shl":
+            _, sx, sk = info
+            kzx, kox = _compute_kb(sx, depth + 1)
+            if sk == 0:
+                return kzx, kox
+            return (((kzx << sk) | ((1 << sk) - 1)) & _M32), ((kox << sk) & _M32)
+        if kind == "lshr":
+            _, sx, sk = info
+            kzx, kox = _compute_kb(sx, depth + 1)
+            if sk == 0:
+                return kzx, kox
+            top = (~((1 << (32 - sk)) - 1)) & _M32
+            return ((kzx >> sk) | top) & _M32, (kox >> sk) & _M32
+        if kind == "add_c":
+            _, sx, c = info
+            kzx, kox = _compute_kb(sx, depth + 1)
+            return _kb_add(kzx, kox, (~c) & _M32, c)
+        if kind == "add_r":
+            _, sa, sb = info
+            kza, koa = _compute_kb(sa, depth + 1)
+            kzb, kob = _compute_kb(sb, depth + 1)
+            return _kb_add(kza, koa, kzb, kob)
+        if kind == "and_c":
+            _, sx, m = info
+            kzx, kox = _compute_kb(sx, depth + 1)
+            return (kzx | ((~m) & _M32)) & _M32, (kox & m) & _M32
+        return 0, 0
+
+    for _ic3 in range(len(new_work)):
+        _sc3 = new_work[_ic3].strip()
+        if not _sc3:
+            continue
+        _m_z3 = re.match(r"^(%[a-zA-Z0-9_.]+)\s*=\s*zext\s+i(1|8|16)\s+(%[a-zA-Z0-9_.]+)\s+to\s+i32$", _sc3)
+        if _m_z3:
+            _kb_defs_c3[_m_z3.group(1)] = ("zext", int(_m_z3.group(2)))
+            continue
+        _m_ls3 = re.match(r"^(%[a-zA-Z0-9_.]+)\s*=\s*lshr(?:\s+exact)?\s+i32\s+(%[a-zA-Z0-9_.]+),\s*(\d+)$", _sc3)
+        if _m_ls3:
+            _sk_l = int(_m_ls3.group(3))
+            if 0 <= _sk_l < 32:
+                _kb_defs_c3[_m_ls3.group(1)] = ("lshr", _m_ls3.group(2), _sk_l)
+            continue
+        _m_ar3 = re.match(r"^(%[a-zA-Z0-9_.]+)\s*=\s*add(?:\s+(?:nuw|nsw))*\s+i32\s+(%[a-zA-Z0-9_.]+),\s*(%[a-zA-Z0-9_.]+)$", _sc3)
+        if _m_ar3:
+            _kb_defs_c3[_m_ar3.group(1)] = ("add_r", _m_ar3.group(2), _m_ar3.group(3))
+            continue
+        _m_shl3 = re.match(r"^(%[a-zA-Z0-9_.]+)\s*=\s*shl(?:\s+(?:nuw|nsw))*\s+i32\s+(%[a-zA-Z0-9_.]+),\s*(\d+)$", _sc3)
+        if _m_shl3:
+            _sd3, _sx3, _sk3_s = _m_shl3.groups()
+            _sk3 = int(_sk3_s)
+            if 0 <= _sk3 < 32:
+                _kb_defs_c3[_sd3] = ("shl", _sx3, _sk3)
+                _kzx, _ = _compute_kb(_sx3, 1)
+                if _kzx and _sk3 > 0:
+                    _max_x3 = (~_kzx) & _M32
+                    _xlz3 = 32 - _max_x3.bit_length()
+                    if "nuw" not in _sc3 and "nsw" not in _sc3:
+                        if _xlz3 >= _sk3 + 1:
+                            new_work[_ic3] = f"  {_sd3} = shl nuw nsw i32 {_sx3}, {_sk3}"
+                            _shl_nuw_c3.add(_sd3)
+                            changed = True
+                        elif _xlz3 >= _sk3:
+                            new_work[_ic3] = f"  {_sd3} = shl nuw i32 {_sx3}, {_sk3}"
+                            _shl_nuw_c3.add(_sd3)
+                            changed = True
+                    elif "nuw nsw" in _sc3:
+                        _shl_nuw_c3.add(_sd3)
+            continue
+        _m_add3 = re.match(r"^(%[a-zA-Z0-9_.]+)\s*=\s*add(?:\s+(?:nuw|nsw))*\s+i32\s+(%[a-zA-Z0-9_.]+),\s*(\d+)$", _sc3)
+        if _m_add3:
+            _ad3, _ax3, _ac3_s = _m_add3.groups()
+            _ac3 = int(_ac3_s) & _M32
+            _kb_defs_c3[_ad3] = ("add_c", _ax3, _ac3)
+            if _ax3 in _shl_nuw_c3 and "nuw" not in _sc3 and "nsw" not in _sc3:
+                _kzx, _ = _compute_kb(_ax3, 1)
+                _max_x3 = (~_kzx) & _M32
+                if (_max_x3 & _ac3) != 0:
+                    _nuw3 = " nuw" if (_max_x3 + _ac3) <= 0xFFFFFFFF else ""
+                    _nsw3 = " nsw" if (_max_x3 <= 0x7FFFFFFF and (_max_x3 + _ac3) <= 0x7FFFFFFF) else ""
+                    if _nuw3 or _nsw3:
+                        new_work[_ic3] = f"  {_ad3} = add{_nuw3}{_nsw3} i32 {_ax3}, {_ac3}"
+                        changed = True
+            continue
+        _m_and3 = re.match(r"^(%[a-zA-Z0-9_.]+)\s*=\s*and\s+i32\s+(%[a-zA-Z0-9_.]+),\s*(-?\d+)$", _sc3)
+        if _m_and3:
+            _nd3, _nx3, _nm3_s = _m_and3.groups()
+            _nm3 = int(_nm3_s)
+            _u_mask = _nm3 & _M32
+            _kb_defs_c3[_nd3] = ("and_c", _nx3, _u_mask)
+            # ShrinkDemandedConstant (0x22931d0) runs post-loop in _shrink_demanded_and_masks()
+            continue
+
     # (h1d) InstCombinerImpl::visitCallInst (Intrinsic::abs):
     #   abs(ashr(shl(%x, 31), 31)) -> and i32 %x, 1
     #   abs(sext i1 %c to iN) -> zext i1 %c to iN
@@ -3844,6 +4348,11 @@ def _run_mali_ic_once(ir_text: str, allow_bc_commute: bool = True) -> tuple[str,
         _msx = re.match(r"^(%[a-zA-Z0-9_.]+)\s*=\s*sext\s+i1\s+(%[a-zA-Z0-9_.]+)\s+to\s+(i\d+)$", _sd1)
         if _msx:
             _sext_i1_d[_msx.group(1)] = (_msx.group(2), _msx.group(3))
+            continue
+        _msub_sh = re.match(r"^(%[a-zA-Z0-9_.]+)\s*=\s*sub(?:\s+(?:nuw|nsw))*\s+i32\s+0,\s*(%[a-zA-Z0-9_.]+)$", _sd1)
+        if _msub_sh and _msub_sh.group(2) in _ashr31_d:
+            new_work[_id1] = f"  {_msub_sh.group(1)} = and i32 {_ashr31_d[_msub_sh.group(2)]}, 1"
+            changed = True
             continue
         _mab = re.match(r"^(%[a-zA-Z0-9_.]+)\s*=\s*call\s+(i\d+)\s+@llvm\.abs\.i\d+\(i\d+\s+(%[a-zA-Z0-9_.]+),\s*i1\s+(?:true|false)\)$", _sd1)
         if _mab:
@@ -3876,7 +4385,7 @@ def _run_mali_ic_once(ir_text: str, allow_bc_commute: bool = True) -> tuple[str,
     _extra_h1e: dict[int, list[str]] = {}
     for _i1e in range(len(new_work)):
         _s1e = new_work[_i1e].strip()
-        _mlshr31 = re.match(r"^(%[a-zA-Z0-9_.]+)\s*=\s*lshr\s+i32\s+%[a-zA-Z0-9_.]+,\s*31$", _s1e)
+        _mlshr31 = re.match(r"^(%[a-zA-Z0-9_.]+)\s*=\s*(?:lshr|ashr)\s+i32\s+%[a-zA-Z0-9_.]+,\s*31$", _s1e)
         if _mlshr31:
             _lshr31_h1e.add(_mlshr31.group(1))
             _small_i32_h1e.add(_mlshr31.group(1))
@@ -3916,10 +4425,25 @@ def _run_mali_ic_once(ir_text: str, allow_bc_commute: bool = True) -> tuple[str,
                 _nonneg_small_h1e.add(_ad_d)
                 _small_i32_h1e.add(_ad_d)
                 continue
-            elif _ad_a in _small_i32_h1e and _ad_b in _small_i32_h1e and "add nsw " not in _s1e:
-                new_work[_i1e] = f"  {_ad_d} = add nsw i32 {_ad_a}, {_ad_b}"
-                changed = True
+            elif _ad_a in _small_i32_h1e and _ad_b in _small_i32_h1e:
+                if "add nsw " not in _s1e:
+                    new_work[_i1e] = f"  {_ad_d} = add nsw i32 {_ad_a}, {_ad_b}"
+                    changed = True
+                _small_i32_h1e.add(_ad_d)
                 continue
+        _m_sub_sm = re.match(r"^(%[a-zA-Z0-9_.]+)\s*=\s*sub(?:\s+(?:nuw|nsw))*\s+i32\s+(%[a-zA-Z0-9_.]+),\s*(%[a-zA-Z0-9_.]+)$", _s1e)
+        if _m_sub_sm and _m_sub_sm.group(2) in _small_i32_h1e and _m_sub_sm.group(3) in _small_i32_h1e:
+            _small_i32_h1e.add(_m_sub_sm.group(1))
+        _mabs_sm = re.match(r"^(%[a-zA-Z0-9_.]+)\s*=\s*call\s+i32\s+@llvm\.abs\.i32\(i32\s+(%[a-zA-Z0-9_.]+),\s*i1\s+(?:true|false)\)$", _s1e)
+        if _mabs_sm and _mabs_sm.group(2) in _small_i32_h1e:
+            _nonneg_small_h1e.add(_mabs_sm.group(1))
+            _small_i32_h1e.add(_mabs_sm.group(1))
+            continue
+        _msub1_sm = re.match(r"^(%[a-zA-Z0-9_.]+)\s*=\s*sub\s+i32\s+1,\s*(%[a-zA-Z0-9_.]+)$", _s1e)
+        if _msub1_sm and _msub1_sm.group(2) in _nonneg_small_h1e:
+            new_work[_i1e] = f"  {_msub1_sm.group(1)} = sub nsw i32 1, {_msub1_sm.group(2)}"
+            changed = True
+            continue
         _msub = re.match(r"^(%[a-zA-Z0-9_.]+)\s*=\s*sub\s+(i\d+)\s+0,\s*(%[a-zA-Z0-9_.]+)$", _s1e)
         _msub_any = re.match(r"^(%[a-zA-Z0-9_.]+)\s*=\s*sub(?:\s+nsw)?\s+(i\d+)\s+0,\s*(%[a-zA-Z0-9_.]+)$", _s1e)
         if _msub_any and _msub_any.group(2) == "i32" and _msub_any.group(3) in _small_i32_h1e:
@@ -4606,6 +5130,61 @@ def _run_mali_ic_once(ir_text: str, allow_bc_commute: bool = True) -> tuple[str,
         new_work, dom_sel_chg = _fold_dom_branch_selects(new_work)
         if dom_sel_chg:
             changed = True
+
+    # Pass 3a4: InstCombinerImpl::visitSelectInst (1-hop BinaryOperator select-value equivalence, bitcast-transparent)
+    # For %S = select i1 %C, %TV, %FV (optionally bitcast-wrapped): if %TV is a single-use BinaryOperator
+    # whose operand is %X = select i1 %C, %A, %B (or bitcast thereof), replace %X with %A inside %TV.
+    _uses_sve = _count_uses(new_work)
+    _sel_sve: dict[str, tuple[str, str, str]] = {}
+    _binop_sve: dict[str, tuple[int, str, str, str, str, str]] = {}
+    _bc_sve: dict[str, tuple[str, str, str]] = {}  # dst -> (src_ty, src_val, dst_ty)
+    _binop_sve_re = re.compile(
+        r"^(%[a-zA-Z0-9_.]+)\s*=\s*(fmul|fadd|fsub|add|sub|mul|shl|lshr|ashr|and|or|xor)((?:\s+(?:nsz|contract|malinnan|nnan|ninf|arcp|afn|reassoc|fast|nuw|nsw|exact))*)\s+([a-z0-9_<> *]+?)\s+([^,]+),\s*(.+)$"
+    )
+    _sel_sve_re = re.compile(
+        r"^(%[a-zA-Z0-9_.]+)\s*=\s*select(?:\s+(?:nsz|contract|malinnan|nnan|ninf|arcp|afn|reassoc|fast))*\s+i1\s+(%[a-zA-Z0-9_.]+),\s*(?:[a-z0-9_<> *]+?)\s+([^,]+),\s*(?:[a-z0-9_<> *]+?)\s+(.+)$"
+    )
+    _bc_sve_re = re.compile(r"^(%[a-zA-Z0-9_.]+)\s*=\s*bitcast\s+([a-z0-9_<> *]+?)\s+(%[a-zA-Z0-9_.]+)\s+to\s+([a-z0-9_<> *]+?)$")
+    for _isv, _lsv in enumerate(new_work):
+        _ssv = _lsv.strip()
+        _msv = _sel_sve_re.match(_ssv)
+        if _msv:
+            _sel_sve[_msv.group(1)] = (_msv.group(2), _msv.group(3).strip(), _msv.group(4).strip())
+            continue
+        _mbv = _binop_sve_re.match(_ssv)
+        if _mbv:
+            _binop_sve[_mbv.group(1)] = (_isv, _mbv.group(2), _mbv.group(3), _mbv.group(4).strip(), _mbv.group(5).strip(), _mbv.group(6).strip())
+            continue
+        _mbc = _bc_sve_re.match(_ssv)
+        if _mbc:
+            _bc_sve[_mbc.group(1)] = (_mbc.group(2).strip(), _mbc.group(3).strip(), _mbc.group(4).strip())
+
+    def _resolve_sel_op(op_reg: str, cond_reg: str, pick_idx: int, want_ty: str) -> str:
+        if op_reg in _sel_sve and _sel_sve[op_reg][0] == cond_reg:
+            return _sel_sve[op_reg][pick_idx]
+        if op_reg in _bc_sve and _bc_sve[op_reg][2] == want_ty:
+            _inner_r = _bc_sve[op_reg][1]
+            if _inner_r in _sel_sve and _sel_sve[_inner_r][0] == cond_reg:
+                _picked = _sel_sve[_inner_r][pick_idx]
+                if _picked in _bc_sve and _bc_sve[_picked][0] == want_ty:
+                    return _bc_sve[_picked][1]
+        return op_reg
+
+    for _sreg_v, (_sc_v, _stv_v, _sfv_v) in _sel_sve.items():
+        if _uses_sve.get(_sreg_v, 0) == 0:
+            continue
+        for _arm_raw, _pick_idx in ((_stv_v, 1), (_sfv_v, 2)):
+            _arm_v = _arm_raw
+            if _arm_v not in _binop_sve and _arm_v in _bc_sve and _uses_sve.get(_arm_v, 0) == 1:
+                _arm_v = _bc_sve[_arm_v][1]
+            if _arm_v in _binop_sve and _uses_sve.get(_arm_v, 0) == 1:
+                _bi_v, _bop_v, _bfmf_v, _bty_v, _ba_v, _bb_v = _binop_sve[_arm_v]
+                _nba_v = _resolve_sel_op(_ba_v, _sc_v, _pick_idx, _bty_v)
+                _nbb_v = _resolve_sel_op(_bb_v, _sc_v, _pick_idx, _bty_v)
+                if _nba_v != _ba_v or _nbb_v != _bb_v:
+                    new_work[_bi_v] = f"  {_arm_v} = {_bop_v}{_bfmf_v} {_bty_v} {_nba_v}, {_nbb_v}"
+                    _binop_sve[_arm_v] = (_bi_v, _bop_v, _bfmf_v, _bty_v, _nba_v, _nbb_v)
+                    changed = True
 
     # Pass 3b (post-fold/DCE): Sink single-block-used instructions into single-predecessor successor blocks
     if not single_bb:

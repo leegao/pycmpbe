@@ -975,6 +975,10 @@ KNOWN_PASS_SHAPES: dict[str, PassShapeSpec] = {
     "LCSSAPass::run": "pipeline._run_mali_loop_schedule (formLCSSA)",
     "llvm::formLCSSA": "pipeline._run_mali_loop_schedule (formLCSSA)",
     "InstCombinerImpl::foldIntegerTypedPHI": "mali_ic foldIntegerTypedPHI (0x2317830)",
+    "SimplifyFMAFMul": "mali_ic unconditional fmul X, 1.0 -> X (0x2b58aa0)",
+    "InstCombinerImpl::ShrinkDemandedConstant": "mali_ic post-fixpoint _shrink_demanded_and_masks (0x22931d0)",
+    "InstCombinerImpl::SimplifyDemandedUseBits": "mali_ic depth-6 _compute_kb + _shrink_demanded_and_masks (0x228ea60)",
+    "Negator::Negate": "mali_ic (h1d) sub 0, ashr(shl(x,31),31) -> and x, 1",
         },
     ),
     "mali-simplifycfg": PassShapeSpec(
