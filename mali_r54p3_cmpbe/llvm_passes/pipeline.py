@@ -15,6 +15,7 @@ from mali_r54p3_cmpbe.llvm_passes.scalarizer import run_mali_scalarizer
 from mali_r54p3_cmpbe.llvm_passes.simplifycfg import run_mali_simplifycfg
 from mali_r54p3_cmpbe.llvm_passes.mali_aux_passes import (
     run_mali_hoist_atest,
+    run_mali_indvar_simplify,
     run_eliminate_dead_stores,
     run_jump_threading,
     run_loop_unroll_and_indvars,
@@ -351,6 +352,8 @@ def run_newpm_pipeline(
             cur_ir, _jt_ch = run_jump_threading(cur_ir)
         elif pname == "MaliOptimizeNode" and occ == 2:
             cur_ir, _jt_ch = run_mali_simplifycfg(cur_ir, allow_speculate=False)
+            cur_ir, _iv_ch = run_mali_indvar_simplify(cur_ir)
+            _jt_ch = _jt_ch or _iv_ch
         elif pname == "MaliUniformAllocation":
             cur_ir, _jt_ch = run_mali_hoist_atest(cur_ir)
         else:

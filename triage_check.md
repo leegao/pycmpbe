@@ -1,6 +1,6 @@
 # LIR Early-Exit Divergence Triage (`sweep-200`)
 
-**Total:** 100 | **Runnable:** 98 | **LIR Exact:** 80/98 (81.6%) | **Diffs:** 18 | **Errors:** 2 | **Elapsed:** 353.47s
+**Total:** 100 | **Runnable:** 98 | **LIR Exact:** 83/98 (84.7%) | **Diffs:** 15 | **Errors:** 2 | **Elapsed:** 364.44s
 
 ## First-Divergence Clusters
 
@@ -20,16 +20,12 @@
 | 1 | `MaliIC` (occ=1) | `op-mismatch(shl vs fsub)` | `da706756bc1854f674c3` |
 | 1 | `MaliIC` (occ=1) | `ssa-id-shift(extractelement)` | `ddf8f19c87b32a9e0f3d` |
 | 1 | `MaliIndexAllocation` (occ=1) | `operand-diff(call)` | `d2195b26a9d5b48b5d85` |
-| 1 | `MaliOptimizeNode` (occ=2) | `line-diff(br i1 %72, label %2347, labe vs br i1 %72, label %2348, labe)` | `d78314fe884a13099fd0` |
-| 1 | `MaliOptimizeNode` (occ=2) | `line-diff(br i1 %9, label %1059, label vs br i1 %9, label %1058, label)` | `dcf460352fb36d09f137` |
-| 1 | `MaliUniformAllocation` (occ=1) | `op-mismatch(call vs lshr)` | `df40b355a86137389825` |
-| 1 | `MaliUniformAllocation` (occ=1) | `operand-diff(call)` | `d3e7ef59deb977ccbd6c` |
+| 1 | `MaliOptimizeNode` (occ=3) | `line-diff(br i1 %73, label %2347, labe vs br i1 %73, label %2296, labe)` | `d78314fe884a13099fd0` |
 
 ## Per-Pass First-Divergence Totals
 
 | Pass (occ) | First-Divergence Count |
 | :--- | ---: |
 | `MaliIC` (occ=1) | 13 |
-| `MaliUniformAllocation` (occ=1) | 2 |
-| `MaliOptimizeNode` (occ=2) | 2 |
 | `MaliIndexAllocation` (occ=1) | 1 |
+| `MaliOptimizeNode` (occ=3) | 1 |

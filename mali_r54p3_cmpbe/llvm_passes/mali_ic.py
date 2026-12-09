@@ -1740,13 +1740,21 @@ def _run_mali_ic_once(ir_text: str, allow_bc_commute: bool = True, after_pilot: 
             changed = True
             continue
         m_gep_thru = re.match(
-            r"^(%[a-zA-Z0-9_.]+)\s*=\s*getelementptr\s+inbounds\s+i8,\s*i8\*\s+(%[a-zA-Z0-9_.]+),\s*i64\s+(\S+)$",
+            r"^(%[a-zA-Z0-9_.]+)\s*=\s*getelementptr(\s+inbounds)?\s+i8,\s*i8\*\s+(%[a-zA-Z0-9_.]+),\s*i64\s+(\S+)$",
             s,
         )
-        if m_gep_thru and m_gep_thru.group(2) in alloca_i8_cast:
-            arr_ty, base_a = alloca_i8_cast[m_gep_thru.group(2)]
+        if m_gep_thru and m_gep_thru.group(3) in alloca_i8_cast:
+            arr_ty, base_a = alloca_i8_cast[m_gep_thru.group(3)]
+            has_inb = bool(m_gep_thru.group(2))
+            idx_str = m_gep_thru.group(4)
+            if not has_inb:
+                m_arr_n = re.match(r"^\[(\d+)\s+x\s+i8\]$", arr_ty)
+                if m_arr_n and re.match(r"^-?\d+$", idx_str):
+                    if 0 <= int(idx_str) <= int(m_arr_n.group(1)):
+                        has_inb = True
+            inb_kw = " inbounds" if has_inb else ""
             p7d_out.append(
-                f"  {m_gep_thru.group(1)} = getelementptr inbounds {arr_ty}, {arr_ty}* {base_a}, i64 0, i64 {m_gep_thru.group(3)}"
+                f"  {m_gep_thru.group(1)} = getelementptr{inb_kw} {arr_ty}, {arr_ty}* {base_a}, i64 0, i64 {idx_str}"
             )
             changed = True
             continue
