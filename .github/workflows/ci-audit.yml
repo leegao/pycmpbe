@@ -36,6 +36,9 @@ jobs:
           restore-keys: |
             pycmpbe-oracle-cache-slp-
 
+      - name: Install test dependencies
+        run: pip install pyelftools capstone
+
       - name: Run unit tests
         id: unittests
         run: |
@@ -84,19 +87,19 @@ jobs:
           } >> "$GITHUB_STEP_SUMMARY"
           exit 0
 
-      - name: Run sweep-200 gap_finder to SLPVectorizerPass
+      - name: Run sweep-200 gap_finder to MaliSplitSelects
         if: steps.oracle_check.outputs.available == 'true'
         run: |
           set +e
           { time python3 -m mali_r54p3_cmpbe.tools.gap_finder \
               --corpus sweep-200 \
               --limit 100 \
-              --stop-at SLPVectorizerPass \
+              --stop-at MaliSplitSelects \
               --cache-dir oracle_cache \
               --out triage_check.md ; } 2> gap_finder_time.log
           GF_RC=$?
           {
-            echo "## Sweep-200 Gap Finder (\`--limit 100 --stop-at SLPVectorizerPass\`, exit=${GF_RC})"
+            echo "## Sweep-200 Gap Finder (\`--limit 100 --stop-at MaliSplitSelects\`, exit=${GF_RC})"
             echo '```text'
             cat gap_finder_time.log
             echo '```'

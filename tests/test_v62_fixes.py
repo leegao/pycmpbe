@@ -156,7 +156,9 @@ define void @__start(float %a, float %b) {
 """
         out, ch = run_mali_ic(ir)
         self.assertTrue(ch)
-        b7 = out.split("7:")[1]
+        # Block labels are renumbered by the pass (7: -> 3:), so anchor
+        # on the branch instead of the original label.
+        b7 = out[out.index("br i1"):]
         self.assertLess(b7.index("i32 372"), b7.index("i32 368"))
         self.assertLess(b7.index("i32 368"), b7.index("fmul "))
 

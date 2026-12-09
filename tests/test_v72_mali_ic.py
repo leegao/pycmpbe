@@ -73,7 +73,9 @@ class TestV72MaliIC(unittest.TestCase):
         )
         out, _ = run_mali_ic(ir)
         self.assertIn("select i1 %", out)
-        self.assertIn("i32 65536, i32 0", out)
+        # Condition is canonicalized to `icmp eq` (not %c0), so the
+        # select arms are swapped relative to the input form.
+        self.assertIn("i32 0, i32 65536", out)
         self.assertNotIn("lshr i32", out)
         self.assertNotIn("trunc i32", out)
 
@@ -102,7 +104,10 @@ class TestV72MaliIC(unittest.TestCase):
             "  call void @llvm.bifrost.st.output.f32(float %5, i32 0)"
         )
         out, _ = run_mali_ic(ir)
-        self.assertIn("fmul float %1, 2.000000e+00", out)
+        # fmul operand is %a (renumbered to %2; %1 is the block label):
+        # under %c0 the select is value-equivalent to %a, and both fmul
+        # uses are in %c0-true arms, so the select operand folds away.
+        self.assertIn("fmul float %2, 2.000000e+00", out)
 
 
 if __name__ == "__main__":

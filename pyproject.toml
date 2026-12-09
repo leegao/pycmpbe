@@ -9,6 +9,10 @@ description = "Bit-equivalent Python reference model of ARM Mali Valhall r54p3-0
 readme = "README.md"
 requires-python = ">=3.10"
 
+[project.optional-dependencies]
+# mali_r54p3_cmpbe.tools.re_lift (ELF parsing + AArch64 disassembly)
+re = ["pyelftools", "capstone"]
+
 [project.scripts]
 mali-r54p3-verify = "mali_r54p3_cmpbe.verify.oracle:verify_probes_live"
 

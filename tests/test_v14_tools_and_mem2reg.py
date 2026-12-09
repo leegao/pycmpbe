@@ -16,7 +16,7 @@ from mali_r54p3_cmpbe.tools.gap_finder import (
     classify_diff_signature,
     format_triage_markdown,
 )
-from mali_r54p3_cmpbe.tools.re_lift import ElfImage, harvest_trace_symbols
+from mali_r54p3_cmpbe.tools.re_lift import ElfImage, _ensure_re_env_on_path, harvest_trace_symbols
 
 
 class TestV14ReLiftAndGapFinder(unittest.TestCase):
@@ -36,6 +36,12 @@ class TestV14ReLiftAndGapFinder(unittest.TestCase):
         ddk = "third_party/prebuilts/ddk/libGLES_mali.so"
         if not os.path.isfile(ddk):
             self.skipTest("libGLES_mali.so not extracted")
+        _ensure_re_env_on_path()
+        try:
+            import capstone  # noqa: F401
+            import elftools  # noqa: F401
+        except ImportError:
+            self.skipTest("pyelftools/capstone not installed (pip install pyelftools capstone)")
         img = ElfImage(ddk)
         res = img.disasm_function(0x1D88F90, sym_map={0x1D88F90: "tls2alloca", 0x1DA1F10: "cmpbe_build_alloca"}, max_insns=220)
         self.assertEqual(res.symbol, "tls2alloca")
