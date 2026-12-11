@@ -1,30 +1,23 @@
 # LIR Early-Exit Divergence Triage (`sweep-200`)
 
-**Total:** 100 | **Runnable:** 98 | **LIR Exact:** 85/98 (86.7%) | **Diffs:** 13 | **Errors:** 2 | **Elapsed:** 351.67s
+**Total:** 100 | **Runnable:** 98 | **LIR Exact:** 90/98 (91.8%) | **Diffs:** 8 | **Errors:** 2 | **Elapsed:** 366.03s
 
 ## First-Divergence Clusters
 
 | Count | Pass (occ) | Signature | Example Shaders |
 | ---: | :--- | :--- | :--- |
-| 1 | `MaliIC` (occ=1) | `line-diff(br i1 %10, label %736, label vs br i1 %10, label %746, label)` | `d8e271e1c6ec042afb76` |
 | 1 | `MaliIC` (occ=1) | `line-diff(br i1 %10, label %929, label vs br i1 %10, label %926, label)` | `d7b05c5b0805a28195a4` |
 | 1 | `MaliIC` (occ=1) | `line-diff(br i1 %10, label %942, label vs br i1 %10, label %954, label)` | `df11858037b5515813ea` |
-| 1 | `MaliIC` (occ=1) | `line-diff(br i1 %10, label %976, label vs br i1 %10, label %980, label)` | `d7d2e24f9273a77896e2` |
-| 1 | `MaliIC` (occ=1) | `line-diff(br i1 %8, label %1970, label vs br i1 %8, label %1966, label)` | `d7d2b692f1100b1f5558` |
-| 1 | `MaliIC` (occ=1) | `line-diff(br i1 %9, label %1002, label vs br i1 %9, label %1005, label)` | `d7da6b6ccece3ef064df` |
+| 1 | `MaliIC` (occ=1) | `line-diff(br i1 %10, label %979, label vs br i1 %10, label %980, label)` | `d7d2e24f9273a77896e2` |
+| 1 | `MaliIC` (occ=1) | `line-diff(br i1 %8, label %1983, label vs br i1 %8, label %1966, label)` | `d7d2b692f1100b1f5558` |
 | 1 | `MaliIC` (occ=1) | `op-mismatch(fadd vs fsub)` | `d3b3de2cfce30e5a7eea` |
 | 1 | `MaliIC` (occ=1) | `op-mismatch(shl vs fsub)` | `da706756bc1854f674c3` |
 | 1 | `MaliIC` (occ=1) | `ssa-id-shift(extractelement)` | `ddf8f19c87b32a9e0f3d` |
 | 1 | `MaliIndexAllocation` (occ=1) | `operand-diff(call)` | `d2195b26a9d5b48b5d85` |
-| 1 | `MaliOptimizeNode` (occ=3) | `line-diff(br i1 %73, label %2347, labe vs br i1 %73, label %2296, labe)` | `d78314fe884a13099fd0` |
-| 1 | `MaliUniformAllocation` (occ=1) | `line-diff(br i1 %833, label %895, labe vs %895 = call <3 x i32> @llvm.)` | `da91e6b05b31dbd8ad5d` |
-| 1 | `MaliUniformAllocation` (occ=1) | `operand-diff(call)` | `d1c1ab8d7e2ee8e377dc` |
 
 ## Per-Pass First-Divergence Totals
 
 | Pass (occ) | First-Divergence Count |
 | :--- | ---: |
-| `MaliIC` (occ=1) | 9 |
-| `MaliUniformAllocation` (occ=1) | 2 |
+| `MaliIC` (occ=1) | 7 |
 | `MaliIndexAllocation` (occ=1) | 1 |
-| `MaliOptimizeNode` (occ=3) | 1 |

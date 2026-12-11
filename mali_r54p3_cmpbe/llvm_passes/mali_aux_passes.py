@@ -610,6 +610,349 @@ def run_jump_threading(ir_text: str) -> tuple[str, bool]:
                                 break
                         if threaded:
                             break
+                elif len(b_preds) >= 3:
+                    # Case 3b: Multi-predecessor JumpThreadingPass::processBranchOnSameCond
+                    # when a dominating branch `br i1 cond_reg, label %dt, label %df` determines
+                    # cond_reg on every predecessor edge of b_lbl, with exactly one predecessor
+                    # p_solo taking solo_t and all others taking other_t.
+                    dom_map = _compute_dominators([l for l, _, _ in blocks], preds_map)
+                    known_edge_m: dict[str, str] = {}
+                    for d_lbl in dom_map.get(b_lbl, set()):
+                        if d_lbl == b_lbl:
+                            continue
+                        d_ins = blocks[by_lbl[d_lbl]][2]
+                        if not d_ins:
+                            continue
+                        mdc = _COND_BR_RE.match(d_ins[-1])
+                        if not mdc or mdc.group(1) != cond_reg:
+                            continue
+                        dt, df = mdc.group(2), mdc.group(3)
+                        if dt == df:
+                            continue
+                        if preds_map.get(dt) != [d_lbl] or preds_map.get(df) != [d_lbl]:
+                            continue
+                        cand_ke: dict[str, str] = {}
+                        for pl in b_preds:
+                            pl_doms = dom_map.get(pl, set())
+                            if dt in pl_doms:
+                                cand_ke[pl] = "true"
+                            elif df in pl_doms:
+                                cand_ke[pl] = "false"
+                        if len(cand_ke) == len(b_preds):
+                            known_edge_m = cand_ke
+                            break
+                    if len(known_edge_m) == len(b_preds):
+                        t_preds = [pl for pl in b_preds if known_edge_m[pl] == "true"]
+                        f_preds = [pl for pl in b_preds if known_edge_m[pl] == "false"]
+                        solo_cfg = None
+                        if len(t_preds) == 1 and len(f_preds) >= 2:
+                            solo_cfg = (t_preds[0], t_lbl, f_lbl, f_preds)
+                        elif len(f_preds) == 1 and len(t_preds) >= 2:
+                            solo_cfg = (f_preds[0], f_lbl, t_lbl, t_preds)
+                        if solo_cfg is not None:
+                            p_solo, solo_t, other_t, rem_preds = solo_cfg
+                            st_ins = blocks[by_lbl[solo_t]][2]
+                            ot_ins = blocks[by_lbl[other_t]][2]
+                            ps_ins = blocks[by_lbl[p_solo]][2]
+                            m_st_br = re.match(r"^br\s+label\s+%(\d+)$", st_ins[-1]) if st_ins else None
+                            if (
+                                preds_map.get(solo_t) == [b_lbl]
+                                and preds_map.get(other_t) == [b_lbl]
+                                and m_st_br
+                                and m_st_br.group(1) in by_lbl
+                                and ps_ins
+                                and re.match(rf"^br\s+label\s+%{re.escape(b_lbl)}\b", ps_ins[-1])
+                                and not any(_PHI_RE.match(x) for x in st_ins[:-1])
+                                and not any(_PHI_RE.match(x) for x in ot_ins[:-1])
+                            ):
+                                join_lbl = m_st_br.group(1)
+                                # Find max numeric reg currently in function for fresh SSAUpdater PHIs
+                                max_r = 0
+                                for _, _, bins_r in blocks:
+                                    for ins_r in bins_r:
+                                        for tok_r in _REG_USE_RE.findall(ins_r):
+                                            rv = int(tok_r[1:])
+                                            if rv > max_r:
+                                                max_r = rv
+                                next_r = max_r + 1000
+
+                                # Map b_lbl PHI -> val from p_solo
+                                solo_phi_val: dict[str, str] = {}
+                                for pdst, _, pairs in phis:
+                                    for v, pl in pairs:
+                                        if pl == p_solo:
+                                            solo_phi_val[pdst] = v
+                                            break
+
+                                # 1. Merge solo_t into p_solo (substituting any b_lbl PHI uses with solo_phi_val)
+                                def _sub_regs(line: str, repl: dict[str, str]) -> str:
+                                    if not repl:
+                                        return line
+                                    return _REG_USE_RE.sub(lambda mm: repl.get(mm.group(0), mm.group(0)), line)
+
+                                # Place merged p_solo+solo_t at solo_t's position (matching LLVM
+                                # MergeBlockIntoPredecessor / block list order when p_solo is moved).
+                                ps_idx = by_lbl[p_solo]
+                                st_idx = by_lbl[solo_t]
+                                ps_l, ps_h, ps_ins0 = blocks[ps_idx]
+                                merged_st = [_sub_regs(x, solo_phi_val) for x in st_ins]
+                                blocks[st_idx] = (ps_l, ps_h, ps_ins0[:-1] + merged_st)
+                                blocks[ps_idx] = (solo_t, "", [])
+
+                                # 2. Remove p_solo from b_lbl PHIs (LLVM removeIncomingValue swaps last
+                                #    entry into removed slot), folding trivial PHIs whose remaining
+                                #    incoming values are all identical, and merge other_t into b_lbl.
+                                new_b_phis: list[str] = []
+                                trivial_b_phi: dict[str, str] = {}
+                                for pdst, pty, pairs in phis:
+                                    upd = list(pairs)
+                                    for idx_p in range(len(upd)):
+                                        if upd[idx_p][1] == p_solo:
+                                            upd[idx_p] = upd[-1]
+                                            upd.pop()
+                                            break
+                                    uniq_v = {v for v, _ in upd if v != pdst}
+                                    if len(uniq_v) == 1:
+                                        trivial_b_phi[pdst] = next(iter(uniq_v))
+                                    else:
+                                        ptxt = ", ".join(f"[ {v}, %{pl} ]" for v, pl in upd)
+                                        new_b_phis.append(f"{pdst} = phi {pty} {ptxt}")
+                                new_b_preds = [pr for pr in b_preds if pr != p_solo]
+                                new_b_hdr = f"{b_lbl}: ; preds = " + ", ".join(f"%{pr}" for pr in new_b_preds)
+                                blocks[b_idx] = (b_lbl, new_b_hdr, new_b_phis + ot_ins)
+
+                                # Update any PHIs/headers in other_t's successors: other_t -> b_lbl
+                                for oi, (olbl, ohdr, oins) in enumerate(blocks):
+                                    if olbl in (solo_t, other_t):
+                                        continue
+                                    o_changed = False
+                                    new_oins = list(oins)
+                                    for ii_o, ins_o in enumerate(new_oins):
+                                        mpo = _PHI_RE.match(ins_o)
+                                        if not mpo:
+                                            break
+                                        opairs = [(v.strip(), pl) for v, pl in _PHI_PAIR_RE.findall(mpo.group(3))]
+                                        if any(pl == other_t for _, pl in opairs):
+                                            opairs = [(v, b_lbl if pl == other_t else pl) for v, pl in opairs]
+                                            ptxt = ", ".join(f"[ {v}, %{pl} ]" for v, pl in opairs)
+                                            new_oins[ii_o] = f"{mpo.group(1)} = phi {mpo.group(2)} {ptxt}"
+                                            o_changed = True
+                                    new_ohdr = ohdr
+                                    if ohdr and re.search(rf"%{re.escape(other_t)}\b", ohdr):
+                                        new_ohdr = re.sub(rf"%{re.escape(other_t)}\b", f"%{b_lbl}", ohdr)
+                                        o_changed = True
+                                    if o_changed:
+                                        blocks[oi] = (olbl, new_ohdr, new_oins)
+
+                                # 3. Update join_lbl existing PHIs: solo_t -> p_solo, and get pred order
+                                j_idx = by_lbl[join_lbl]
+                                j_l, j_h, j_ins = blocks[j_idx]
+                                new_j_phis: list[str] = []
+                                j_rest_idx = 0
+                                join_pred_order: list[str] = []
+                                for ji, jins in enumerate(j_ins):
+                                    mpj = _PHI_RE.match(jins)
+                                    if not mpj:
+                                        j_rest_idx = ji
+                                        break
+                                    jpairs = [(v.strip(), pl) for v, pl in _PHI_PAIR_RE.findall(mpj.group(3))]
+                                    jpairs = [(v, p_solo if pl == solo_t else pl) for v, pl in jpairs]
+                                    if not join_pred_order:
+                                        join_pred_order = [pl for _, pl in jpairs]
+                                    ptxt = ", ".join(f"[ {v}, %{pl} ]" for v, pl in jpairs)
+                                    new_j_phis.append(f"{mpj.group(1)} = phi {mpj.group(2)} {ptxt}")
+                                else:
+                                    j_rest_idx = len(j_ins)
+                                if not join_pred_order:
+                                    join_pred_order = [p_solo if pr == solo_t else pr for pr in preds_map.get(join_lbl, [])]
+                                other_join_preds = [pr for pr in join_pred_order if pr != p_solo]
+
+                                # Remove dead blocks solo_t and other_t before recomputing post-edit doms
+                                blocks[j_idx] = (j_l, j_h, new_j_phis + j_ins[j_rest_idx:])
+                                blocks = [blk for blk in blocks if blk[0] not in (solo_t, other_t)]
+                                new_by_lbl = {l: idx for idx, (l, _, _) in enumerate(blocks)}
+                                new_preds_map = _compute_preds(blocks)
+                                new_dom_map = _compute_dominators([l for l, _, _ in blocks], new_preds_map)
+
+                                # 4. SSAUpdater: for each PHI in b_lbl used in join_lbl (non-PHI) or
+                                #    blocks dominated by join_lbl, prepend a new PHI at join_lbl->begin()
+                                #    and rewrite those uses.
+                                dom_by_join = {l for l, dset in new_dom_map.items() if join_lbl in dset}
+                                used_in_dom_join: set[str] = set()
+                                for olbl in dom_by_join:
+                                    oins = blocks[new_by_lbl[olbl]][2]
+                                    for ins_o in oins:
+                                        if olbl == join_lbl and _PHI_RE.match(ins_o):
+                                            continue
+                                        eqp = ins_o.find(" = ")
+                                        rhs_o = ins_o[eqp + 3 :] if eqp != -1 else ins_o
+                                        used_in_dom_join.update(_REG_USE_RE.findall(rhs_o))
+
+                                repl_map: dict[str, str] = {}
+                                prepended_j_phis: list[str] = []
+                                for pdst, pty, _ in phis:
+                                    if pdst in used_in_dom_join and pdst in solo_phi_val:
+                                        new_reg = f"%{next_r}"
+                                        next_r += 1
+                                        b_val = trivial_b_phi.get(pdst, pdst)
+                                        jp_list = [(solo_phi_val[pdst], p_solo)] + [(b_val, pr) for pr in other_join_preds]
+                                        ptxt = ", ".join(f"[ {v}, %{pl} ]" for v, pl in jp_list)
+                                        prepended_j_phis.insert(0, f"{new_reg} = phi {pty} {ptxt}")
+                                        repl_map[pdst] = new_reg
+
+                                if repl_map:
+                                    for olbl in dom_by_join:
+                                        oi = new_by_lbl[olbl]
+                                        ol, oh, oins = blocks[oi]
+                                        upd_oins = []
+                                        for ins_o in oins:
+                                            if olbl == join_lbl and _PHI_RE.match(ins_o):
+                                                upd_oins.append(ins_o)
+                                            else:
+                                                eqp = ins_o.find(" = ")
+                                                if eqp != -1:
+                                                    lhs_o, rhs_o = ins_o[: eqp + 3], ins_o[eqp + 3 :]
+                                                    upd_oins.append(lhs_o + _sub_regs(rhs_o, repl_map))
+                                                else:
+                                                    upd_oins.append(_sub_regs(ins_o, repl_map))
+                                        blocks[oi] = (ol, oh, upd_oins)
+                                if trivial_b_phi:
+                                    for oi_t, (ol_t, oh_t, oins_t) in enumerate(blocks):
+                                        upd_t = []
+                                        for ins_t in oins_t:
+                                            eqp_t = ins_t.find(" = ")
+                                            if eqp_t != -1:
+                                                upd_t.append(ins_t[: eqp_t + 3] + _sub_regs(ins_t[eqp_t + 3 :], trivial_b_phi))
+                                            else:
+                                                upd_t.append(_sub_regs(ins_t, trivial_b_phi))
+                                        blocks[oi_t] = (ol_t, oh_t, upd_t)
+
+                                j_idx2 = new_by_lbl[join_lbl]
+                                jl2, jh2, jins2 = blocks[j_idx2]
+                                new_jh2 = re.sub(rf"%{re.escape(solo_t)}\b", f"%{p_solo}", jh2) if jh2 else jh2
+                                blocks[j_idx2] = (jl2, new_jh2, prepended_j_phis + jins2)
+                                changed = True
+                                threaded = True
+                                break
+                        if threaded:
+                            break
+
+            # Case 4: JumpThreadingPass::TryToUnfoldSelectInCurrBB
+            # When b_lbl has a single `phi i1` whose incoming values are all constant `false`
+            # (or all `true`) except one unconditional-branch predecessor `p_var` supplying
+            # `%var_cond`, and that PHI feeds a single `select i1 %phi, T %tv, T %fv` in b_lbl
+            # (with at most 1 pure pre-select instruction computing the constant-edge value),
+            # unfold the select into a branch in `p_var` + split block + PHI in `tail_lbl`.
+            if cond_phi_map is None and len(phis) == 1 and phis[0][1].strip() == "i1":
+                phi_dst, _, phi_pairs = phis[0]
+                sel_idx = None
+                sel_m = None
+                for ni, nins in enumerate(non_phi_body):
+                    ms = re.match(
+                        rf"^(%\d+)\s*=\s*select\s+i1\s+{re.escape(phi_dst)},\s*([a-z0-9<> x*]+?)\s+([^,]+),\s*[a-z0-9<> x*]+?\s+(.+)$",
+                        nins,
+                    )
+                    if ms:
+                        sel_idx = ni
+                        sel_m = ms
+                        break
+                if sel_m is not None and sel_idx <= 1:
+                    const_vals = {v for v, _ in phi_pairs if v in ("true", "false")}
+                    var_pairs = [(v, pl) for v, pl in phi_pairs if v not in ("true", "false")]
+                    if len(const_vals) == 1 and len(var_pairs) == 1 and next(iter(const_vals)) == "false":
+                        var_cond, p_var = var_pairs[0]
+                        if p_var in by_lbl and p_var != b_lbl:
+                            pv_idx = by_lbl[p_var]
+                            pv_l, pv_h, pv_ins = blocks[pv_idx]
+                            if pv_ins and re.match(rf"^br\s+label\s+%{re.escape(b_lbl)}\b", pv_ins[-1]):
+                                # Verify phi_dst is only used by the select
+                                phi_uses = 0
+                                for _, _, bins_u in blocks:
+                                    for ins_u in bins_u:
+                                        eq_u = ins_u.find(" = ")
+                                        rhs_u = ins_u[eq_u + 3 :] if eq_u != -1 else ins_u
+                                        phi_uses += _REG_USE_RE.findall(rhs_u).count(phi_dst)
+                                sel_dst, sel_ty, sel_tv, sel_fv = (
+                                    sel_m.group(1),
+                                    sel_m.group(2).strip(),
+                                    sel_m.group(3).strip(),
+                                    sel_m.group(4).strip(),
+                                )
+                                pre_sel = non_phi_body[:sel_idx]
+                                post_sel = non_phi_body[sel_idx + 1 :]
+                                # Verify pre_sel (if present) is a pure instruction defining sel_fv
+                                pre_ok = True
+                                cloned_fv = sel_fv
+                                cloned_pre: list[str] = []
+                                max_r = 0
+                                for _, _, bins_r in blocks:
+                                    for ins_r in bins_r:
+                                        for tok_r in _REG_USE_RE.findall(ins_r):
+                                            rv = int(tok_r[1:])
+                                            if rv > max_r:
+                                                max_r = rv
+                                next_r = max_r + 1000
+                                if pre_sel:
+                                    mp_pre = _DEF_RE.match(pre_sel[0])
+                                    if not mp_pre or mp_pre.group(1) != sel_fv:
+                                        pre_ok = False
+                                    else:
+                                        cloned_fv = f"%{next_r}"
+                                        next_r += 1
+                                        cloned_pre = [f"{cloned_fv} = {mp_pre.group(2)}"]
+                                if phi_uses == 1 and pre_ok:
+                                    split_lbl = str(next_r)
+                                    next_r += 1
+                                    tail_lbl = str(next_r)
+                                    next_r += 1
+                                    # Build updated b_lbl (preserve LLVM use-list pred order from phi_pairs excluding p_var)
+                                    new_b_preds = [pl for _, pl in phi_pairs if pl != p_var]
+                                    new_b_hdr = f"{b_lbl}: ; preds = " + ", ".join(f"%{pr}" for pr in new_b_preds)
+                                    b_head_block = (b_lbl, new_b_hdr, pre_sel + [f"br label %{tail_lbl}"])
+                                    # Build updated p_var (moved right after b_lbl)
+                                    pv_block = (
+                                        p_var,
+                                        pv_h,
+                                        pv_ins[:-1] + cloned_pre + [f"br i1 {var_cond}, label %{split_lbl}, label %{tail_lbl}"],
+                                    )
+                                    split_block = (split_lbl, f"{split_lbl}: ; preds = %{p_var}", [f"br label %{tail_lbl}"])
+                                    new_sel_phi = (
+                                        f"{sel_dst} = phi {sel_ty} "
+                                        f"[ {sel_tv}, %{split_lbl} ], [ {cloned_fv}, %{p_var} ], [ {sel_fv}, %{b_lbl} ]"
+                                    )
+                                    tail_block = (
+                                        tail_lbl,
+                                        f"{tail_lbl}: ; preds = %{b_lbl}, %{p_var}, %{split_lbl}",
+                                        [new_sel_phi] + post_sel + [b_insns[-1]],
+                                    )
+                                    # Update all PHIs and headers referencing b_lbl as a predecessor -> tail_lbl
+                                    new_blocks_c4: list[tuple[str, str, list[str]]] = []
+                                    for oi, (olbl, ohdr, oins) in enumerate(blocks):
+                                        if olbl == p_var:
+                                            continue
+                                        if olbl == b_lbl:
+                                            new_blocks_c4.extend([b_head_block, pv_block, split_block, tail_block])
+                                            continue
+                                        upd_oins = list(oins)
+                                        for ii_o, ins_o in enumerate(upd_oins):
+                                            mpo = _PHI_RE.match(ins_o)
+                                            if not mpo:
+                                                break
+                                            opairs = [(v.strip(), pl) for v, pl in _PHI_PAIR_RE.findall(mpo.group(3))]
+                                            if any(pl == b_lbl for _, pl in opairs):
+                                                opairs = [(v, tail_lbl if pl == b_lbl else pl) for v, pl in opairs]
+                                                ptxt = ", ".join(f"[ {v}, %{pl} ]" for v, pl in opairs)
+                                                upd_oins[ii_o] = f"{mpo.group(1)} = phi {mpo.group(2)} {ptxt}"
+                                        upd_ohdr = (
+                                            re.sub(rf"%{re.escape(b_lbl)}\b", f"%{tail_lbl}", ohdr)
+                                            if ohdr
+                                            else ohdr
+                                        )
+                                        new_blocks_c4.append((olbl, upd_ohdr, upd_oins))
+                                    blocks = new_blocks_c4
+                                    changed = True
+                                    threaded = True
+                                    break
 
             if not cond_phi_map:
                 continue
@@ -1871,15 +2214,40 @@ def _run_mali_find_best_block_pre_ua(ir_text: str) -> tuple[str, bool]:
 
     changed = False
 
+    # Compute post-dominators (reverse CFG from exit blocks) for safe hoisting
+    succs: dict[str, list[str]] = {lbl: [] for lbl in block_order}
+    for lbl in block_order:
+        for pr in preds.get(lbl, []):
+            if pr in succs and lbl not in succs[pr]:
+                succs[pr].append(lbl)
+    all_blks_set = set(block_order)
+    pdom: dict[str, set[str]] = {
+        lbl: ({lbl} if not succs[lbl] else set(all_blks_set))
+        for lbl in block_order
+    }
+    pdom_changed = True
+    while pdom_changed:
+        pdom_changed = False
+        for lbl in reversed(block_order):
+            s_list = succs[lbl]
+            if not s_list:
+                continue
+            new_pd = {lbl} | set.intersection(*(pdom[s] for s in s_list))
+            if new_pd != pdom[lbl]:
+                pdom[lbl] = new_pd
+                pdom_changed = True
+
     # 1. hoistSingleInst (0x244bca0): hoist st.cvt.* chains from a post-dominating exit
-    #    block into the entry block when every operand is either already defined in entry %0,
-    #    a constant, or a recursively hoistable pure instruction in the exit block.
+    #    block into the deepest dominating block that defines all external operands (or
+    #    entry %0 if all operands are constants/pure exit-block instructions), provided
+    #    the target block is post-dominated by the exit block and not in a loop.
     entry_lbl = block_order[0]
-    entry_defs: set[str] = set()
-    for _eins in blocks[0][2]:
-        _emd = _DEF_RE.match(_eins)
-        if _emd:
-            entry_defs.add(_emd.group(1))
+    def_blk: dict[str, str] = {}
+    for _lbl, _, _bins in blocks:
+        for _eins in _bins:
+            _emd = _DEF_RE.match(_eins)
+            if _emd:
+                def_blk[_emd.group(1)] = _lbl
     _HOISTABLE_KEYS = (
         "@llvm.bifrost.get.internal.vertex.id()",
         "@llvm.bifrost.lea.attr.",
@@ -1899,15 +2267,12 @@ def _run_mali_find_best_block_pre_ua(ir_text: str) -> tuple[str, bool]:
         if not b_insns or not b_insns[-1].startswith("ret "):
             continue
         blk_defs: dict[str, int] = {}
-        blk_uses: dict[str, int] = {}
         for ii, ins in enumerate(b_insns):
             md = _DEF_RE.match(ins)
             if md:
                 blk_defs[md.group(1)] = ii
-            rhs = md.group(2) if md else ins
-            for tok in _REG_USE_RE.findall(rhs):
-                blk_uses[tok] = blk_uses.get(tok, 0) + 1
-        hoist_indices: set[int] = set()
+        b_doms = dom.get(b_lbl, set())
+        hoist_target: dict[int, str] = {}
         hoist_order: list[int] = []
         for ii, ins in enumerate(b_insns):
             mst = re.match(
@@ -1919,6 +2284,7 @@ def _run_mali_find_best_block_pre_ua(ir_text: str) -> tuple[str, bool]:
             # Mirror Mali::FindBestBlock::hoistOperands (0x244bca0): post-order DFS of operands
             chain_order: list[int] = []
             visited_c: set[int] = set()
+            ext_doms: set[str] = set()
             ok = True
 
             def _dfs_hoist(idx_i: int) -> None:
@@ -1933,25 +2299,46 @@ def _run_mali_find_best_block_pre_ua(ir_text: str) -> tuple[str, bool]:
                 md_c = _DEF_RE.match(dins)
                 rhs_c = md_c.group(2) if md_c else dins
                 for tok in _REG_USE_RE.findall(rhs_c):
-                    if tok in entry_defs:
-                        continue
-                    if tok not in blk_defs:
-                        ok = False
-                        return
-                    _dfs_hoist(blk_defs[tok])
+                    if tok in blk_defs:
+                        _dfs_hoist(blk_defs[tok])
+                    else:
+                        db = def_blk.get(tok, entry_lbl)
+                        if db == b_lbl or db not in b_doms:
+                            ok = False
+                            return
+                        ext_doms.add(db)
                 chain_order.append(idx_i)
 
             _dfs_hoist(ii)
             if ok:
-                for ci in chain_order:
-                    if ci not in hoist_indices:
-                        hoist_indices.add(ci)
-                        hoist_order.append(ci)
-        if hoist_indices:
-            hoisted_insns = [b_insns[ii] for ii in hoist_order]
-            e_lbl, e_hdr, e_insns = blocks[0]
-            blocks[0] = (e_lbl, e_hdr, e_insns[:-1] + hoisted_insns + [e_insns[-1]])
-            blocks[b_idx] = (b_lbl, b_hdr, [ins for ii, ins in enumerate(b_insns) if ii not in hoist_indices])
+                target_lbl = (
+                    max(ext_doms, key=lambda d: len(dom.get(d, set())))
+                    if ext_doms
+                    else entry_lbl
+                )
+                if (
+                    target_lbl != b_lbl
+                    and target_lbl not in loop_blocks
+                    and b_lbl in pdom.get(target_lbl, set())
+                    and blocks[by_lbl[target_lbl]][2]
+                ):
+                    for ci in chain_order:
+                        if ci not in hoist_target:
+                            hoist_target[ci] = target_lbl
+                            hoist_order.append(ci)
+                        else:
+                            prev_t = hoist_target[ci]
+                            if len(dom.get(target_lbl, set())) < len(dom.get(prev_t, set())):
+                                hoist_target[ci] = target_lbl
+        if hoist_target:
+            by_target: dict[str, list[int]] = {}
+            for ci in hoist_order:
+                by_target.setdefault(hoist_target[ci], []).append(ci)
+            for t_lbl, ci_list in by_target.items():
+                t_idx = by_lbl[t_lbl]
+                tl, th, tinsns = blocks[t_idx]
+                blocks[t_idx] = (tl, th, tinsns[:-1] + [b_insns[ci] for ci in ci_list] + [tinsns[-1]])
+            blocks[b_idx] = (b_lbl, b_hdr, [ins for ii, ins in enumerate(b_insns) if ii not in hoist_target])
             changed = True
 
     # 2. trySink (0x244e0a0) driven by Mali::FindBestBlock::run (0x244f0fc..0x244f43c):
@@ -2171,7 +2558,26 @@ def run_mali_hoist_atest(ir_text: str) -> tuple[str, bool]:
                         return True
                 return False
 
+            def _is_pure_intra(instr: str) -> bool:
+                md_p = _DEF_RE.match(instr)
+                if not md_p:
+                    return False
+                rhs_p = md_p.group(2)
+                if rhs_p.startswith(("phi ", "alloca ", "load ", "store ", "br ", "ret ", "switch ", "unreachable")):
+                    return False
+                if rhs_p.startswith("call "):
+                    if any(k in rhs_p for k in (
+                        "@llvm.bifrost.st.", "@llvm.bifrost.blend", "@llvm.bifrost.atest",
+                        "@llvm.bifrost.discard", "@llvm.bifrost.tex", "@llvm.bifrost.ld.attr",
+                        "@llvm.bifrost.ld.var", "@llvm.bifrost.get.sample.position.array",
+                        "@llvm.bifrost.get.buffer.of", "@llvm.bifrost.get.attribute.index",
+                    )):
+                        return False
+                return True
+
             target_lbl: Optional[str] = None
+            blocked_pair: Optional[tuple[str, str]] = None
+            stopped_by_btw = False
             cur_h = b_lbl
             while True:
                 strict_d = dom.get(cur_h, set()) - {cur_h}
@@ -2194,13 +2600,15 @@ def run_mali_hoist_atest(ir_text: str) -> tuple[str, bool]:
                     for pr in preds.get(cb, []):
                         if pr not in btw and pr != idom_h:
                             wl_chk.append(pr)
-                blocked = any(_has_mem_barrier(cb) for cb in btw)
-                if not blocked:
-                    if cur_h == b_lbl:
-                        blocked = _has_mem_barrier(cur_h, stop_idx=li)
-                    else:
-                        blocked = _has_mem_barrier(cur_h)
-                if blocked:
+                if any(_has_mem_barrier(cb) for cb in btw):
+                    stopped_by_btw = True
+                    break
+                cur_blocked = (
+                    _has_mem_barrier(cur_h, stop_idx=li)
+                    if cur_h == b_lbl
+                    else _has_mem_barrier(cur_h)
+                )
+                if cur_blocked:
                     break
                 target_lbl = idom_h
                 cur_h = idom_h
@@ -2208,7 +2616,80 @@ def run_mali_hoist_atest(ir_text: str) -> tuple[str, bool]:
                 moved = b_insns.pop(li)
                 t_idx = by_lbl[target_lbl]
                 t_lbl, t_hdr, t_insns = blocks[t_idx]
-                blocks[t_idx] = (t_lbl, t_hdr, t_insns[:-1] + [moved, t_insns[-1]])
+                t_strict_d0 = dom.get(target_lbl, set()) - {target_lbl}
+                s2_idom = (
+                    max(t_strict_d0, key=lambda d: len(dom.get(d, set())))
+                    if t_strict_d0
+                    else None
+                )
+                # Mirror 0x244c7f0 (0x244cd4c..0x244d39c): when hoisting atest into target_lbl
+                # across >= 3 blocks in the dom chain (target_lbl has a strict idom s2_idom
+                # distinct from b_lbl), sink pure non-pre-used insns in target_lbl after atest
+                # (keeping memory barriers like store + their operand chains before atest) and
+                # sink pure terminator-operand insns in s2_idom before its terminator.
+                if stopped_by_btw and s2_idom is not None and s2_idom != b_lbl and _has_mem_barrier(target_lbl):
+                    blocked_pair = (target_lbl, s2_idom)
+                if blocked_pair is not None and blocked_pair[0] == target_lbl:
+                    # Sink 1 on target_lbl (0x244cf1c..0x244cf78): split after atest;
+                    # walk pre-atest insns backwards, moving pure insns with no remaining
+                    # users in pre-atest to right after atest (preserving relative order).
+                    pre_ins = list(t_insns[:-1])
+                    post_ins: list[str] = []
+                    term_ins = t_insns[-1]
+                    for idx_b in range(len(pre_ins) - 1, -1, -1):
+                        cand = pre_ins[idx_b]
+                        if not _is_pure_intra(cand):
+                            continue
+                        creg = _DEF_RE.match(cand).group(1)
+                        used_in_pre = False
+                        for rem in pre_ins[idx_b + 1 :]:
+                            rmd = _DEF_RE.match(rem)
+                            rrhs = rmd.group(2) if rmd else rem
+                            if creg in _REG_USE_RE.findall(rrhs):
+                                used_in_pre = True
+                                break
+                        if not used_in_pre:
+                            post_ins.insert(0, pre_ins.pop(idx_b))
+                    blocks[t_idx] = (t_lbl, t_hdr, pre_ins + [moved] + post_ins + [term_ins])
+                    # Sink 2 on idom_h (0x244ce4c..0x244d410): split before terminator;
+                    # seed worklist with same-block operands of terminator, walk backwards
+                    # moving pure worklist insns with no remaining users in head to tail.
+                    s2_lbl = blocked_pair[1]
+                    s2_idx = by_lbl[s2_lbl]
+                    s2_l, s2_h, s2_ins = blocks[s2_idx]
+                    s2_head = list(s2_ins[:-1])
+                    s2_term = s2_ins[-1]
+                    s2_defs = {
+                        _DEF_RE.match(x).group(1)
+                        for x in s2_head
+                        if _DEF_RE.match(x)
+                    }
+                    wl_s2 = {r for r in _REG_USE_RE.findall(s2_term) if r in s2_defs}
+                    s2_tail: list[str] = []
+                    for idx_b in range(len(s2_head) - 1, -1, -1):
+                        cand = s2_head[idx_b]
+                        if not _is_pure_intra(cand):
+                            continue
+                        cmd = _DEF_RE.match(cand)
+                        creg = cmd.group(1)
+                        if creg not in wl_s2:
+                            continue
+                        used_in_head = False
+                        for rem in s2_head[idx_b + 1 :]:
+                            rmd = _DEF_RE.match(rem)
+                            rrhs = rmd.group(2) if rmd else rem
+                            if creg in _REG_USE_RE.findall(rrhs):
+                                used_in_head = True
+                                break
+                        if not used_in_head:
+                            wl_s2.discard(creg)
+                            for op_r in _REG_USE_RE.findall(cmd.group(2)):
+                                if op_r in s2_defs:
+                                    wl_s2.add(op_r)
+                            s2_tail.insert(0, s2_head.pop(idx_b))
+                    blocks[s2_idx] = (s2_l, s2_h, s2_head + s2_tail + [s2_term])
+                else:
+                    blocks[t_idx] = (t_lbl, t_hdr, t_insns[:-1] + [moved, t_insns[-1]])
                 changed = True
                 # Mirror FindBestBlock::run (0x244f734) -> sinkArith(DstBB=target_lbl, SrcBB=idom(target_lbl)) (0x244c4f0):
                 # Find immediate dominator SrcBB of target_lbl; collect blocks between SrcBB and target_lbl

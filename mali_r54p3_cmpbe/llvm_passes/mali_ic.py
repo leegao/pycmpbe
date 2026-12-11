@@ -896,11 +896,11 @@ def run_mali_ic(ir_text: str, *, after_pilot: bool = False) -> tuple[str, bool]:
     """Run MaliIC instruction-combining rules on @__start to fixed point (InstCombinerImpl::run)."""
     any_changed = False
     cur = ir_text
-    for _ in range(8):
-        nxt, ch = _run_mali_ic_once(cur, allow_bc_commute=False, after_pilot=after_pilot)
+    for _iter_idx in range(8):
+        nxt, ch = _run_mali_ic_once(cur, allow_bc_commute=False, after_pilot=after_pilot, is_first_iter=(_iter_idx == 0))
         if not ch:
             if "= bitcast " in cur and ("= phi " in cur or "= select " in cur):
-                nxt2, ch2 = _run_mali_ic_once(cur, allow_bc_commute=True, after_pilot=after_pilot)
+                nxt2, ch2 = _run_mali_ic_once(cur, allow_bc_commute=True, after_pilot=after_pilot, is_first_iter=False)
                 if ch2:
                     cur = nxt2
                     any_changed = True
@@ -914,7 +914,7 @@ def run_mali_ic(ir_text: str, *, after_pilot: bool = False) -> tuple[str, bool]:
     return cur, any_changed
 
 
-def _run_mali_ic_once(ir_text: str, allow_bc_commute: bool = True, after_pilot: bool = False) -> tuple[str, bool]:
+def _run_mali_ic_once(ir_text: str, allow_bc_commute: bool = True, after_pilot: bool = False, is_first_iter: bool = True) -> tuple[str, bool]:
     """Single iteration of MaliIC instruction-combining rules on @__start."""
     m = re.search(r"(define void @__start\(\)[^{]*\{\n)(.*?)(\n\})", ir_text, re.S)
     if not m:
@@ -2041,7 +2041,9 @@ def _run_mali_ic_once(ir_text: str, allow_bc_commute: bool = True, after_pilot: 
                         if cf is not None:
                             return cf
                         return None
-                    # Check if every incoming arm is either directly _unbc-able or a single-use select of _unbc-able arms
+                    # Upstream InstCombinerImpl::foldOpIntoPhi(BitCastInst) only folds when
+                    # every incoming arm is directly _unbc-able (bitcast float->i32, const, undef,
+                    # or poison); it does not look through SelectInsts.
                     can_fold_phi = True
                     new_phi_pairs: list[tuple[str, str]] = []
                     sels_to_convert: list[tuple[str, int, str, str, str]] = []
@@ -2049,18 +2051,6 @@ def _run_mali_ic_once(ir_text: str, allow_bc_commute: bool = True, after_pilot: 
                         uv = _unbc_phi_arm(pv)
                         if uv is not None:
                             new_phi_pairs.append((uv, pb))
-                        elif pv in sel_defs and _uses_g.get(pv, 0) == 1 and sel_defs[pv][1] == "i32":
-                            sc, _, sa, sb = sel_defs[pv]
-                            _has_bc_arm = (sa in bc_defs) or (sb in bc_defs)
-                            _sa_ok = (sa not in bc_defs) or _uses_g.get(sa, 0) == 1
-                            _sb_ok = (sb not in bc_defs) or _uses_g.get(sb, 0) == 1
-                            ua, ub = (_unbc_phi_arm(sa), _unbc_phi_arm(sb)) if (_has_bc_arm and _sa_ok and _sb_ok) else (None, None)
-                            if ua is not None and ub is not None:
-                                sels_to_convert.append((pv, sel_line_idx[pv], sc, ua, ub))
-                                new_phi_pairs.append((pv, pb))
-                            else:
-                                can_fold_phi = False
-                                break
                         else:
                             can_fold_phi = False
                             break
@@ -2368,6 +2358,174 @@ def _run_mali_ic_once(ir_text: str, allow_bc_commute: bool = True, after_pilot: 
         new_work = _replace_ssa(new_work, _bc_dst, _bc_src)
         _2d_changed = True
         changed = True
+    # Symmetric InstCombinerImpl::foldOpIntoPhi(BitCastInst) for `bitcast float (phi float) to i32`
+    _fphis_2d: dict[str, tuple[int, list[tuple[str, str]]]] = {}
+    _f2i_2d: dict[str, tuple[int, str]] = {}
+    _i2f_2d_src: dict[str, str] = {}
+    for _i2df, _l2df in enumerate(new_work):
+        _s2df = _l2df.strip()
+        if not _s2df:
+            continue
+        _mfphi = re.match(r"^(%[a-zA-Z0-9_.]+)\s*=\s*phi\s+float\s+(.+)$", _s2df)
+        if _mfphi:
+            _fphis_2d[_mfphi.group(1)] = (
+                _i2df,
+                [(v.strip(), b) for v, b in re.findall(r"\[\s*([^,\]]+?)\s*,\s*%(\d+)\s*\]", _mfphi.group(2))],
+            )
+        _mf2i = re.match(r"^(%[a-zA-Z0-9_.]+)\s*=\s*bitcast\s+float\s+(%[a-zA-Z0-9_.]+)\s+to\s+i32$", _s2df)
+        if _mf2i:
+            _f2i_2d[_mf2i.group(1)] = (_i2df, _mf2i.group(2))
+        _mi2f = re.match(r"^(%[a-zA-Z0-9_.]+)\s*=\s*bitcast\s+i32\s+(%[a-zA-Z0-9_.]+)\s+to\s+float$", _s2df)
+        if _mi2f:
+            _i2f_2d_src[_mi2f.group(1)] = _mi2f.group(2)
+
+    def _f32_const_to_i32_str(tok: str) -> Optional[str]:
+        if tok == "0.000000e+00":
+            return "0"
+        if tok == "-0.000000e+00":
+            return "-2147483648"
+        if tok == "1.000000e+00":
+            return "1065353216"
+        return None
+
+    _sel_i32_2d: dict[str, tuple[str, str, str]] = {}
+    _sel_f32_2d: dict[str, str] = {}
+    _def_rhs_2d: dict[str, str] = {}
+    _phi_i32_2d_set: set[str] = set()
+    for _l2dx in new_work:
+        _s2dx = _l2dx.strip()
+        if not _s2dx:
+            continue
+        _mdx = re.match(r"^(%[a-zA-Z0-9_.]+)\s*=\s*(.+)$", _s2dx)
+        if _mdx:
+            _def_rhs_2d[_mdx.group(1)] = _mdx.group(2)
+        _msix = re.match(r"^(%[a-zA-Z0-9_.]+)\s*=\s*select\s+i1\s+(%[a-zA-Z0-9_.]+),\s*i32\s+([^,]+),\s*i32\s+(.+)$", _s2dx)
+        if _msix:
+            _sel_i32_2d[_msix.group(1)] = (_msix.group(2), _msix.group(3).strip(), _msix.group(4).strip())
+        _msfx = re.match(r"^(%[a-zA-Z0-9_.]+)\s*=\s*select\s+i1\s+(%[a-zA-Z0-9_.]+),\s*float\s+", _s2dx)
+        if _msfx:
+            _sel_f32_2d[_msfx.group(1)] = _msfx.group(2)
+        _mpix = re.match(r"^(%[a-zA-Z0-9_.]+)\s*=\s*phi\s+i32\s+", _s2dx)
+        if _mpix:
+            _phi_i32_2d_set.add(_mpix.group(1))
+
+    def _find_same_cond_fsel_root(val: str, cond: str, depth: int = 3) -> Optional[str]:
+        if val in _sel_f32_2d and _sel_f32_2d[val] == cond:
+            return val
+        if depth <= 0 or val not in _def_rhs_2d:
+            return None
+        rhs = _def_rhs_2d[val]
+        if not rhs.startswith(("fmul ", "fadd ", "fsub ", "fdiv ")):
+            return None
+        for op in re.findall(r"%[a-zA-Z0-9_.]+", rhs):
+            if op in _sel_f32_2d and _sel_f32_2d[op] == cond:
+                return val
+            r = _find_same_cond_fsel_root(op, cond, depth - 1)
+            if r is not None:
+                return r
+        return None
+
+    def _depends_on_same_cond_fsel(val: str, cond: str) -> bool:
+        root = _find_same_cond_fsel_root(val, cond)
+        if root is None:
+            return False
+        # Only preserve float domain if every sibling fmul->bitcast->select i32 consumer of `root`
+        # also has both arms as bitcast float->i32 (so the shared select can fully simplify away).
+        for _, u_fmul in _web_uses_map.get(root, []):
+            for _, u_bc in _web_uses_map.get(u_fmul, []):
+                if u_bc in _f2i_2d:
+                    for _, u_sel in _web_uses_map.get(u_bc, []):
+                        if u_sel in _sel_i32_2d:
+                            _, sa_s, sb_s = _sel_i32_2d[u_sel]
+                            other_s = sb_s if sa_s == u_bc else sa_s
+                            if other_s not in _f2i_2d:
+                                return False
+        return True
+
+    _f2i_2d_created: set[str] = set()
+    for _bc_dst, (_bc_li, _bc_src) in (list(_f2i_2d.items()) if is_first_iter else []):
+        if _bc_src not in _fphis_2d:
+            continue
+        _p_uses = _web_uses_map.get(_bc_src, [])
+        if len(_p_uses) != 1 or _p_uses[0][1] != _bc_dst:
+            continue
+        _bc_dst_uses = _web_uses_map.get(_bc_dst, [])
+        if any(_u_dst in _i2f_2d_src for _, _u_dst in _bc_dst_uses):
+            continue
+        if any(
+            _u_dst in _web_sels and any(_su in _i2f_2d_src for _, _su in _web_uses_map.get(_u_dst, []))
+            for _, _u_dst in _bc_dst_uses
+        ):
+            continue
+        # Guard against breaking float-domain select->phi->bitcast cancellation when the sibling
+        # arm is already a bitcast of a same-condition float select expression (d4ff409e, dd6b215a),
+        # while preserving eager phi-i32 folding when the sibling arm is not (d8e271e1).
+        _skip_sel_phi_cancel = False
+        for _, _u_dst in _bc_dst_uses:
+            if _u_dst in _sel_i32_2d:
+                _sc_u, _sa_u, _sb_u = _sel_i32_2d[_u_dst]
+                _other_u = _sb_u if _sa_u == _bc_dst else _sa_u
+                if _other_u in _f2i_2d and _depends_on_same_cond_fsel(_f2i_2d[_other_u][1], _sc_u):
+                    for _, _su_dst in _web_uses_map.get(_u_dst, []):
+                        if _su_dst in _phi_i32_2d_set and any(
+                            _pu in _i2f_2d_src for _, _pu in _web_uses_map.get(_su_dst, [])
+                        ):
+                            _skip_sel_phi_cancel = True
+                            break
+            if _skip_sel_phi_cancel:
+                break
+        if _skip_sel_phi_cancel:
+            continue
+        _p_li, _p_pairs = _fphis_2d[_bc_src]
+        if not _p_pairs or not new_work[_p_li].strip() or not new_work[_bc_li].strip():
+            continue
+        _has_cheap = False
+        _need_bc: list[tuple[int, str, str]] = []
+        _ok_2df = True
+        for _ai, (_av, _ab) in enumerate(_p_pairs):
+            if _av in _i2f_2d_src or _av in ("undef", "poison") or _f32_const_to_i32_str(_av) is not None:
+                _has_cheap = True
+            else:
+                _brng = _blk_ranges_2d.get(_ab)
+                if _brng is None:
+                    _ok_2df = False
+                    break
+                _term_i = _brng[1] - 1
+                while _term_i > _brng[0] and not new_work[_term_i].strip():
+                    _term_i -= 1
+                if not new_work[_term_i].splitlines()[-1].strip().startswith("br label %"):
+                    _ok_2df = False
+                    break
+                _need_bc.append((_ai, _av, _ab))
+        if not (_ok_2df and _has_cheap and _need_bc):
+            continue
+        _arm_map_f: dict[int, str] = {}
+        for _ai, _av, _ab in _need_bc:
+            _brng = _blk_ranges_2d[_ab]
+            _term_i = _brng[1] - 1
+            while _term_i > _brng[0] and not new_work[_term_i].strip():
+                _term_i -= 1
+            _new_bc = f"%_fop_f2i_{_p_li}_{_ai}"
+            _tlines = new_work[_term_i].splitlines()
+            new_work[_term_i] = "\n".join(_tlines[:-1] + [f"  {_new_bc} = bitcast float {_av} to i32", _tlines[-1]])
+            _arm_map_f[_ai] = _new_bc
+        _new_arms_f: list[str] = []
+        for _ai, (_av, _ab) in enumerate(_p_pairs):
+            if _ai in _arm_map_f:
+                _mv = _arm_map_f[_ai]
+            elif _av in _i2f_2d_src:
+                _mv = _i2f_2d_src[_av]
+            elif _av in ("undef", "poison"):
+                _mv = _av
+            else:
+                _mv = _f32_const_to_i32_str(_av) or _av
+            _new_arms_f.append(f"[ {_mv}, %{_ab} ]")
+        new_work[_p_li] = f"  {_bc_src} = phi i32 " + ", ".join(_new_arms_f)
+        _f2i_2d_created.add(_bc_src)
+        new_work[_bc_li] = ""
+        new_work = _replace_ssa(new_work, _bc_dst, _bc_src)
+        _2d_changed = True
+        changed = True
     if _2d_changed:
         new_work = [sub for ln in new_work for sub in ln.split("\n") if sub]
 
@@ -2509,7 +2667,8 @@ def _run_mali_ic_once(ir_text: str, allow_bc_commute: bool = True, after_pilot: 
             else:
                 _ok_2e = False
                 break
-        if not _ok_2e:
+        _num_bc_arms_2e = sum(1 for _av, _ in _p_pairs if _av in _bc_f2i_2e)
+        if not _ok_2e or _num_bc_arms_2e < 2:
             continue
         # Find end of PHI block right after _p_li
         _phi_end = _p_li + 1
@@ -2816,6 +2975,7 @@ def _run_mali_ic_once(ir_text: str, allow_bc_commute: bool = True, after_pilot: 
     #     - `phi T [ %v, %b1 ], [ %v, %b2 ], ...` -> `%v`
     _bc_f2i_2h: dict[str, tuple[int, str]] = {}
     _bc_i2f_2h: dict[str, tuple[int, str]] = {}
+    _i2f_cnt_2h: dict[str, int] = {}
     _use_2h: dict[str, int] = {}
     for _i2h, _l2h in enumerate(new_work):
         _s2h = _l2h.strip()
@@ -2827,6 +2987,7 @@ def _run_mali_ic_once(ir_text: str, allow_bc_commute: bool = True, after_pilot: 
         _mbih = re.match(r"^(%[a-zA-Z0-9_.]+)\s*=\s*bitcast\s+i32\s+(%[a-zA-Z0-9_.]+)\s+to\s+float$", _s2h)
         if _mbih:
             _bc_i2f_2h[_mbih.group(1)] = (_i2h, _mbih.group(2))
+            _i2f_cnt_2h[_mbih.group(2)] = _i2f_cnt_2h.get(_mbih.group(2), 0) + 1
         _md2h = re.match(r"^(%[a-zA-Z0-9_.]+)\s*=(.*)$", _s2h)
         _r2h = _md2h.group(2) if _md2h else _s2h
         for _rm2h in re.finditer(r"%[a-zA-Z0-9_.]+", _r2h):
@@ -2940,20 +3101,40 @@ def _run_mali_ic_once(ir_text: str, allow_bc_commute: bool = True, after_pilot: 
                 changed = True
                 continue
         _s2h = _l2h.strip()
+        _mbc_cancel_2h = re.match(r"^(%[a-zA-Z0-9_.]+)\s*=\s*bitcast\s+i32\s+(%[a-zA-Z0-9_.]+)\s+to\s+float$", _s2h)
+        if _mbc_cancel_2h and _mbc_cancel_2h.group(2) in _f2i_sel_2h:
+            _cd_2h, _cs_2h = _mbc_cancel_2h.groups()
+            new_work[_i2h] = ""
+            new_work = _replace_ssa(new_work, _cd_2h, _f2i_sel_2h[_cs_2h])
+            _use_2h[_cs_2h] = max(0, _use_2h.get(_cs_2h, 1) - 1)
+            _i2f_cnt_2h[_cs_2h] = max(0, _i2f_cnt_2h.get(_cs_2h, 1) - 1)
+            _2h_changed = True
+            changed = True
+            continue
         _msh = re.match(r"^(%[a-zA-Z0-9_.]+)\s*=\s*select\s+i1\s+(%[a-zA-Z0-9_.]+),\s*i32\s+(%[a-zA-Z0-9_.]+),\s*i32\s+(%[a-zA-Z0-9_.]+)$", _s2h)
         if _msh:
             _sd, _sc, _sa, _sb = _msh.groups()
-            if _sa in _bc_f2i_2h and _sb in _bc_f2i_2h and _use_2h.get(_sa, 0) == 1 and _use_2h.get(_sb, 0) == 1:
+            _eff_use_a = _use_2h.get(_sa, 0) - (_i2f_cnt_2h.get(_sa, 0) if _sa in _f2i_sel_2h else 0)
+            _eff_use_b = _use_2h.get(_sb, 0) - (_i2f_cnt_2h.get(_sb, 0) if _sb in _f2i_sel_2h else 0)
+            if _sa in _bc_f2i_2h and _sb in _bc_f2i_2h and _eff_use_a == 1 and _eff_use_b == 1:
                 _ia, _fa = _bc_f2i_2h[_sa]
                 _ib, _fb = _bc_f2i_2h[_sb]
-                if (_fa in _sel_f32_2h and _sel_f32_2h[_fa][1] == _sc) or (_fb in _sel_f32_2h and _sel_f32_2h[_fb][1] == _sc):
-                    continue
-                if _use_2h.get(_sa, 0) == 1:
-                    new_work[_ia] = ""
-                if _use_2h.get(_sb, 0) == 1:
-                    new_work[_ib] = ""
+                if _fa in _sel_f32_2h and _sel_f32_2h[_fa][1] == _sc:
+                    if _sel_f32_2h[_fa][2].startswith("%"):
+                        continue
+                    _fa = _sel_f32_2h[_fa][2]
+                if _fb in _sel_f32_2h and _sel_f32_2h[_fb][1] == _sc:
+                    if _sel_f32_2h[_fb][3].startswith("%"):
+                        continue
+                    _fb = _sel_f32_2h[_fb][3]
+                if _eff_use_a == 1:
+                    new_work[_ia] = new_work[_ia].rsplit("\n", 1)[0] if "\n" in new_work[_ia] else ""
+                if _eff_use_b == 1:
+                    new_work[_ib] = new_work[_ib].rsplit("\n", 1)[0] if "\n" in new_work[_ib] else ""
                 _fsel = f"%_fsel_{_i2h}"
                 _f2i_sel_2h[_sd] = _fsel
+                _bc_f2i_2h[_sd] = (_i2h, _fsel)
+                _sel_f32_2h[_fsel] = (_i2h, _sc, _fa, _fb)
                 new_work[_i2h] = (
                     f"  {_fsel} = select i1 {_sc}, float {_fa}, float {_fb}\n"
                     f"  {_sd} = bitcast float {_fsel} to i32"
