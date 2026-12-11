@@ -48,6 +48,7 @@ from mali_r54p3_cmpbe.verify.trace_shape import (
     run_tracing_oracle,
 )
 
+MIR_END_ALIASES = frozenset({"mir-end", "ValhallFinalize", "valhall-mir-end", "all"})
 _SSA_NUM_RE = re.compile(r"%\d+")
 _OP_EXTRACT_RE = re.compile(r"=\s*([A-Za-z0-9_.]+)")
 
@@ -186,10 +187,14 @@ def triage_shader_lir(
         detected = spv_mod.detect_stage(None)
         stage = STAGE_ALIAS.get(detected or "fragment", "fragment")
         stop_base = strip_stop_occurrence(stop_at)
-        want_llvm = stop_base not in IMPLEMENTED_LIR_PASSES
-        want_newpm = stop_base in IMPLEMENTED_NEWPM_PASSES
+        want_mir_end = stop_base in MIR_END_ALIASES
+        want_llvm = want_mir_end or (stop_base not in IMPLEMENTED_LIR_PASSES)
+        want_newpm = want_mir_end or (stop_base in IMPLEMENTED_NEWPM_PASSES)
         oracle_emit = "all" if want_llvm else "lir-full"
-        oracle_stop = stop_base if (want_newpm or stop_base in IMPLEMENTED_LIR_PASSES) else "DummyModulePass"
+        if want_mir_end:
+            oracle_stop = None
+        else:
+            oracle_stop = stop_base if (want_newpm or stop_base in IMPLEMENTED_LIR_PASSES) else "DummyModulePass"
         if cache is not None:
             ores = cache.get_or_run(
                 spirv_path,
@@ -289,7 +294,7 @@ def triage_shader_lir(
             _, py_newpm_snaps = run_newpm_pipeline(
                 py_res.llvm_ir,
                 pass_sequence=newpm_seq,
-                stop_at=stop_at,
+                stop_at=None if want_mir_end else stop_at,
             )
             for snap, od_npm in zip(py_newpm_snaps, ores.newpm_dumps):
                 py_np = "\n".join(normalize_llvm_body(snap.ir_text))

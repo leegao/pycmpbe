@@ -580,7 +580,95 @@ def _fold_select_to_phi(work: list[str]) -> tuple[list[str], bool]:
     return out, True
 
 
-def _sink_single_bb_uses(work: list[str]) -> tuple[list[str], bool]:
+def _compute_sink_release_positions(
+    orig_lines: list[str], cur_lines: list[str]
+) -> tuple[dict[str, int], dict[str, int]]:
+    """Compute per-SSA-def original block-local position and LLVM RPO release position.
+
+    When an instruction `%r` had >= 2 uses at the start of an iteration and drops to 1
+    use because a later instruction in the same basic block was erased (DCE) or
+    rewritten (e.g., foldSelectValueEquivalence), LLVM's single forward RPO scan does
+    not re-queue `%r` for TryToSinkInstruction until visiting that later user. Tracking
+    `release_pos[%r]` lets `_sink_single_bb_uses` respect that exact intra-block order.
+    """
+    orig_blk: dict[str, str] = {}
+    orig_pos: dict[str, int] = {}
+    orig_uses_in_blk: dict[str, list[tuple[int, Optional[str]]]] = {}
+    orig_total_uses: dict[str, int] = {}
+    orig_bc_src: dict[str, tuple[str, str]] = {}
+    cur_b = "0"
+    b_li = 0
+    for l in orig_lines:
+        s = l.strip()
+        m_lbl = re.match(r"^(\d+):", s)
+        if m_lbl:
+            cur_b = m_lbl.group(1)
+            b_li = 0
+            continue
+        md = re.match(r"^(%[a-zA-Z0-9_.]+)\s*=(.+)$", s)
+        def_r = md.group(1) if md else None
+        rhs = md.group(2) if md else s
+        if def_r:
+            orig_blk[def_r] = cur_b
+            orig_pos[def_r] = b_li
+            mbc = re.match(r"^\s*bitcast\s+\S+\s+(%[a-zA-Z0-9_.]+)\s+to\s+\S+$", rhs)
+            if mbc:
+                orig_bc_src[def_r] = (cur_b, mbc.group(1))
+        for tok in _REG_RE.findall(rhs):
+            orig_total_uses[tok] = orig_total_uses.get(tok, 0) + 1
+            if orig_blk.get(tok) == cur_b:
+                orig_uses_in_blk.setdefault(tok, []).append((b_li, def_r))
+        b_li += 1
+
+    # Map surviving defs -> their current RHS tokens, and count current uses
+    cur_def_rhs_toks: dict[str, set[str]] = {}
+    cur_total_uses: dict[str, int] = {}
+    for l in cur_lines:
+        s = l.strip()
+        if not s or re.match(r"^\d+:", s):
+            continue
+        md = re.match(r"^(%[a-zA-Z0-9_.]+)\s*=(.+)$", s)
+        def_r = md.group(1) if md else None
+        rhs = md.group(2) if md else s
+        toks = _REG_RE.findall(rhs)
+        if def_r:
+            cur_def_rhs_toks[def_r] = set(toks)
+        for tok in toks:
+            cur_total_uses[tok] = cur_total_uses.get(tok, 0) + 1
+
+    release_pos: dict[str, int] = {}
+    for reg, o_cnt in orig_total_uses.items():
+        if o_cnt < 2 or cur_total_uses.get(reg, 0) != 1:
+            continue
+        max_drop = -1
+        for u_li, u_def in orig_uses_in_blk.get(reg, ()):
+            if u_def is None:
+                continue
+            if u_def not in cur_def_rhs_toks:
+                # Erased user: if it was a bitcast, follow its erased users in the same block
+                # (e.g. dead `%132 = select ... %113` erasing `%113 = bitcast %112`).
+                if u_def in orig_bc_src:
+                    bc_drops = [
+                        bu_li for bu_li, bu_def in orig_uses_in_blk.get(u_def, ())
+                        if bu_def is not None and (bu_def not in cur_def_rhs_toks or u_def not in cur_def_rhs_toks[bu_def])
+                    ]
+                    if bc_drops:
+                        max_drop = max(max_drop, max(bc_drops))
+                        continue
+                max_drop = max(max_drop, u_li)
+            elif reg not in cur_def_rhs_toks[u_def]:
+                # Surviving user that dropped its reference to `reg` (e.g. select-of-select fold)
+                max_drop = max(max_drop, u_li)
+        if max_drop > orig_pos.get(reg, -1):
+            release_pos[reg] = max_drop
+    return orig_pos, release_pos
+
+
+def _sink_single_bb_uses(
+    work: list[str],
+    orig_pos: Optional[dict[str, int]] = None,
+    release_pos: Optional[dict[str, int]] = None,
+) -> tuple[list[str], bool]:
     """Mirror InstCombinerImpl::TryToSinkInstruction for single-pred successor blocks.
 
     When an instruction in block B0 is used exclusively inside a single successor
@@ -652,7 +740,14 @@ def _sink_single_bb_uses(work: list[str]) -> tuple[list[str], bool]:
         return work, False
 
     changed = False
-    pending_stack: list[str] = []
+    pending_stack: list[tuple[str, int]] = []
+    _orig_pos = orig_pos or {}
+    _release_pos = release_pos or {}
+
+    def _eff_pos_of(reg: str, li: int) -> int:
+        base = _orig_pos.get(reg, li)
+        rel = _release_pos.get(reg, -1)
+        return rel if rel > base else base
     sinkable_pure = ("add ", "sub ", "mul ", "shl ", "lshr ", "ashr ", "and ", "or ", "xor ",
                      "zext ", "sext ", "trunc ", "fpext ", "fptrunc ", "bitcast ", "getelementptr ",
                      "select ", "fmul ", "fadd ", "fsub ", "fneg ", "fcmp ", "icmp ")
@@ -751,21 +846,40 @@ def _sink_single_bb_uses(work: list[str]) -> tuple[list[str], bool]:
         sank_any = False
         # Upstream InstCombine LIFO worklist: first try operands pushed by the previous sink
         while pending_stack:
-            cand = pending_stack.pop()
+            cand, cur_ep = pending_stack.pop()
             loc = def_loc.get(cand)
             if loc is not None:
+                cand_ep = _eff_pos_of(cand, loc[1])
+                if _release_pos and cand in _release_pos and cand_ep > cur_ep:
+                    continue
                 ops = _try_sink_at(loc[0], loc[1])
                 if ops is not None:
-                    pending_stack.extend(ops)
+                    pending_stack.extend((op, cur_ep) for op in ops)
                     sank_any = True
                     changed = True
                     break
         if not sank_any:
             for bi, (bid, _, body) in enumerate(blocks):
-                for li in range(len(body)):
+                if _release_pos:
+                    order = sorted(
+                        range(len(body)),
+                        key=lambda li: (
+                            _eff_pos_of(
+                                m.group(1) if (m := re.match(r"^(%[a-zA-Z0-9_.]+)\s*=", body[li].strip())) else "",
+                                li,
+                            ),
+                            li,
+                        ),
+                    )
+                else:
+                    order = range(len(body))
+                for li in order:
+                    s_li = body[li].strip()
+                    m_li = re.match(r"^(%[a-zA-Z0-9_.]+)\s*=", s_li)
+                    ep_li = _eff_pos_of(m_li.group(1), li) if m_li else li
                     ops = _try_sink_at(bi, li)
                     if ops is not None:
-                        pending_stack.extend(ops)
+                        pending_stack.extend((op, ep_li) for op in ops)
                         sank_any = True
                         changed = True
                         break
@@ -1907,17 +2021,30 @@ def _run_mali_ic_once(ir_text: str, allow_bc_commute: bool = True, after_pilot: 
     bc_defs: dict[str, tuple[str, str, str]] = {}
     sel_defs: dict[str, tuple[str, str, str, str]] = {}
     sel_line_idx: dict[str, int] = {}
+    _phi_i32_2a: set[str] = {
+        _mp2a.group(1)
+        for _l2a in new_work
+        for _mp2a in (re.match(r"^(%[a-zA-Z0-9_.]+)\s*=\s*phi\s+i32\s+", _l2a.strip()),)
+        if _mp2a
+    }
     phi_defs_g: dict[str, tuple[int, str, list[tuple[str, str]]]] = {}
     fround_defs: dict[str, str] = {}
     ftrunc_defs: dict[str, str] = {}
     lshr_defs: dict[str, tuple[str, int]] = {}
     tz_bits: dict[str, int] = {}
     _uses_g = _count_uses(new_work)
+    bc_blk_g: dict[str, str] = {}
+    _cur_pb_g = "0"
     for _pi, _pl in enumerate(new_work):
         _ps = _pl.strip()
+        _mpb = re.match(r"^(\d+):", _ps)
+        if _mpb:
+            _cur_pb_g = _mpb.group(1)
+            continue
         _mb = re.match(r"^(%[a-zA-Z0-9_.]+)\s*=\s*bitcast\s+(.+?)\s+(%[a-zA-Z0-9_.]+)\s+to\s+(.+)$", _ps)
         if _mb:
             bc_defs[_mb.group(1)] = (_mb.group(2).strip(), _mb.group(3), _mb.group(4).strip())
+            bc_blk_g[_mb.group(1)] = _cur_pb_g
             continue
         _ms = re.match(r"^(%[a-zA-Z0-9_.]+)\s*=\s*select\s+i1\s+(%[a-zA-Z0-9_.]+),\s*(\S+)\s+([^,]+),\s*\S+\s+(.+)$", _ps)
         if _ms:
@@ -1932,8 +2059,13 @@ def _run_mali_ic_once(ir_text: str, allow_bc_commute: bool = True, after_pilot: 
                 [(v.strip(), b) for v, b in re.findall(r"\[\s*([^,\]]+?)\s*,\s*%(\d+)\s*\]", _mp.group(3))],
             )
 
+    _cur_blk_g = "0"
     for idx_g in range(len(new_work)):
         sg = new_work[idx_g].strip()
+        _mbg = re.match(r"^(\d+):", sg)
+        if _mbg:
+            _cur_blk_g = _mbg.group(1)
+            continue
         # 1. Chained bitcast & bitcast(select(bitcast, bitcast))
         mbc = re.match(
             r"^(%[a-zA-Z0-9_.]+)\s*=\s*bitcast\s+(.+?)\s+(%[a-zA-Z0-9_.]+)\s+to\s+(.+)$",
@@ -1993,6 +2125,15 @@ def _run_mali_ic_once(ir_text: str, allow_bc_commute: bool = True, after_pilot: 
                             and _uses_g.get(sv1, 0) == 1
                             and _uses_g.get(sv2, 0) == 1
                         )
+                        if (
+                            is_first_iter
+                            and both_single_use_bc
+                            and (
+                                (bc_blk_g.get(sv1) != _cur_blk_g and _uses_g.get(r1, 0) == 2)
+                                or (bc_blk_g.get(sv2) != _cur_blk_g and _uses_g.get(r2, 0) == 2)
+                            )
+                        ):
+                            continue
                         if both_single_use_bc and s_li_g >= 0:
                             new_work[s_li_g] = f"  {bdst} = select i1 {scond}, {bdty} {r1}, {bdty} {r2}"
                             new_work[idx_g] = ""
@@ -2005,6 +2146,7 @@ def _run_mali_ic_once(ir_text: str, allow_bc_commute: bool = True, after_pilot: 
                         same_blk_sel
                         and sty == "float"
                         and bdty == "i32"
+                        and not (is_first_iter and ((r1 in _phi_i32_2a) or (r2 in _phi_i32_2a)))
                         and (
                             (r1 is not None and sv1 in bc_defs and _uses_g.get(sv1, 0) == 1)
                             or (r2 is not None and sv2 in bc_defs and _uses_g.get(sv2, 0) == 1)
@@ -2178,6 +2320,47 @@ def _run_mali_ic_once(ir_text: str, allow_bc_commute: bool = True, after_pilot: 
 
     new_work = [sub for x in new_work if x != "" for sub in x.split("\n")]
 
+    # 2b9. ConstantFoldCastInstruction: fold `bitcast float <const> to i32` and `bitcast i32 <const> to float`
+    _cf_bc_changed = False
+    for _ci, _cl in enumerate(new_work):
+        _cs = _cl.strip()
+        if not _cs:
+            continue
+        _m_f2i_c = re.match(r"^(%[a-zA-Z0-9_.]+)\s*=\s*bitcast\s+float\s+([^%\s][^\s]*)\s+to\s+i32$", _cs)
+        if _m_f2i_c:
+            _cd, _cv = _m_f2i_c.groups()
+            if _cv in ("undef", "poison"):
+                _ci32 = _cv
+            else:
+                import struct as _st_cf
+                try:
+                    if _cv.startswith("0x") and not _cv.startswith("0xH") and len(_cv) == 18:
+                        _fv = _st_cf.unpack(">d", bytes.fromhex(_cv[2:]))[0]
+                    else:
+                        _fv = float(_cv)
+                    _u32 = _st_cf.unpack("<I", _st_cf.pack("<f", _fv))[0]
+                    _ci32 = str(_u32 - (1 << 32) if _u32 >= (1 << 31) else _u32)
+                except Exception:
+                    _ci32 = None
+            if _ci32 is not None:
+                new_work[_ci] = ""
+                new_work = _replace_ssa(new_work, _cd, _ci32)
+                _cf_bc_changed = True
+                changed = True
+                continue
+        _m_i2f_c = re.match(r"^(%[a-zA-Z0-9_.]+)\s*=\s*bitcast\s+i32\s+(-?\d+|undef|poison)\s+to\s+float$", _cs)
+        if _m_i2f_c:
+            _cd, _cv = _m_i2f_c.groups()
+            _cf32 = _cv if _cv in ("undef", "poison") else _i32_const_to_f32_str(_cv)
+            if _cf32 is not None:
+                new_work[_ci] = ""
+                new_work = _replace_ssa(new_work, _cd, _cf32)
+                _cf_bc_changed = True
+                changed = True
+                continue
+    if _cf_bc_changed:
+        new_work = [ln for ln in new_work if ln]
+
     # 2c. Upstream InstCombinerImpl::foldIntegerTypedPHI (0x2317830) web closure:
     #     Convert closed webs of (phi i32 / select i32) whose external inputs are all
     #     bitcast float->i32 / constants / undef / poison and whose external uses are
@@ -2216,6 +2399,7 @@ def _run_mali_ic_once(ir_text: str, allow_bc_commute: bool = True, after_pilot: 
         # Upstream foldPHIArgOpIntoPHI only converts PHINode webs (never SelectInsts).
         _web_nodes = set(_web_phis.keys())
         _visited_web: set[str] = set()
+        _cyc_cloned = False
         for _seed_phi in list(_web_phis.keys()):
             if _seed_phi in _visited_web:
                 continue
@@ -2260,26 +2444,84 @@ def _run_mali_ic_once(ir_text: str, allow_bc_commute: bool = True, after_pilot: 
             _visited_web |= _comp
             if not _valid_comp or not _ext_i2f:
                 continue
-            # Convert every node in _comp from i32 to float!
-            def _map_web_val(v: str) -> str:
-                if v in _comp or v in ("undef", "poison"):
-                    return v
-                if v in _web_bc_f2i:
-                    return _web_bc_f2i[v]
-                cf = _i32_const_to_f32_str(v)
-                return cf if cf is not None else v
+            # Detect whether the phi i32 web contains a cycle (loop-carried PHI cycle).
+            # InstCombine creates parallel phi float nodes before each phi i32 and relies
+            # on local DCE (isInstructionTriviallyDead) to erase the old phi i32s; for
+            # cyclic webs, the old phi i32s retain self/cycle uses and remain alive.
+            _comp_edges: dict[str, list[str]] = {}
             for _cn in _comp:
                 if _cn in _web_phis:
-                    _cli, _cpairs = _web_phis[_cn]
-                    _pstr = ", ".join(f"[ {_map_web_val(v)}, %{b} ]" for v, b in _cpairs)
-                    new_work[_cli] = f"  {_cn} = phi float {_pstr}"
+                    _comp_edges[_cn] = [v for v, _ in _web_phis[_cn][1] if v in _comp]
                 elif _cn in _web_sels:
-                    _cli, _sc, _sa, _sb = _web_sels[_cn]
-                    new_work[_cli] = f"  {_cn} = select i1 {_sc}, float {_map_web_val(_sa)}, float {_map_web_val(_sb)}"
-            for _uli, _udst, _usrc in _ext_i2f:
-                new_work[_uli] = ""
-                new_work = _replace_ssa(new_work, _udst, _usrc)
-            changed = True
+                    _, _, _sa, _sb = _web_sels[_cn]
+                    _comp_edges[_cn] = [v for v in (_sa, _sb) if v in _comp]
+            _has_cycle = False
+            _state: dict[str, int] = {}
+            def _dfs_cyc(u: str) -> bool:
+                _state[u] = 1
+                for nxt in _comp_edges.get(u, []):
+                    st = _state.get(nxt, 0)
+                    if st == 1:
+                        return True
+                    if st == 0 and _dfs_cyc(nxt):
+                        return True
+                _state[u] = 2
+                return False
+            for _cn in _comp:
+                if _state.get(_cn, 0) == 0 and _dfs_cyc(_cn):
+                    _has_cycle = True
+                    break
+
+            if _has_cycle:
+                _clone_map = {_cn: f"%_fweb_{_cn.lstrip('%')}" for _cn in _comp}
+                def _map_web_val_cyc(v: str) -> str:
+                    if v in _clone_map:
+                        return _clone_map[v]
+                    if v in ("undef", "poison"):
+                        return v
+                    if v in _web_bc_f2i:
+                        return _web_bc_f2i[v]
+                    cf = _i32_const_to_f32_str(v)
+                    return cf if cf is not None else v
+                for _cn in _comp:
+                    if _cn in _web_phis:
+                        _cli, _cpairs = _web_phis[_cn]
+                        _pstr = ", ".join(f"[ {_map_web_val_cyc(v)}, %{b} ]" for v, b in _cpairs)
+                        new_work[_cli] = f"  {_clone_map[_cn]} = phi float {_pstr}\n" + new_work[_cli]
+                    elif _cn in _web_sels:
+                        _cli, _sc, _sa, _sb = _web_sels[_cn]
+                        new_work[_cli] = (
+                            f"  {_clone_map[_cn]} = select i1 {_sc}, float {_map_web_val_cyc(_sa)}, float {_map_web_val_cyc(_sb)}\n"
+                            + new_work[_cli]
+                        )
+                for _uli, _udst, _usrc in _ext_i2f:
+                    new_work[_uli] = ""
+                    new_work = _replace_ssa(new_work, _udst, _clone_map[_usrc])
+                _cyc_cloned = True
+                changed = True
+            else:
+                def _map_web_val(v: str) -> str:
+                    if v in _comp or v in ("undef", "poison"):
+                        return v
+                    if v in _web_bc_f2i:
+                        return _web_bc_f2i[v]
+                    cf = _i32_const_to_f32_str(v)
+                    return cf if cf is not None else v
+                for _cn in _comp:
+                    if _cn in _web_phis:
+                        _cli, _cpairs = _web_phis[_cn]
+                        _pstr = ", ".join(f"[ {_map_web_val(v)}, %{b} ]" for v, b in _cpairs)
+                        new_work[_cli] = f"  {_cn} = phi float {_pstr}"
+                    elif _cn in _web_sels:
+                        _cli, _sc, _sa, _sb = _web_sels[_cn]
+                        new_work[_cli] = f"  {_cn} = select i1 {_sc}, float {_map_web_val(_sa)}, float {_map_web_val(_sb)}"
+                for _uli, _udst, _usrc in _ext_i2f:
+                    new_work[_uli] = ""
+                    new_work = _replace_ssa(new_work, _udst, _usrc)
+                changed = True
+
+        if _cyc_cloned:
+            new_work = [sub for ln in new_work for sub in ln.split("\n") if sub]
 
     # 2d. InstCombinerImpl::foldOpIntoPhi(BitCastInst):
     #     For `%bc = bitcast i32 %phi to float` where `%phi` has single use `%bc`,
@@ -2992,6 +3234,13 @@ def _run_mali_ic_once(ir_text: str, allow_bc_commute: bool = True, after_pilot: 
         _r2h = _md2h.group(2) if _md2h else _s2h
         for _rm2h in re.finditer(r"%[a-zA-Z0-9_.]+", _r2h):
             _use_2h[_rm2h.group(0)] = _use_2h.get(_rm2h.group(0), 0) + 1
+    _blk_of_2h: list[str] = []
+    _cur_b_2h = "0"
+    for _l2hb in new_work:
+        _mb2h = re.match(r"^(\d+):", _l2hb.strip())
+        if _mb2h:
+            _cur_b_2h = _mb2h.group(1)
+        _blk_of_2h.append(_cur_b_2h)
     _sel_i32_2h: dict[str, tuple[int, str, str, str]] = {}
     _sel_f32_2h: dict[str, tuple[int, str, str, str]] = {}
     for _i2h, _l2h in enumerate(new_work):
@@ -3005,6 +3254,24 @@ def _run_mali_ic_once(ir_text: str, allow_bc_commute: bool = True, after_pilot: 
     _2h_changed = False
     _f2i_sel_2h: dict[str, str] = {}
     _i2f_cancel_2h: dict[str, str] = {}
+    def _is_f2i_sel_2h(reg: str) -> bool:
+        if reg not in _sel_i32_2h:
+            return False
+        _, _, _xa, _xb = _sel_i32_2h[reg]
+        return (_xa in _bc_f2i_2h and _use_2h.get(_xa, 0) == 1) or (_xb in _bc_f2i_2h and _use_2h.get(_xb, 0) == 1)
+
+    _bc_i2f_in_fsel_pair: set[str] = set()
+    for _sf_d, (_, _, _sfa, _sfb) in _sel_f32_2h.items():
+        if (
+            _sfa in _bc_i2f_2h
+            and _sfb in _bc_i2f_2h
+            and _use_2h.get(_sfa, 0) == 1
+            and _use_2h.get(_sfb, 0) == 1
+            and not _is_f2i_sel_2h(_bc_i2f_2h[_sfa][1])
+            and not _is_f2i_sel_2h(_bc_i2f_2h[_sfb][1])
+        ):
+            _bc_i2f_in_fsel_pair.add(_sfa)
+            _bc_i2f_in_fsel_pair.add(_sfb)
     for _i2h, _l2h in enumerate(new_work):
         _s2h0 = _l2h.strip()
         # InstCombinerImpl::visitBitCast -> foldOpIntoSelect:
@@ -3042,8 +3309,8 @@ def _run_mali_ic_once(ir_text: str, allow_bc_commute: bool = True, after_pilot: 
                     _ia_v = _bc_i2f_2h[_sa][1]
                 elif _sa in ("undef", "poison"):
                     _ia_v = _sa
-                elif _sa == "0.000000e+00":
-                    _ia_v = "0"
+                elif _f32_const_to_i32_str(_sa) is not None:
+                    _ia_v = _f32_const_to_i32_str(_sa)
                 else:
                     _ia_v = f"%_bcfsa_{_i2h}"
                     _pre_bc_f.append(f"  {_ia_v} = bitcast float {_i2f_cancel_2h.get(_sa, _sa)} to i32")
@@ -3053,8 +3320,8 @@ def _run_mali_ic_once(ir_text: str, allow_bc_commute: bool = True, after_pilot: 
                     _ib_v = _bc_i2f_2h[_sb][1]
                 elif _sb in ("undef", "poison"):
                     _ib_v = _sb
-                elif _sb == "0.000000e+00":
-                    _ib_v = "0"
+                elif _f32_const_to_i32_str(_sb) is not None:
+                    _ib_v = _f32_const_to_i32_str(_sb)
                 else:
                     _ib_v = f"%_bcfsb_{_i2h}"
                     _pre_bc_f.append(f"  {_ib_v} = bitcast float {_i2f_cancel_2h.get(_sb, _sb)} to i32")
@@ -3066,7 +3333,7 @@ def _run_mali_ic_once(ir_text: str, allow_bc_commute: bool = True, after_pilot: 
         _mbcs = re.match(r"^(%[a-zA-Z0-9_.]+)\s*=\s*bitcast\s+i32\s+(%[a-zA-Z0-9_.]+)\s+to\s+float$", _s2h0)
         if _mbcs and _mbcs.group(2) in _f2i_sel_2h:
             _i2f_cancel_2h[_mbcs.group(1)] = _f2i_sel_2h[_mbcs.group(2)]
-        if _mbcs and _mbcs.group(2) in _sel_i32_2h and _use_2h.get(_mbcs.group(2), 0) == 1:
+        if _mbcs and _mbcs.group(1) not in _bc_i2f_in_fsel_pair and _mbcs.group(2) in _sel_i32_2h and _use_2h.get(_mbcs.group(2), 0) == 1:
             _bd, _bs = _mbcs.groups()
             _si, _sc, _sa, _sb = _sel_i32_2h[_bs]
             _a_const = _sa in ("undef", "poison") or _i32_const_to_f32_str(_sa) is not None
@@ -3075,7 +3342,16 @@ def _run_mali_ic_once(ir_text: str, allow_bc_commute: bool = True, after_pilot: 
             _b_1bc = _sb in _bc_f2i_2h and _use_2h.get(_sb, 0) == 1
             _a_phi = _sa in _phi_i32_2e and _use_2h.get(_sa, 0) == 1
             _b_phi = _sb in _phi_i32_2e and _use_2h.get(_sb, 0) == 1
-            if ((_a_const or _sa in _bc_f2i_2h) and (_b_const or _sb in _bc_f2i_2h) and (_a_const or _a_1bc or _b_const or _b_1bc)) or _a_1bc or _b_1bc or (_a_phi and (_b_const or _sb in _bc_f2i_2h)) or (_b_phi and (_a_const or _sa in _bc_f2i_2h)):
+            _cross_blk_rpo_defer = (
+                is_first_iter
+                and _a_1bc
+                and _b_1bc
+                and (
+                    (_blk_of_2h[_bc_f2i_2h[_sa][0]] != _blk_of_2h[_i2h] and _use_2h.get(_bc_f2i_2h[_sa][1], 0) == 2)
+                    or (_blk_of_2h[_bc_f2i_2h[_sb][0]] != _blk_of_2h[_i2h] and _use_2h.get(_bc_f2i_2h[_sb][1], 0) == 2)
+                )
+            )
+            if not _cross_blk_rpo_defer and (((_a_const or _sa in _bc_f2i_2h) and (_b_const or _sb in _bc_f2i_2h) and (_a_const or _a_1bc or _b_const or _b_1bc)) or _a_1bc or _b_1bc or (_a_phi and (_b_const or _sb in _bc_f2i_2h)) or (_b_phi and (_a_const or _sa in _bc_f2i_2h))):
                 _pre_bc: list[str] = []
                 if _sa in _bc_f2i_2h:
                     _fa = _bc_f2i_2h[_sa][1]
@@ -3116,7 +3392,19 @@ def _run_mali_ic_once(ir_text: str, allow_bc_commute: bool = True, after_pilot: 
             _sd, _sc, _sa, _sb = _msh.groups()
             _eff_use_a = _use_2h.get(_sa, 0) - (_i2f_cnt_2h.get(_sa, 0) if _sa in _f2i_sel_2h else 0)
             _eff_use_b = _use_2h.get(_sb, 0) - (_i2f_cnt_2h.get(_sb, 0) if _sb in _f2i_sel_2h else 0)
-            if _sa in _bc_f2i_2h and _sb in _bc_f2i_2h and _eff_use_a == 1 and _eff_use_b == 1:
+            if (
+                _sa in _bc_f2i_2h
+                and _sb in _bc_f2i_2h
+                and _eff_use_a == 1
+                and _eff_use_b == 1
+                and not (
+                    is_first_iter
+                    and (
+                        (_blk_of_2h[_bc_f2i_2h[_sa][0]] != _blk_of_2h[_i2h] and _use_2h.get(_bc_f2i_2h[_sa][1], 0) == 2)
+                        or (_blk_of_2h[_bc_f2i_2h[_sb][0]] != _blk_of_2h[_i2h] and _use_2h.get(_bc_f2i_2h[_sb][1], 0) == 2)
+                    )
+                )
+            ):
                 _ia, _fa = _bc_f2i_2h[_sa]
                 _ib, _fb = _bc_f2i_2h[_sb]
                 if _fa in _sel_f32_2h and _sel_f32_2h[_fa][1] == _sc:
@@ -3138,6 +3426,29 @@ def _run_mali_ic_once(ir_text: str, allow_bc_commute: bool = True, after_pilot: 
                 new_work[_i2h] = (
                     f"  {_fsel} = select i1 {_sc}, float {_fa}, float {_fb}\n"
                     f"  {_sd} = bitcast float {_fsel} to i32"
+                )
+                _2h_changed = True
+                changed = True
+                continue
+        _msh_f = re.match(r"^(%[a-zA-Z0-9_.]+)\s*=\s*select\s+i1\s+(%[a-zA-Z0-9_.]+),\s*float\s+(%[a-zA-Z0-9_.]+),\s*float\s+(%[a-zA-Z0-9_.]+)$", _s2h)
+        if _msh_f:
+            _sd, _sc, _sa, _sb = _msh_f.groups()
+            if (
+                _sa in _bc_i2f_in_fsel_pair
+                and _sb in _bc_i2f_in_fsel_pair
+                and _sa in _bc_i2f_2h
+                and _sb in _bc_i2f_2h
+                and _use_2h.get(_sa, 0) == 1
+                and _use_2h.get(_sb, 0) == 1
+            ):
+                _ia, _ia_src = _bc_i2f_2h[_sa]
+                _ib, _ib_src = _bc_i2f_2h[_sb]
+                new_work[_ia] = new_work[_ia].rsplit("\n", 1)[0] if "\n" in new_work[_ia] else ""
+                new_work[_ib] = new_work[_ib].rsplit("\n", 1)[0] if "\n" in new_work[_ib] else ""
+                _isel = f"%_isel_{_i2h}"
+                new_work[_i2h] = (
+                    f"  {_isel} = select i1 {_sc}, i32 {_ia_src}, i32 {_ib_src}\n"
+                    f"  {_sd} = bitcast i32 {_isel} to float"
                 )
                 _2h_changed = True
                 changed = True
@@ -3579,6 +3890,11 @@ def _run_mali_ic_once(ir_text: str, allow_bc_commute: bool = True, after_pilot: 
     _sel_blk: dict[str, str] = {}
     _fneg_h: dict[str, str] = {}
     _uses_h = _count_uses(new_work)
+    _bitcast_srcs_h: set[str] = set()
+    for _lbc_h in new_work:
+        _mbc_h = re.match(r"^%[a-zA-Z0-9_.]+\s*=\s*bitcast\s+\S+\s+(%[a-zA-Z0-9_.]+)\s+to\s+", _lbc_h.strip())
+        if _mbc_h:
+            _bitcast_srcs_h.add(_mbc_h.group(1))
     _extra_before: dict[int, list[str]] = {}
     _val_complexity: dict[str, int] = {}
     _phi_or_sel_regs: set[str] = set()
@@ -3868,7 +4184,20 @@ def _run_mali_ic_once(ir_text: str, allow_bc_commute: bool = True, after_pilot: 
             for _arm_reg, _use_true in ((sv1, True), (sv2, False)):
                 _cur_arm = _arm_reg
                 for _hop in range(2):
-                    if not (_cur_arm.startswith("%") and _uses_h.get(_cur_arm, 0) == 1):
+                    if not _cur_arm.startswith("%"):
+                        break
+                    _arm_u = _uses_h.get(_cur_arm, 0)
+                    _all_same_sel_arm = False
+                    if _arm_u > 1:
+                        _matched_u = 0
+                        for _lchk in new_work:
+                            _mchk = re.match(r"^%[a-zA-Z0-9_.]+\s*=\s*select\s+i1\s+(%[a-zA-Z0-9_.]+),\s*\S+\s+([^,]+),\s*\S+\s+(.+)$", _lchk.strip())
+                            if _mchk and _mchk.group(1) == sc:
+                                _arm_s = _mchk.group(2).strip() if _use_true else _mchk.group(3).strip()
+                                if _arm_s == _cur_arm:
+                                    _matched_u += 1
+                        _all_same_sel_arm = (_matched_u == _arm_u)
+                    if _arm_u != 1 and not _all_same_sel_arm:
                         break
                     _found_next = None
                     for _k in range(idx_h - 1, -1, -1):
@@ -3879,12 +4208,14 @@ def _run_mali_ic_once(ir_text: str, allow_bc_commute: bool = True, after_pilot: 
                                 _new_rhs_k = _rhs_k
                                 for _tok in _REG_RE.findall(_rhs_k):
                                     if _tok in _sel_map and _sel_map[_tok][0] == sc:
+                                        if is_first_iter and _rhs_k.startswith("bitcast ") and _sel_blk.get(_tok) != _cur_b:
+                                            continue
                                         _rep = _sel_map[_tok][2] if _use_true else _sel_map[_tok][3]
                                         _new_rhs_k = re.sub(rf"(?<![a-zA-Z0-9_.]){re.escape(_tok)}(?![a-zA-Z0-9_.])", _rep, _new_rhs_k)
                                 if _new_rhs_k != _rhs_k:
                                     new_work[_k] = f"  {_cur_arm} = {_new_rhs_k}"
                                     changed = True
-                                elif not _rhs_k.startswith("bitcast "):
+                                elif (not _rhs_k.startswith("bitcast ")) or _all_same_sel_arm:
                                     _hop_regs = [t for t in _REG_RE.findall(_rhs_k) if _uses_h.get(t, 0) == 1]
                                     if len(_hop_regs) == 1:
                                         _found_next = _hop_regs[0]
@@ -3902,9 +4233,56 @@ def _run_mali_ic_once(ir_text: str, allow_bc_commute: bool = True, after_pilot: 
             fdst, ffmf, fty, fa_s, fb_s = mfm.groups()
             fa_s, fb_s = fa_s.strip(), fb_s.strip()
             zero_lit = "0.000000e+00"
+            one_lit = "1.000000e+00"
+            if (
+                fa_s in _sel_map
+                and fb_s in _sel_map
+                and _uses_h.get(fa_s, 0) == 1
+                and _uses_h.get(fb_s, 0) == 1
+            ):
+                sc1, sty1, a1, a2 = _sel_map[fa_s]
+                sc2, sty2, b1, b2 = _sel_map[fb_s]
+                if sc1 == sc2 and sty1 == fty and sty2 == fty:
+                    _simp_t = None
+                    _simp_f = None
+                    _need_t_mul = False
+                    _need_f_mul = False
+                    if a1 == one_lit:
+                        _simp_t = b1
+                    elif b1 == one_lit:
+                        _simp_t = a1
+                    elif "nsz" in ffmf and "malinnan" in ffmf and (a1 == zero_lit or b1 == zero_lit):
+                        _simp_t = zero_lit
+                    else:
+                        _need_t_mul = True
+                    if a2 == one_lit:
+                        _simp_f = b2
+                    elif b2 == one_lit:
+                        _simp_f = a2
+                    elif "nsz" in ffmf and "malinnan" in ffmf and (a2 == zero_lit or b2 == zero_lit):
+                        _simp_f = zero_lit
+                    else:
+                        _need_f_mul = True
+                    if _need_t_mul != _need_f_mul:
+                        mreg = f"%_bsel2_{idx_h}"
+                        if _need_t_mul:
+                            _extra_before.setdefault(idx_h, []).append(
+                                f"  {mreg} = fmul{ffmf} {fty} {a1}, {b1}"
+                            )
+                            new_work[idx_h] = f"  {fdst} = select{ffmf} i1 {sc1}, {fty} {mreg}, {fty} {_simp_f}"
+                            _sel_map[fdst] = (sc1, fty, mreg, _simp_f)
+                        else:
+                            _extra_before.setdefault(idx_h, []).append(
+                                f"  {mreg} = fmul{ffmf} {fty} {a2}, {b2}"
+                            )
+                            new_work[idx_h] = f"  {fdst} = select{ffmf} i1 {sc1}, {fty} {_simp_t}, {fty} {mreg}"
+                            _sel_map[fdst] = (sc1, fty, _simp_t, mreg)
+                        _sel_blk[fdst] = _cur_b
+                        changed = True
+                        continue
             if "nsz" in ffmf:
                 # Check LHS is single-use select-zero
-                if fa_s in _sel_map and _uses_h.get(fa_s, 0) == 1 and (not fb_s.startswith("%") or ("malinnan" in ffmf and _sel_blk.get(fa_s) == _cur_b)):
+                if fa_s in _sel_map and _uses_h.get(fa_s, 0) == 1 and (not fb_s.startswith("%") or ("malinnan" in ffmf and _sel_blk.get(fa_s) == _cur_b and not (_uses_h.get(fdst, 0) == 1 and fdst in _bitcast_srcs_h))):
                     sc, sty, sv1, sv2 = _sel_map[fa_s]
                     if sty == fty:
                         if sv2 == zero_lit and sv1.startswith("%"):
@@ -3928,7 +4306,7 @@ def _run_mali_ic_once(ir_text: str, allow_bc_commute: bool = True, after_pilot: 
                             changed = True
                             continue
                 # Check RHS is single-use select-zero
-                if fb_s in _sel_map and _uses_h.get(fb_s, 0) == 1 and (not fa_s.startswith("%") or ("malinnan" in ffmf and _sel_blk.get(fb_s) == _cur_b)):
+                if fb_s in _sel_map and _uses_h.get(fb_s, 0) == 1 and (not fa_s.startswith("%") or ("malinnan" in ffmf and _sel_blk.get(fb_s) == _cur_b and not (_uses_h.get(fdst, 0) == 1 and fdst in _bitcast_srcs_h))):
                     sc, sty, sv1, sv2 = _sel_map[fb_s]
                     if sty == fty:
                         if sv2 == zero_lit and sv1.startswith("%"):
@@ -6116,7 +6494,8 @@ def _run_mali_ic_once(ir_text: str, allow_bc_commute: bool = True, after_pilot: 
 
     # Pass 3b (post-fold/DCE): Sink single-block-used instructions into single-predecessor successor blocks
     if not single_bb:
-        new_work, sank = _sink_single_bb_uses(new_work)
+        _sink_orig_pos, _sink_rel_pos = _compute_sink_release_positions(raw_lines, new_work)
+        new_work, sank = _sink_single_bb_uses(new_work, orig_pos=_sink_orig_pos, release_pos=_sink_rel_pos)
         if sank:
             changed = True
 
