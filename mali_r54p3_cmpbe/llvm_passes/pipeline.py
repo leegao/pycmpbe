@@ -194,7 +194,7 @@ def _run_mali_loop_schedule(ir_text: str) -> tuple[str, bool]:
             if mp:
                 already_closed.add(mp.group(1))
 
-        used_outside: list[str] = []
+        outside_used_set: set[str] = set()
         for lbl, _, insns in blocks:
             if lbl in lbody:
                 continue
@@ -202,17 +202,27 @@ def _run_mali_loop_schedule(ir_text: str) -> tuple[str, bool]:
                 s = ins.strip()
                 rhs = s.split("=", 1)[1] if "=" in s else s
                 for r in re.findall(r"%\d+", rhs):
-                    if r in def_info and def_info[r][0] in lbody and r not in already_closed and r not in used_outside:
+                    if r in def_info and def_info[r][0] in lbody and r not in already_closed:
                         if exit_lbl in dom.get(lbl, set()):
-                            used_outside.append(r)
+                            outside_used_set.add(r)
+        # Upstream formLCSSA collects loop instructions in definition order and pops LIFO
+        # inserting at ExitBB->begin(), yielding ascending definition order at the top of ExitBB.
+        used_outside: list[str] = []
+        for lbl, _, insns in blocks:
+            if lbl not in lbody:
+                continue
+            for ins in insns:
+                md = re.match(r"^(%\d+)\s*=", ins.strip())
+                if md and md.group(1) in outside_used_set:
+                    used_outside.append(md.group(1))
         if not used_outside:
             continue
-        # Insert LCSSA PHIs at top of exit_lbl and rewrite outside uses
-        for r in used_outside:
+        # Insert LCSSA PHIs at top of exit_lbl in ascending definition order and rewrite outside uses
+        for r in reversed(used_outside):
             _, rty = def_info[r]
             tmp_id += 1
             lcssa_reg = f"%_lcssa_{tmp_id}"
-            e_insns.insert(0, f"  {lcssa_reg} = phi {rty} [ {r}, %{exit_pred} ]")
+            blocks[e_idx][2].insert(0, f"  {lcssa_reg} = phi {rty} [ {r}, %{exit_pred} ]")
             rpat = re.compile(rf"{re.escape(r)}(?![a-zA-Z0-9_.])")
             for bi, (lbl, hdr, insns) in enumerate(blocks):
                 if lbl in lbody:
@@ -282,7 +292,7 @@ NEWPM_PASS_REGISTRY: dict[str, NewPMPassFn] = {
     "DCEPass": run_dce_pass,
     "ADCEPass": run_dce_pass,
     "GVNPass": run_gvn_pass,
-    "EarlyCSEPass": run_gvn_pass,
+    "EarlyCSEPass": lambda ir: run_gvn_pass(ir, block_scan_limit=None),
     # Upstream runs MaliInvariantContract right before MaliTexGatherOptimize
     # without a separate oracle dump hook, so its IR changes surface here.
     "MaliTexGatherOptimize": run_mali_invariant_contract,
@@ -354,6 +364,10 @@ def run_newpm_pipeline(
             cur_ir, _jt_ch = run_mali_simplifycfg(cur_ir, allow_speculate=False)
             cur_ir, _iv_ch = run_mali_indvar_simplify(cur_ir)
             _jt_ch = _jt_ch or _iv_ch
+        elif pname == "GVNPass" and occ == 2:
+            cur_ir, _jt_ch = run_eliminate_dead_stores(cur_ir)
+        elif pname == "MaliIC" and occ == 2:
+            cur_ir, _jt_ch = run_mali_simplifycfg(cur_ir)
         elif pname == "MaliUniformAllocation":
             cur_ir, _jt_ch = run_mali_hoist_atest(cur_ir)
         else:

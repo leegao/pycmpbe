@@ -23,7 +23,7 @@ _PURE_OPCODES = (
     "ptrtoint ", "inttoptr ", "bitcast ", "addrspacecast ",
     "icmp ", "fcmp ", "select ", "getelementptr ",
     "extractelement ", "insertelement ", "shufflevector ",
-    "extractvalue ", "insertvalue ",
+    "extractvalue ", "insertvalue ", "phi ",
 )
 
 _PURE_CALL_PREFIXES = (
@@ -546,7 +546,7 @@ def _compute_dominators(
     return dom
 
 
-def run_gvn_pass(ir_text: str) -> tuple[str, bool]:
+def run_gvn_pass(ir_text: str, *, block_scan_limit: Optional[int] = 100) -> tuple[str, bool]:
     """Dominator-scoped value numbering / CSE, InstructionSimplify, and edge-condition
     propagation into PHI nodes (GVNPass 0x28ce120).
     """
@@ -1017,12 +1017,14 @@ def run_gvn_pass(ir_text: str) -> tuple[str, bool]:
                                     if ld_rec is not None:
                                         d_idx, d_reg = ld_rec
                                         # Mirror LLVM MemoryDependenceAnalysis BlockScanLimit = 100
-                                        if d_lbl == lbl:
-                                            if i - d_idx > 100:
-                                                continue
-                                        else:
-                                            if len(blocks[by_l_cur[d_lbl]][2]) - d_idx > 100:
-                                                continue
+                                        # (EarlyCSE uses a dominator-scoped hash table with no scan limit)
+                                        if block_scan_limit is not None:
+                                            if d_lbl == lbl:
+                                                if i - d_idx > block_scan_limit:
+                                                    continue
+                                            else:
+                                                if len(blocks[by_l_cur[d_lbl]][2]) - d_idx > block_scan_limit:
+                                                    continue
                                         if is_inv or not _path_has_clobber(d_lbl, d_idx, lbl, i, l_as, l_key, _lsc):
                                             fwd_val = d_reg
                                             break

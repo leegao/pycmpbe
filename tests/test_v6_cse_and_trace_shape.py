@@ -136,7 +136,7 @@ class TestTraceShapeAnalyzer(unittest.TestCase):
 
     def test_parse_ndjson_and_match_known_and_unknown_passes(self):
         records = [
-            {"kind": "pass", "pass_seq": 1, "layer": "SPIR2LIR", "name": "SPIR2LIR::convert_module", "status": "RAN", "dur_us": 100.0},
+            {"kind": "pass", "pass_seq": 1, "layer": "SPIR2LIR", "name": "SPIR2LIR::unimplemented_dummy_pass", "status": "RAN", "dur_us": 100.0},
             {"kind": "func", "pass_seq": 1, "depth": 1, "layer": "SPIR2LIR", "rva": "0x1c9ecb0", "name": "spirv_compile_shader", "calls": 1, "incl_us": 90.0, "excl_us": 10.0},
             {"kind": "pass", "pass_seq": 42, "layer": "CMPBE-LIR", "name": "cse_nodes", "status": "STOPPED", "dur_us": 200.0, "bbs_before": 1, "bbs_after": 1, "insts_before": 51, "insts_after": 51},
             {"kind": "func", "pass_seq": 42, "depth": 1, "layer": "CMPBE-LIR", "rva": "0x1d604d0", "name": "cse_nodes.llvm.17857683460233301778", "calls": 1, "incl_us": 150.0, "excl_us": 50.0},
@@ -153,7 +153,7 @@ class TestTraceShapeAnalyzer(unittest.TestCase):
             self.assertEqual(len(entries), 2)
             matches = analyze_trace(entries)
             self.assertEqual(matches[0].status, "UNIMPLEMENTED")
-            self.assertEqual(matches[0].pass_name, "SPIR2LIR::convert_module")
+            self.assertEqual(matches[0].pass_name, "SPIR2LIR::unimplemented_dummy_pass")
             self.assertEqual(matches[1].status, "MATCHED")
             self.assertEqual(matches[1].pass_name, "cse_nodes")
             self.assertEqual(len(matches[1].unmodeled_helpers), 0)

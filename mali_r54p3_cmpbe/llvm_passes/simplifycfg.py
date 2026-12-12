@@ -204,9 +204,9 @@ def _try_speculatively_execute_bb(
             if has_clamp_pair:
                 non_free = min(non_free, 1)
             # Mali SpeculativelyExecuteBB (0x2a64ed0..0x2a64ee8) rejects FCmpInst conditions
-            # (ValueID 0x51 = FCmp). FoldTwoEntryPHINode (2-pred EndBB with <= 1 non-free op)
-            # does not have this guard.
-            if (cond_is_fcmp and (not is_two_pred or non_free > 1)) or (cond_is_not_fcmp and not is_two_pred):
+            # (ValueID 0x51 = FCmp). FoldTwoEntryPHINode (2-pred EndBB) does not have this
+            # guard and uses PHINodeFoldingThreshold = 2 total instructions (bitcast counts).
+            if (cond_is_fcmp and (not is_two_pred or len(body) > 2)) or (cond_is_not_fcmp and not is_two_pred):
                 continue
             if is_two_pred:
                 if len(body) > 3:
@@ -475,6 +475,157 @@ def _try_simplify_empty_phi_block(
         for bp in b_preds_ordered:
             _prepend_pred(orig_preds, succ_lbl, f"%{bp}")
         return True
+    return False
+
+
+def _try_fold_branch_to_common_dest(
+    blocks: list[tuple[str, list[str]]],
+    orig_preds: dict[str, list[str]],
+    pred_counts: Counter[str],
+    by_lbl: dict[str, int],
+    next_id: list[int],
+) -> bool:
+    """FoldBranchToCommonDest: fold 1-pred cond-br BB sharing a destination with its cond-br pred."""
+    for p_idx, (p_lbl, p_insns) in enumerate(blocks):
+        if not p_insns:
+            continue
+        mp = _COND_BR_RE.match(p_insns[-1])
+        if not mp:
+            continue
+        p_cond, p_t, p_f = mp.group(1), mp.group(2), mp.group(3)
+        if p_t == p_f:
+            continue
+        if any(ins.startswith(f"{p_cond} = call") and "provably.uniform" in ins for _, bins in blocks for ins in bins):
+            continue
+        for bb_lbl, common_lbl, bb_is_true in ((p_t, p_f, True), (p_f, p_t, False)):
+            if bb_lbl == p_lbl or bb_lbl == common_lbl:
+                continue
+            if pred_counts[bb_lbl] != 1 or bb_lbl not in by_lbl or common_lbl not in by_lbl:
+                continue
+            b_idx = by_lbl[bb_lbl]
+            _, b_insns = blocks[b_idx]
+            if not b_insns:
+                continue
+            mb = _COND_BR_RE.match(b_insns[-1])
+            if not mb:
+                continue
+            b_cond, b_t, b_f = mb.group(1), mb.group(2), mb.group(3)
+            if b_t == b_f:
+                continue
+            if b_f == common_lbl:
+                other_lbl = b_t
+                other_on_true = True
+            elif b_t == common_lbl:
+                other_lbl = b_f
+                other_on_true = False
+            else:
+                continue
+            if other_lbl == bb_lbl or other_lbl == common_lbl:
+                continue
+            body = b_insns[:-1]
+            # BonusInstThreshold = 1: allow at most 1 pure bonus instruction (no PHIs/calls/mem).
+            if len(body) > 1:
+                continue
+            if any("= phi " in ins for ins in body):
+                continue
+            bonus_defs: set[str] = set()
+            safe = True
+            for ins in body:
+                md = _DEF_RE.match(ins)
+                if not md or md.group(2) not in ("fcmp", "icmp", "xor", "and", "or"):
+                    safe = False
+                    break
+                bonus_defs.add(md.group(1))
+            if not safe or b_cond not in bonus_defs:
+                continue
+            # Ensure bonus defs are not used outside bb_lbl
+            if bonus_defs:
+                used_outside = False
+                for oi, (_, o_insns) in enumerate(blocks):
+                    if oi == b_idx:
+                        continue
+                    for oins in o_insns:
+                        for d in bonus_defs:
+                            if re.search(rf"{re.escape(d)}\b", oins):
+                                used_outside = True
+                                break
+                        if used_outside:
+                            break
+                    if used_outside:
+                        break
+                if used_outside:
+                    continue
+            # Check PHIs in common_lbl: incoming from bb_lbl must match incoming from p_lbl
+            c_idx = by_lbl[common_lbl]
+            _, c_insns = blocks[c_idx]
+            new_c_insns: list[str] = []
+            phi_ok = True
+            for ins in c_insns:
+                if "= phi " not in ins:
+                    new_c_insns.append(ins)
+                    continue
+                mphi = _PHI_RE.match(ins)
+                if not mphi:
+                    phi_ok = False
+                    break
+                dst, pty, plist = mphi.group(1), mphi.group(2), mphi.group(3)
+                pairs = [(v.strip(), pl) for v, pl in _PHI_PAIR_RE.findall(plist)]
+                val_p = next((v for v, pl in pairs if pl == p_lbl), None)
+                val_b = next((v for v, pl in pairs if pl == bb_lbl), None)
+                if val_p is None or val_b is None or val_p != val_b:
+                    phi_ok = False
+                    break
+                kept = [(v, pl) for v, pl in pairs if pl != bb_lbl]
+                p_txt = ", ".join(f"[ {v}, %{pl} ]" for v, pl in kept)
+                new_c_insns.append(f"{dst} = phi {pty} {p_txt}")
+            if not phi_ok:
+                continue
+            # Check PHIs in other_lbl: rename incoming %bb_lbl -> %p_lbl
+            o_idx = by_lbl[other_lbl]
+            _, o_insns = blocks[o_idx]
+            if any("= phi " in ins and f"%{p_lbl} ]" in ins for ins in o_insns):
+                # Avoid duplicate predecessor in other_lbl PHI unless values match
+                continue
+            # Build logical combination using CreateLogicalAnd / CreateLogicalOr (select)
+            comb_insns: list[str] = list(body)
+            new_cond = f"%{next_id[0]}"
+            next_id[0] += 1
+            if bb_is_true and other_on_true:
+                # p_cond && b_cond -> other_lbl, else common_lbl
+                comb_insns.append(f"{new_cond} = select i1 {p_cond}, i1 {b_cond}, i1 false")
+                new_term = f"br i1 {new_cond}, label %{other_lbl}, label %{common_lbl}"
+            elif bb_is_true and not other_on_true:
+                # p_cond && !b_cond -> other_lbl (i.e. !p_cond || b_cond -> common_lbl)
+                inv_c = f"%{next_id[0]}"
+                next_id[0] += 1
+                comb_insns.append(f"{inv_c} = xor i1 {b_cond}, true")
+                comb_insns.append(f"{new_cond} = select i1 {p_cond}, i1 {inv_c}, i1 false")
+                new_term = f"br i1 {new_cond}, label %{other_lbl}, label %{common_lbl}"
+            elif not bb_is_true and not other_on_true:
+                # p_cond || b_cond -> common_lbl, else other_lbl
+                comb_insns.append(f"{new_cond} = select i1 {p_cond}, i1 true, i1 {b_cond}")
+                new_term = f"br i1 {new_cond}, label %{common_lbl}, label %{other_lbl}"
+            else:
+                # !p_cond && b_cond -> other_lbl (i.e. p_cond || !b_cond -> common_lbl)
+                inv_c = f"%{next_id[0]}"
+                next_id[0] += 1
+                comb_insns.append(f"{inv_c} = xor i1 {b_cond}, true")
+                comb_insns.append(f"{new_cond} = select i1 {p_cond}, i1 true, i1 {inv_c}")
+                new_term = f"br i1 {new_cond}, label %{common_lbl}, label %{other_lbl}"
+
+            blocks[p_idx] = (p_lbl, p_insns[:-1] + comb_insns + [new_term])
+            blocks[c_idx] = (common_lbl, new_c_insns)
+            phi_pat = re.compile(rf"(,\s*)%{re.escape(bb_lbl)}(\s*\])")
+            blocks[o_idx] = (
+                other_lbl,
+                [phi_pat.sub(rf"\g<1>%{p_lbl}\g<2>", ins) if "= phi " in ins else ins for ins in o_insns],
+            )
+            if common_lbl in orig_preds:
+                orig_preds[common_lbl] = [x for x in orig_preds[common_lbl] if x != f"%{bb_lbl}"]
+            if other_lbl in orig_preds:
+                orig_preds[other_lbl] = [f"%{p_lbl}" if x == f"%{bb_lbl}" else x for x in orig_preds[other_lbl]]
+            blocks.pop(b_idx)
+            return True
     return False
 
 
@@ -752,6 +903,152 @@ def _try_fold_value_cmp_to_switch(
     return False
 
 
+
+def _constant_fold_terminators_and_prune(
+    blocks: list[tuple[str, list[str]]],
+    orig_preds: dict[str, list[str]],
+) -> bool:
+    """Fold `br i1 true/false, label %T, label %F` -> `br label %taken`, prune unreachable
+    blocks, drop dead PHI incoming edges, and fold 1-pred PHIs exposed by edge removal.
+    """
+    changed = False
+    removed_edges: list[tuple[str, str]] = []  # (src, dropped_tgt)
+    for bi, (lbl, insns) in enumerate(blocks):
+        if not insns:
+            continue
+        mc = _COND_BR_RE.match(insns[-1])
+        if mc and mc.group(1) in ("true", "false"):
+            taken = mc.group(2) if mc.group(1) == "true" else mc.group(3)
+            dropped = mc.group(3) if mc.group(1) == "true" else mc.group(2)
+            insns[-1] = f"br label %{taken}"
+            if dropped != taken:
+                removed_edges.append((lbl, dropped))
+            changed = True
+    if not changed:
+        return False
+
+    # Compute reachable blocks from entry (blocks[0])
+    by_lbl = {lbl: idx for idx, (lbl, _) in enumerate(blocks)}
+    reachable: set[str] = set()
+    wl = [blocks[0][0]]
+    while wl:
+        u = wl.pop()
+        if u in reachable or u not in by_lbl:
+            continue
+        reachable.add(u)
+        insns = blocks[by_lbl[u]][1]
+        if not insns:
+            continue
+        term = insns[-1]
+        mu = _UNCOND_BR_RE.match(term)
+        if mu:
+            wl.append(mu.group(1))
+        else:
+            mc = _COND_BR_RE.match(term)
+            if mc:
+                wl.append(mc.group(2))
+                wl.append(mc.group(3))
+            elif term == "]":
+                for sl in insns:
+                    if sl.startswith("switch ") or ", label %" in sl:
+                        for lm in re.finditer(r"label\s+%([a-zA-Z0-9_.]+)", sl):
+                            wl.append(lm.group(1))
+
+    # Drop unreachable blocks
+    if len(reachable) < len(blocks):
+        blocks[:] = [(lbl, insns) for lbl, insns in blocks if lbl in reachable]
+
+    # Compute live predecessor sets
+    live_preds: dict[str, set[str]] = {lbl: set() for lbl, _ in blocks}
+    for lbl, insns in blocks:
+        if not insns:
+            continue
+        term = insns[-1]
+        mu = _UNCOND_BR_RE.match(term)
+        if mu and mu.group(1) in live_preds:
+            live_preds[mu.group(1)].add(lbl)
+        else:
+            mc = _COND_BR_RE.match(term)
+            if mc:
+                if mc.group(2) in live_preds:
+                    live_preds[mc.group(2)].add(lbl)
+                if mc.group(3) in live_preds:
+                    live_preds[mc.group(3)].add(lbl)
+            elif term == "]":
+                for sl in insns:
+                    if sl.startswith("switch ") or ", label %" in sl:
+                        for lm in re.finditer(r"label\s+%([a-zA-Z0-9_.]+)", sl):
+                            if lm.group(1) in live_preds:
+                                live_preds[lm.group(1)].add(lbl)
+
+    # Prune dead PHI incoming edges and fold resulting 1-pred PHIs
+    repls: list[tuple[str, str]] = []
+    for bi, (lbl, insns) in enumerate(blocks):
+        lp = live_preds[lbl]
+        new_insns: list[str] = []
+        for ins in insns:
+            mp = _PHI_RE.match(ins)
+            if mp:
+                pdst, pty, prest = mp.group(1), mp.group(2), mp.group(3)
+                pairs = [(v.strip(), pl) for v, pl in _PHI_PAIR_RE.findall(prest)]
+                kept = [(v, pl) for v, pl in pairs if pl in lp]
+                if len(kept) == 1:
+                    repls.append((pdst, kept[0][0]))
+                    continue
+                if len(kept) < len(pairs) and kept:
+                    ptxt = ", ".join(f"[ {v}, %{pl} ]" for v, pl in kept)
+                    new_insns.append(f"{pdst} = phi {pty} {ptxt}")
+                    continue
+            new_insns.append(ins)
+        blocks[bi] = (lbl, new_insns)
+
+    for old_r, new_v in repls:
+        pat = re.compile(rf"(?<!\w){re.escape(old_r)}(?!\w)")
+        for bi, (lbl, insns) in enumerate(blocks):
+            blocks[bi] = (
+                lbl,
+                [
+                    ins if ins.startswith(old_r + " =") else pat.sub(new_v, ins)
+                    for ins in insns
+                ],
+            )
+    return True
+
+
+def _eliminate_duplicate_phis(blocks: list[tuple[str, list[str]]]) -> bool:
+    """LLVM EliminateDuplicatePHINodes: deduplicate identical PHIs in the same block."""
+    changed = False
+    for b_idx, (lbl, insns) in enumerate(blocks):
+        seen: dict[tuple[str, tuple[tuple[str, str], ...]], str] = {}
+        new_insns: list[str] = []
+        repl: list[tuple[str, str]] = []
+        for ins in insns:
+            mp = _PHI_RE.match(ins)
+            if mp:
+                dst, pty, args_s = mp.group(1), mp.group(2).strip(), mp.group(3)
+                pairs = tuple(sorted((pl, v.strip()) for v, pl in _PHI_PAIR_RE.findall(args_s)))
+                key = (pty, pairs)
+                if key in seen:
+                    repl.append((dst, seen[key]))
+                    changed = True
+                    continue
+                seen[key] = dst
+            new_insns.append(ins)
+        if repl:
+            blocks[b_idx] = (lbl, new_insns)
+            for old_r, new_r in repl:
+                pat = re.compile(rf"(?<!\w){re.escape(old_r)}(?!\w)")
+                for oi, (ol, oins) in enumerate(blocks):
+                    blocks[oi] = (
+                        ol,
+                        [
+                            ins if ins.startswith(old_r + " =") else pat.sub(new_r, ins)
+                            for ins in oins
+                        ],
+                    )
+    return changed
+
+
 def run_mali_simplifycfg(ir_text: str, *, allow_speculate: bool = True) -> tuple[str, bool]:
     """Run upstream-equivalent SimplifyCFGOpt transformations on @__start."""
     m = re.search(r"(define void @__start\(\)[^{]*\{\n)(.*?)(\n\})", ir_text, re.S)
@@ -767,6 +1064,12 @@ def run_mali_simplifycfg(ir_text: str, *, allow_speculate: bool = True) -> tuple
     next_id = [_max_ssa_id(blocks) + 1000]
     changed = False
     while True:
+        if _constant_fold_terminators_and_prune(blocks, orig_preds):
+            changed = True
+            continue
+        if _eliminate_duplicate_phis(blocks):
+            changed = True
+            continue
         pred_counts: Counter[str] = Counter()
         for _, insns in blocks:
             if not insns:
@@ -802,6 +1105,9 @@ def run_mali_simplifycfg(ir_text: str, *, allow_speculate: bool = True) -> tuple
             changed = True
             continue
         if _try_hoist_then_else_code_to_if(blocks, pred_counts, by_lbl):
+            changed = True
+            continue
+        if _try_fold_branch_to_common_dest(blocks, orig_preds, pred_counts, by_lbl, next_id):
             changed = True
             continue
         if _try_thread_phi_cond_br(blocks, orig_preds):

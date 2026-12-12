@@ -22,6 +22,7 @@ Implements the core InstCombiner transformations observed in libGLES_mali.so:
 from __future__ import annotations
 
 import re
+import struct
 from typing import Optional
 
 from mali_r54p3_cmpbe.llvm_passes.dce_gvn import _renumber_function_lines
@@ -1408,8 +1409,8 @@ def _run_mali_ic_once(ir_text: str, allow_bc_commute: bool = True, after_pilot: 
                         if new_work[_ki].strip().startswith(f"{fn_src} = fsub"):
                             new_work[_ki] = ""
                             break
-                    new_work.append(f"  {fn_dst} = fsub{fs_fmf} {fn_ty} {fs_b}, {fs_a}")
-                    fsub_defs[fn_dst] = (fs_fmf, fn_ty, fs_b, fs_a)
+                    new_work.append(f"  {fn_dst} = fsub{fn_fmf} {fn_ty} {fs_b}, {fs_a}")
+                    fsub_defs[fn_dst] = (fn_fmf, fn_ty, fs_b, fs_a)
                     changed = True
                     continue
             if fn_src in fadd_const_defs and _pass1_use_counts.get(fn_src, 0) == 1:
@@ -1431,6 +1432,13 @@ def _run_mali_ic_once(ir_text: str, allow_bc_commute: bool = True, after_pilot: 
         if m_fa:
             dst, fmf, ty, a_s, b_s = m_fa.groups()
             a_s, b_s = a_s.strip(), b_s.strip()
+            if a_s in fneg_defs and b_s in fneg_defs and fneg_defs[a_s][1] == ty and fneg_defs[b_s][1] == ty:
+                _add_tmp = f"%_ic_fadd_neg_{len(new_work)}"
+                new_work.append(f"  {_add_tmp} = fadd{fmf} {ty} {fneg_defs[b_s][2]}, {fneg_defs[a_s][2]}")
+                new_work.append(f"  {dst} = fneg{fmf} {ty} {_add_tmp}")
+                fneg_defs[dst] = (fmf, ty, _add_tmp)
+                changed = True
+                continue
             if b_s in fneg_defs and fneg_defs[b_s][1] == ty:
                 new_work.append(f"  {dst} = fsub{fmf} {ty} {a_s}, {fneg_defs[b_s][2]}")
                 fsub_defs[dst] = (fmf, ty, a_s, fneg_defs[b_s][2])
@@ -2665,13 +2673,18 @@ def _run_mali_ic_once(ir_text: str, allow_bc_commute: bool = True, after_pilot: 
             _i2f_2d_src[_mi2f.group(1)] = _mi2f.group(2)
 
     def _f32_const_to_i32_str(tok: str) -> Optional[str]:
-        if tok == "0.000000e+00":
-            return "0"
-        if tok == "-0.000000e+00":
-            return "-2147483648"
-        if tok == "1.000000e+00":
-            return "1065353216"
-        return None
+        t = tok.strip()
+        if t.startswith("0x") and len(t) == 18:
+            try:
+                d = struct.unpack(">d", bytes.fromhex(t[2:]))[0]
+                return str(struct.unpack("<i", struct.pack("<f", d))[0])
+            except (ValueError, OverflowError):
+                return None
+        try:
+            d = float(t)
+            return str(struct.unpack("<i", struct.pack("<f", d))[0])
+        except (ValueError, OverflowError):
+            return None
 
     _sel_i32_2d: dict[str, tuple[str, str, str]] = {}
     _sel_f32_2d: dict[str, str] = {}
@@ -3291,6 +3304,40 @@ def _run_mali_ic_once(ir_text: str, allow_bc_commute: bool = True, after_pilot: 
             new_work = _sweep_newly_dead(new_work, _initially_live)
             changed = True
 
+    # Pre-2h: Simplify nested same-condition selects regardless of inner select use count
+    _sel_pn: dict[str, tuple[int, str, str, str]] = {}
+    _not_pn: dict[str, str] = {}
+    _sel_pn_re = re.compile(r"^(%[a-zA-Z0-9_.]+)\s*=\s*select(?:\s+(?:nsz|contract|malinnan|nnan|ninf|arcp|afn|reassoc|fast))*\s+i1\s+(%[a-zA-Z0-9_.]+),\s*([a-z0-9_<> *]+?)\s+([^,]+),\s*([a-z0-9_<> *]+?)\s+(.+)$")
+    for _ipn, _lpn in enumerate(new_work):
+        _spn = _lpn.strip()
+        _mpn = _sel_pn_re.match(_spn)
+        if _mpn:
+            _sel_pn[_mpn.group(1)] = (_ipn, _mpn.group(2), _mpn.group(4).strip(), _mpn.group(6).strip())
+            continue
+        _mnpn = re.match(r"^(%[a-zA-Z0-9_.]+)\s*=\s*xor\s+i1\s+(%[a-zA-Z0-9_.]+),\s*true$", _spn)
+        if _mnpn:
+            _not_pn[_mnpn.group(1)] = _mnpn.group(2)
+    for _sd_pn, (_li_pn, _sc_pn, _tv_pn, _fv_pn) in list(_sel_pn.items()):
+        _ntv_pn, _nfv_pn = _tv_pn, _fv_pn
+        _rw_pn = False
+        for _av_pn, _pidx_pn in ((_tv_pn, 1), (_fv_pn, 2)):
+            if _av_pn in _sel_pn:
+                _oc_pn = _sel_pn[_av_pn][1]
+                _eff_idx = _pidx_pn if _oc_pn == _sc_pn else ((3 - _pidx_pn) if (_not_pn.get(_sc_pn) == _oc_pn or _not_pn.get(_oc_pn) == _sc_pn) else 0)
+                if _eff_idx:
+                    _picked_pn = _sel_pn[_av_pn][_eff_idx + 1]
+                    if _picked_pn != _av_pn:
+                        if _pidx_pn == 1:
+                            _ntv_pn = _picked_pn
+                        else:
+                            _nfv_pn = _picked_pn
+                        _rw_pn = True
+        if _rw_pn:
+            _mpn2 = re.match(r"^(\s*%[a-zA-Z0-9_.]+\s*=\s*select(?:\s+(?:nsz|contract|malinnan|nnan|ninf|arcp|afn|reassoc|fast))*\s+i1\s+%[a-zA-Z0-9_.]+,\s*[a-z0-9_<> *]+?\s+)[^,]+(,\s*[a-z0-9_<> *]+?\s+).+$", new_work[_li_pn])
+            if _mpn2:
+                new_work[_li_pn] = f"{_mpn2.group(1)}{_ntv_pn}{_mpn2.group(2)}{_nfv_pn}"
+                _sel_pn[_sd_pn] = (_li_pn, _sc_pn, _ntv_pn, _nfv_pn)
+                changed = True
     # 2h. InstCombinerImpl::foldSelectOpOp(BitCastInst) + SimplifyPHINode (identical incoming values):
     #     - `select i1 %c, i32 (bitcast float %a to i32), i32 (bitcast float %b to i32)` ->
     #       `%s = select i1 %c, float %a, float %b` + `bitcast float %s to i32`
@@ -3379,11 +3426,33 @@ def _run_mali_ic_once(ir_text: str, allow_bc_commute: bool = True, after_pilot: 
             and _sfb in _bc_i2f_2h
             and _use_2h.get(_sfa, 0) == 1
             and _use_2h.get(_sfb, 0) == 1
-            and not _is_f2i_sel_2h(_bc_i2f_2h[_sfa][1])
-            and not _is_f2i_sel_2h(_bc_i2f_2h[_sfb][1])
         ):
             _bc_i2f_in_fsel_pair.add(_sfa)
             _bc_i2f_in_fsel_pair.add(_sfb)
+    for _i2h, _l2h in enumerate(new_work):
+        _s2h = _l2h.strip()
+        _msh_f = re.match(r"^(%[a-zA-Z0-9_.]+)\s*=\s*select\s+i1\s+(%[a-zA-Z0-9_.]+),\s*float\s+(%[a-zA-Z0-9_.]+),\s*float\s+(%[a-zA-Z0-9_.]+)$", _s2h)
+        if _msh_f:
+            _sd, _sc, _sa, _sb = _msh_f.groups()
+            if (
+                _sa in _bc_i2f_in_fsel_pair
+                and _sb in _bc_i2f_in_fsel_pair
+                and _sa in _bc_i2f_2h
+                and _sb in _bc_i2f_2h
+                and _use_2h.get(_sa, 0) == 1
+                and _use_2h.get(_sb, 0) == 1
+            ):
+                _ia, _ia_src = _bc_i2f_2h[_sa]
+                _ib, _ib_src = _bc_i2f_2h[_sb]
+                new_work[_ia] = new_work[_ia].rsplit("\n", 1)[0] if "\n" in new_work[_ia] else ""
+                new_work[_ib] = new_work[_ib].rsplit("\n", 1)[0] if "\n" in new_work[_ib] else ""
+                _isel = f"%_isel_{_i2h}"
+                new_work[_i2h] = (
+                    f"  {_isel} = select i1 {_sc}, i32 {_ia_src}, i32 {_ib_src}\n"
+                    f"  {_sd} = bitcast i32 {_isel} to float"
+                )
+                _2h_changed = True
+                changed = True
     for _i2h, _l2h in enumerate(new_work):
         _s2h0 = _l2h.strip()
         # InstCombinerImpl::visitBitCast -> foldOpIntoSelect:
@@ -3542,29 +3611,7 @@ def _run_mali_ic_once(ir_text: str, allow_bc_commute: bool = True, after_pilot: 
                 _2h_changed = True
                 changed = True
                 continue
-        _msh_f = re.match(r"^(%[a-zA-Z0-9_.]+)\s*=\s*select\s+i1\s+(%[a-zA-Z0-9_.]+),\s*float\s+(%[a-zA-Z0-9_.]+),\s*float\s+(%[a-zA-Z0-9_.]+)$", _s2h)
-        if _msh_f:
-            _sd, _sc, _sa, _sb = _msh_f.groups()
-            if (
-                _sa in _bc_i2f_in_fsel_pair
-                and _sb in _bc_i2f_in_fsel_pair
-                and _sa in _bc_i2f_2h
-                and _sb in _bc_i2f_2h
-                and _use_2h.get(_sa, 0) == 1
-                and _use_2h.get(_sb, 0) == 1
-            ):
-                _ia, _ia_src = _bc_i2f_2h[_sa]
-                _ib, _ib_src = _bc_i2f_2h[_sb]
-                new_work[_ia] = new_work[_ia].rsplit("\n", 1)[0] if "\n" in new_work[_ia] else ""
-                new_work[_ib] = new_work[_ib].rsplit("\n", 1)[0] if "\n" in new_work[_ib] else ""
-                _isel = f"%_isel_{_i2h}"
-                new_work[_i2h] = (
-                    f"  {_isel} = select i1 {_sc}, i32 {_ia_src}, i32 {_ib_src}\n"
-                    f"  {_sd} = bitcast i32 {_isel} to float"
-                )
-                _2h_changed = True
-                changed = True
-                continue
+
         _mph = re.match(r"^(%[a-zA-Z0-9_.]+)\s*=\s*phi\s+\S+\s+(.+)$", _s2h)
         if _mph:
             _pd, _pbody = _mph.group(1), _mph.group(2)
@@ -4320,7 +4367,7 @@ def _run_mali_ic_once(ir_text: str, allow_bc_commute: bool = True, after_pilot: 
                                 _new_rhs_k = _rhs_k
                                 for _tok in _REG_RE.findall(_rhs_k):
                                     if _tok in _sel_map and _sel_map[_tok][0] == sc:
-                                        if is_first_iter and _rhs_k.startswith("bitcast ") and _sel_blk.get(_tok) != _cur_b:
+                                        if _rhs_k.startswith("bitcast "):
                                             continue
                                         _rep = _sel_map[_tok][2] if _use_true else _sel_map[_tok][3]
                                         _new_rhs_k = re.sub(rf"(?<![a-zA-Z0-9_.]){re.escape(_tok)}(?![a-zA-Z0-9_.])", _rep, _new_rhs_k)
@@ -5080,6 +5127,34 @@ def _run_mali_ic_once(ir_text: str, allow_bc_commute: bool = True, after_pilot: 
             continue
         _xdst, _xsrc = _mx1b.group(1), _mx1b.group(2)
         if _xsrc in _fcmp_defs_h1b and _uses_h1b.get(_xsrc, 0) == 1:
+            if _pass1_use_counts.get(_xsrc, 0) > 1:
+                _xdst_pat_f = re.compile(rf"{re.escape(_xdst)}(?![a-zA-Z0-9_.])")
+                _xdst_sel_f: list[tuple[int, str]] = []
+                _xdst_all_sel_f = True
+                for _ux, _ulx in enumerate(new_work):
+                    if _ux == _i1b or not _ulx.strip():
+                        continue
+                    _usx = _ulx.strip()
+                    _ueqx = _usx.find(" = ")
+                    _urhsx = _usx[_ueqx + 3:] if _ueqx != -1 else _usx
+                    if not _xdst_pat_f.search(_urhsx):
+                        continue
+                    _msx = re.match(
+                        r"^(%[a-zA-Z0-9_.]+)\s*=\s*select((?:\s+(?:nsz|contract|malinnan|nnan|ninf|arcp|afn|reassoc|fast))*)\s+i1\s+(%[a-zA-Z0-9_.]+),\s*(\S+)\s+([^,]+),\s*(\S+)\s+(.+)$",
+                        _usx,
+                    )
+                    if _msx and _msx.group(3) == _xdst and not _xdst_pat_f.search(_msx.group(5)) and not _xdst_pat_f.search(_msx.group(7)):
+                        _xdst_sel_f.append((_ux, f"  {_msx.group(1)} = select{_msx.group(2)} i1 {_xsrc}, {_msx.group(6)} {_msx.group(7).strip()}, {_msx.group(4)} {_msx.group(5).strip()}"))
+                        continue
+                    _xdst_all_sel_f = False
+                    break
+                if _xdst_all_sel_f and _xdst_sel_f:
+                    for _ux, _new_usx in _xdst_sel_f:
+                        new_work[_ux] = _new_usx
+                    new_work[_i1b] = ""
+                    _uses_h1b[_xsrc] = len(_xdst_sel_f)
+                    changed = True
+                    continue
             _fi, _ffmf, _fpred, _fty, _fa, _fb = _fcmp_defs_h1b[_xsrc]
             new_work[_fi] = f"  {_xsrc} = fcmp{_ffmf} {_fcmp_inv[_fpred]} {_fty} {_fa}, {_fb}"
             _fcmp_defs_h1b[_xsrc] = (_fi, _ffmf, _fcmp_inv[_fpred], _fty, _fa, _fb)

@@ -3165,8 +3165,27 @@ class Lir2LlvmLowerer:
         if sout_slot_counts:
             sout_refs = ", ".join(f"!{mid}" for mid in sorted(sout_slot_counts))
             md_block.append(f"!symb.sout = !{{{sout_refs}}}")
-            for ord_i, mid in enumerate(sorted(sout_slot_counts)):
-                md_block.append(f'!{mid} = !{{!"sout", i32 {sout_slot_counts[mid]}, i32 {ord_i}}}')
+            # Upstream libGLES_mali.so synthesizes SPIR-V output names as "_<vid>"
+            # (or "_<vid>_<OpName>") and packs non-builtin vertex outputs in ASCII
+            # lexicographic name order (e.g. "_101" < "_49").
+            _sout_ord_map: dict[int, int] = {}
+            _sorted_sout_mids = sorted(sout_slot_counts)
+            if self.cfg.stage == "vertex" and _io_sigs and _io_sigs.get("outputs"):
+                _user_spv_outs = [
+                    _ss for _ss in _io_sigs["outputs"] if getattr(_ss, "builtin", None) is None
+                ]
+                _n_user = len(_user_spv_outs)
+                if _n_user >= 2 and _n_user <= len(_sorted_sout_mids):
+                    _user_mids = _sorted_sout_mids[:_n_user]
+                    _ranked = sorted(
+                        range(_n_user),
+                        key=lambda idx: f"_{_user_spv_outs[idx].vid}",
+                    )
+                    for _rank, _orig_idx in enumerate(_ranked):
+                        _sout_ord_map[_user_mids[_orig_idx]] = _rank
+            for ord_i, mid in enumerate(_sorted_sout_mids):
+                _eff_ord = _sout_ord_map.get(mid, ord_i)
+                md_block.append(f'!{mid} = !{{!"sout", i32 {sout_slot_counts[mid]}, i32 {_eff_ord}}}')
         ir_text = "\n".join(header + fn_block + decl_block + md_block)
         llvm_mod = build_module_from_ir_lines(
             fn_name="__start",
