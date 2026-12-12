@@ -10,6 +10,7 @@ name: pycmpbe Bookworm RE & Test Environment Bundle
 #   * tools/aarch64-binutils/        : aarch64-linux-gnu-objdump, aarch64-linux-gnu-readelf, aarch64-linux-gnu-nm
 #   * tools/llvm-21/bin/             : llvm-objdump-21, llvm-as-21, llvm-dis-21, opt-21 (LLVM-IR verification)
 #   * tools/spirv-tools/bin/         : spirv-as, spirv-dis, spirv-val, spirv-opt
+#   * tools/radare2/ (optional)      : radare2 + r2ghidra (pdg) + r2dec (pdd), built from source in Bookworm
 #   * tools/zip/bin/                 : zip, unzip (enables native mkarchive.sh --slim)
 #   * ddk/ (optional, default true)  : libGLES_mali.so + libc++_shared.so for r54p3 oracle
 #   * env.sh                         : Sourceable environment setup script for gVisor sandboxes
@@ -32,12 +33,20 @@ on:
         required: false
         default: true
         type: boolean
+      include_radare2:
+        description: 'Include radare2 with r2ghidra (pdg) and r2dec (pdd) decompiler plugins, built from source'
+        required: false
+        default: true
+        type: boolean
 
 permissions:
   contents: read
 
 env:
   DDK_BASE_URL: https://github.com/leegao/mali_ddk_compilers-x86-64/releases/download/original-ddk-dump
+  RADARE2_VERSION: '6.2.6'
+  R2GHIDRA_VERSION: '6.2.6'
+  R2DEC_VERSION: '6.2.0'
 
 jobs:
   package-pycmpbe-env:
@@ -127,6 +136,60 @@ jobs:
         cp -L "${REAL_LIBLLVM}" stage/tools/llvm-21/lib/libLLVM.so.21.1
         ln -sf libLLVM.so.21.1 stage/tools/llvm-21/lib/libLLVM-21.so.1
 
+    - name: Optionally build radare2 with r2ghidra and r2dec from source
+      if: ${{ inputs.include_radare2 }}
+      shell: bash
+      run: |
+        set -euo pipefail
+        # Upstream prebuilt linux-x86-64 plugin binaries require GLIBC 2.38 /
+        # GLIBCXX 3.4.32, which exceed Bookworm's GLIBC 2.36, so build all
+        # three from source inside this Bookworm container instead.
+        export DEBIAN_FRONTEND=noninteractive
+        apt-get install -y --no-install-recommends \
+          build-essential pkg-config git zlib1g-dev
+        pip3 install --no-cache-dir --break-system-packages meson ninja
+
+        R2_PREFIX="$PWD/stage/tools/radare2"
+        mkdir -p "${R2_PREFIX}"
+        curl -fsSL -o radare2.tar.xz "https://github.com/radareorg/radare2/releases/download/${RADARE2_VERSION}/radare2-${RADARE2_VERSION}.tar.xz"
+        curl -fsSL -o r2ghidra.tar.xz "https://github.com/radareorg/r2ghidra/releases/download/${R2GHIDRA_VERSION}/r2ghidra-${R2GHIDRA_VERSION}.tar.xz"
+        curl -fsSL -o r2dec.zip "https://github.com/wargio/r2dec-js/releases/download/${R2DEC_VERSION}/r2dec-${R2DEC_VERSION}-src-with-deps.zip"
+        tar -xf radare2.tar.xz
+        tar -xf r2ghidra.tar.xz
+        mkdir -p r2dec-src
+        unzip -qo r2dec.zip -d r2dec-src
+
+        # -Dlocal=true sets $ORIGIN-relative rpath so the staged tree runs
+        # from any extraction path; env.sh additionally exports R2_PREFIX
+        # because r2's compiled-in prefix otherwise wins at runtime (and
+        # with it the plugin directory holding libcore_r2ghidra/libcore_pdd).
+        meson setup build-r2 "radare2-${RADARE2_VERSION}" \
+          --prefix="${R2_PREFIX}" --buildtype=release \
+          -Dlocal=true -Denable_tests=false -Duse_webui=false -Duse_ssl=false
+        ninja -C build-r2
+        ninja -C build-r2 install
+
+        export PATH="${R2_PREFIX}/bin:${PATH}"
+        export PKG_CONFIG_PATH="${R2_PREFIX}/lib/x86_64-linux-gnu/pkgconfig:${R2_PREFIX}/lib/pkgconfig${PKG_CONFIG_PATH:+:${PKG_CONFIG_PATH}}"
+        radare2 -v
+
+        meson setup build-r2ghidra "r2ghidra-${R2GHIDRA_VERSION}" \
+          --prefix="${R2_PREFIX}" --buildtype=release
+        ninja -C build-r2ghidra
+        ninja -C build-r2ghidra install
+
+        meson setup build-r2dec r2dec-src \
+          --prefix="${R2_PREFIX}" --buildtype=release
+        ninja -C build-r2dec
+        ninja -C build-r2dec install
+
+        # Headers and the sleighc compiler are build-time only; the compiled
+        # .sla files under r2ghidra_sleigh/ are what the plugin needs.
+        rm -rf "${R2_PREFIX}/include" "${R2_PREFIX}/bin/sleighc"
+        find "${R2_PREFIX}/lib" -name 'libcore_r2ghidra.so' | grep -q .
+        find "${R2_PREFIX}/lib" -name 'libcore_pdd.so' | grep -q .
+        find "${R2_PREFIX}/lib" -name 'r2ghidra_sleigh' -type d | grep -q .
+
     - name: Optionally download r54p3 DDK shared libraries
       if: ${{ inputs.include_r54p3_ddk }}
       shell: bash
@@ -146,8 +209,9 @@ jobs:
         #!/usr/bin/env bash
         # Source after extracting with `xz -dc -T0 ... | tar -m -xf -`:
         _BUNDLE_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-        export PATH="${_BUNDLE_DIR}/tools/aarch64-binutils/bin:${_BUNDLE_DIR}/tools/llvm-21/bin:${_BUNDLE_DIR}/tools/spirv-tools/bin:${_BUNDLE_DIR}/tools/zip/bin:${_BUNDLE_DIR}/tools/python-site/bin:${PATH}"
-        export LD_LIBRARY_PATH="${_BUNDLE_DIR}/tools/aarch64-binutils/lib:${_BUNDLE_DIR}/tools/llvm-21/lib${LD_LIBRARY_PATH:+:${LD_LIBRARY_PATH}}"
+        export PATH="${_BUNDLE_DIR}/tools/aarch64-binutils/bin:${_BUNDLE_DIR}/tools/llvm-21/bin:${_BUNDLE_DIR}/tools/spirv-tools/bin:${_BUNDLE_DIR}/tools/zip/bin:${_BUNDLE_DIR}/tools/radare2/bin:${_BUNDLE_DIR}/tools/python-site/bin:${PATH}"
+        export LD_LIBRARY_PATH="${_BUNDLE_DIR}/tools/aarch64-binutils/lib:${_BUNDLE_DIR}/tools/llvm-21/lib:${_BUNDLE_DIR}/tools/radare2/lib/x86_64-linux-gnu:${_BUNDLE_DIR}/tools/radare2/lib${LD_LIBRARY_PATH:+:${LD_LIBRARY_PATH}}"
+        export R2_PREFIX="${_BUNDLE_DIR}/tools/radare2"
         export PYTHONPATH="${_BUNDLE_DIR}/tools/python-site${PYTHONPATH:+:${PYTHONPATH}}"
         if [ -f "${_BUNDLE_DIR}/ddk/libGLES_mali.so" ]; then
           export MALI_AOT_DRIVER_SO="${_BUNDLE_DIR}/ddk/libGLES_mali.so"
@@ -171,6 +235,7 @@ jobs:
         - Python `capstone` + `pyelftools` + `pytest` + `z3` + `ruff`
         - `llvm-as` / `opt -passes=verify` for validating Python-emitted LLVM-IR
         - `spirv-as` / `spirv-dis` / `spirv-val` for synthesizing minimal SPIR-V unit tests
+        - `radare2` (`r2`) with `pdg` (r2ghidra) and `pdd` (r2dec) decompilers: `r2 -q -c 'aaa; s main; pdg' <bin>`
         - `zip` for native `mkarchive.sh --slim`
         EOF
 
@@ -195,6 +260,15 @@ jobs:
           if [ -x verify_extract/tools/llvm-21/bin/llvm-as-21 ]; then
             llvm-as-21 --version | head -n 1
             llvm-objdump-21 --version | head -n 1
+          fi
+          if [ -x verify_extract/tools/radare2/bin/radare2 ]; then
+            radare2 -v
+            printf "int add(int a, int b) { return a + b; }\nint main(void) { return add(20, 22); }\n" > /tmp/r2-verify.c
+            cc -O1 -nostdlib -Wl,-e,main -o /tmp/r2-verify /tmp/r2-verify.c
+            radare2 -q -c "e scr.color=0; aaa; s main; pdg" /tmp/r2-verify > /tmp/r2-pdg.txt 2>&1
+            grep -q "return 0x2a" /tmp/r2-pdg.txt
+            radare2 -q -c "e scr.color=0; aaa; s main; pdd" /tmp/r2-verify > /tmp/r2-pdd.txt 2>&1
+            grep -q "r2dec pseudo" /tmp/r2-pdd.txt
           fi
         '
 
