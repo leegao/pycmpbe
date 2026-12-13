@@ -80,9 +80,8 @@ class TestCliGatingAndWaterfall(unittest.TestCase):
         # Implemented LIR & LIR2LLVM passes succeed
         validate_requested_pipeline("lir-full", "alloca2const")
         validate_requested_pipeline("llvm-ir", "DummyModulePass")
-        # Unimplemented backend pass fails cleanly
-        with self.assertRaises(UnsupportedPassError):
-            validate_requested_pipeline("lir-full", "ValhallFinalize")
+        # Implemented Valhall-MIR pass succeeds; unimplemented backend pass fails cleanly
+        validate_requested_pipeline("lir-full", "ValhallFinalize")
         with self.assertRaises(UnsupportedPassError):
             validate_requested_pipeline("lir-full", "MaliCodeGenPrepare")
         # Default isa emit without stop-at fails cleanly
@@ -101,9 +100,9 @@ class TestCliGatingAndWaterfall(unittest.TestCase):
 
         err = io.StringIO()
         with redirect_stderr(err):
-            rc = cli_main(["--spirv", "shaders/probes/probe_01_frag_fadd.spv", "--stop-at", "ValhallFinalize"])
+            rc = cli_main(["--spirv", "shaders/probes/probe_01_frag_fadd.spv", "--stop-at", "MaliCodeGenPrepare"])
         self.assertEqual(rc, 2)
-        self.assertIn("Valhall-MIR", err.getvalue())
+        self.assertIn("NewPM", err.getvalue())
 
     def test_side_by_side_diff_and_oracle_parser(self):
         diff = format_side_by_side_diff("Py", "a\nb\nc", "Or", "a\nX\nc")

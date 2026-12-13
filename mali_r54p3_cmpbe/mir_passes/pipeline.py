@@ -5,6 +5,14 @@ from dataclasses import dataclass
 from typing import Callable, Optional
 
 from mali_r54p3_cmpbe.mir_passes.isel import run_valhall_dag_to_dag_isel
+from mali_r54p3_cmpbe.mir_passes.post_ra_passes import (
+    run_valhall_break_live_range,
+    run_valhall_create_imm_sequence,
+    run_valhall_expand_blend,
+    run_valhall_finalize,
+    run_valhall_instruction_patcher,
+    run_valhall_unspiller,
+)
 from mali_r54p3_cmpbe.mir_passes.pre_ra_passes import (
     run_valhall_allocate_fau,
     run_valhall_const_cse,
@@ -76,6 +84,12 @@ VALHALL_MIR_PASS_REGISTRY.update(
         "ValhallPeepholeOptimizer": run_valhall_peephole_optimizer,
         "ValhallSmallConstantPropagation": run_valhall_small_constant_propagation,
         "ValhallGlobalConstProp": run_valhall_global_const_prop,
+        "ValhallExpandBlend": run_valhall_expand_blend,
+        "ValhallBreakLiveRange": run_valhall_break_live_range,
+        "ValhallCreateImmSequence": run_valhall_create_imm_sequence,
+        "ValhallUnspiller": run_valhall_unspiller,
+        "ValhallInstructionPatcher": run_valhall_instruction_patcher,
+        "ValhallFinalize": run_valhall_finalize,
     }
 )
 

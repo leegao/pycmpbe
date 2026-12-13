@@ -1752,6 +1752,36 @@ KNOWN_PASS_SHAPES: dict[str, PassShapeSpec] = {
         oracle_entry_rva="0x1e8a4b0",
         expected_helpers={"ValhallGlobalConstProp": "run_valhall_global_const_prop"},
     ),
+    "ValhallExpandBlend": PassShapeSpec(
+        pass_name="ValhallExpandBlend",
+        py_symbol="mali_r54p3_cmpbe.mir_passes.post_ra_passes:run_valhall_expand_blend",
+        expected_helpers={"ValhallExpandBlend": "run_valhall_expand_blend"},
+    ),
+    "ValhallBreakLiveRange": PassShapeSpec(
+        pass_name="ValhallBreakLiveRange",
+        py_symbol="mali_r54p3_cmpbe.mir_passes.post_ra_passes:run_valhall_break_live_range",
+        expected_helpers={"ValhallBreakLiveRange": "run_valhall_break_live_range"},
+    ),
+    "ValhallCreateImmSequence": PassShapeSpec(
+        pass_name="ValhallCreateImmSequence",
+        py_symbol="mali_r54p3_cmpbe.mir_passes.post_ra_passes:run_valhall_create_imm_sequence",
+        expected_helpers={"ValhallCreateImmSequence": "run_valhall_create_imm_sequence"},
+    ),
+    "ValhallUnspiller": PassShapeSpec(
+        pass_name="ValhallUnspiller",
+        py_symbol="mali_r54p3_cmpbe.mir_passes.post_ra_passes:run_valhall_unspiller",
+        expected_helpers={"ValhallUnspiller": "run_valhall_unspiller"},
+    ),
+    "ValhallInstructionPatcher": PassShapeSpec(
+        pass_name="ValhallInstructionPatcher",
+        py_symbol="mali_r54p3_cmpbe.mir_passes.post_ra_passes:run_valhall_instruction_patcher",
+        expected_helpers={"ValhallInstructionPatcher": "run_valhall_instruction_patcher"},
+    ),
+    "ValhallFinalize": PassShapeSpec(
+        pass_name="ValhallFinalize",
+        py_symbol="mali_r54p3_cmpbe.mir_passes.post_ra_passes:run_valhall_finalize",
+        expected_helpers={"ValhallFinalize": "run_valhall_finalize"},
+    ),
 }
 
 

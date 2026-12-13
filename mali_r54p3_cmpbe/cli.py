@@ -204,6 +204,17 @@ IMPLEMENTED_MIR_PASSES: set[str] = {
     "ValhallPeepholeOptimizer",
     "ValhallSmallConstantPropagation",
     "ValhallGlobalConstProp",
+    "ValhallExpandBlend",
+    "ValhallBreakLiveRange",
+    "ValhallCreateImmSequence",
+    "ValhallUnspiller",
+    "ValhallSIMDStateSaveRestore",
+    "ValhallPostRALICM",
+    "ValhallInstructionPatcher",
+    "ValhallPostRAOptimizeNode",
+    "ValhallConvergence",
+    "ValhallExpandViewportTransform",
+    "ValhallFinalize",
 }
 UNIMPLEMENTED_PASS_STAGE: dict[str, str] = {
     name: stage
