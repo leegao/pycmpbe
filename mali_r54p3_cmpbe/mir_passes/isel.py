@@ -352,6 +352,7 @@ class ValhallDAGToDAGISel:
         self.bb_liveins: dict[int, list[int]] = {}
         self.val_vreg: dict[str, int] = {}
         self.imm32_vreg: dict[int, int] = {}  # per-BB SelectionDAG ConstantSDNode CSE
+        self.reg_seq_vreg: dict[tuple, int] = {}  # per-BB SelectionDAG BUILD_VECTOR/REG_SEQUENCE CSE
         self._tex_desc_cache: dict[tuple[int, int], int] = {}
         self.val_bb: dict[str, int] = {}
         self.exported_vregs: dict[str, int] = {}
@@ -559,6 +560,77 @@ class ValhallDAGToDAGISel:
         )
         self.centroid_r32_vreg = v_seq
         return v_seq
+
+    def _known_trailing_zeros_i32(self, val_ll: str, depth: int = 0) -> int:
+        """Compute lower bound on trailing zero bits of an i32 LLVM value (DAGCombiner KnownBits)."""
+        if depth > 8:
+            return 0
+        if not val_ll.startswith("%"):
+            try:
+                c = int(val_ll) & 0xFFFFFFFF
+                return 32 if c == 0 else (c & -c).bit_length() - 1
+            except ValueError:
+                return 0
+        inst = self.fn.inst_by_lhs.get(val_ll)
+        if not inst:
+            return 0
+        op = inst.opcode
+        if op == "mul":
+            m = re.match(r"^mul\s+(?:(?:nuw|nsw)\s+)*i32\s+([^,]+),\s+(.+)$", inst.raw_rhs)
+            if m:
+                return min(32, self._known_trailing_zeros_i32(m.group(1).strip(), depth + 1)
+                           + self._known_trailing_zeros_i32(m.group(2).strip(), depth + 1))
+        elif op == "shl":
+            m = re.match(r"^shl\s+(?:(?:nuw|nsw)\s+)*i32\s+([^,]+),\s+(\d+)$", inst.raw_rhs)
+            if m:
+                return min(32, self._known_trailing_zeros_i32(m.group(1).strip(), depth + 1) + int(m.group(2)))
+        elif op == "and":
+            m = re.match(r"^and\s+i32\s+([^,]+),\s+(.+)$", inst.raw_rhs)
+            if m:
+                return max(self._known_trailing_zeros_i32(m.group(1).strip(), depth + 1),
+                           self._known_trailing_zeros_i32(m.group(2).strip(), depth + 1))
+        elif op in ("add", "sub", "or"):
+            m = re.match(r"^(?:add|sub|or)\s+(?:(?:nuw|nsw|disjoint)\s+)*i32\s+([^,]+),\s+(.+)$", inst.raw_rhs)
+            if m:
+                return min(self._known_trailing_zeros_i32(m.group(1).strip(), depth + 1),
+                           self._known_trailing_zeros_i32(m.group(2).strip(), depth + 1))
+        return 0
+
+    def _decompose_add_const_i32(self, val_ll: str, depth: int = 0) -> Tuple[str, int]:
+        """Decompose an i32 LLVM value into (base_ll, signed_i32_offset) through add/and-align chains.
+
+        Models DAGCombiner::visitADD constant reassociation ``(x + c1) + c2 -> x + (c1 + c2)``
+        and DAGCombiner::visitAND KnownBits alignment ``(x + c) & (-1 << k) -> x + (c & (-1 << k))``
+        when ``known_trailing_zeros(x) >= k``.
+        """
+        if depth > 8 or not val_ll.startswith("%"):
+            return (val_ll, 0)
+        inst = self.fn.inst_by_lhs.get(val_ll)
+        if not inst:
+            return (val_ll, 0)
+        if inst.opcode == "add":
+            m = re.match(r"^add\s+(?:(?:nuw|nsw)\s+)*i32\s+(%\d+),\s+(-?\d+)$", inst.raw_rhs)
+            if m:
+                base, off = self._decompose_add_const_i32(m.group(1), depth + 1)
+                total = (off + int(m.group(2))) & 0xFFFFFFFF
+                if total >= 0x80000000:
+                    total -= 0x100000000
+                return (base, total)
+        elif inst.opcode == "and":
+            m = re.match(r"^and\s+i32\s+(%\d+),\s+(-?\d+)$", inst.raw_rhs)
+            if m:
+                mask_u = int(m.group(2)) & 0xFFFFFFFF
+                inv = (~mask_u) & 0xFFFFFFFF
+                # Check if mask_u == -(1 << k) for some k >= 1 (i.e. inv == (1 << k) - 1)
+                if inv > 0 and (inv & (inv + 1)) == 0:
+                    k = inv.bit_length()
+                    base, off = self._decompose_add_const_i32(m.group(1), depth + 1)
+                    if self._known_trailing_zeros_i32(base) >= k:
+                        new_off = (off & mask_u) & 0xFFFFFFFF
+                        if new_off >= 0x80000000:
+                            new_off -= 0x100000000
+                        return (base, new_off)
+        return (val_ll, 0)
 
     def _match_trunc16_src(self, val: str) -> Optional[str]:
         inst = self.fn.inst_by_lhs.get(val)
@@ -806,6 +878,29 @@ class ValhallDAGToDAGISel:
             return self.exported_vregs[val]
         if val in self.val_vreg:
             return self.val_vreg[val]
+        if val.startswith("<") and val.endswith(">"):
+            elems = [e.strip() for e in val[1:-1].split(",")]
+            n = len(elems)
+            if n in (2, 3, 4):
+                lane_vregs = []
+                for e in elems:
+                    ety, eval_s = _strip_type_prefix(e)
+                    if eval_s in ("undef", "poison"):
+                        lv = self.mf.new_vreg("gpregs")
+                        self._emit(mbb, "IMPLICIT_DEF", [_vreg_op(lv, "gpregs", is_def=True)], [])
+                    elif ety == "float":
+                        lv = self._emit_mov_imm32(mbb, _float_to_u32(eval_s), is_fp=True)
+                    else:
+                        lv = self._emit_mov_imm32(mbb, int(eval_s))
+                    lane_vregs.append(lv)
+                rc = {2: "gp64regs", 3: "gp96regs", 4: "gp128regs"}[n]
+                v_vec = self.mf.new_vreg(rc)
+                ops = []
+                for i, lv in enumerate(lane_vregs):
+                    ops.append(_vreg_op(lv, "gpregs"))
+                    ops.append(MachineOperand(kind="subreg", text=f"%subreg.subreg_{i}"))
+                self._emit(mbb, "REG_SEQUENCE", [_vreg_op(v_vec, rc, is_def=True)], ops)
+                return v_vec
         inst = self.fn.inst_by_lhs.get(val)
         if inst is None:
             v_s = val.strip()
@@ -1124,8 +1219,8 @@ class ValhallDAGToDAGISel:
                     v1 = self._lower_val(mbb, a1)
                     v0 = self._lower_val(mbb, a0)
                 else:
-                    v0 = self._lower_val(mbb, a0) if a0.startswith("%") else self._emit_mov_imm32(mbb, _float_to_u32(a0))
-                    v1 = self._lower_val(mbb, a1) if a1.startswith("%") else self._emit_mov_imm32(mbb, _float_to_u32(a1))
+                    v0 = self._lower_val(mbb, a0) if a0.startswith("%") else self._emit_mov_imm32(mbb, _float_to_u32(a0), is_fp=True)
+                    v1 = self._lower_val(mbb, a1) if a1.startswith("%") else self._emit_mov_imm32(mbb, _float_to_u32(a1), is_fp=True)
                 mop = "FMAX_f32" if "max" in intr else "FMIN_f32"
                 mode_imm = 232449 if intr in ("llvm.maximum.f32", "llvm.minimum.f32") else 0
                 v_out = self.mf.new_vreg("gpregs")
@@ -1332,14 +1427,19 @@ class ValhallDAGToDAGISel:
                     if len(args) == 5 or zero_lod_folded:
                         v_v = self._lower_val(mbb, v_s)
                         u_v = self._lower_val(mbb, u_s)
-                        coord_v = self.mf.new_vreg("gp64regs")
                         coord_rc = "gp64regs"
-                        self._emit(
-                            mbb,
-                            "REG_SEQUENCE",
-                            [_vreg_op(coord_v, "gp64regs", is_def=True)],
-                            [_vreg_op(u_v, "gpregs"), _subreg_op("subreg_0"), _vreg_op(v_v, "gpregs"), _subreg_op("subreg_1")],
-                        )
+                        _ckey = ("gp64regs", (u_v, v_v))
+                        if _ckey in self.reg_seq_vreg:
+                            coord_v = self.reg_seq_vreg[_ckey]
+                        else:
+                            coord_v = self.mf.new_vreg("gp64regs")
+                            self._emit(
+                                mbb,
+                                "REG_SEQUENCE",
+                                [_vreg_op(coord_v, "gp64regs", is_def=True)],
+                                [_vreg_op(u_v, "gpregs"), _subreg_op("subreg_0"), _vreg_op(v_v, "gpregs"), _subreg_op("subreg_1")],
+                            )
+                            self.reg_seq_vreg[_ckey] = coord_v
                     elif len(args) == 6:
                         _, r_s = _strip_type_prefix(args[5])
                         r_v = self._lower_val(mbb, r_s)
@@ -1525,7 +1625,6 @@ class ValhallDAGToDAGISel:
                     mop,
                     [_vreg_op(v_out, "gpregs", is_def=True)],
                     [_vreg_op(sv, src_rc), _imm_op(0), _imm_op(0)],
-                    flags=["nnan", "nsz", "contract"],
                 )
                 return v_out
 
@@ -1616,12 +1715,17 @@ class ValhallDAGToDAGISel:
             if m:
                 pred, a_s, b_s = m.group(1), m.group(2).strip(), m.group(3).strip()
                 cc_imm, swap = _FCMP_CC_IMM.get(pred, (117010434, False))
+                has_nnan = any(fl in inst.flags for fl in ("nnan", "malinnan"))
+                if pred == "ole" and has_nnan:
+                    cc_imm = 117137410
+                elif pred == "oge" and has_nnan:
+                    cc_imm = 117041154
                 bv = self._lower_val(mbb, b_s) if b_s.startswith("%") else self._emit_mov_imm32(mbb, _float_to_u32(b_s), is_fp=True)
                 av = self._lower_val(mbb, a_s) if a_s.startswith("%") else self._emit_mov_imm32(mbb, _float_to_u32(a_s), is_fp=True)
                 if swap:
                     av, bv = bv, av
                 v_out = self.mf.new_vreg("gpregs")
-                fcmp_flags = _mir_flags(inst.flags) if "contract" in inst.flags else []
+                fcmp_flags = _mir_flags(inst.flags) if (("contract" in inst.flags and not (pred == "ole" and has_nnan)) or (pred == "oge" and has_nnan)) else []
                 self._emit(
                     mbb,
                     "FCMP_f32",
@@ -1746,8 +1850,8 @@ class ValhallDAGToDAGISel:
                     if mf1:
                         pred, a_s, b_s = mf1.group(1), mf1.group(2).strip(), mf1.group(3).strip()
                         cc_imm, swap = _FCMP_CC_IMM.get(pred, (117143554, False))
-                        av = self._lower_val(mbb, a_s) if a_s.startswith("%") else self._emit_mov_imm32(mbb, _float_to_u32(a_s))
-                        bv = self._lower_val(mbb, b_s) if b_s.startswith("%") else self._emit_mov_imm32(mbb, _float_to_u32(b_s))
+                        av = self._lower_val(mbb, a_s) if a_s.startswith("%") else self._emit_mov_imm32(mbb, _float_to_u32(a_s), is_fp=True)
+                        bv = self._lower_val(mbb, b_s) if b_s.startswith("%") else self._emit_mov_imm32(mbb, _float_to_u32(b_s), is_fp=True)
                         if swap:
                             av, bv = bv, av
                         v_out = self.mf.new_vreg("gpregs")
@@ -1781,14 +1885,15 @@ class ValhallDAGToDAGISel:
             if m:
                 a_ll, b_ll = m.group(1), m.group(2)
                 a_inst = self.fn.inst_by_lhs.get(a_ll)
-                if a_inst and a_inst.opcode == "shl" and not b_ll.startswith("%"):
-                    ms = re.match(r"^shl\s+(?:(?:nuw|nsw)\s+)*i32\s+(%\d+),\s+(\d+)$", a_inst.raw_rhs)
+                if a_inst and a_inst.opcode in ("shl", "lshr") and not b_ll.startswith("%"):
+                    ms = re.match(r"^(shl|lshr)\s+(?:(?:nuw|nsw|exact)\s+)*i32\s+(%\d+),\s+(\d+)$", a_inst.raw_rhs)
                     if ms:
-                        z_inst = self.fn.inst_by_lhs.get(ms.group(1))
-                        sh_amt = int(ms.group(2))
+                        sh_op = ms.group(1)
+                        z_inst = self.fn.inst_by_lhs.get(ms.group(2))
+                        sh_amt = int(ms.group(3))
                         mask_val = int(b_ll)
-                        src_ll = ms.group(1)
-                        if z_inst and z_inst.opcode == "zext":
+                        src_ll = ms.group(2)
+                        if sh_op == "shl" and z_inst and z_inst.opcode == "zext":
                             mz = re.match(r"^zext\s+i16\s+(%\d+)\s+to\s+i32$", z_inst.raw_rhs)
                             if mz:
                                 tsrc = self._match_trunc16_src(mz.group(1))
@@ -1800,7 +1905,7 @@ class ValhallDAGToDAGISel:
                         v_out = self.mf.new_vreg("gpregs")
                         self._emit(
                             mbb,
-                            "LSHIFT_AND_i32",
+                            "LSHIFT_AND_i32" if sh_op == "shl" else "RSHIFT_AND_i32",
                             [_vreg_op(v_out, "gpregs", is_def=True)],
                             [_vreg_op(src_v, "gpregs"), _imm_op(0), _vreg_op(sh_v, "gpregs"), _imm_op(0), _vreg_op(mask_v, "gpregs"), _imm_op(0), _imm_op(0)],
                         )
@@ -1821,6 +1926,23 @@ class ValhallDAGToDAGISel:
                             [_vreg_op(src_v, "gpregs"), _imm_op(0), _vreg_op(amt_v, "gpregs"), _imm_op(0), _vreg_op(mask_v, "gpregs"), _imm_op(0), _imm_op(0)],
                         )
                         return v_out
+                if not b_ll.startswith("%"):
+                    mask_u = int(b_ll) & 0xFFFFFFFF
+                    inv = (~mask_u) & 0xFFFFFFFF
+                    if inv > 0 and (inv & (inv + 1)) == 0:
+                        k = inv.bit_length()
+                        base, off = self._decompose_add_const_i32(a_ll)
+                        if self._known_trailing_zeros_i32(base) >= k:
+                            new_off = (off & mask_u) & 0xFFFFFFFF
+                            if new_off >= 0x80000000:
+                                new_off -= 0x100000000
+                            bv_base = self._lower_val(mbb, base)
+                            if new_off == 0:
+                                return bv_base
+                            imm_v = self._emit_mov_imm32(mbb, new_off)
+                            v_out = self.mf.new_vreg("gpregs")
+                            self._emit(mbb, "IADD_u32", [_vreg_op(v_out, "gpregs", is_def=True)], [_vreg_op(bv_base, "gpregs"), _imm_op(0), _vreg_op(imm_v, "gpregs"), _imm_op(0), _imm_op(0)])
+                            return v_out
                 if a_ll.startswith("%") and b_ll.startswith("%"):
                     bv = self._lower_val(mbb, b_ll)
                     av = self._lower_val(mbb, a_ll)
@@ -1830,6 +1952,32 @@ class ValhallDAGToDAGISel:
                 v_out = self.mf.new_vreg("gpregs")
                 self._emit(mbb, "AND_i32", [_vreg_op(v_out, "gpregs", is_def=True)], [_vreg_op(av, "gpregs"), _imm_op(0), _vreg_op(bv, "gpregs"), _imm_op(0), _imm_op(0)])
                 return v_out
+
+        if op == "or":
+            # Pattern: or i1 %cmp1, %cmp2 -> FCMP_OR_f32 (ValhallDAGToDAGISel TableGen pattern)
+            m1 = re.match(r"^or\s+i1\s+(%\d+),\s+(%\d+)$", inst.raw_rhs)
+            if m1:
+                c1_ll, c2_ll = m1.group(1), m1.group(2)
+                c1_i = self.fn.inst_by_lhs.get(c1_ll)
+                c2_i = self.fn.inst_by_lhs.get(c2_ll)
+                if c1_i and c2_i and c1_i.opcode == "fcmp" and c2_i.opcode == "fcmp":
+                    c2_v = self._lower_val(mbb, c2_ll)
+                    mf1 = re.match(r"^fcmp\s+(?:(?:" + "|".join(_LL_FLAGS) + r")\s+)*(\w+)\s+float\s+([^,]+),\s+(.+)$", c1_i.raw_rhs)
+                    if mf1:
+                        pred, a_s, b_s = mf1.group(1), mf1.group(2).strip(), mf1.group(3).strip()
+                        cc_imm, swap = _FCMP_CC_IMM.get(pred, (117043202, False))
+                        av = self._lower_val(mbb, a_s) if a_s.startswith("%") else self._emit_mov_imm32(mbb, _float_to_u32(a_s), is_fp=True)
+                        bv = self._lower_val(mbb, b_s) if b_s.startswith("%") else self._emit_mov_imm32(mbb, _float_to_u32(b_s), is_fp=True)
+                        if swap:
+                            av, bv = bv, av
+                        v_out = self.mf.new_vreg("gpregs")
+                        self._emit(
+                            mbb,
+                            "FCMP_OR_f32",
+                            [_vreg_op(v_out, "gpregs", is_def=True)],
+                            [_vreg_op(av, "gpregs"), _imm_op(0), _vreg_op(bv, "gpregs"), _imm_op(0), _vreg_op(c2_v, "gpregs"), _imm_op(0), _imm_op(cc_imm)],
+                        )
+                        return v_out
 
         if op == "fneg":
             m = re.match(r"^fneg\s+(?:(?:" + "|".join(_LL_FLAGS) + r")\s+)*float\s+(%\d+)$", inst.raw_rhs)
@@ -1843,6 +1991,17 @@ class ValhallDAGToDAGISel:
             m = re.match(r"^(?:add|sub|mul|or|xor|fadd|fsub|fmul)\s+(?:(?:" + "|".join(_LL_FLAGS) + r")\s+)*(?:i32|float)\s+([^,]+),\s+(.+)$", inst.raw_rhs)
             if m:
                 a_s, b_s = m.group(1).strip(), m.group(2).strip()
+                if op == "fmul" and a_s.startswith("%") and not b_s.startswith("%") and _float_to_u32(b_s) == 0x40000000:
+                    av = self._lower_val(mbb, a_s)
+                    v_out = self.mf.new_vreg("gpregs")
+                    self._emit(
+                        mbb,
+                        "FADD_f32",
+                        [_vreg_op(v_out, "gpregs", is_def=True)],
+                        [_vreg_op(av, "gpregs"), _imm_op(0), _vreg_op(av, "gpregs"), _imm_op(0), _imm_op(0)],
+                        flags=_mir_flags(inst.flags),
+                    )
+                    return v_out
                 if op == "xor" and a_s.startswith("%") and b_s == "-1":
                     av = self._lower_val(mbb, a_s)
                     v_out = self.mf.new_vreg("gpregs")
@@ -1854,9 +2013,9 @@ class ValhallDAGToDAGISel:
                         mm = re.match(r"^fmul\s+(?:(?:" + "|".join(_LL_FLAGS) + r")\s+)*float\s+([^,]+),\s+(.+)$", a_i.raw_rhs)
                         if mm:
                             m_a, m_b = mm.group(1).strip(), mm.group(2).strip()
-                            cv = self._lower_val(mbb, b_s) if b_s.startswith("%") else self._emit_mov_imm32(mbb, _float_to_u32(b_s))
-                            bv = self._lower_val(mbb, m_b) if m_b.startswith("%") else self._emit_mov_imm32(mbb, _float_to_u32(m_b))
-                            av = self._lower_val(mbb, m_a) if m_a.startswith("%") else self._emit_mov_imm32(mbb, _float_to_u32(m_a))
+                            cv = self._lower_val(mbb, b_s) if b_s.startswith("%") else self._emit_mov_imm32(mbb, _float_to_u32(b_s), is_fp=True)
+                            bv = self._lower_val(mbb, m_b) if m_b.startswith("%") else self._emit_mov_imm32(mbb, _float_to_u32(m_b), is_fp=True)
+                            av = self._lower_val(mbb, m_a) if m_a.startswith("%") else self._emit_mov_imm32(mbb, _float_to_u32(m_a), is_fp=True)
                             v_out = self.mf.new_vreg("gpregs")
                             self._emit(
                                 mbb,
@@ -1866,6 +2025,19 @@ class ValhallDAGToDAGISel:
                                 flags=_mir_flags(inst.flags),
                             )
                             return v_out
+                if op == "add" and a_s.startswith("%") and not b_s.startswith("%"):
+                    base, off = self._decompose_add_const_i32(a_s)
+                    if base != a_s:
+                        total = (off + int(b_s)) & 0xFFFFFFFF
+                        if total >= 0x80000000:
+                            total -= 0x100000000
+                        bv_base = self._lower_val(mbb, base)
+                        if total == 0:
+                            return bv_base
+                        imm_v = self._emit_mov_imm32(mbb, total)
+                        v_out = self.mf.new_vreg("gpregs")
+                        self._emit(mbb, "IADD_u32", [_vreg_op(v_out, "gpregs", is_def=True)], [_vreg_op(bv_base, "gpregs"), _imm_op(0), _vreg_op(imm_v, "gpregs"), _imm_op(0), _imm_op(0)])
+                        return v_out
                 if op == "add" and a_s.startswith("%") and b_s.startswith("%"):
                     b_inst = self.fn.inst_by_lhs.get(b_s)
                     if b_inst and b_inst.opcode == "sub":
@@ -1914,7 +2086,6 @@ class ValhallDAGToDAGISel:
                             "FNEG_f32",
                             [_vreg_op(bv_neg, "gpregs", is_def=True)],
                             [_vreg_op(bv, "gpregs"), _imm_op(0), _imm_op(0)],
-                            flags=flags,
                         )
                     v_out = self.mf.new_vreg("gpregs")
                     self._emit(
@@ -2341,6 +2512,17 @@ class ValhallDAGToDAGISel:
                 src_rc = self.mf.vreg_classes.get(v_cur, exp_rc)
                 self._emit(mbb, "COPY", [_vreg_op(exp_v, exp_rc, is_def=True)], [_vreg_op(v_cur, src_rc)])
 
+    def _val_is_used(self, lhs: str) -> bool:
+        """Return True if SSA value `lhs` has at least one use in the function."""
+        if not hasattr(self, "_used_ssa_vals"):
+            used: set[str] = set()
+            for blk in self.fn.blocks:
+                for ins in blk.insts:
+                    for m in re.finditer(r"%\d+", ins.raw_rhs):
+                        used.add(m.group(0))
+            self._used_ssa_vals = used
+        return lhs in self._used_ssa_vals
+
     def lower(self) -> MachineFunction:
         self._compute_cross_bb_exports()
         # Physical live-ins are allocated lazily per-BB in SelectionDAGBuilder IR order.
@@ -2452,6 +2634,7 @@ class ValhallDAGToDAGISel:
             ll_bb = self.fn.blocks[bb_idx]
             self.cur_bb_idx = bb_idx
             self.imm32_vreg = {}
+            self.reg_seq_vreg = {}
             self._tex_desc_cache = {}
             self._bb_sunk_vreg = {}
             mbb = self.mf.blocks[bb_idx]
@@ -2468,8 +2651,42 @@ class ValhallDAGToDAGISel:
             # Register physical live-ins in exact SelectionDAG::Legalize reverse-topological order.
             self._legalize_bb_liveins(ll_bb)
 
+            # SelectionDAGBuilder::PendingLoads (+0x68): track read-only chained loads
+            # (ld.attr.*, ld.var.*, non-invariant load) and flush them before side-effecting
+            # stores/barriers/discards/blends (getRoot() at 0x2588980).
+            pending_ll_loads: list[str] = []
+
+            def _flush_pending_loads() -> None:
+                if not pending_ll_loads:
+                    return
+                for ld_lhs in pending_ll_loads:
+                    if ld_lhs not in self.val_vreg:
+                        self._lower_val(mbb, ld_lhs)
+                pending_ll_loads.clear()
+
             # Pre-check if there is a barrier so we can schedule post-barrier address calc before BARRIER if needed
             for idx_inst, inst in enumerate(ll_bb.insts):
+                if (
+                    inst.lhs
+                    and inst.opcode == "call"
+                    and inst.intrinsic
+                    and inst.intrinsic.startswith("llvm.bifrost.ld.attr.")
+                    and self._val_is_used(inst.lhs)
+                ):
+                    pending_ll_loads.append(inst.lhs)
+                    continue
+                if (
+                    inst.opcode == "call"
+                    and inst.intrinsic
+                    and inst.intrinsic.startswith(("llvm.bifrost.st.cvt.", "llvm.bifrost.st.ucvt.", "llvm.bifrost.st.scvt."))
+                ):
+                    # Lower ST_CVT address operand (LEA_ATTR) before flushing PendingLoads
+                    # so BURRSort places LEA_ATTR+REG_SEQUENCE ahead of LD_ATTR chain preds.
+                    _st_args = _split_top_level_commas(inst.args_str)
+                    if len(_st_args) >= 2:
+                        _, _st_ptr = _strip_type_prefix(_st_args[1])
+                        self._lower_val(mbb, _st_ptr)
+                    _flush_pending_loads()
                 if inst.opcode == "store":
                     ms = _STORE_RE.match(inst.raw_rhs)
                     if not ms:
@@ -2528,15 +2745,18 @@ class ValhallDAGToDAGISel:
                         mf_cmp = re.match(r"^fcmp\s+(?:(?:" + "|".join(_LL_FLAGS) + r")\s+)*(\w+)\s+float\s+([^,]+),\s+(.+)$", cond_inst.raw_rhs)
                         if mf_cmp:
                             pred, lhs_s, rhs_s = mf_cmp.group(1), mf_cmp.group(2).strip(), mf_cmp.group(3).strip()
-                            lv = self._lower_val(mbb, lhs_s) if lhs_s.startswith("%") else self._emit_mov_imm32(mbb, _float_to_u32(lhs_s))
-                            rv = self._lower_val(mbb, rhs_s) if rhs_s.startswith("%") else self._emit_mov_imm32(mbb, _float_to_u32(rhs_s))
+                            lv = self._lower_val(mbb, lhs_s) if lhs_s.startswith("%") else self._emit_mov_imm32(mbb, _float_to_u32(lhs_s), is_fp=True)
+                            rv = self._lower_val(mbb, rhs_s) if rhs_s.startswith("%") else self._emit_mov_imm32(mbb, _float_to_u32(rhs_s), is_fp=True)
                             cc_map = {
                                 "olt": 227329, "oge": 124929, "ole": 223233,
                                 "ogt": 129025, "oeq": 219137, "one": 120833,
-                                "ult": 227329, "uge": 124929, "ule": 223233,
-                                "ugt": 129025, "ueq": 219137, "une": 120833,
+                                "ult": 225281, "uge": 122881, "ule": 221185,
+                                "ugt": 126977, "ueq": 217089, "une": 118785,
                             }
-                            cc_imm = cc_map.get(pred, 0)
+                            if pred == "ole" and any(fl in cond_inst.flags for fl in ("nnan", "malinnan")):
+                                cc_imm = 221185
+                            else:
+                                cc_imm = cc_map.get(pred, 0)
                             self._emit(
                                 mbb,
                                 "DISCARD_f32",
@@ -2587,12 +2807,12 @@ class ValhallDAGToDAGISel:
                             )
                 elif inst.opcode == "call" and inst.intrinsic == "llvm.bifrost.atest.f16" and inst.lhs:
                     self._lower_val(mbb, inst.lhs)
-                elif inst.opcode == "call" and inst.intrinsic and inst.intrinsic.startswith("llvm.bifrost.st.cvt."):
+                elif inst.opcode == "call" and inst.intrinsic and inst.intrinsic.startswith(("llvm.bifrost.st.cvt.", "llvm.bifrost.st.ucvt.", "llvm.bifrost.st.scvt.")):
                     args = _split_top_level_commas(inst.args_str)
                     val_ty, val_s = _strip_type_prefix(args[0])
                     _, ptr_s = _strip_type_prefix(args[1])
                     _, cvt_s = _strip_type_prefix(args[2])
-                    intr_rem = inst.intrinsic[len("llvm.bifrost.st.cvt."):]
+                    intr_rem = inst.intrinsic.split("cvt.", 1)[1]
                     if intr_rem.startswith("f16."):
                         if val_s.startswith("0xH"):
                             h_bits = int(val_s[3:], 16) & 0xFFFF
@@ -2727,7 +2947,8 @@ class ValhallDAGToDAGISel:
                     elif mu:
                         self._flush_bb_exports(mbb, bb_idx)
                         t_id = self.label_to_mbb[mu.group(1)]
-                        self._emit(mbb, "JUMP_LOCAL", [], [_imm_op(-1), _imm_op(0), _mbb_op(t_id), _imm_op(0), _imm_op(0)])
+                        if t_id != bb_idx + 1:
+                            self._emit(mbb, "JUMP_LOCAL", [], [_imm_op(-1), _imm_op(0), _mbb_op(t_id), _imm_op(0), _imm_op(0)])
                 elif inst.opcode == "ret":
                     self._emit(mbb, "C_EOS", [], [])
 

@@ -466,6 +466,9 @@ KNOWN_PASS_SHAPES: dict[str, PassShapeSpec] = {
             "cmpbep_constant_fold_FADD": "simplify_nodes_impl (FADD float const fold 0x1d3c060)",
             "cmpbep_constant_fold_ICMP": "simplify_nodes_impl (ICMP const fold 0x1d3fdc0)",
             "_mali_add_sf32": "softfloat f32 add (helper 0x2e271d0)",
+            "cmpbep_constant_fold_FMUL": "simplify_nodes_impl (FMUL float const fold 0x1d3c1a0)",
+            "_mali_widen_mul_sf32": "softfloat f32->f64 widen mul (helper 0x2e26b00)",
+            "_mali_sf64_to_sf32": "softfloat f64->f32 round (helper 0x2e25c80)",
             "is_normalize": "simplify_nodes_impl (normalize pattern predicate 0x1d7f490)",
             "create_constant_helper": "simplify_nodes_impl (scalar/vector const builder 0x1d7fc10)",
             "are_equivalent_constants": "simplify_nodes_impl.are_equivalent_constants (0x1d7e860)",
@@ -2032,6 +2035,7 @@ KNOWN_PASS_SHAPES["MaliDeadVectorElementRemoval"] = PassShapeSpec(
 _V88_EXTRA_HELPERS: dict[str, dict[str, str]] = {
     "GVNPass": {
         "FoldBitCast": "dce_gvn.run_gvn_pass (0x2b271f0 ConstantFold FoldBitCast helper)",
+        "ConstantFoldScalarCall3": "dce_gvn.run_gvn_pass (0x2b2f1d0 ConstantFold scalar 3-arg call helper)",
     },
     "MaliPilotShader": {
         "MaliPilotShaderImpl::trimAndGuard": "pilot_shader.run_mali_pilot_shader (0x249d0c0)",
@@ -2063,6 +2067,111 @@ _V88_EXTRA_HELPERS: dict[str, dict[str, str]] = {
 for _pname, _extra in _V88_EXTRA_HELPERS.items():
     if _pname in KNOWN_PASS_SHAPES:
         KNOWN_PASS_SHAPES[_pname].expected_helpers.update(_extra)
+
+# Checkpoint v92: SLPVectorizerPass & ValhallDAGToDAGISel complete helper/bridge mapping
+_V92_EXTRA_HELPERS: dict[str, dict[str, str]] = {
+    "SLPVectorizerPass": {
+        "completeEphemeralValues": "mali_aux_passes.run_slp_vectorizer (0x2c39a94 helper)",
+        "tryToVectorizeSequence<...>": "mali_aux_passes.run_slp_vectorizer (0x2524348)",
+        "SLPVectorizerPass::vectorizeRootInstruction": "mali_aux_passes.run_slp_vectorizer (0x2522140)",
+        "HorizontalReduction::getRdxKind": "mali_aux_passes.run_slp_vectorizer (0x2527474)",
+        "HorizontalReduction::isVectorizable": "mali_aux_passes.run_slp_vectorizer (0x25277e4)",
+        "HorizontalReduction::isBoolLogicOp": "mali_aux_passes.run_slp_vectorizer (0x2527e98)",
+        "SLPVectorizerPass::tryToVectorize": "mali_aux_passes.run_slp_vectorizer (0x2521ecc)",
+        "SLPVectorizerPass::tryToVectorizeList": "mali_aux_passes.run_slp_vectorizer (0x25213d8)",
+        "getSameOpcode": "mali_aux_passes.run_slp_vectorizer (0x2510c10 helper)",
+        "isValidElementType": "mali_aux_passes.run_slp_vectorizer (0x25126dc helper)",
+        "SLPVectorizerPass::vectorizeSimpleInstructions": "mali_aux_passes.run_slp_vectorizer (0x2523e20)",
+        "findBuildAggregate": "mali_aux_passes.run_slp_vectorizer (0x2523c98 helper)",
+        "findBuildAggregate_rec": "mali_aux_passes.run_slp_vectorizer (0x2529694 helper)",
+    },
+}
+for _pname, _extra in _V92_EXTRA_HELPERS.items():
+    if _pname in KNOWN_PASS_SHAPES:
+        KNOWN_PASS_SHAPES[_pname].expected_helpers.update(_extra)
+
+# ValhallDAGToDAGISel sub-phase & LLVM SelectionDAG/ScheduleDAG helper prefix bridges
+# (all 45 core functions decompiled in docs/ValhallDAGToDAGISel-decompilation.md).
+_VALHALL_ISEL_HELPER_PREFIXES: tuple[tuple[str, str], ...] = (
+    ("ValhallDAGToDAGISel::", "isel.ValhallDAGToDAGISel"),
+    ("ValhallTargetLowering::", "isel.ValhallDAGToDAGISel (ValhallTargetLowering)"),
+    ("Valhall::", "isel.ValhallDAGToDAGISel (Valhall encoding/MD)"),
+    ("ValhallGenRegisterInfo::", "isel.ValhallDAGToDAGISel (RegInfo)"),
+    ("Mali::MaliTargetLowering::", "isel.ValhallDAGToDAGISel (MaliTargetLowering)"),
+    ("Mali::FormatConvIntrinsic::", "isel.ValhallDAGToDAGISel (FormatConv)"),
+    ("Mali::MaliFunctionMD::", "isel.ValhallDAGToDAGISel (FunctionMD)"),
+    ("Mali::ExtractVectorConstant", "isel.ValhallDAGToDAGISel (VectorConst)"),
+    ("MaliAnalysisResolver::", "ValhallDAGToDAGISel::bridge::AnalysisResolver"),
+    ("SelectionDAG::", "isel.ValhallDAGToDAGISel (SelectionDAG)"),
+    ("SelectionDAGBuilder::", "isel.ValhallDAGToDAGISel (SelectionDAGBuilder)"),
+    ("SelectionDAGISel::", "isel.ValhallDAGToDAGISel (SelectionDAGISel)"),
+    ("SelectionDAGLegalize::", "isel.ValhallDAGToDAGISel (SelectionDAGLegalize)"),
+    ("DAGCombiner::", "isel.ValhallDAGToDAGISel (DAGCombiner)"),
+    ("TargetLowering::", "isel.ValhallDAGToDAGISel (TargetLowering)"),
+    ("VectorLegalizer::", "isel.ValhallDAGToDAGISel (VectorLegalizer)"),
+    ("ScheduleDAG::", "dag_scheduler.schedule_mbb_bottom_up (ScheduleDAG)"),
+    ("ScheduleDAGRRList::", "dag_scheduler.schedule_mbb_bottom_up (ScheduleDAGRRList)"),
+    ("ScheduleDAGSDNodes::", "dag_scheduler.schedule_mbb_bottom_up (ScheduleDAGSDNodes)"),
+    ("ScheduleDAGTopologicalSort::", "dag_scheduler.schedule_mbb_bottom_up (TopoSort)"),
+    ("RegReductionPQBase::", "dag_scheduler.schedule_mbb_bottom_up (BURR PQ)"),
+    ("CustomRegReductionPriorityQueue<", "dag_scheduler.schedule_mbb_bottom_up (BURR PQ)"),
+    ("ISelUpdater::", "ValhallDAGToDAGISel::bridge::ISelUpdater"),
+    ("NodeUpdateListener::", "ValhallDAGToDAGISel::bridge::NodeUpdateListener"),
+    ("MachineFunction::getInfo<", "ValhallDAGToDAGISel::bridge::MachineFunctionInfo"),
+)
+
+_VALHALL_ISEL_HELPER_EXACT: dict[str, str] = {
+    "AddNodeIDCustom": "isel.ValhallDAGToDAGISel (SelectionDAG CSE)",
+    "BUCompareLatency": "dag_scheduler._burr_key (0x2546660)",
+    "CalcNodeSethiUllmanNumber": "dag_scheduler._compute_sethi_ullman (0x2545dd0)",
+    "closestSucc": "dag_scheduler._closest_succ (0x25465b0)",
+    "GetCostForDef": "dag_scheduler._compute_sethi_ullman (0x2546910)",
+    "FoldBUILD_VECTOR": "isel.ValhallDAGToDAGISel (BUILD_VECTOR)",
+    "FoldValue": "isel.ValhallDAGToDAGISel (DAGCombiner)",
+    "HandleMergeInputChains": "dag_scheduler.schedule_mbb_bottom_up (PendingLoads)",
+    "OptimizeAnd": "isel.ValhallDAGToDAGISel (KnownBits AND)",
+    "PerformMinMaxFpToSatCombine": "isel.ValhallDAGToDAGISel (FCLAMP)",
+    "PerformUMinFpToSatCombine": "isel.ValhallDAGToDAGISel (FCLAMP)",
+    "buildAssertSextTrunc": "isel.ValhallDAGToDAGISel (Legalize)",
+    "calculateByteProvider": "isel.ValhallDAGToDAGISel (DAGCombiner)",
+    "combineCarryDiamond": "isel.ValhallDAGToDAGISel (DAGCombiner)",
+    "combineShiftToMULH": "isel.ValhallDAGToDAGISel (DAGCombiner)",
+    "createMovImm": "isel.ValhallDAGToDAGISel._emit_mov_imm32 (0x1f7b5b0)",
+    "extract32BitRegister": "isel.ValhallDAGToDAGISel (0x1f7b8a0)",
+    "extractBooleanFlip": "isel.ValhallDAGToDAGISel (DAGCombiner)",
+    "findArgumentCopyElisionCandidates": "ValhallDAGToDAGISel::bridge::LowerArguments",
+    "foldAddSubBoolOfMaskedVal": "isel.ValhallDAGToDAGISel (DAGCombiner)",
+    "foldAddSubMasked1": "isel.ValhallDAGToDAGISel (DAGCombiner)",
+    "foldAddSubOfSignBit": "isel.ValhallDAGToDAGISel (DAGCombiner)",
+    "foldAndToUsubsat": "isel.ValhallDAGToDAGISel (DAGCombiner)",
+    "foldBoolSelectToLogic": "isel.ValhallDAGToDAGISel (DAGCombiner)",
+    "foldExtendedSignBitTest": "isel.ValhallDAGToDAGISel (DAGCombiner)",
+    "getCopyFromParts": "isel.ValhallDAGToDAGISel (SelectionDAGBuilder)",
+    "getCopyToParts": "isel.ValhallDAGToDAGISel (SelectionDAGBuilder)",
+    "isBSwapHWordPair": "isel.ValhallDAGToDAGISel (DAGCombiner)",
+    "isConstantOrConstantVector": "isel.ValhallDAGToDAGISel (DAGCombiner)",
+    "isLegalToCombineMinNumMaxNum": "isel.ValhallDAGToDAGISel (DAGCombiner)",
+    "isSaturatingMinMax": "isel.ValhallDAGToDAGISel (DAGCombiner)",
+    "matchBSwapHWordOrAndAnd": "isel.ValhallDAGToDAGISel (DAGCombiner)",
+    "promoteBoolean": "isel.ValhallDAGToDAGISel (0x1eb5380)",
+    "regSequence": "isel.ValhallDAGToDAGISel (0x1f7a650)",
+    "setTbaa": "isel.ValhallDAGToDAGISel (0x1eb9450)",
+    "skipBC": "isel.ValhallDAGToDAGISel (0x1f7b4d0)",
+    "tryToFoldExtOfExtload": "isel.ValhallDAGToDAGISel (DAGCombiner)",
+    "tryToFoldExtOfLoad": "isel.ValhallDAGToDAGISel (DAGCombiner)",
+    "tryToFoldExtOfMaskedLoad": "isel.ValhallDAGToDAGISel (DAGCombiner)",
+    "tryToFoldExtendOfConstant": "isel.ValhallDAGToDAGISel (DAGCombiner)",
+    "tryToFoldExtendSelectLoad": "isel.ValhallDAGToDAGISel (DAGCombiner)",
+    "visitORCommutative": "isel.ValhallDAGToDAGISel (DAGCombiner)",
+}
+
+def _route_valhall_isel_helper(canonical: str) -> Optional[str]:
+    if canonical in _VALHALL_ISEL_HELPER_EXACT:
+        return _VALHALL_ISEL_HELPER_EXACT[canonical]
+    for pref, target in _VALHALL_ISEL_HELPER_PREFIXES:
+        if canonical.startswith(pref):
+            return target
+    return None
 
 def _is_plumbing(canonical: str) -> bool:
     return canonical in _PLUMBING_EXACT or any(canonical.startswith(p) for p in _PLUMBING_PREFIXES)
@@ -2531,6 +2640,15 @@ def analyze_trace(
                 bucket = _route_dummy_module_bridge(cname)
                 if bucket is not None:
                     bridge_rerouted.append((cname, bucket, agg_rva.get(cname), total_calls))
+                else:
+                    unmodeled.append((cname, agg_rva.get(cname), total_calls))
+            elif entry.pass_name == "ValhallDAGToDAGISel":
+                target = _route_valhall_isel_helper(cname)
+                if target is not None:
+                    if "::bridge::" in target:
+                        bridge_rerouted.append((cname, target, agg_rva.get(cname), total_calls))
+                    else:
+                        matched.append((cname, target, total_calls))
                 else:
                     unmodeled.append((cname, agg_rva.get(cname), total_calls))
             else:

@@ -390,8 +390,15 @@ def _finalize_isel(mf: MachineFunction) -> bool:
                         MachineInstr("FADD_f32", [mi.defs[0].clone()], [vr(v_t2), im0(), vr(v_ct), im0(), im0()], flags=fl),
                     ])
                 changed = True
-            elif mi.opcode in ("LD_VAR_IMM_W_v4f32", "LD_VAR_IMM_W_v2f32") and mi.uses and mi.uses[0].vreg in hi_regseq:
+            elif mi.opcode in ("LD_VAR_IMM_W_v4f32", "LD_VAR_IMM_W_v3f32", "LD_VAR_IMM_W_v2f32", "LD_VAR_IMM_W_f32") and mi.uses and mi.uses[0].vreg in hi_regseq:
                 mi.opcode = mi.opcode.replace("LD_VAR_IMM_W_", "LD_VAR_IMM_W_XHXX_")
+                hi_op = hi_regseq[mi.uses[0].vreg].clone()
+                hi_op.is_kill = False
+                mi.uses[0] = hi_op
+                changed = True
+                new_instrs.append(mi)
+            elif mi.opcode == "LD_VAR_SPECIAL_W_f32" and mi.uses and mi.uses[0].vreg in hi_regseq:
+                mi.opcode = "LD_VAR_SPECIAL_W_XH_f32"
                 hi_op = hi_regseq[mi.uses[0].vreg].clone()
                 hi_op.is_kill = False
                 mi.uses[0] = hi_op
@@ -689,14 +696,25 @@ def run_valhall_allocate_fau(mir_text: str) -> tuple[str, bool]:
         vreg_to_ur[v] = f"$ur{next_ur}"
         next_ur += 1
 
+    # ValhallAllocateFAU allocates a fresh vreg per $urN in ascending slot order
+    # and rewrites uses of the old ALLOCATE_FAU_i32 vreg.
+    vreg_remap: dict[int, int] = {}
     for v, ur in vreg_to_ur.items():
+        new_v = mf.new_vreg("gpregs")
+        vreg_remap[v] = new_v
         mi = fau_defs[v][3]
         mi.opcode = "MOV_i32"
+        mi.defs[0] = MachineOperand(kind="vreg", vreg=new_v, reg_class="gpregs", is_def=True)
         mi.uses = [
             MachineOperand(kind="physreg", text=ur),
             MachineOperand(kind="imm", imm=0, text="0"),
             MachineOperand(kind="imm", imm=0, text="0"),
         ]
+    for bb in mf.blocks:
+        for mi in bb.instrs:
+            for u in mi.uses:
+                if u.kind == "vreg" and u.vreg in vreg_remap:
+                    u.vreg = vreg_remap[u.vreg]
     return format_mir(mf), True
 
 
@@ -824,8 +842,12 @@ def run_valhall_propagate_output_modifiers(mir_text: str) -> tuple[str, bool]:
     for bb in mf.blocks:
         clamp_repl: dict[int, int] = {}
         clamp_dead: set[int] = set()
+        _clamp_mods = {
+            "PSEUDO_FCLAMP_0_1_f32": 67585,
+            "PSEUDO_FCLAMP_m1_1_f32": 69633,
+        }
         for idx_c, mi in enumerate(bb.instrs):
-            if mi.opcode == "PSEUDO_FCLAMP_0_1_f32" and len(mi.defs) == 1 and len(mi.uses) == 1:
+            if mi.opcode in _clamp_mods and len(mi.defs) == 1 and len(mi.uses) == 1:
                 src_v = mi.uses[0].vreg
                 dst_v = mi.defs[0].vreg
                 prod = def_by_v_cl.get(src_v) if src_v is not None else None
@@ -837,7 +859,8 @@ def run_valhall_propagate_output_modifiers(mir_text: str) -> tuple[str, bool]:
                     and prod.uses[-1].kind == "imm"
                     and prod.uses[-1].imm == 0
                 ):
-                    prod.uses[-1] = MachineOperand(kind="imm", imm=67585, text="67585")
+                    cmod = _clamp_mods[mi.opcode]
+                    prod.uses[-1] = MachineOperand(kind="imm", imm=cmod, text=str(cmod))
                     clamp_repl[dst_v] = src_v
                     clamp_dead.add(idx_c)
                     changed = True
@@ -1058,8 +1081,8 @@ def run_valhall_peephole_optimizer(mir_text: str) -> tuple[str, bool]:
 
 # Valhall FAU inline small constants (32-bit and 64-bit) encodable directly in instruction slots
 _VALHALL_SMALL_CONST_32 = frozenset({
-    0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16,
-    24, 31, 32, 48, 64, 128, 255, 256, 65535,
+    *range(0, 33),
+    48, 64, 128, 255, 256, 32768, 65535,
     0x3F800000,  # 1.0f
     0x40000000,  # 2.0f
     0x40800000,  # 4.0f
@@ -1075,6 +1098,7 @@ _SMALL_CONST_FOLDABLE_OPS = frozenset({
     "FADD_f32", "FMUL_f32", "FMA_f32", "FMAX_f32", "FMIN_f32",
     "FADD_LSCALE_f32", "DISCARD_f32", "ATEST_XXHX",
     "LEA_ATTR_IMM", "CSEL_f32", "CSEL_u32", "CSEL_s32",
+    "LD_PKA_i8", "LD_PKA_i16", "LD_PKA_i32", "LD_PKA_i64", "LD_PKA_i96", "LD_PKA_i128",
 })
 
 
@@ -1237,6 +1261,11 @@ def run_valhall_small_constant_propagation(mir_text: str) -> tuple[str, bool]:
                             mi.uses[idx] = MachineOperand(kind="imm", imm=cval, text=str(cval))
                             changed = True
                 continue
+            if mi.opcode.startswith("LD_PKA_") and len(mi.uses) >= 4:
+                if mi.uses[0].kind == "vreg" and mi.uses[0].vreg in const32 and const32[mi.uses[0].vreg] == 0:
+                    mi.uses[0] = MachineOperand(kind="imm", imm=0, text="0")
+                    changed = True
+                continue
             if mi.opcode in ("CSEL_f32", "CSEL_u32", "CSEL_s32") and len(mi.uses) == 9:
                 for idx in (2, 4, 6):
                     if mi.uses[idx].kind == "vreg" and mi.uses[idx].vreg in const32:
@@ -1347,68 +1376,104 @@ def run_valhall_global_const_prop(mir_text: str) -> tuple[str, bool]:
                 and mi.uses[0].text.startswith("$ur")
             ):
                 mov_ur_defs[mi.defs[0].vreg] = mi.uses[0].text
-    next_ur = max_existing_ur + 1 if max_existing_ur >= 0 else 0
-    if next_ur % 2 == 1 and next_ur > 0:
-        next_ur += 1
-    active_vregs = [v for v in imm_order if foldable_uses.get(v, 0) > 0]
-    active_vregs.sort(key=lambda v: (0 if imm_defs[v] in paired_consts else 1, imm_order.index(v)))
+    # ValhallGlobalConstProp::firstIteration (`0x1e8a4b0`):
+    # Collect every foldable constant (32-bit MOV_IMM_i32 and 64-bit constant REG_SEQUENCE),
+    # score each by unique use instructions (weight 2 for TEX/message-passing kind 0xb/0xd,
+    # weight 1 for other ops), stable_sort descending by score, and allocate FAU slots using
+    # first-fit free-slot packing (32-bit fills odd holes like $ur1; 64-bit aligns to $udN).
+    base_ur = max_existing_ur + 1 if max_existing_ur >= 0 else 0
+    if base_ur % 2 == 1 and base_ur > 0:
+        base_ur += 1
+    used_ur: set[int] = set(range(base_ur))
 
-    # If a 64-bit constant REG_SEQUENCE exists (e.g. TEX descriptor), allocate first 2 paired 32-bit slots ($ur0, $ur1),
-    # then aligned $ud1 ($ur2:$ur3), then remaining 32-bit constants ($ur4, ...).
+    def _alloc_ur32() -> str:
+        slot = base_ur
+        while slot in used_ur:
+            slot += 1
+        used_ur.add(slot)
+        return f"$ur{slot}"
+
+    def _alloc_ud64() -> str:
+        slot = base_ur if base_ur % 2 == 0 else base_ur + 1
+        while slot in used_ur or (slot + 1) in used_ur:
+            slot += 2
+        used_ur.add(slot)
+        used_ur.add(slot + 1)
+        return f"$ud{slot // 2}"
+
+    def _alloc_ur_pair() -> tuple[str, str]:
+        slot = base_ur if base_ur % 2 == 0 else base_ur + 1
+        while slot in used_ur or (slot + 1) in used_ur:
+            slot += 2
+        used_ur.add(slot)
+        used_ur.add(slot + 1)
+        return f"$ur{slot}", f"$ur{slot + 1}"
+
+    active_vregs = [v for v in imm_order if foldable_uses.get(v, 0) > 0]
     fau_pair_cvals = {c for pair in fau_pair_groups for c in pair}
-    ud_allocated = False
-    # Allocate non-fau-pair constants first (filling odd FAU slots like $ur3),
-    # then allocate aligned 64-bit FAU pairs ($ur2k, $ur2k+1) for 2-constant ALU instructions.
-    # Determine definition order of const64_seq vs active_vregs
-    def_pos: dict[int, int] = {}
-    pos_idx = 0
+
+    # Compute ValhallGlobalConstProp use-weight scores per vreg (TEX ops = weight 2, others = 1).
+    vreg_score: dict[int, int] = {}
+    for bb in mf.blocks:
+        for mi in bb.instrs:
+            if mi.opcode in ("REG_SEQUENCE", "PHI"):
+                continue
+            # Valhall::InstructionDB::getMsgPassInstrInfo (`0x23e0410`):
+            # TEX (msg kind 0xb/0xd) -> weight 2; other message-passing ops (LD_PKA/LOAD/STORE/LD_ATTR/ST_CVT/LD_VAR/BLEND/ATEST/LEA_ATTR) -> weight 1; ALU -> weight 0.
+            if mi.opcode.startswith("TEX_"):
+                w = 2
+            elif mi.opcode.startswith((
+                "LD_PKA", "LOAD_", "STORE_", "LD_ATTR", "ST_CVT", "LD_VAR",
+                "LEA_ATTR", "BLEND_", "ATEST_", "ATOMIC_", "IMAGE_",
+            )):
+                w = 1
+            else:
+                w = 0
+            seen_in_mi: set[int] = set()
+            for u in mi.uses:
+                if u.kind == "vreg" and u.vreg is not None and u.vreg not in seen_in_mi:
+                    if u.vreg in imm_defs or u.vreg in const64_seq:
+                        vreg_score[u.vreg] = vreg_score.get(u.vreg, 0) + w
+                        seen_in_mi.add(u.vreg)
+
+    # Program-order list of (is_64bit, vreg) candidates, stable-sorted descending by score.
+    candidates: list[tuple[bool, int]] = []
     for bb in mf.blocks:
         for mi in bb.instrs:
             if len(mi.defs) == 1 and mi.defs[0].vreg is not None:
-                def_pos[mi.defs[0].vreg] = pos_idx
-            pos_idx += 1
-    first_ud_pos = min((def_pos.get(sv, 10**9) for sv in const64_seq), default=10**9)
-    first_ur_pos = min((def_pos.get(v, 10**9) for v in active_vregs), default=10**9)
-    if const64_seq and first_ud_pos < first_ur_pos:
-        if next_ur % 2 == 1:
-            next_ur += 1
-        for sv in const64_seq:
-            vreg64_to_ud[sv] = f"$ud{next_ur // 2}"
-            next_ur += 2
-        ud_allocated = True
-    for v in active_vregs:
-        if const64_seq and not ud_allocated and next_ur >= 2:
-            if next_ur % 2 == 1:
-                next_ur += 1
-            for sv in const64_seq:
-                vreg64_to_ud[sv] = f"$ud{next_ur // 2}"
-                next_ur += 2
-            ud_allocated = True
-        cval = imm_defs[v]
-        if cval in fau_pair_cvals:
-            continue
-        if cval not in const_to_ur:
-            const_to_ur[cval] = f"$ur{next_ur}"
-            next_ur += 1
-        vreg_to_ur[v] = const_to_ur[cval]
+                v = mi.defs[0].vreg
+                if v in const64_seq and vreg_score.get(v, 0) > 0:
+                    candidates.append((True, v))
+                elif v in imm_defs and foldable_uses.get(v, 0) > 0 and imm_defs[v] not in fau_pair_cvals:
+                    candidates.append((False, v))
+    candidates.sort(key=lambda item: -vreg_score.get(item[1], 0))
+
+    const64_to_ud: dict[tuple[int, int], str] = {}
+    for is_64, v in candidates:
+        if is_64:
+            pair64 = const64_seq[v]
+            if pair64 not in const64_to_ud:
+                const64_to_ud[pair64] = _alloc_ud64()
+            vreg64_to_ud[v] = const64_to_ud[pair64]
+        else:
+            cval = imm_defs[v]
+            if cval not in const_to_ur:
+                const_to_ur[cval] = _alloc_ur32()
+            vreg_to_ur[v] = const_to_ur[cval]
+
+    # Allocate aligned 64-bit FAU pairs ($ur2k, $ur2k+1) for 2-constant ALU instructions.
     for c_even, c_odd in fau_pair_groups:
-        if next_ur % 2 == 1:
-            next_ur += 1
-        if c_even not in const_to_ur:
-            const_to_ur[c_even] = f"$ur{next_ur}"
-            next_ur += 1
-        if c_odd not in const_to_ur:
-            const_to_ur[c_odd] = f"$ur{next_ur}"
-            next_ur += 1
+        if c_even not in const_to_ur and c_odd not in const_to_ur:
+            u_even, u_odd = _alloc_ur_pair()
+            const_to_ur[c_even] = u_even
+            const_to_ur[c_odd] = u_odd
+        elif c_even not in const_to_ur:
+            const_to_ur[c_even] = _alloc_ur32()
+        elif c_odd not in const_to_ur:
+            const_to_ur[c_odd] = _alloc_ur32()
     for v in active_vregs:
         if v not in vreg_to_ur and imm_defs[v] in const_to_ur:
             vreg_to_ur[v] = const_to_ur[imm_defs[v]]
-    if const64_seq and not ud_allocated:
-        if next_ur % 2 == 1:
-            next_ur += 1
-        for sv in const64_seq:
-            vreg64_to_ud[sv] = f"$ud{next_ur // 2}"
-            next_ur += 2
 
     # Fold REG_SEQUENCE(MOV_i32 $blenddescriptorNw0, MOV_i32 $blenddescriptorNw1) -> $blenddescriptorN
     mov_phys: dict[int, str] = {}

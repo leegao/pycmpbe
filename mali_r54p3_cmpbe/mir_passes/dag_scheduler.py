@@ -73,7 +73,13 @@ def valhall_dag_scheduler_priority(opcode: str) -> int:
     return 0
 
 
+def _is_pending_load_op(mi: MachineInstr) -> bool:
+    """Return True for read-only chained dependency loads (LD_ATTR_*) in SelectionDAGBuilder::PendingLoads (+0x68)."""
+    return mi.opcode.startswith("LD_ATTR_") and "load" in mi.mem_operands
+
+
 def _is_chain_op(mi: MachineInstr) -> bool:
+    """Return True for side-effecting / store ops that call SelectionDAGBuilder::getRoot() (0x2588980)."""
     op = mi.opcode
     if op.startswith(_CHAIN_PREFIXES):
         return True
@@ -110,6 +116,7 @@ class _SUnit:
     depth: int = 0
     num_succs_left: int = 0
     sched_cycle: int = -1
+    node_queue_id: int = 0
 
 
 def _group_body_instrs(body: List[MachineInstr]) -> List[List[MachineInstr]]:
@@ -153,7 +160,7 @@ def _compute_sethi_ullman(units: List[_SUnit], def_to_su: Dict[int, int]) -> Non
                 continue
             seen.add(p_idx)
             p = units[p_idx]
-            extra = 0 if (p.is_constant_like and not p.data_preds) else 1
+            extra = 0 if ((p.is_constant_like and not p.data_preds) or (su.instrs[-1].opcode == "REG_SEQUENCE" and p.instrs[-1].opcode == "MOV_IMM_i32" and len(p.data_succs) > 1)) else 1
             pred_info.append((p.sethi_ullman, extra))
         pred_info.sort(key=lambda x: x[0])
         num = 0
@@ -180,8 +187,8 @@ def _compute_depths_and_heights(units: List[_SUnit]) -> None:
 
     for su in reversed(units):
         op = su.instrs[-1].opcode
-        lat = 1 if (
-            op.startswith(("PSEUDO_FRECIP", "PSEUDO_FSQRT", "PSEUDO_FLOG2", "PSEUDO_FEXP2", "PSEUDO_FSIN", "PSEUDO_FCOS", "TEX_", "LD_VAR", "LD_ATTR"))
+        lat = 24 if (
+            op.startswith(("PSEUDO_FRECIP", "PSEUDO_FSQRT", "PSEUDO_FLOG2", "PSEUDO_FEXP2", "PSEUDO_FSIN", "PSEUDO_FCOS", "TEX_", "LD_VAR"))
         ) else 0
         h = 0
         for s_idx in su.data_succs:
@@ -196,16 +203,21 @@ def _compute_depths_and_heights(units: List[_SUnit]) -> None:
 
 
 def _closest_succ(su: _SUnit, units: List[_SUnit]) -> int:
-    """Return the highest bottom-up schedule cycle among scheduled data successors."""
+    """Return the highest bottom-up schedule cycle among scheduled data + store-chain successors."""
     best = -1
     for s_idx in su.data_succs:
         c = units[s_idx].sched_cycle
         if c > best:
             best = c
+    for s_idx in su.chain_succs:
+        if units[s_idx].instrs[-1].opcode.startswith(("ST_", "STORE_")):
+            c = units[s_idx].sched_cycle
+            if c > best:
+                best = c
     return best
 
 
-def _burr_key(su: _SUnit, units: List[_SUnit]) -> Tuple[int, int, int, int, int, int, int, int]:
+def _burr_key(su: _SUnit, units: List[_SUnit], cur_cycle: int = 0) -> Tuple[int, int, int, int, int, int, int, int, int]:
     """Return a comparison tuple where LARGER tuple is popped FIRST in bottom-up scheduling.
 
     Matches ``CustomRegReductionPriorityQueue::pop`` (0x2547620) + ``BURRSort`` (0x2546100):
@@ -236,9 +248,9 @@ def _burr_key(su: _SUnit, units: List[_SUnit]) -> Tuple[int, int, int, int, int,
         -(burr_prio + (1 if su.is_schedule_high else 0)),
         cs,
         -(len(su.data_preds) + su.ext_vreg_uses),
-        -su.height,
+        -(su.height if (su.is_schedule_high or su.height > cur_cycle) else 0),
         su.depth,
-        su.idx,
+        -su.node_queue_id,
     )
 
 
@@ -269,6 +281,7 @@ def schedule_mbb_bottom_up(
     units: List[_SUnit] = []
     def_to_su: Dict[int, int] = {}
     last_chain_su: Optional[int] = None
+    pending_loads: List[int] = []
 
     for idx, grp in enumerate(groups):
         main_mi = grp[-1]
@@ -309,28 +322,46 @@ def schedule_mbb_bottom_up(
                         units[p_idx].data_succs.append(idx)
 
         if any(_is_chain_op(mi) for mi in su.instrs):
-            if last_chain_su is not None and last_chain_su not in seen_data:
+            # SelectionDAGBuilder::getRoot() (0x2588980): flush PendingLoads into a
+            # TokenFactor chain predecessor of this side-effecting/store op.
+            if pending_loads:
+                for p_idx in pending_loads:
+                    if p_idx != idx and p_idx not in seen_data and p_idx not in su.chain_preds:
+                        su.chain_preds.append(p_idx)
+                        units[p_idx].chain_succs.append(idx)
+                pending_loads.clear()
+            elif last_chain_su is not None and last_chain_su not in seen_data:
                 su.chain_preds.append(last_chain_su)
                 units[last_chain_su].chain_succs.append(idx)
             last_chain_su = idx
+        elif any(_is_pending_load_op(mi) for mi in su.instrs):
+            # SelectionDAGBuilder::visitTargetIntrinsic (0x25a69b0) / visitLoad:
+            # read-only chained loads depend on prior serialized root, and queue into PendingLoads.
+            if last_chain_su is not None and last_chain_su not in seen_data:
+                su.chain_preds.append(last_chain_su)
+                units[last_chain_su].chain_succs.append(idx)
+            pending_loads.append(idx)
 
     _compute_sethi_ullman(units, def_to_su)
     _compute_depths_and_heights(units)
 
     ready: List[int] = []
+    next_queue_id = 1
     for su in units:
         uniq_succs = set(su.data_succs) | set(su.chain_succs)
         su.num_succs_left = len(uniq_succs)
         if su.num_succs_left == 0:
+            su.node_queue_id = next_queue_id
+            next_queue_id += 1
             ready.append(su.idx)
 
     bottom_up_order: List[_SUnit] = []
     cycle = 0
     while ready:
         best_pos = 0
-        best_key = _burr_key(units[ready[0]], units)
+        best_key = _burr_key(units[ready[0]], units, cycle)
         for pos in range(1, len(ready)):
-            cand_key = _burr_key(units[ready[pos]], units)
+            cand_key = _burr_key(units[ready[pos]], units, cycle)
             if cand_key > best_key:
                 best_key = cand_key
                 best_pos = pos
@@ -340,10 +371,16 @@ def schedule_mbb_bottom_up(
         cycle += 1
         bottom_up_order.append(chosen)
 
-        for p_idx in set(chosen.data_preds) | set(chosen.chain_preds):
+        seen_p: Set[int] = set()
+        for p_idx in chosen.chain_preds + chosen.data_preds:
+            if p_idx in seen_p:
+                continue
+            seen_p.add(p_idx)
             p = units[p_idx]
             p.num_succs_left -= 1
             if p.num_succs_left == 0:
+                p.node_queue_id = next_queue_id
+                next_queue_id += 1
                 ready.append(p_idx)
 
     if len(bottom_up_order) < len(units):
