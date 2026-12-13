@@ -94,7 +94,7 @@ jobs:
           { time python3 -m mali_r54p3_cmpbe.tools.gap_finder \
               --corpus sweep-200 \
               --limit 100 \
-              --stop-at MaliSplitSelects \
+              --stop-at all \
               --cache-dir oracle_cache \
               --out triage_check.md ; } 2> gap_finder_time.log
           GF_RC=$?
