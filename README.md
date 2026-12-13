@@ -28,5 +28,5 @@ python3 -m mali_r54p3_cmpbe.cli --wide --spirv shaders/sweep-200/d1a9e5ba9485c23
 Update the gap-analysis triage (stop at MaliSplitSelects for now)
 
 ```sh
-python3 -m mali_r54p3_cmpbe.tools.gap_finder --corpus sweep-200 --limit 100 --stop-at all --cache-dir oracle_cache --out triage_check.md
+python3 -m mali_r54p3_cmpbe.tools.gap_finder --corpus sweep-200 --limit 100 --stop-at ValhallGlobalConstProp --cache-dir oracle_cache --out triage_check.md
 ```

@@ -1670,6 +1670,88 @@ KNOWN_PASS_SHAPES: dict[str, PassShapeSpec] = {
             "sub_000ba8f0": "mali_debug_stat_impl (0xba8f0)",
         },
     ),
+    # Layer 6: Valhall Pre-RA MachineFunction MIR passes (Checkpoint v86)
+    "ValhallDAGToDAGISel": PassShapeSpec(
+        pass_name="ValhallDAGToDAGISel",
+        py_symbol="mali_r54p3_cmpbe.mir_passes.isel:run_valhall_isel",
+        oracle_entry_rva="0x1f730a0",
+        expected_helpers={
+            "ValhallDAGToDAGISel": "run_valhall_isel",
+            "SelectionDAGISel::runOnMachineFunction": "run_valhall_isel (0x25c4cb0)",
+            "ValhallDAGToDAGISel::Select": "ValhallISel._lower_inst (0x1f730a0)",
+            "SelectCst": "ValhallISel._emit_mov_imm32 (0x1f7e3a0)",
+            "composeLoadPKAArg": "ValhallISel._get_or_emit_pka_desc (0x1f7f070)",
+            "LowerGetSPRegister": "ValhallISel._ensure_livein (0x1eb7390)",
+        },
+    ),
+    "ValhallTexCombine": PassShapeSpec(
+        pass_name="ValhallTexCombine",
+        py_symbol="mali_r54p3_cmpbe.mir_passes.pre_ra_passes:run_valhall_tex_combine",
+        oracle_entry_rva="0x1fa39c0",
+        expected_helpers={
+            "ValhallTexCombine": "run_valhall_tex_combine",
+            "FinalizeISel": "_finalize_isel (0x271d320)",
+            "EmitInstrWithCustomInserter": "_finalize_isel (0x1ec40e0)",
+            "MaliRemoveKillFlag": "_mali_remove_kill_flag (0x23fe520)",
+        },
+    ),
+    "ValhallMachineOptimizeNode": PassShapeSpec(
+        pass_name="ValhallMachineOptimizeNode",
+        py_symbol="mali_r54p3_cmpbe.mir_passes.pre_ra_passes:run_valhall_machine_optimize_node",
+        oracle_entry_rva="0x1f0b930",
+        expected_helpers={"ValhallMachineOptimizeNode": "run_valhall_machine_optimize_node"},
+    ),
+    "ValhallAllocateFAU": PassShapeSpec(
+        pass_name="ValhallAllocateFAU",
+        py_symbol="mali_r54p3_cmpbe.mir_passes.pre_ra_passes:run_valhall_allocate_fau",
+        oracle_entry_rva="0x1e485d0",
+        expected_helpers={"ValhallAllocateFAU": "run_valhall_allocate_fau"},
+    ),
+    "ValhallConstCSE": PassShapeSpec(
+        pass_name="ValhallConstCSE",
+        py_symbol="mali_r54p3_cmpbe.mir_passes.pre_ra_passes:run_valhall_const_cse",
+        oracle_entry_rva="0x1e5ec40",
+        expected_helpers={"ValhallConstCSE": "run_valhall_const_cse"},
+    ),
+    "ValhallOptimizeRegSequence": PassShapeSpec(
+        pass_name="ValhallOptimizeRegSequence",
+        py_symbol="mali_r54p3_cmpbe.mir_passes.pre_ra_passes:run_valhall_optimize_reg_sequence",
+        oracle_entry_rva="0x1f1d630",
+        expected_helpers={"ValhallOptimizeRegSequence": "run_valhall_optimize_reg_sequence"},
+    ),
+    "ValhallPropagateOutputModifiers": PassShapeSpec(
+        pass_name="ValhallPropagateOutputModifiers",
+        py_symbol="mali_r54p3_cmpbe.mir_passes.pre_ra_passes:run_valhall_propagate_output_modifiers",
+        oracle_entry_rva="0x1ea36a0",
+        expected_helpers={"ValhallPropagateOutputModifiers": "run_valhall_propagate_output_modifiers"},
+    ),
+    "ValhallPropagateInputModifiers": PassShapeSpec(
+        pass_name="ValhallPropagateInputModifiers",
+        py_symbol="mali_r54p3_cmpbe.mir_passes.pre_ra_passes:run_valhall_propagate_input_modifiers",
+        oracle_entry_rva="0x1e95630",
+        expected_helpers={"ValhallPropagateInputModifiers": "run_valhall_propagate_input_modifiers"},
+    ),
+    "ValhallPeepholeOptimizer": PassShapeSpec(
+        pass_name="ValhallPeepholeOptimizer",
+        py_symbol="mali_r54p3_cmpbe.mir_passes.pre_ra_passes:run_valhall_peephole_optimizer",
+        oracle_entry_rva="0x1f201f0",
+        expected_helpers={"ValhallPeepholeOptimizer": "run_valhall_peephole_optimizer"},
+    ),
+    "ValhallSmallConstantPropagation": PassShapeSpec(
+        pass_name="ValhallSmallConstantPropagation",
+        py_symbol="mali_r54p3_cmpbe.mir_passes.pre_ra_passes:run_valhall_small_constant_propagation",
+        oracle_entry_rva="0x1f42230",
+        expected_helpers={
+            "ValhallSmallConstantPropagation": "run_valhall_small_constant_propagation",
+            "MaliPreRegAlloc": "_mali_pre_regalloc (0x2425020)",
+        },
+    ),
+    "ValhallGlobalConstProp": PassShapeSpec(
+        pass_name="ValhallGlobalConstProp",
+        py_symbol="mali_r54p3_cmpbe.mir_passes.pre_ra_passes:run_valhall_global_const_prop",
+        oracle_entry_rva="0x1e8a4b0",
+        expected_helpers={"ValhallGlobalConstProp": "run_valhall_global_const_prop"},
+    ),
 }
 
 

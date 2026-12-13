@@ -1,14 +1,36 @@
-"""Layer 6: Mali r54p3 Valhall MIR pass pipeline scaffold (ValhallDAGToDAGISel -> ValhallFinalize)."""
+"""Layer 6: Mali r54p3 Valhall MIR pass pipeline (ValhallDAGToDAGISel -> ValhallFinalize)."""
 from __future__ import annotations
 
 from dataclasses import dataclass
 from typing import Callable, Optional
+
+from mali_r54p3_cmpbe.mir_passes.isel import run_valhall_dag_to_dag_isel
+from mali_r54p3_cmpbe.mir_passes.pre_ra_passes import (
+    run_valhall_allocate_fau,
+    run_valhall_const_cse,
+    run_valhall_global_const_prop,
+    run_valhall_machine_optimize_node,
+    run_valhall_optimize_reg_sequence,
+    run_valhall_peephole_optimizer,
+    run_valhall_propagate_input_modifiers,
+    run_valhall_propagate_output_modifiers,
+    run_valhall_small_constant_propagation,
+    run_valhall_tex_combine,
+)
 
 MIRPassFn = Callable[[str], tuple[str, bool]]
 
 
 def _noop_mir_pass(mir_text: str) -> tuple[str, bool]:
     return mir_text, False
+
+
+def _isel_entry(text: str) -> tuple[str, bool]:
+    """Run ValhallDAGToDAGISel if given LLVM-IR, or pass through existing MIR text."""
+    stripped = text.lstrip()
+    if stripped.startswith("# Machine code for function"):
+        return text, False
+    return run_valhall_dag_to_dag_isel(text)
 
 
 # Canonical r54p3 Valhall MIR pass order matching libGLES_mali.so
@@ -41,6 +63,21 @@ DEFAULT_VALHALL_MIR_PASS_ORDER: tuple[str, ...] = (
 VALHALL_MIR_PASS_REGISTRY: dict[str, MIRPassFn] = {
     name: _noop_mir_pass for name in DEFAULT_VALHALL_MIR_PASS_ORDER
 }
+VALHALL_MIR_PASS_REGISTRY.update(
+    {
+        "ValhallDAGToDAGISel": _isel_entry,
+        "ValhallTexCombine": run_valhall_tex_combine,
+        "ValhallMachineOptimizeNode": run_valhall_machine_optimize_node,
+        "ValhallAllocateFAU": run_valhall_allocate_fau,
+        "ValhallConstCSE": run_valhall_const_cse,
+        "ValhallOptimizeRegSequence": run_valhall_optimize_reg_sequence,
+        "ValhallPropagateOutputModifiers": run_valhall_propagate_output_modifiers,
+        "ValhallPropagateInputModifiers": run_valhall_propagate_input_modifiers,
+        "ValhallPeepholeOptimizer": run_valhall_peephole_optimizer,
+        "ValhallSmallConstantPropagation": run_valhall_small_constant_propagation,
+        "ValhallGlobalConstProp": run_valhall_global_const_prop,
+    }
+)
 
 
 @dataclass

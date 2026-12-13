@@ -19,6 +19,7 @@ from mali_r54p3_cmpbe.config import CompilerConfig
 from mali_r54p3_cmpbe.ir import LIRModule
 from mali_r54p3_cmpbe.lir2llvm import Lir2LlvmLowerer, annotate_lir_from_spirv, normalize_llvm_body
 from mali_r54p3_cmpbe.llvm_passes.pipeline import NEWPM_PASS_REGISTRY, run_newpm_pipeline
+from mali_r54p3_cmpbe.mir_passes.pipeline import run_mir_pipeline
 from mali_r54p3_cmpbe.registry import PASS_REGISTRY
 from mali_r54p3_cmpbe.schedules import PassSnapshot, run_full_lir_pipeline
 from mali_r54p3_cmpbe.spirv.parser import SpirvModule, parse_spirv_file
@@ -190,16 +191,31 @@ IMPLEMENTED_NEWPM_PASSES: set[str] = {
     "MaliLoadStoreVectorizer",
     "MaliSplitSelects",
 }
+ALL_MIR_PASSES: set[str] = {name for name, _ in ORACLE_PASS_CATALOG["Valhall-MIR"]}
+IMPLEMENTED_MIR_PASSES: set[str] = {
+    "ValhallDAGToDAGISel",
+    "ValhallTexCombine",
+    "ValhallMachineOptimizeNode",
+    "ValhallAllocateFAU",
+    "ValhallConstCSE",
+    "ValhallOptimizeRegSequence",
+    "ValhallPropagateOutputModifiers",
+    "ValhallPropagateInputModifiers",
+    "ValhallPeepholeOptimizer",
+    "ValhallSmallConstantPropagation",
+    "ValhallGlobalConstProp",
+}
 UNIMPLEMENTED_PASS_STAGE: dict[str, str] = {
     name: stage
     for stage in ("NewPM(Module)", "NewPM(Function)", "Valhall-MIR")
     for name, _ in ORACLE_PASS_CATALOG[stage]
-    if name not in IMPLEMENTED_NEWPM_PASSES
+    if name not in IMPLEMENTED_NEWPM_PASSES and name not in IMPLEMENTED_MIR_PASSES
 }
 ALL_KNOWN_PASSES: set[str] = (
     IMPLEMENTED_LIR_PASSES
     | IMPLEMENTED_LIR2LLVM_PASSES
     | IMPLEMENTED_NEWPM_PASSES
+    | IMPLEMENTED_MIR_PASSES
     | set(UNIMPLEMENTED_PASS_STAGE.keys())
 )
 
@@ -249,6 +265,7 @@ class OracleRunResult:
     pass_dumps: list[OraclePassDump] = field(default_factory=list)
     llvm_ir: Optional[str] = None
     newpm_dumps: list[OracleNewPMDump] = field(default_factory=list)
+    mir_dumps: list[OracleMIRDump] = field(default_factory=list)
 
     def legalize_dumps(self) -> list[str]:
         return [d.body for d in self.pass_dumps if d.pass_name == "legalize_cfg" and d.body.strip()]
@@ -374,6 +391,26 @@ def extract_all_oracle_newpm_dumps(stdout: str) -> list[OracleNewPMDump]:
             cur_buf.append(line)
     flush()
     return newpm_dumps
+
+
+_MIR_MD_SCOPE_RE = re.compile(r", !(?:alias\.scope|noalias|tbaa) !\d+")
+
+
+def normalize_mir_body(mir_text: str) -> list[str]:
+    """Normalize a Valhall MachineFunction MIR dump for deterministic comparison."""
+    out: list[str] = []
+    for raw in mir_text.splitlines():
+        line = raw.rstrip()
+        if not line:
+            continue
+        if " :: (" in line:
+            head, tail = line.split(" :: (", 1)
+            tail = _MIR_MD_SCOPE_RE.sub("", tail)
+            if tail.startswith("invariant load "):
+                tail = "load " + tail[len("invariant load "):]
+            line = f"{head} :: ({tail}"
+        out.append(line)
+    return out
 
 
 def extract_all_oracle_mir_dumps(stdout: str) -> list[OracleMIRDump]:
@@ -550,6 +587,7 @@ def run_oracle(
     proc = subprocess.run(cmd, env=env, capture_output=True, text=True, timeout=timeout + 10)
     dumps, llvm_ir = extract_all_oracle_pass_dumps(proc.stdout)
     newpm_dumps = extract_all_oracle_newpm_dumps(proc.stdout)
+    mir_dumps = extract_all_oracle_mir_dumps(proc.stdout)
     return OracleRunResult(
         stdout=proc.stdout,
         stderr=proc.stderr,
@@ -557,6 +595,7 @@ def run_oracle(
         pass_dumps=dumps,
         llvm_ir=llvm_ir,
         newpm_dumps=newpm_dumps,
+        mir_dumps=mir_dumps,
     )
 
 
@@ -754,10 +793,14 @@ def compare_waterfall(
         resolved_stage = STAGE_ALIAS.get(detected or "fragment", "fragment")
 
     stop_base = strip_stop_occurrence(stop_at)
+    want_mir = stop_base in IMPLEMENTED_MIR_PASSES
     want_newpm = include_llvm and include_newpm and (stop_base not in IMPLEMENTED_LIR_PASSES) and (stop_base not in IMPLEMENTED_LIR2LLVM_PASSES)
     if stop_base in IMPLEMENTED_LIR_PASSES and (not stop_at or ":" not in stop_at):
         oracle_emit = "lir-full"
         oracle_stop = stop_base
+    elif want_mir:
+        oracle_emit = "all"
+        oracle_stop = stop_base if (not stop_at or ":" not in stop_at) else "ValhallFinalize"
     elif want_newpm:
         oracle_emit = "all"
         oracle_stop = stop_base if (stop_base in IMPLEMENTED_NEWPM_PASSES and (not stop_at or ":" not in stop_at)) else "MaliSplitSelects"
@@ -956,6 +999,31 @@ def compare_waterfall(
                     report.comparisons.append(np_comp)
                     if not np_comp.matched and report.first_divergence is None:
                         report.first_divergence = np_comp
+
+                if want_mir and ores.mir_dumps:
+                    last_llvm = py_newpm_snaps[-1].ir_text if py_newpm_snaps else py_res.llvm_ir
+                    mir_seq = [d.pass_name for d in ores.mir_dumps]
+                    mir_stop = stop_at if stop_base in IMPLEMENTED_MIR_PASSES else None
+                    _, py_mir_snaps = run_mir_pipeline(
+                        last_llvm,
+                        pass_sequence=mir_seq,
+                        stop_at=mir_stop,
+                    )
+                    for idx_m, (msnap, mod) in enumerate(zip(py_mir_snaps, ores.mir_dumps), 1):
+                        py_m = "\n".join(normalize_mir_body(msnap.mir_text))
+                        or_m = "\n".join(normalize_mir_body(mod.body))
+                        m_comp = StageComparison(
+                            stage_label=f"MIR #{idx_m:02d}: {mod.pass_name} (occ={mod.occurrence})",
+                            pass_name=mod.pass_name,
+                            occurrence=mod.occurrence,
+                            layer="MIR",
+                            matched=(py_m == or_m),
+                            py_text=py_m,
+                            oracle_text=or_m,
+                        )
+                        report.comparisons.append(m_comp)
+                        if not m_comp.matched and report.first_divergence is None:
+                            report.first_divergence = m_comp
 
     if stop_at is not None and report.comparisons:
         report.target_comparison = report.comparisons[-1]

@@ -26,21 +26,26 @@ import time
 from typing import Optional
 
 from mali_r54p3_cmpbe.cli import (
+    ALL_MIR_PASSES,
     DEFAULT_DDK,
     DEFAULT_LIBCPP,
     DEFAULT_ORACLE,
     IMPLEMENTED_LIR_PASSES,
     IMPLEMENTED_NEWPM_PASSES,
+    OracleMIRDump,
+    OracleNewPMDump,
     OraclePassDump,
     OracleRunResult,
     compile_spirv_to_lir_and_llvm,
     mask_oracle_const_padding,
     normalize_llvm_body,
+    normalize_mir_body,
     STAGE_ALIAS,
     run_newpm_pipeline,
     run_oracle,
     strip_stop_occurrence,
 )
+from mali_r54p3_cmpbe.mir_passes.pipeline import run_mir_pipeline
 from mali_r54p3_cmpbe.spirv import parse_spirv_file
 from mali_r54p3_cmpbe.verify.trace_shape import (
     DEFAULT_TRACING_ORACLE,
@@ -99,14 +104,16 @@ class OracleDumpCache:
             with open(path, "r", encoding="utf-8") as f:
                 data = json.load(f)
             need_newpm = emit == "all" and stop_at not in (None, "DummyModulePass")
-            if not need_newpm or "newpm_dumps" in data:
+            need_mir = emit == "all" and (stop_at in ALL_MIR_PASSES or stop_at in MIR_END_ALIASES)
+            if (not need_newpm or "newpm_dumps" in data) and (not need_mir or "mir_dumps" in data):
                 return OracleRunResult(
                     returncode=int(data.get("returncode", 0)),
                     stdout="",
                     stderr="",
                     pass_dumps=[OraclePassDump(**{"pass_num": 0, "num_bbs": 0, "num_nodes": 0, **d}) for d in data.get("pass_dumps", [])],
                     llvm_ir=data.get("llvm_ir"),
-                    newpm_dumps=[OraclePassDump(**{"pass_num": 0, "num_bbs": 0, "num_nodes": 0, **d}) for d in data.get("newpm_dumps", [])],
+                    newpm_dumps=[OracleNewPMDump(pass_name=d["pass_name"], occurrence=d["occurrence"], body=d["body"]) for d in data.get("newpm_dumps", [])],
+                    mir_dumps=[OracleMIRDump(pass_name=d["pass_name"], occurrence=d["occurrence"], changed=bool(d.get("changed", False)), body=d["body"]) for d in data.get("mir_dumps", [])],
                 )
         res = run_oracle(
             spirv_path,
@@ -123,6 +130,7 @@ class OracleDumpCache:
             "pass_dumps": [asdict(d) for d in res.pass_dumps],
             "llvm_ir": res.llvm_ir,
             "newpm_dumps": [asdict(d) for d in res.newpm_dumps],
+            "mir_dumps": [asdict(d) for d in res.mir_dumps],
         }
         with open(path, "w", encoding="utf-8") as f:
             json.dump(payload, f)
@@ -188,11 +196,14 @@ def triage_shader_lir(
         stage = STAGE_ALIAS.get(detected or "fragment", "fragment")
         stop_base = strip_stop_occurrence(stop_at)
         want_mir_end = stop_base in MIR_END_ALIASES
-        want_llvm = want_mir_end or (stop_base not in IMPLEMENTED_LIR_PASSES)
-        want_newpm = want_mir_end or (stop_base in IMPLEMENTED_NEWPM_PASSES)
+        want_mir = want_mir_end or (stop_base in ALL_MIR_PASSES)
+        want_llvm = want_mir or (stop_base not in IMPLEMENTED_LIR_PASSES)
+        want_newpm = want_mir or (stop_base in IMPLEMENTED_NEWPM_PASSES)
         oracle_emit = "all" if want_llvm else "lir-full"
         if want_mir_end:
-            oracle_stop = None
+            oracle_stop = "ValhallFinalize"
+        elif want_mir:
+            oracle_stop = stop_base
         else:
             oracle_stop = stop_base if (want_newpm or stop_base in IMPLEMENTED_LIR_PASSES) else "DummyModulePass"
         if cache is not None:
@@ -289,13 +300,16 @@ def triage_shader_lir(
                     oracle_lines=len(or_ll.splitlines()),
                     elapsed_sec=round(time.time() - t0, 2),
                 )
+        last_llvm_ir = py_res.llvm_ir
         if want_newpm and py_res.llvm_ir is not None and ores.newpm_dumps:
             newpm_seq = [d.pass_name for d in ores.newpm_dumps]
             _, py_newpm_snaps = run_newpm_pipeline(
                 py_res.llvm_ir,
                 pass_sequence=newpm_seq,
-                stop_at=None if want_mir_end else stop_at,
+                stop_at=None if want_mir else stop_at,
             )
+            if py_newpm_snaps:
+                last_llvm_ir = py_newpm_snaps[-1].ir_text
             for snap, od_npm in zip(py_newpm_snaps, ores.newpm_dumps):
                 py_np = "\n".join(normalize_llvm_body(snap.ir_text))
                 or_np = "\n".join(normalize_llvm_body(od_npm.body))
@@ -310,6 +324,29 @@ def triage_shader_lir(
                         diff_signature=classify_diff_signature(py_np, or_np),
                         py_lines=len(py_np.splitlines()),
                         oracle_lines=len(or_np.splitlines()),
+                        elapsed_sec=round(time.time() - t0, 2),
+                    )
+        if want_mir and last_llvm_ir is not None and ores.mir_dumps:
+            mir_seq = [d.pass_name for d in ores.mir_dumps]
+            _, py_mir_snaps = run_mir_pipeline(
+                last_llvm_ir,
+                pass_sequence=mir_seq,
+                stop_at=None if want_mir_end else stop_at,
+            )
+            for msnap, od_mir in zip(py_mir_snaps, ores.mir_dumps):
+                py_m = "\n".join(normalize_mir_body(msnap.mir_text))
+                or_m = "\n".join(normalize_mir_body(od_mir.body))
+                if py_m != or_m:
+                    return TriageResult(
+                        shader=shader,
+                        path=spirv_path,
+                        stage=stage,
+                        exact=False,
+                        first_pass=od_mir.pass_name,
+                        first_occ=od_mir.occurrence,
+                        diff_signature=classify_diff_signature(py_m, or_m),
+                        py_lines=len(py_m.splitlines()),
+                        oracle_lines=len(or_m.splitlines()),
                         elapsed_sec=round(time.time() - t0, 2),
                     )
         return TriageResult(
@@ -494,7 +531,11 @@ def main(argv: Optional[list[str]] = None) -> int:
             print("No unhooked NewPM pass anomalies detected.")
         return 0
 
-    spvs = sorted(glob.glob(os.path.join("shaders", args.corpus, "*.spv")))
+    if args.corpus == "golden":
+        from mali_r54p3_cmpbe.verify.audit import GOLDEN_SHADERS
+        spvs = list(GOLDEN_SHADERS)
+    else:
+        spvs = sorted(glob.glob(os.path.join("shaders", args.corpus, "*.spv")))
     if args.limit > 0:
         spvs = spvs[: args.limit]
     rep = triage_corpus(spvs, corpus_label=args.corpus, stop_at=args.stop_at, cache_dir=args.cache_dir, timeout=args.timeout)

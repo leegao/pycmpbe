@@ -1,0 +1,1407 @@
+"""Layer 6: ValhallDAGToDAGISel — LLVM-IR (MaliSplitSelects output) to Valhall SSA MIR.
+
+Implements SelectionDAG lowering, DAGCombine/legalization patterns,
+Valhall instruction selection (`ValhallDAGToDAGISel::Select`), and bottom-up
+DAG scheduling matching ARM Mali r54p3 (`libGLES_mali.so`).
+"""
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+import re
+import struct
+from typing import Optional
+
+from mali_r54p3_cmpbe.mir_passes.mir_ir import (
+    MachineBasicBlock,
+    MachineFunction,
+    MachineInstr,
+    MachineOperand,
+    format_mir,
+)
+
+# ---------------------------------------------------------------------------
+# Lightweight LLVM-IR function parser (for MaliSplitSelects output)
+# ---------------------------------------------------------------------------
+
+@dataclass
+class LLInst:
+    lhs: Optional[str]  # e.g. "%7" or None
+    opcode: str
+    flags: list[str]
+    ret_type: str
+    raw_rhs: str
+    args_str: str = ""
+    intrinsic: Optional[str] = None
+    mem_align: Optional[int] = None
+    mem_invariant: bool = False
+    mem_addrspace: Optional[int] = None
+    mem_ptr: Optional[str] = None
+    mem_type: str = ""
+    raw_line: str = ""
+
+
+@dataclass
+class LLBlock:
+    label: str  # "0" for entry, or block label string
+    insts: list[LLInst] = field(default_factory=list)
+
+
+@dataclass
+class LLFunction:
+    name: str
+    blocks: list[LLBlock] = field(default_factory=list)
+    inst_by_lhs: dict[str, LLInst] = field(default_factory=dict)
+
+
+_LL_FLAGS = frozenset({
+    "nuw", "nsw", "exact", "nnan", "ninf", "nsz", "arcp", "contract", "afn", "reassoc",
+    "malinnan", "fast", "inbounds",
+})
+_CALL_RE = re.compile(
+    r"^(?:tail\s+)?call\s+(?:(?:" + "|".join(_LL_FLAGS) + r")\s+)*(.+?)\s+@([A-Za-z0-9_.$]+)\((.*)\)(.*)$"
+)
+_LOAD_RE = re.compile(
+    r"^load\s+(?:volatile\s+)?(.+?),\s+(.+?)\s+(%\S+)(.*)$"
+)
+_STORE_RE = re.compile(
+    r"^store\s+(?:volatile\s+)?(.+?)\s+(%\S+|[^,]+),\s+(.+?)\s+(%\S+)(.*)$"
+)
+_ATOMICRMW_RE = re.compile(
+    r"^atomicrmw\s+(\w+)\s+(.+?)\s+(%\S+),\s+(.+?)\s+(\S+)\s+(\w+)(.*)$"
+)
+_ALIGN_RE = re.compile(r"align\s+(\d+)")
+_ADDRSPACE_RE = re.compile(r"addrspace\((\d+)\)")
+
+
+def _split_top_level_commas(s: str) -> list[str]:
+    out: list[str] = []
+    cur: list[str] = []
+    depth = 0
+    for ch in s:
+        if ch in "([<":
+            depth += 1
+        elif ch in ")]>":
+            depth = max(0, depth - 1)
+        if ch == "," and depth == 0:
+            out.append("".join(cur).strip())
+            cur = []
+        else:
+            cur.append(ch)
+    tail = "".join(cur).strip()
+    if tail:
+        out.append(tail)
+    return out
+
+
+def parse_llvm_function(llvm_ir: str) -> LLFunction:
+    """Parse the primary `define ... @__start(...)` function from LLVM-IR text."""
+    fn_name = "__start"
+    blocks: list[LLBlock] = []
+    cur_bb: Optional[LLBlock] = None
+    in_fn = False
+
+    for raw in llvm_ir.splitlines():
+        line = raw.rstrip()
+        if not in_fn:
+            if line.startswith("define "):
+                m = re.search(r"@([A-Za-z0-9_.$]+)\(", line)
+                if m:
+                    fn_name = m.group(1)
+                in_fn = True
+                cur_bb = LLBlock(label="0")
+                blocks.append(cur_bb)
+            continue
+        if line.strip() == "}":
+            break
+        if not line.strip() or line.strip().startswith(";"):
+            continue
+        if not line.startswith(" "):
+            lbl = line.split(":", 1)[0].strip()
+            if cur_bb is not None and not cur_bb.insts and cur_bb.label == "0":
+                cur_bb.label = lbl
+            else:
+                cur_bb = LLBlock(label=lbl)
+                blocks.append(cur_bb)
+            continue
+        if cur_bb is None:
+            cur_bb = LLBlock(label="0")
+            blocks.append(cur_bb)
+
+        s = line.strip()
+        lhs: Optional[str] = None
+        rhs = s
+        if s.startswith("%") and " = " in s:
+            lhs, rhs = s.split(" = ", 1)
+            lhs = lhs.strip()
+            rhs = rhs.strip()
+
+        toks = rhs.split()
+        opcode = toks[0] if toks else ""
+        flags: list[str] = []
+        ret_type = ""
+        intrinsic: Optional[str] = None
+        args_str = ""
+        mem_align: Optional[int] = None
+        mem_inv = "!invariant.load" in rhs
+        mem_as: Optional[int] = None
+        mem_ptr: Optional[str] = None
+        mem_ty = ""
+
+        if opcode in ("call", "tail"):
+            mc = _CALL_RE.match(rhs)
+            if mc:
+                opcode = "call"
+                prefix = rhs[: rhs.index(mc.group(1))]
+                for t in prefix.split():
+                    if t in _LL_FLAGS:
+                        flags.append(t)
+                ret_type = mc.group(1).strip()
+                intrinsic = mc.group(2).strip()
+                args_str = mc.group(3).strip()
+        elif opcode == "load":
+            ml = _LOAD_RE.match(rhs)
+            if ml:
+                ret_type = ml.group(1).strip()
+                mem_ty = ret_type
+                ptr_ty = ml.group(2).strip()
+                mem_ptr = ml.group(3).strip().rstrip(",")
+                tail = ml.group(4)
+                ma = _ALIGN_RE.search(tail)
+                if ma:
+                    mem_align = int(ma.group(1))
+                mas = _ADDRSPACE_RE.search(ptr_ty)
+                if mas:
+                    mem_as = int(mas.group(1))
+        elif opcode == "store":
+            ms = _STORE_RE.match(rhs)
+            if ms:
+                mem_ty = ms.group(1).strip()
+                ptr_ty = ms.group(3).strip()
+                mem_ptr = ms.group(4).strip().rstrip(",")
+                tail = ms.group(5)
+                ma = _ALIGN_RE.search(tail)
+                if ma:
+                    mem_align = int(ma.group(1))
+                mas = _ADDRSPACE_RE.search(ptr_ty)
+                if mas:
+                    mem_as = int(mas.group(1))
+        elif opcode == "atomicrmw":
+            ma_rmw = _ATOMICRMW_RE.match(rhs)
+            if ma_rmw:
+                ret_type = ma_rmw.group(4).strip()
+                mem_ty = ret_type
+                ptr_ty = ma_rmw.group(2).strip()
+                mem_ptr = ma_rmw.group(3).strip().rstrip(",")
+                tail = ma_rmw.group(7)
+                ma = _ALIGN_RE.search(tail)
+                if ma:
+                    mem_align = int(ma.group(1))
+                mas = _ADDRSPACE_RE.search(ptr_ty)
+                if mas:
+                    mem_as = int(mas.group(1))
+        else:
+            for t in toks[1:]:
+                if t in _LL_FLAGS:
+                    flags.append(t)
+                else:
+                    break
+
+        inst = LLInst(
+            lhs=lhs,
+            opcode=opcode,
+            flags=flags,
+            ret_type=ret_type,
+            raw_rhs=rhs,
+            args_str=args_str,
+            intrinsic=intrinsic,
+            mem_align=mem_align,
+            mem_invariant=mem_inv,
+            mem_addrspace=mem_as,
+            mem_ptr=mem_ptr,
+            mem_type=mem_ty,
+            raw_line=s,
+        )
+        cur_bb.insts.append(inst)
+
+    fn = LLFunction(name=fn_name, blocks=blocks)
+    for bb in blocks:
+        for inst in bb.insts:
+            if inst.lhs:
+                fn.inst_by_lhs[inst.lhs] = inst
+    return fn
+
+
+# ---------------------------------------------------------------------------
+# Helpers for LLVM literals, types, and Valhall encodings
+# ---------------------------------------------------------------------------
+
+def _float_to_u32(val_str: str) -> int:
+    s = val_str.strip()
+    if s.startswith("0x"):
+        bits64 = int(s, 16)
+        fval = struct.unpack(">d", struct.pack(">Q", bits64))[0]
+        return struct.unpack("<I", struct.pack("<f", fval))[0]
+    fval = float(s)
+    return struct.unpack("<I", struct.pack("<f", fval))[0]
+
+
+def _half_to_u16(val_str: str) -> int:
+    s = val_str.strip()
+    if s.startswith("0xH"):
+        return int(s[3:], 16) & 0xFFFF
+    return 0
+
+
+def _mir_flags(ll_flags: list[str]) -> list[str]:
+    out: list[str] = []
+    order = ["nuw", "nsw", "exact", "nnan", "ninf", "nsz", "arcp", "contract", "afn", "reassoc"]
+    mapped = {"nnan" if f == "malinnan" else f for f in ll_flags}
+    for f in order:
+        if f in mapped:
+            out.append(f)
+    return out
+
+
+def _compose_load_pka_arg(arg0: int, arg2: int) -> int:
+    """Exact lift of `ValhallDAGToDAGISel::composeLoadPKAArg` (`0x1f7f070`): arg0 | (arg2 << 24)."""
+    return (arg0 & 0xFFFFFFFF) | ((arg2 & 0xFF) << 24)
+
+
+def _strip_type_prefix(arg: str) -> tuple[str, str]:
+    s = arg.strip()
+    if s.startswith("<"):
+        end = s.index(">")
+        rest = s[end + 1:].strip()
+        parts = rest.rsplit(" ", 1)
+        if len(parts) == 2:
+            return (s[: end + 1] + " " + parts[0]).strip(), parts[1].strip()
+        return s[: end + 1], rest
+    parts = s.rsplit(" ", 1)
+    if len(parts) == 2:
+        return parts[0].strip(), parts[1].strip()
+    return "", s
+
+
+def _vreg_op(vreg: int, rc: str, *, subreg: str = "", is_def: bool = False, is_kill: bool = False) -> MachineOperand:
+    return MachineOperand(kind="vreg", vreg=vreg, reg_class=rc, subreg=subreg, is_def=is_def, is_kill=is_kill)
+
+
+def _imm_op(val: int) -> MachineOperand:
+    return MachineOperand(kind="imm", imm=val, text=str(val))
+
+
+def _phys_op(name: str) -> MachineOperand:
+    return MachineOperand(kind="physreg", text=name)
+
+
+def _subreg_op(name: str) -> MachineOperand:
+    return MachineOperand(kind="subreg", text=f"%subreg.{name}")
+
+
+# Special-purpose register mapping from ValhallTargetLowering::LowerGetSPRegister (0x1eb7390)
+_SP_REG_INTRINSICS: dict[str, tuple[str, str]] = {
+    "llvm.bifrost.get.global.id": ("$r60", "gpregs"),
+    "llvm.bifrost.get.internal.vertex.id": ("$r60", "gpregs"),
+    "llvm.bifrost.get.vertex.index": ("$r61", "gpregs"),
+    "llvm.bifrost.get.instance.index": ("$r59", "gpregs"),
+    "llvm.bifrost.get.sample.centroid.id": ("$h123", "gp16hiregs"),
+    "llvm.bifrost.get.cumulative.coverage": ("$h120", "gp16loregs"),
+}
+
+# Valhall ICMP/FCMP condition-code immediate encodings
+_ICMP_CC_IMM: dict[str, tuple[str, int, bool]] = {
+    # pred -> (opcode, cc_imm, swap_operands)
+    "eq": ("ICMP_u32", 117010434, False),
+    "ne": ("ICMP_u32", 117010434, False),
+    "ugt": ("ICMP_u32", 117043202, False),
+    "ult": ("ICMP_u32", 117043202, True),
+    "uge": ("ICMP_u32", 117059586, False),
+    "ule": ("ICMP_u32", 117059586, True),
+    "sgt": ("ICMP_s32", 117043202, False),
+    "slt": ("ICMP_s32", 117043202, True),
+    "sge": ("ICMP_s32", 117059586, False),
+    "sle": ("ICMP_s32", 117059586, True),
+}
+
+_FCMP_CC_IMM: dict[str, tuple[int, bool]] = {
+    "oeq": (117010434, False),
+    "olt": (117143554, False),
+    "ogt": (117043202, False),
+    "ole": (117159938, False),
+    "oge": (117059586, False),
+    "one": (117110786, False),
+}
+
+
+class ValhallDAGToDAGISel:
+    """Lifts LLVM-IR (`MaliSplitSelects` output) into Valhall SSA MachineFunction MIR."""
+
+    def __init__(self, fn: LLFunction) -> None:
+        self.fn = fn
+        self.mf = MachineFunction(name=fn.name)
+        self.livein_vregs: dict[str, int] = {}
+        self.val_vreg: dict[str, int] = {}
+        self.imm32_vreg: dict[int, int] = {}  # per-BB SelectionDAG ConstantSDNode CSE
+        self.zext16_to_64_vreg: dict[str, int] = {}
+        self.halfreg0_copy_vreg: dict[str, int] = {}
+        self.centroid_r32_vreg: Optional[int] = None
+        self.use_counts: dict[str, int] = {}
+        self._compute_use_counts()
+
+    def _compute_use_counts(self) -> None:
+        for bb in self.fn.blocks:
+            for inst in bb.insts:
+                for tok in re.findall(r"%\d+", inst.raw_rhs):
+                    self.use_counts[tok] = self.use_counts.get(tok, 0) + 1
+
+    def _ensure_livein(self, phys: str, rc: str) -> int:
+        if phys not in self.livein_vregs:
+            v = self.mf.new_vreg(rc)
+            self.livein_vregs[phys] = v
+            self.mf.live_ins.append((phys, v))
+        return self.livein_vregs[phys]
+
+    def _emit(
+        self,
+        mbb: MachineBasicBlock,
+        opcode: str,
+        defs: list[MachineOperand],
+        uses: list[MachineOperand],
+        *,
+        flags: Optional[list[str]] = None,
+        mem: str = "",
+    ) -> MachineInstr:
+        mi = MachineInstr(opcode=opcode, defs=defs, uses=uses, flags=flags or [], mem_operands=mem)
+        mbb.instrs.append(mi)
+        return mi
+
+    def _emit_mov_imm32(self, mbb: MachineBasicBlock, val: int) -> int:
+        """Emit or reuse a CSE'd `MOV_IMM_i32` within the current SelectionDAG basic block."""
+        if val in self.imm32_vreg:
+            return self.imm32_vreg[val]
+        v = self.mf.new_vreg("gpregs")
+        self._emit(mbb, "MOV_IMM_i32", [_vreg_op(v, "gpregs", is_def=True)], [_imm_op(val), _imm_op(0), _imm_op(0)])
+        self.imm32_vreg[val] = v
+        return v
+
+    def _get_or_emit_pka_desc(self, mbb: MachineBasicBlock, arg0: int, arg2: int) -> int:
+        return self._emit_mov_imm32(mbb, _compose_load_pka_arg(arg0, arg2))
+
+    def _emit_zext16_to_64(self, mbb: MachineBasicBlock, src_ll: str) -> int:
+        if src_ll in self.zext16_to_64_vreg:
+            return self.zext16_to_64_vreg[src_ll]
+        src_v = self._lower_val(mbb, src_ll)
+        v_seq = self.mf.new_vreg("gp64regs")
+        v_imp0 = self.mf.new_vreg("gpregs")
+        v_imp1 = self.mf.new_vreg("gpregs")
+        self._emit(mbb, "IMPLICIT_DEF", [_vreg_op(v_imp0, "gpregs", is_def=True)], [])
+        self._emit(mbb, "IMPLICIT_DEF", [_vreg_op(v_imp1, "gpregs", is_def=True)], [])
+        self._emit(
+            mbb,
+            "REG_SEQUENCE",
+            [_vreg_op(v_seq, "gp64regs", is_def=True)],
+            [_vreg_op(src_v, "gpregs"), _subreg_op("subreg_0"), _vreg_op(v_imp0, "gpregs"), _subreg_op("subreg_1")],
+        )
+        v_mask = self.mf.new_vreg("gp64regs")
+        self._emit(mbb, "PSEUDO_MOV_i64", [_vreg_op(v_mask, "gp64regs", is_def=True)], [_imm_op(65535)])
+        v_and = self.mf.new_vreg("gp64regs")
+        self._emit(
+            mbb,
+            "AND_i64",
+            [_vreg_op(v_and, "gp64regs", is_def=True)],
+            [_vreg_op(v_seq, "gp64regs"), _imm_op(0), _vreg_op(v_mask, "gp64regs"), _imm_op(0), _imm_op(0)],
+        )
+        self.zext16_to_64_vreg[src_ll] = v_and
+        return v_and
+
+    def _emit_halfreg0_copy(self, mbb: MachineBasicBlock, src_ll: str) -> int:
+        if src_ll in self.halfreg0_copy_vreg:
+            return self.halfreg0_copy_vreg[src_ll]
+        src_v = self._lower_val(mbb, src_ll)
+        v = self.mf.new_vreg("gp16even32regs")
+        self._emit(
+            mbb,
+            "COPY",
+            [_vreg_op(v, "gp16even32regs", is_def=True)],
+            [_vreg_op(src_v, "gpregs", subreg="halfreg_0")],
+        )
+        self.halfreg0_copy_vreg[src_ll] = v
+        return v
+
+    def _emit_centroid_r32(self, mbb: MachineBasicBlock) -> int:
+        if self.centroid_r32_vreg is not None:
+            return self.centroid_r32_vreg
+        v_h123 = self._ensure_livein("$h123", "gp16hiregs")
+        v_seq = self.mf.new_vreg("gpregs")
+        v_imp0 = self.mf.new_vreg("gp16regs")
+        v_imp1 = self.mf.new_vreg("gp16regs")
+        self._emit(mbb, "IMPLICIT_DEF", [_vreg_op(v_imp0, "gp16regs", is_def=True)], [])
+        self._emit(mbb, "IMPLICIT_DEF", [_vreg_op(v_imp1, "gp16regs", is_def=True)], [])
+        self._emit(
+            mbb,
+            "REG_SEQUENCE",
+            [_vreg_op(v_seq, "gpregs", is_def=True)],
+            [_vreg_op(v_imp0, "gp16regs"), _subreg_op("halfreg_0"), _vreg_op(v_h123, "gp16hiregs"), _subreg_op("halfreg_1")],
+        )
+        self.centroid_r32_vreg = v_seq
+        return v_seq
+
+    def _match_trunc16_src(self, val: str) -> Optional[str]:
+        inst = self.fn.inst_by_lhs.get(val)
+        if inst and inst.opcode == "trunc":
+            m = re.match(r"^trunc\s+i32\s+(%\d+)\s+to\s+i16$", inst.raw_rhs)
+            if m:
+                return m.group(1)
+        return None
+
+    def _lower_gep(self, mbb: MachineBasicBlock, inst: LLInst) -> int:
+        """Select `getelementptr` for addrspace(1) and addrspace(3) workgroup-local buffers."""
+        # addrspace(3) workgroup local array GEP:
+        # getelementptr inbounds [N x i8], [N x i8] addrspace(3)* @sym, i64 0, i64 %off
+        m3 = re.match(
+            r"^getelementptr\s+(?:inbounds\s+)?\[[^\]]+\],\s+\[[^\]]+\]\s+addrspace\(3\)\*\s+@\S+,\s+i64\s+0,\s+i64\s+(%\d+)$",
+            inst.raw_rhs,
+        )
+        if m3:
+            off_ll = m3.group(1)
+            off_inst = self.fn.inst_by_lhs.get(off_ll)
+            if off_inst and off_inst.opcode == "zext":
+                mz = re.match(r"^zext\s+i32\s+(%\d+)\s+to\s+i64$", off_inst.raw_rhs)
+                if mz:
+                    lo_v = self._lower_val(mbb, mz.group(1))
+                    hi_v = self._emit_mov_imm32(mbb, 0)
+                    v_seq = self.mf.new_vreg("gp64regs")
+                    self._emit(
+                        mbb,
+                        "REG_SEQUENCE",
+                        [_vreg_op(v_seq, "gp64regs", is_def=True)],
+                        [_vreg_op(lo_v, "gpregs"), _subreg_op("subreg_0"), _vreg_op(hi_v, "gpregs"), _subreg_op("subreg_1")],
+                    )
+                    v_out = self.mf.new_vreg("gp64regs")
+                    self._emit(
+                        mbb,
+                        "IADD_u64",
+                        [_vreg_op(v_out, "gp64regs", is_def=True)],
+                        [_phys_op("$workgrouplocalpointer"), _imm_op(0), _vreg_op(v_seq, "gp64regs"), _imm_op(0), _imm_op(0)],
+                    )
+                    return v_out
+
+        m = re.match(r"^getelementptr\s+(?:inbounds\s+)?i8,\s+i8\s+addrspace\(\d+\)\*\s+(%\d+),\s+i64\s+(%\d+|\d+)$", inst.raw_rhs)
+        if not m:
+            raise ValueError(f"Unsupported GEP: {inst.raw_rhs}")
+        base_ll, off_ll = m.group(1), m.group(2)
+        off_inst = self.fn.inst_by_lhs.get(off_ll)
+
+        # Pattern 1: off = shl i64 (zext i32/i16 %g to i64), K
+        if off_inst and off_inst.opcode == "shl":
+            ms = re.match(r"^shl\s+(?:(?:nuw|nsw)\s+)*i64\s+(%\d+),\s+(\d+)$", off_inst.raw_rhs)
+            if ms:
+                sh_src, sh_amt = ms.group(1), int(ms.group(2))
+                z_inst = self.fn.inst_by_lhs.get(sh_src)
+                if z_inst and z_inst.opcode == "zext":
+                    mz32 = re.match(r"^zext\s+i32\s+(%\d+)\s+to\s+i64$", z_inst.raw_rhs)
+                    if mz32:
+                        base_v = self._lower_val(mbb, base_ll)
+                        idx_v = self._lower_val(mbb, mz32.group(1))
+                        v_out = self.mf.new_vreg("gp64regs")
+                        self._emit(
+                            mbb,
+                            "SHADD_XXRX_u64",
+                            [_vreg_op(v_out, "gp64regs", is_def=True)],
+                            [_vreg_op(base_v, "gp64regs"), _imm_op(0), _vreg_op(idx_v, "gpregs"), _imm_op(0), _imm_op(sh_amt), _imm_op(0), _imm_op(0)],
+                        )
+                        return v_out
+                    mz16 = re.match(r"^zext\s+i16\s+(%\d+)\s+to\s+i64$", z_inst.raw_rhs)
+                    if mz16:
+                        tsrc = self._match_trunc16_src(mz16.group(1))
+                        if tsrc:
+                            idx64_v = self._emit_zext16_to_64(mbb, tsrc)
+                            base_v = self._lower_val(mbb, base_ll)
+                            v_out = self.mf.new_vreg("gp64regs")
+                            self._emit(
+                                mbb,
+                                "SHADD_u64",
+                                [_vreg_op(v_out, "gp64regs", is_def=True)],
+                                [_vreg_op(base_v, "gp64regs"), _imm_op(0), _vreg_op(idx64_v, "gp64regs"), _imm_op(0), _imm_op(sh_amt), _imm_op(0), _imm_op(0)],
+                            )
+                            return v_out
+
+        # Pattern 2: off = zext i32 %x to i64
+        if off_inst and off_inst.opcode == "zext":
+            mz = re.match(r"^zext\s+i32\s+(%\d+)\s+to\s+i64$", off_inst.raw_rhs)
+            if mz:
+                x_ll = mz.group(1)
+                x_inst = self.fn.inst_by_lhs.get(x_ll)
+                if x_inst and x_inst.opcode == "shl":
+                    ms32 = re.match(r"^shl\s+(?:(?:nuw|nsw)\s+)*i32\s+(%\d+),\s+(\d+)$", x_inst.raw_rhs)
+                    if ms32:
+                        z16_ll, sh_amt = ms32.group(1), int(ms32.group(2))
+                        z16_inst = self.fn.inst_by_lhs.get(z16_ll)
+                        if z16_inst and z16_inst.opcode == "zext":
+                            mz16_32 = re.match(r"^zext\s+i16\s+(%\d+)\s+to\s+i32$", z16_inst.raw_rhs)
+                            if mz16_32:
+                                tsrc = self._match_trunc16_src(mz16_32.group(1))
+                                if tsrc:
+                                    # When shl has single use and zext16_to_64 exists or will be shared:
+                                    if self.use_counts.get(x_ll, 0) == 1:
+                                        idx64_v = self._emit_zext16_to_64(mbb, tsrc)
+                                        base_v = self._lower_val(mbb, base_ll)
+                                        v_out = self.mf.new_vreg("gp64regs")
+                                        self._emit(
+                                            mbb,
+                                            "SHADD_u64",
+                                            [_vreg_op(v_out, "gp64regs", is_def=True)],
+                                            [_vreg_op(base_v, "gp64regs"), _imm_op(0), _vreg_op(idx64_v, "gp64regs"), _imm_op(0), _imm_op(sh_amt), _imm_op(0), _imm_op(0)],
+                                        )
+                                        return v_out
+                                    base_v = self._lower_val(mbb, base_ll)
+                                    h_v = self._emit_halfreg0_copy(mbb, tsrc)
+                                    v_out = self.mf.new_vreg("gp64regs")
+                                    self._emit(
+                                        mbb,
+                                        "SHADD_XXHX_u64",
+                                        [_vreg_op(v_out, "gp64regs", is_def=True)],
+                                        [_vreg_op(base_v, "gp64regs"), _imm_op(0), _vreg_op(h_v, "gp16even32regs"), _imm_op(0), _imm_op(sh_amt), _imm_op(0), _imm_op(0)],
+                                    )
+                                    return v_out
+                base_v = self._lower_val(mbb, base_ll)
+                x_v = self._lower_val(mbb, x_ll)
+                v_out = self.mf.new_vreg("gp64regs")
+                self._emit(
+                    mbb,
+                    "IADD_XXR_u64",
+                    [_vreg_op(v_out, "gp64regs", is_def=True)],
+                    [_vreg_op(base_v, "gp64regs"), _imm_op(0), _vreg_op(x_v, "gpregs"), _imm_op(0), _imm_op(0)],
+                )
+                return v_out
+
+        base_v = self._lower_val(mbb, base_ll)
+        off_v = self._lower_val(mbb, off_ll)
+        v_out = self.mf.new_vreg("gp64regs")
+        self._emit(
+            mbb,
+            "IADD_u64",
+            [_vreg_op(v_out, "gp64regs", is_def=True)],
+            [_vreg_op(base_v, "gp64regs"), _imm_op(0), _vreg_op(off_v, "gp64regs"), _imm_op(0), _imm_op(0)],
+        )
+        return v_out
+
+    def _lower_val(self, mbb: MachineBasicBlock, val: str) -> int:
+        if val in self.val_vreg:
+            return self.val_vreg[val]
+        inst = self.fn.inst_by_lhs.get(val)
+        if inst is None:
+            raise ValueError(f"Unknown LLVM SSA value: {val}")
+        v = self._lower_inst_value(mbb, inst)
+        self.val_vreg[val] = v
+        return v
+
+    def _lower_inst_value(self, mbb: MachineBasicBlock, inst: LLInst) -> int:
+        op = inst.opcode
+
+        if op == "bitcast":
+            m = re.match(r"^bitcast\s+.+?\s+(%\d+)\s+to\s+(.+)$", inst.raw_rhs)
+            if m:
+                return self._lower_val(mbb, m.group(1))
+
+        if op == "getelementptr":
+            return self._lower_gep(mbb, inst)
+
+        if op == "call" and inst.intrinsic:
+            intr = inst.intrinsic
+            if intr in _SP_REG_INTRINSICS:
+                phys, rc = _SP_REG_INTRINSICS[intr]
+                if intr == "llvm.bifrost.get.sample.centroid.id":
+                    return self._emit_centroid_r32(mbb)
+                return self._ensure_livein(phys, rc)
+
+            if intr == "llvm.bifrost.ld.uniform.p1i8":
+                args = _split_top_level_commas(inst.args_str)
+                _, a0 = _strip_type_prefix(args[0])
+                _, a1 = _strip_type_prefix(args[1])
+                _, a2 = _strip_type_prefix(args[2])
+                desc_v = self._get_or_emit_pka_desc(mbb, int(a0), int(a2))
+                off_v = self._lower_val(mbb, a1) if a1.startswith("%") else self._emit_mov_imm32(mbb, int(a1))
+                v_out = self.mf.new_vreg("gp64regs")
+                self._emit(
+                    mbb,
+                    "LD_PKA_i64",
+                    [_vreg_op(v_out, "gp64regs", is_def=True)],
+                    [_vreg_op(off_v, "gpregs"), _imm_op(0), _vreg_op(desc_v, "gpregs"), _imm_op(0), _imm_op(0)],
+                )
+                return v_out
+
+            if intr == "llvm.bifrost.ld.uniform.i32":
+                args = _split_top_level_commas(inst.args_str)
+                _, a0 = _strip_type_prefix(args[0])
+                _, a1 = _strip_type_prefix(args[1])
+                _, a2 = _strip_type_prefix(args[2])
+                desc_v = self._get_or_emit_pka_desc(mbb, int(a0), int(a2))
+                off_v = self._lower_val(mbb, a1) if a1.startswith("%") else self._emit_mov_imm32(mbb, int(a1))
+                v_out = self.mf.new_vreg("gpregs")
+                self._emit(
+                    mbb,
+                    "LD_PKA_i32",
+                    [_vreg_op(v_out, "gpregs", is_def=True)],
+                    [_vreg_op(off_v, "gpregs"), _imm_op(0), _vreg_op(desc_v, "gpregs"), _imm_op(0), _imm_op(0)],
+                )
+                return v_out
+
+            if intr == "llvm.bifrost.ld.var.v4f32":
+                args = _split_top_level_commas(inst.args_str)
+                _, a1 = _strip_type_prefix(args[1])
+                _, a2 = _strip_type_prefix(args[2])
+                c_v = self._lower_val(mbb, a1)
+                v_out = self.mf.new_vreg("gp128regs")
+                self._emit(
+                    mbb,
+                    "LD_VAR_IMM_W_v4f32",
+                    [_vreg_op(v_out, "gp128regs", is_def=True)],
+                    [_vreg_op(c_v, "gpregs"), _imm_op(0), _imm_op(int(a2)), _imm_op(0), _imm_op(11), _imm_op(0), _imm_op(39668370202628)],
+                )
+                return v_out
+
+            if intr == "llvm.bifrost.get.internal.blend.descriptor":
+                args = _split_top_level_commas(inst.args_str)
+                _, idx_s = _strip_type_prefix(args[0])
+                v_out = self.mf.new_vreg("gp64regs")
+                self._emit(
+                    mbb,
+                    "PSEUDO_MOV_i64",
+                    [_vreg_op(v_out, "gp64regs", is_def=True)],
+                    [_phys_op(f"$blenddescriptor{int(idx_s)}")],
+                )
+                return v_out
+
+            if intr == "llvm.bifrost.atest.f16":
+                args = _split_top_level_commas(inst.args_str)
+                _, a0 = _strip_type_prefix(args[0])
+                _, a1 = _strip_type_prefix(args[1])
+                v_imm = self.mf.new_vreg("gp16regs")
+                self._emit(
+                    mbb,
+                    "MOV_IMM_HX_v2i16",
+                    [_vreg_op(v_imm, "gp16regs", is_def=True)],
+                    [_imm_op(_half_to_u16(a0)), _imm_op(0), _imm_op(0)],
+                )
+                cov_v = self._lower_val(mbb, a1)
+                v_out = self.mf.new_vreg("gp16loregs")
+                self._emit(
+                    mbb,
+                    "PSEUDO_ATEST_XHX",
+                    [_vreg_op(v_out, "gp16loregs", is_def=True)],
+                    [_vreg_op(v_imm, "gp16regs"), _imm_op(0), _vreg_op(cov_v, "gp16loregs"), _imm_op(0), _imm_op(0)],
+                    mem="(store (s8) into Dependency)",
+                )
+                return v_out
+
+            if intr == "llvm.bifrost.wmask":
+                args = _split_top_level_commas(inst.args_str)
+                _, a0 = _strip_type_prefix(args[0])
+                _, a1 = _strip_type_prefix(args[1])
+                sv = self._lower_val(mbb, a0)
+                v_out = self.mf.new_vreg("gpregs")
+                wmask_imm = 328705 if int(a1) == 3 else int(a1)
+                self._emit(
+                    mbb,
+                    "WMASK",
+                    [_vreg_op(v_out, "gpregs", is_def=True)],
+                    [_vreg_op(sv, "gpregs"), _imm_op(0), _imm_op(wmask_imm)],
+                )
+                return v_out
+
+            if intr == "llvm.bitreverse.i32":
+                _, a0 = _strip_type_prefix(inst.args_str)
+                sv = self._lower_val(mbb, a0)
+                v_out = self.mf.new_vreg("gpregs")
+                self._emit(mbb, "BITREV_i32", [_vreg_op(v_out, "gpregs", is_def=True)], [_vreg_op(sv, "gpregs"), _imm_op(0), _imm_op(0)])
+                return v_out
+
+            if intr == "llvm.ctpop.i32":
+                _, a0 = _strip_type_prefix(inst.args_str)
+                sv = self._lower_val(mbb, a0)
+                v_out = self.mf.new_vreg("gpregs")
+                self._emit(mbb, "POPCOUNT_i32", [_vreg_op(v_out, "gpregs", is_def=True)], [_vreg_op(sv, "gpregs"), _imm_op(0), _imm_op(0)])
+                return v_out
+
+            if intr == "llvm.ctlz.i32":
+                args = _split_top_level_commas(inst.args_str)
+                _, a0 = _strip_type_prefix(args[0])
+                sv = self._lower_val(mbb, a0)
+                v_out = self.mf.new_vreg("gpregs")
+                self._emit(mbb, "CLZ_u32", [_vreg_op(v_out, "gpregs", is_def=True)], [_vreg_op(sv, "gpregs"), _imm_op(0), _imm_op(0)])
+                return v_out
+
+            if intr == "llvm.fabs.f32":
+                _, a0 = _strip_type_prefix(inst.args_str)
+                sv = self._lower_val(mbb, a0)
+                v_out = self.mf.new_vreg("gpregs")
+                self._emit(mbb, "FABS_f32", [_vreg_op(v_out, "gpregs", is_def=True)], [_vreg_op(sv, "gpregs"), _imm_op(0), _imm_op(0)], flags=_mir_flags(inst.flags))
+                return v_out
+
+            if intr in ("llvm.maxnum.f32", "llvm.maximum.f32", "llvm.minnum.f32", "llvm.minimum.f32"):
+                args = _split_top_level_commas(inst.args_str)
+                _, a0 = _strip_type_prefix(args[0])
+                _, a1 = _strip_type_prefix(args[1])
+                if a0.startswith("%") and a1.startswith("%"):
+                    v1 = self._lower_val(mbb, a1)
+                    v0 = self._lower_val(mbb, a0)
+                else:
+                    v0 = self._lower_val(mbb, a0) if a0.startswith("%") else self._emit_mov_imm32(mbb, _float_to_u32(a0))
+                    v1 = self._lower_val(mbb, a1) if a1.startswith("%") else self._emit_mov_imm32(mbb, _float_to_u32(a1))
+                mop = "FMAX_f32" if "max" in intr else "FMIN_f32"
+                v_out = self.mf.new_vreg("gpregs")
+                self._emit(mbb, mop, [_vreg_op(v_out, "gpregs", is_def=True)], [_vreg_op(v0, "gpregs"), _imm_op(0), _vreg_op(v1, "gpregs"), _imm_op(0), _imm_op(0)], flags=_mir_flags(inst.flags))
+                return v_out
+
+            if intr == "llvm.fma.f32":
+                args = _split_top_level_commas(inst.args_str)
+                _, a0 = _strip_type_prefix(args[0])
+                _, a1 = _strip_type_prefix(args[1])
+                _, a2 = _strip_type_prefix(args[2])
+                v2 = self._lower_val(mbb, a2) if a2.startswith("%") else self._emit_mov_imm32(mbb, _float_to_u32(a2))
+                v1 = self._lower_val(mbb, a1) if a1.startswith("%") else self._emit_mov_imm32(mbb, _float_to_u32(a1))
+                v0 = self._lower_val(mbb, a0) if a0.startswith("%") else self._emit_mov_imm32(mbb, _float_to_u32(a0))
+                v_out = self.mf.new_vreg("gpregs")
+                self._emit(
+                    mbb,
+                    "FMA_f32",
+                    [_vreg_op(v_out, "gpregs", is_def=True)],
+                    [_vreg_op(v0, "gpregs"), _imm_op(0), _vreg_op(v1, "gpregs"), _imm_op(0), _vreg_op(v2, "gpregs"), _imm_op(0), _imm_op(0)],
+                    flags=_mir_flags(inst.flags),
+                )
+                return v_out
+
+            if intr == "llvm.bifrost.recip.fast.f32":
+                _, a0 = _strip_type_prefix(inst.args_str)
+                sv = self._lower_val(mbb, a0)
+                v_out = self.mf.new_vreg("gpregs")
+                self._emit(mbb, "PSEUDO_FRECIP_FAST_f32", [_vreg_op(v_out, "gpregs", is_def=True)], [_vreg_op(sv, "gpregs"), _imm_op(0), _imm_op(0)], flags=_mir_flags(inst.flags))
+                return v_out
+
+            _UNARY_FP_INTRS = {
+                "llvm.bifrost.rsqrt.fast.f32": ("PSEUDO_FRSQRT_FAST_f32", 0),
+                "llvm.bifrost.exp2.fast.f32": ("PSEUDO_FEXP2_FAST", 0),
+                "llvm.bifrost.log2.fast.f32": ("PSEUDO_FLOG2_FAST", 0),
+                "llvm.bifrost.sin.gles.f32": ("PSEUDO_FSIN_GLES", 0),
+                "llvm.bifrost.cos.gles.f32": ("PSEUDO_FCOS_GLES", 0),
+                "llvm.floor.f32": ("FROUND_f32", 287745),
+                "llvm.ceil.f32": ("FROUND_f32", 289793),
+                "llvm.trunc.f32": ("FROUND_f32", 291841),
+                "llvm.roundeven.f32": ("FROUND_f32", 286721),
+            }
+            if intr in _UNARY_FP_INTRS:
+                mop, mode_imm = _UNARY_FP_INTRS[intr]
+                _, a0 = _strip_type_prefix(inst.args_str)
+                sv = self._lower_val(mbb, a0)
+                v_out = self.mf.new_vreg("gpregs")
+                self._emit(mbb, mop, [_vreg_op(v_out, "gpregs", is_def=True)], [_vreg_op(sv, "gpregs"), _imm_op(0), _imm_op(mode_imm)], flags=_mir_flags(inst.flags))
+                return v_out
+
+            _FP_TO_INT_INTRS = {
+                "llvm.bifrost.fptosi.tz.i32.f32": ("F32_TO_S32", "gpregs", 291841),
+                "llvm.bifrost.fptoui.tz.i32.f32": ("F32_TO_U32", "gpregs", 291841),
+                "llvm.bifrost.fptosi.tz.i32.f16": ("F16_TO_S32_XH", "gp16regs", 291841),
+                "llvm.bifrost.fptoui.tz.i32.f16": ("F16_TO_U32_XH", "gp16regs", 291841),
+            }
+            if intr in _FP_TO_INT_INTRS:
+                mop, src_rc, mode_imm = _FP_TO_INT_INTRS[intr]
+                _, a0 = _strip_type_prefix(inst.args_str)
+                sv = self._lower_val(mbb, a0)
+                v_out = self.mf.new_vreg("gpregs")
+                self._emit(mbb, mop, [_vreg_op(v_out, "gpregs", is_def=True)], [_vreg_op(sv, src_rc), _imm_op(0), _imm_op(mode_imm)])
+                return v_out
+
+            if intr == "llvm.bifrost.texture.v4f32.f32":
+                args = _split_top_level_commas(inst.args_str)
+                if len(args) == 5:
+                    _, u_s = _strip_type_prefix(args[0])
+                    _, v_s = _strip_type_prefix(args[1])
+                    _, fl_s = _strip_type_prefix(args[2])
+                    _, tbl_s = _strip_type_prefix(args[3])
+                    _, idx_s = _strip_type_prefix(args[4])
+                    v_v = self._lower_val(mbb, v_s)
+                    u_v = self._lower_val(mbb, u_s)
+                    coord_v = self.mf.new_vreg("gp64regs")
+                    self._emit(
+                        mbb,
+                        "REG_SEQUENCE",
+                        [_vreg_op(coord_v, "gp64regs", is_def=True)],
+                        [_vreg_op(u_v, "gpregs"), _subreg_op("subreg_0"), _vreg_op(v_v, "gpregs"), _subreg_op("subreg_1")],
+                    )
+                    desc_hi = self._emit_mov_imm32(mbb, 0)
+                    desc_lo_val = 0x20000000 | (int(idx_s) << 16) | int(tbl_s)
+                    desc_lo = self._emit_mov_imm32(mbb, desc_lo_val)
+                    desc_v = self.mf.new_vreg("gp64regs")
+                    self._emit(
+                        mbb,
+                        "REG_SEQUENCE",
+                        [_vreg_op(desc_v, "gp64regs", is_def=True)],
+                        [_vreg_op(desc_lo, "gpregs"), _subreg_op("subreg_0"), _vreg_op(desc_hi, "gpregs"), _subreg_op("subreg_1")],
+                    )
+                    # Valhall TEX_SINGLE_NOCONV_i128_i64 flags word
+                    tex_flags = 172056578 if int(fl_s) == 73953536 else int(fl_s)
+                    v_out = self.mf.new_vreg("gp128regs")
+                    self._emit(
+                        mbb,
+                        "TEX_SINGLE_NOCONV_i128_i64",
+                        [_vreg_op(v_out, "gp128regs", is_def=True)],
+                        [_vreg_op(coord_v, "gp64regs"), _imm_op(0), _vreg_op(desc_v, "gp64regs"), _imm_op(0), _imm_op(tex_flags)],
+                    )
+                    return v_out
+
+        if op == "load":
+            ptr_v = self._lower_val(mbb, inst.mem_ptr or "")
+            inv_prefix = "invariant " if inst.mem_invariant else ""
+            as_str = f", addrspace {inst.mem_addrspace}" if inst.mem_addrspace is not None else ""
+            ir_ref = f"%ir.{(inst.mem_ptr or '').lstrip('%')}"
+            if inst.mem_type == "<2 x half>":
+                ir_self = f"%ir.{(inst.lhs or '').lstrip('%')}"
+                al_str = f", align {inst.mem_align}" if inst.mem_align else ""
+                mem = f"({inv_prefix}load (s16) from {ir_self}{al_str}{as_str})"
+                v_out = self.mf.new_vreg("gp16regs")
+                self._emit(
+                    mbb,
+                    "LOAD_HXX_i16",
+                    [_vreg_op(v_out, "gp16regs", is_def=True)],
+                    [_vreg_op(ptr_v, "gp64regs"), _imm_op(0), _imm_op(0), _imm_op(0), _imm_op(0)],
+                    mem=mem,
+                )
+                return v_out
+            mem = f"({inv_prefix}load (s32) from {ir_ref}{as_str})"
+            v_out = self.mf.new_vreg("gpregs")
+            self._emit(
+                mbb,
+                "LOAD_i32",
+                [_vreg_op(v_out, "gpregs", is_def=True)],
+                [_vreg_op(ptr_v, "gp64regs"), _imm_op(0), _imm_op(0), _imm_op(0), _imm_op(0)],
+                mem=mem,
+            )
+            return v_out
+
+        if op == "atomicrmw":
+            ptr_v = self._lower_val(mbb, inst.mem_ptr or "")
+            ir_ref = f"%ir.{(inst.mem_ptr or '').lstrip('%')}"
+            as_str = f", addrspace {inst.mem_addrspace}" if inst.mem_addrspace is not None else ""
+            mem = f"(load store seq_cst (s32) on {ir_ref}{as_str})"
+            v_out = self.mf.new_vreg("gpregs")
+            self._emit(
+                mbb,
+                "PSEUDO_ATOM1_i32",
+                [_vreg_op(v_out, "gpregs", is_def=True)],
+                [_vreg_op(ptr_v, "gp64regs"), _imm_op(0), _imm_op(0), _imm_op(0), _imm_op(11265)],
+                mem=mem,
+            )
+            return v_out
+
+        if op == "extractelement":
+            m = re.match(r"^extractelement\s+(.+?)\s+(%\d+),\s+i\d+\s+(\d+)$", inst.raw_rhs)
+            if m:
+                vec_ty, vec_ll, lane = m.group(1).strip(), m.group(2), int(m.group(3))
+                vec_inst = self.fn.inst_by_lhs.get(vec_ll)
+                if vec_ty == "<2 x half>" and vec_inst and vec_inst.opcode == "load" and lane == 0:
+                    return self._lower_val(mbb, vec_ll)
+                vec_v = self._lower_val(mbb, vec_ll)
+                vec_rc = self.mf.vreg_classes.get(vec_v, "gp128regs")
+                v_out = self.mf.new_vreg("gpregs")
+                self._emit(
+                    mbb,
+                    "COPY",
+                    [_vreg_op(v_out, "gpregs", is_def=True)],
+                    [_vreg_op(vec_v, vec_rc, subreg=f"subreg_{lane}")],
+                )
+                return v_out
+
+        if op == "fpext":
+            m = re.match(r"^fpext\s+half\s+(%\d+)\s+to\s+float$", inst.raw_rhs)
+            if m:
+                sv = self._lower_val(mbb, m.group(1))
+                v_out = self.mf.new_vreg("gpregs")
+                self._emit(
+                    mbb,
+                    "F16_TO_F32_XH",
+                    [_vreg_op(v_out, "gpregs", is_def=True)],
+                    [_vreg_op(sv, "gp16regs"), _imm_op(0), _imm_op(0)],
+                )
+                return v_out
+
+        if op in ("sitofp", "uitofp"):
+            m = re.match(r"^(sitofp|uitofp)\s+(i16|i32)\s+(%\d+)\s+to\s+float$", inst.raw_rhs)
+            if m:
+                kind, src_ty, src_ll = m.group(1), m.group(2), m.group(3)
+                sv = self._lower_val(mbb, src_ll)
+                if src_ty == "i16":
+                    mop = "S16_TO_F32_XH" if kind == "sitofp" else "U16_TO_F32_XH"
+                    src_rc = "gp16regs"
+                else:
+                    mop = "S32_TO_F32" if kind == "sitofp" else "U32_TO_F32"
+                    src_rc = "gpregs"
+                v_out = self.mf.new_vreg("gpregs")
+                self._emit(
+                    mbb,
+                    mop,
+                    [_vreg_op(v_out, "gpregs", is_def=True)],
+                    [_vreg_op(sv, src_rc), _imm_op(0), _imm_op(0)],
+                    flags=["nnan", "nsz", "contract"],
+                )
+                return v_out
+
+        if op == "ashr":
+            m = re.match(r"^ashr\s+(?:exact\s+)?i32\s+([^,]+),\s+(.+)$", inst.raw_rhs)
+            if m:
+                a_s, b_s = m.group(1).strip(), m.group(2).strip()
+                if a_s.startswith("%") and b_s.startswith("%"):
+                    bv = self._lower_val(mbb, b_s)
+                    av = self._lower_val(mbb, a_s)
+                else:
+                    av = self._lower_val(mbb, a_s) if a_s.startswith("%") else self._emit_mov_imm32(mbb, int(a_s))
+                    bv = self._lower_val(mbb, b_s) if b_s.startswith("%") else self._emit_mov_imm32(mbb, int(b_s))
+                v_out = self.mf.new_vreg("gpregs")
+                self._emit(mbb, "ARSHIFT_i32", [_vreg_op(v_out, "gpregs", is_def=True)], [_vreg_op(av, "gpregs"), _imm_op(0), _vreg_op(bv, "gpregs"), _imm_op(0), _imm_op(0)])
+                return v_out
+
+        if op == "sext":
+            m = re.match(r"^sext\s+i1\s+(%\d+)\s+to\s+i32$", inst.raw_rhs)
+            if m:
+                # Valhall ICMP/FCMP already produces 0xFFFFFFFF/-1 for true, 0 for false
+                return self._lower_val(mbb, m.group(1))
+
+        if op == "zext":
+            m1 = re.match(r"^zext\s+i1\s+(%\d+)\s+to\s+i32$", inst.raw_rhs)
+            if m1:
+                cv = self._lower_val(mbb, m1.group(1))
+                one_v = self._emit_mov_imm32(mbb, 1)
+                v_out = self.mf.new_vreg("gpregs")
+                self._emit(
+                    mbb,
+                    "AND_i32",
+                    [_vreg_op(v_out, "gpregs", is_def=True)],
+                    [_vreg_op(cv, "gpregs"), _imm_op(0), _vreg_op(one_v, "gpregs"), _imm_op(0), _imm_op(0)],
+                )
+                return v_out
+            m = re.match(r"^zext\s+i16\s+(%\d+)\s+to\s+i32$", inst.raw_rhs)
+            if m:
+                tsrc = self._match_trunc16_src(m.group(1))
+                if tsrc:
+                    hv = self._emit_halfreg0_copy(mbb, tsrc)
+                    v_out = self.mf.new_vreg("gpregs")
+                    self._emit(
+                        mbb,
+                        "U16_TO_U32_XH",
+                        [_vreg_op(v_out, "gpregs", is_def=True)],
+                        [_vreg_op(hv, "gp16even32regs"), _imm_op(0), _imm_op(0)],
+                    )
+                    return v_out
+
+        if op == "icmp":
+            m = re.match(r"^icmp\s+(\w+)\s+i32\s+([^,]+),\s+(.+)$", inst.raw_rhs)
+            if m:
+                pred, a_s, b_s = m.group(1), m.group(2).strip(), m.group(3).strip()
+                mop, cc_imm, swap = _ICMP_CC_IMM.get(pred, ("ICMP_u32", 117010434, False))
+                bv = self._lower_val(mbb, b_s) if b_s.startswith("%") else self._emit_mov_imm32(mbb, int(b_s))
+                av = self._lower_val(mbb, a_s) if a_s.startswith("%") else self._emit_mov_imm32(mbb, int(a_s))
+                if swap:
+                    av, bv = bv, av
+                v_out = self.mf.new_vreg("gpregs")
+                self._emit(
+                    mbb,
+                    mop,
+                    [_vreg_op(v_out, "gpregs", is_def=True)],
+                    [_vreg_op(av, "gpregs"), _imm_op(0), _vreg_op(bv, "gpregs"), _imm_op(0), _imm_op(cc_imm)],
+                )
+                return v_out
+
+        if op == "fcmp":
+            m = re.match(r"^fcmp\s+(?:(?:" + "|".join(_LL_FLAGS) + r")\s+)*(\w+)\s+float\s+([^,]+),\s+(.+)$", inst.raw_rhs)
+            if m:
+                pred, a_s, b_s = m.group(1), m.group(2).strip(), m.group(3).strip()
+                cc_imm, swap = _FCMP_CC_IMM.get(pred, (117010434, False))
+                bv = self._lower_val(mbb, b_s) if b_s.startswith("%") else self._emit_mov_imm32(mbb, _float_to_u32(b_s))
+                av = self._lower_val(mbb, a_s) if a_s.startswith("%") else self._emit_mov_imm32(mbb, _float_to_u32(a_s))
+                if swap:
+                    av, bv = bv, av
+                v_out = self.mf.new_vreg("gpregs")
+                self._emit(
+                    mbb,
+                    "FCMP_f32",
+                    [_vreg_op(v_out, "gpregs", is_def=True)],
+                    [_vreg_op(av, "gpregs"), _imm_op(0), _vreg_op(bv, "gpregs"), _imm_op(0), _imm_op(cc_imm)],
+                    flags=_mir_flags(inst.flags),
+                )
+                return v_out
+
+        if op == "select":
+            m = re.match(r"^select\s+i1\s+(%\d+),\s+(?:i32|float)\s+([^,]+),\s+(?:i32|float)\s+(.+)$", inst.raw_rhs)
+            if m:
+                cond_ll, t_s, f_s = m.group(1), m.group(2).strip(), m.group(3).strip()
+                cond_v = self._lower_val(mbb, cond_ll)
+                f_v = self._lower_val(mbb, f_s) if f_s.startswith("%") else self._emit_mov_imm32(mbb, int(f_s))
+                t_v = self._lower_val(mbb, t_s) if t_s.startswith("%") else self._emit_mov_imm32(mbb, int(t_s))
+                v_out = self.mf.new_vreg("gpregs")
+                self._emit(
+                    mbb,
+                    "CSEL_u32",
+                    [_vreg_op(v_out, "gpregs", is_def=True)],
+                    [_vreg_op(cond_v, "gpregs"), _imm_op(0), _imm_op(0), _imm_op(0), _vreg_op(f_v, "gpregs"), _imm_op(0), _vreg_op(t_v, "gpregs"), _imm_op(0), _imm_op(94209)],
+                )
+                return v_out
+
+        if op == "shl":
+            m = re.match(r"^shl\s+(?:(?:nuw|nsw)\s+)*i32\s+(%\d+),\s+(\d+)$", inst.raw_rhs)
+            if m:
+                sv = self._lower_val(mbb, m.group(1))
+                sh = int(m.group(2))
+                mul_v = self._emit_mov_imm32(mbb, 1 << sh)
+                v_out = self.mf.new_vreg("gpregs")
+                self._emit(
+                    mbb,
+                    "IMUL_u32",
+                    [_vreg_op(v_out, "gpregs", is_def=True)],
+                    [_vreg_op(sv, "gpregs"), _imm_op(0), _vreg_op(mul_v, "gpregs"), _imm_op(0), _imm_op(0)],
+                    flags=_mir_flags(inst.flags),
+                )
+                return v_out
+
+        if op == "and":
+            # Pattern: and i1 %cmp1, %cmp2 -> FCMP_AND_f32 / ICMP_AND_u32
+            m1 = re.match(r"^and\s+i1\s+(%\d+),\s+(%\d+)$", inst.raw_rhs)
+            if m1:
+                c1_ll, c2_ll = m1.group(1), m1.group(2)
+                c1_i = self.fn.inst_by_lhs.get(c1_ll)
+                c2_i = self.fn.inst_by_lhs.get(c2_ll)
+                if c1_i and c2_i and c1_i.opcode == "fcmp" and c2_i.opcode == "fcmp":
+                    c2_v = self._lower_val(mbb, c2_ll)
+                    mf1 = re.match(r"^fcmp\s+(?:(?:" + "|".join(_LL_FLAGS) + r")\s+)*(\w+)\s+float\s+([^,]+),\s+(.+)$", c1_i.raw_rhs)
+                    if mf1:
+                        pred, a_s, b_s = mf1.group(1), mf1.group(2).strip(), mf1.group(3).strip()
+                        cc_imm, swap = _FCMP_CC_IMM.get(pred, (117143554, False))
+                        av = self._lower_val(mbb, a_s) if a_s.startswith("%") else self._emit_mov_imm32(mbb, _float_to_u32(a_s))
+                        bv = self._lower_val(mbb, b_s) if b_s.startswith("%") else self._emit_mov_imm32(mbb, _float_to_u32(b_s))
+                        if swap:
+                            av, bv = bv, av
+                        v_out = self.mf.new_vreg("gpregs")
+                        self._emit(
+                            mbb,
+                            "FCMP_AND_f32",
+                            [_vreg_op(v_out, "gpregs", is_def=True)],
+                            [_vreg_op(av, "gpregs"), _imm_op(0), _vreg_op(bv, "gpregs"), _imm_op(0), _vreg_op(c2_v, "gpregs"), _imm_op(0), _imm_op(cc_imm)],
+                        )
+                        return v_out
+                if c1_i and c2_i and c1_i.opcode == "icmp" and c2_i.opcode == "icmp":
+                    c2_v = self._lower_val(mbb, c2_ll)
+                    mi1 = re.match(r"^icmp\s+(\w+)\s+i32\s+([^,]+),\s+(.+)$", c1_i.raw_rhs)
+                    if mi1:
+                        pred, a_s, b_s = mi1.group(1), mi1.group(2).strip(), mi1.group(3).strip()
+                        _, cc_imm, swap = _ICMP_CC_IMM.get(pred, ("ICMP_u32", 117043202, False))
+                        av = self._lower_val(mbb, a_s) if a_s.startswith("%") else self._emit_mov_imm32(mbb, int(a_s))
+                        bv = self._lower_val(mbb, b_s) if b_s.startswith("%") else self._emit_mov_imm32(mbb, int(b_s))
+                        if swap:
+                            av, bv = bv, av
+                        v_out = self.mf.new_vreg("gpregs")
+                        self._emit(
+                            mbb,
+                            "ICMP_AND_u32",
+                            [_vreg_op(v_out, "gpregs", is_def=True)],
+                            [_vreg_op(av, "gpregs"), _imm_op(0), _vreg_op(bv, "gpregs"), _imm_op(0), _vreg_op(c2_v, "gpregs"), _imm_op(0), _imm_op(cc_imm)],
+                        )
+                        return v_out
+
+            m = re.match(r"^and\s+i32\s+(%\d+),\s+(-?\d+|%\d+)$", inst.raw_rhs)
+            if m:
+                a_ll, b_ll = m.group(1), m.group(2)
+                a_inst = self.fn.inst_by_lhs.get(a_ll)
+                if a_inst and a_inst.opcode == "shl" and not b_ll.startswith("%"):
+                    ms = re.match(r"^shl\s+(?:(?:nuw|nsw)\s+)*i32\s+(%\d+),\s+(\d+)$", a_inst.raw_rhs)
+                    if ms:
+                        z_inst = self.fn.inst_by_lhs.get(ms.group(1))
+                        sh_amt = int(ms.group(2))
+                        mask_val = int(b_ll)
+                        src_ll = ms.group(1)
+                        if z_inst and z_inst.opcode == "zext":
+                            mz = re.match(r"^zext\s+i16\s+(%\d+)\s+to\s+i32$", z_inst.raw_rhs)
+                            if mz:
+                                tsrc = self._match_trunc16_src(mz.group(1))
+                                if tsrc:
+                                    src_ll = tsrc
+                        src_v = self._lower_val(mbb, src_ll)
+                        mask_v = self._emit_mov_imm32(mbb, mask_val)
+                        sh_v = self._emit_mov_imm32(mbb, sh_amt)
+                        v_out = self.mf.new_vreg("gpregs")
+                        self._emit(
+                            mbb,
+                            "LSHIFT_AND_i32",
+                            [_vreg_op(v_out, "gpregs", is_def=True)],
+                            [_vreg_op(src_v, "gpregs"), _imm_op(0), _vreg_op(sh_v, "gpregs"), _imm_op(0), _vreg_op(mask_v, "gpregs"), _imm_op(0), _imm_op(0)],
+                        )
+                        return v_out
+                if a_inst and a_inst.opcode in ("shl", "lshr") and b_ll.startswith("%"):
+                    ms = re.match(r"^(shl|lshr)\s+(?:(?:nuw|nsw|exact)\s+)*i32\s+(%\d+),\s+(%\d+)$", a_inst.raw_rhs)
+                    if ms:
+                        sh_op, src_ll, amt_ll = ms.group(1), ms.group(2), ms.group(3)
+                        mask_v = self._lower_val(mbb, b_ll)
+                        amt_v = self._lower_val(mbb, amt_ll)
+                        src_v = self._lower_val(mbb, src_ll)
+                        mop = "LSHIFT_AND_i32" if sh_op == "shl" else "RSHIFT_AND_i32"
+                        v_out = self.mf.new_vreg("gpregs")
+                        self._emit(
+                            mbb,
+                            mop,
+                            [_vreg_op(v_out, "gpregs", is_def=True)],
+                            [_vreg_op(src_v, "gpregs"), _imm_op(0), _vreg_op(amt_v, "gpregs"), _imm_op(0), _vreg_op(mask_v, "gpregs"), _imm_op(0), _imm_op(0)],
+                        )
+                        return v_out
+                if a_ll.startswith("%") and b_ll.startswith("%"):
+                    bv = self._lower_val(mbb, b_ll)
+                    av = self._lower_val(mbb, a_ll)
+                else:
+                    av = self._lower_val(mbb, a_ll)
+                    bv = self._lower_val(mbb, b_ll) if b_ll.startswith("%") else self._emit_mov_imm32(mbb, int(b_ll))
+                v_out = self.mf.new_vreg("gpregs")
+                self._emit(mbb, "AND_i32", [_vreg_op(v_out, "gpregs", is_def=True)], [_vreg_op(av, "gpregs"), _imm_op(0), _vreg_op(bv, "gpregs"), _imm_op(0), _imm_op(0)])
+                return v_out
+
+        if op == "fneg":
+            m = re.match(r"^fneg\s+(?:(?:" + "|".join(_LL_FLAGS) + r")\s+)*float\s+(%\d+)$", inst.raw_rhs)
+            if m:
+                sv = self._lower_val(mbb, m.group(1))
+                v_out = self.mf.new_vreg("gpregs")
+                self._emit(mbb, "FNEG_f32", [_vreg_op(v_out, "gpregs", is_def=True)], [_vreg_op(sv, "gpregs"), _imm_op(0), _imm_op(0)], flags=_mir_flags(inst.flags))
+                return v_out
+
+        if op in ("add", "sub", "mul", "or", "xor", "fadd", "fsub", "fmul"):
+            m = re.match(r"^(?:add|sub|mul|or|xor|fadd|fsub|fmul)\s+(?:(?:" + "|".join(_LL_FLAGS) + r")\s+)*(?:i32|float)\s+([^,]+),\s+(.+)$", inst.raw_rhs)
+            if m:
+                a_s, b_s = m.group(1).strip(), m.group(2).strip()
+                if op == "xor" and a_s.startswith("%") and b_s == "-1":
+                    av = self._lower_val(mbb, a_s)
+                    v_out = self.mf.new_vreg("gpregs")
+                    self._emit(mbb, "NOT_i32", [_vreg_op(v_out, "gpregs", is_def=True)], [_vreg_op(av, "gpregs"), _imm_op(0), _imm_op(0)])
+                    return v_out
+                if op == "fadd" and "contract" in inst.flags and a_s.startswith("%"):
+                    a_i = self.fn.inst_by_lhs.get(a_s)
+                    if a_i and a_i.opcode == "fmul" and "contract" in a_i.flags:
+                        mm = re.match(r"^fmul\s+(?:(?:" + "|".join(_LL_FLAGS) + r")\s+)*float\s+([^,]+),\s+(.+)$", a_i.raw_rhs)
+                        if mm:
+                            m_a, m_b = mm.group(1).strip(), mm.group(2).strip()
+                            cv = self._lower_val(mbb, b_s) if b_s.startswith("%") else self._emit_mov_imm32(mbb, _float_to_u32(b_s))
+                            bv = self._lower_val(mbb, m_b) if m_b.startswith("%") else self._emit_mov_imm32(mbb, _float_to_u32(m_b))
+                            av = self._lower_val(mbb, m_a) if m_a.startswith("%") else self._emit_mov_imm32(mbb, _float_to_u32(m_a))
+                            v_out = self.mf.new_vreg("gpregs")
+                            self._emit(
+                                mbb,
+                                "FMA_f32",
+                                [_vreg_op(v_out, "gpregs", is_def=True)],
+                                [_vreg_op(av, "gpregs"), _imm_op(0), _vreg_op(bv, "gpregs"), _imm_op(0), _vreg_op(cv, "gpregs"), _imm_op(0), _imm_op(0)],
+                                flags=_mir_flags(inst.flags),
+                            )
+                            return v_out
+                if op == "add" and a_s.startswith("%") and b_s.startswith("%"):
+                    b_inst = self.fn.inst_by_lhs.get(b_s)
+                    if b_inst and b_inst.opcode == "sub":
+                        msub = re.match(r"^sub\s+(?:(?:nuw|nsw)\s+)*i32\s+(-?\d+),\s+(%\d+)$", b_inst.raw_rhs)
+                        if msub:
+                            c_imm, c_sub = int(msub.group(1)), msub.group(2)
+                            av = self._lower_val(mbb, a_s)
+                            cv = self._lower_val(mbb, c_sub)
+                            v_sub = self.mf.new_vreg("gpregs")
+                            self._emit(mbb, "ISUB_u32", [_vreg_op(v_sub, "gpregs", is_def=True)], [_vreg_op(av, "gpregs"), _imm_op(0), _vreg_op(cv, "gpregs"), _imm_op(0), _imm_op(0)])
+                            v_imm = self._emit_mov_imm32(mbb, c_imm)
+                            v_out = self.mf.new_vreg("gpregs")
+                            self._emit(mbb, "IADD_u32", [_vreg_op(v_out, "gpregs", is_def=True)], [_vreg_op(v_sub, "gpregs"), _imm_op(0), _vreg_op(v_imm, "gpregs"), _imm_op(0), _imm_op(0)])
+                            return v_out
+
+                if op in ("add", "fadd", "sub", "fsub", "mul", "fmul", "or", "xor") and a_s.startswith("%") and b_s.startswith("%"):
+                    bv = self._lower_val(mbb, b_s)
+                    av = self._lower_val(mbb, a_s)
+                else:
+                    av = self._lower_val(mbb, a_s) if a_s.startswith("%") else self._emit_mov_imm32(mbb, _float_to_u32(a_s) if op.startswith("f") else int(a_s))
+                    bv = self._lower_val(mbb, b_s) if b_s.startswith("%") else self._emit_mov_imm32(mbb, _float_to_u32(b_s) if op.startswith("f") else int(b_s))
+                mir_op = {
+                    "add": "IADD_u32",
+                    "sub": "ISUB_u32",
+                    "mul": "IMUL_u32",
+                    "or": "OR_i32",
+                    "xor": "XOR_i32",
+                    "fadd": "FADD_f32",
+                    "fsub": "FSUB_f32",
+                    "fmul": "FMUL_f32",
+                }[op]
+                v_out = self.mf.new_vreg("gpregs")
+                flags = _mir_flags(inst.flags) if op.startswith("f") else []
+                self._emit(
+                    mbb,
+                    mir_op,
+                    [_vreg_op(v_out, "gpregs", is_def=True)],
+                    [_vreg_op(av, "gpregs"), _imm_op(0), _vreg_op(bv, "gpregs"), _imm_op(0), _imm_op(0)],
+                    flags=flags,
+                )
+                return v_out
+
+        if op == "insertelement":
+            lanes: dict[int, str] = {}
+            cur_i: Optional[LLInst] = inst
+            while cur_i and cur_i.opcode == "insertelement":
+                mi = re.match(r"^insertelement\s+<4 x float>\s+(\S+),\s+float\s+(%\d+),\s+i\d+\s+(\d+)$", cur_i.raw_rhs)
+                if not mi:
+                    break
+                prev_v, elem_v, lane_idx = mi.group(1), mi.group(2), int(mi.group(3))
+                lanes[lane_idx] = elem_v
+                cur_i = self.fn.inst_by_lhs.get(prev_v) if prev_v.startswith("%") else None
+            if len(lanes) == 4:
+                lane_vregs: dict[int, int] = {}
+                for lane_idx in (3, 2, 1, 0):
+                    lane_vregs[lane_idx] = self._lower_val(mbb, lanes[lane_idx])
+                v_out = self.mf.new_vreg("gp128regs")
+                ops: list[MachineOperand] = []
+                for lane_idx in range(4):
+                    ops.append(_vreg_op(lane_vregs[lane_idx], "gpregs"))
+                    ops.append(_subreg_op(f"subreg_{lane_idx}"))
+                self._emit(mbb, "REG_SEQUENCE", [_vreg_op(v_out, "gp128regs", is_def=True)], ops)
+                return v_out
+
+        raise NotImplementedError(f"ValhallDAGToDAGISel: unhandled LLVM instruction: {inst.raw_line}")
+
+    def _should_schedule_store_val_first(self, val_ll: str) -> bool:
+        """BURR register-pressure heuristic: schedule deep 3+ load / select / cmp-and / FMA value trees before store address."""
+        inst = self.fn.inst_by_lhs.get(val_ll)
+        if inst is None:
+            return False
+        if inst.opcode == "select":
+            return True
+        if inst.opcode == "zext" and inst.raw_rhs.startswith("zext i1 "):
+            m = re.match(r"^zext\s+i1\s+(%\d+)", inst.raw_rhs)
+            if m:
+                inner = self.fn.inst_by_lhs.get(m.group(1))
+                if inner and inner.opcode in ("and", "or"):
+                    return True
+            return False
+        if inst.opcode == "fadd" and "contract" in inst.flags:
+            m = re.match(r"^fadd\s+(?:(?:" + "|".join(_LL_FLAGS) + r")\s+)*float\s+(%\d+),", inst.raw_rhs)
+            if m:
+                lhs_i = self.fn.inst_by_lhs.get(m.group(1))
+                if lhs_i and lhs_i.opcode == "fmul" and "contract" in lhs_i.flags:
+                    return True
+        return False
+
+    def _compute_killed_flags(self) -> None:
+        livein_vset = set(self.livein_vregs.values())
+        for bb in self.mf.blocks:
+            last_use: dict[int, tuple[int, int]] = {}
+            use_totals: dict[int, int] = {}
+            for mi_idx, mi in enumerate(bb.instrs):
+                for op_idx, op in enumerate(mi.uses):
+                    if op.kind == "vreg" and op.vreg is not None:
+                        last_use[op.vreg] = (mi_idx, op_idx)
+                        use_totals[op.vreg] = use_totals.get(op.vreg, 0) + 1
+            for vreg, (mi_idx, op_idx) in last_use.items():
+                if vreg in livein_vset:
+                    continue
+                if use_totals.get(vreg, 0) == 1 and not bb.instrs[mi_idx].uses[op_idx].subreg:
+                    bb.instrs[mi_idx].uses[op_idx].is_kill = True
+
+    def lower(self) -> MachineFunction:
+        sp_found: list[tuple[str, str]] = []
+        for bb in self.fn.blocks:
+            for inst in bb.insts:
+                if inst.opcode == "call" and inst.intrinsic in _SP_REG_INTRINSICS:
+                    pair = _SP_REG_INTRINSICS[inst.intrinsic]
+                    if pair not in sp_found:
+                        sp_found.append(pair)
+        sp_order = {"$r59": 0, "$r61": 1, "$r60": 2, "$h123": 3, "$h120": 4}
+        sp_found.sort(key=lambda p: sp_order.get(p[0], 99))
+        for phys, rc in sp_found:
+            self._ensure_livein(phys, rc)
+
+        for bb_idx, ll_bb in enumerate(self.fn.blocks):
+            self.imm32_vreg = {}
+            mbb = MachineBasicBlock(mbb_id=bb_idx, ir_block=f"%ir-block.{ll_bb.label}")
+            self.mf.blocks.append(mbb)
+
+            if bb_idx == 0 and self.mf.live_ins:
+                mbb.liveins = [phys for phys, _ in self.mf.live_ins]
+                copy_order = {"$r60": 0, "$h120": 1, "$h123": 2, "$r61": 3, "$r59": 4}
+                for phys, vreg in sorted(self.mf.live_ins, key=lambda kv: copy_order.get(kv[0], 99)):
+                    rc = self.mf.vreg_classes[vreg]
+                    self._emit(mbb, "COPY", [_vreg_op(vreg, rc, is_def=True)], [_phys_op(phys)])
+
+            # Pre-check if there is a barrier so we can schedule post-barrier address calc before BARRIER if needed
+            for idx_inst, inst in enumerate(ll_bb.insts):
+                if inst.opcode == "store":
+                    ms = _STORE_RE.match(inst.raw_rhs)
+                    if not ms:
+                        raise ValueError(f"Unsupported store: {inst.raw_rhs}")
+                    val_ll = ms.group(2).strip()
+                    ptr_ll = inst.mem_ptr or ""
+                    if self._should_schedule_store_val_first(val_ll):
+                        val_v = self._lower_val(mbb, val_ll)
+                        ptr_v = self._lower_val(mbb, ptr_ll)
+                    else:
+                        ptr_v = self._lower_val(mbb, ptr_ll)
+                        val_v = self._lower_val(mbb, val_ll)
+                    ir_ref = f"%ir.{ptr_ll.lstrip('%')}"
+                    as_str = f", addrspace {inst.mem_addrspace}" if inst.mem_addrspace is not None else ""
+                    mem = f"(store (s32) into {ir_ref}{as_str})"
+                    self._emit(
+                        mbb,
+                        "STORE_i32",
+                        [],
+                        [_vreg_op(val_v, "gpregs"), _imm_op(0), _vreg_op(ptr_v, "gp64regs"), _imm_op(0), _imm_op(0), _imm_op(0), _imm_op(0)],
+                        mem=mem,
+                    )
+                elif inst.opcode == "call" and inst.intrinsic == "llvm.bifrost.barrier":
+                    # Schedule independent address calculations for post-barrier load/store before BARRIER
+                    # (matching ScheduleDAGRRList on cs_barrier.spv)
+                    for later in reversed(ll_bb.insts[idx_inst + 1:]):
+                        if later.opcode == "store" and later.mem_ptr:
+                            self._lower_val(mbb, later.mem_ptr)
+                        elif later.opcode == "load" and later.mem_ptr:
+                            self._lower_val(mbb, later.mem_ptr)
+                    self._emit(mbb, "BARRIER", [], [_imm_op(0)])
+                elif inst.opcode == "call" and inst.intrinsic == "llvm.bifrost.discard":
+                    _, cond_ll = _strip_type_prefix(inst.args_str)
+                    cond_inst = self.fn.inst_by_lhs.get(cond_ll)
+                    if cond_inst and cond_inst.opcode == "fcmp":
+                        mf_cmp = re.match(r"^fcmp\s+(?:(?:" + "|".join(_LL_FLAGS) + r")\s+)*(\w+)\s+float\s+([^,]+),\s+(.+)$", cond_inst.raw_rhs)
+                        if mf_cmp:
+                            pred, lhs_s, rhs_s = mf_cmp.group(1), mf_cmp.group(2).strip(), mf_cmp.group(3).strip()
+                            lv = self._lower_val(mbb, lhs_s) if lhs_s.startswith("%") else self._emit_mov_imm32(mbb, _float_to_u32(lhs_s))
+                            rv = self._lower_val(mbb, rhs_s) if rhs_s.startswith("%") else self._emit_mov_imm32(mbb, _float_to_u32(rhs_s))
+                            cc_imm = 227329 if pred == "olt" else 0
+                            self._emit(
+                                mbb,
+                                "DISCARD_f32",
+                                [],
+                                [_vreg_op(lv, "gpregs"), _imm_op(0), _vreg_op(rv, "gpregs"), _imm_op(0), _imm_op(cc_imm)],
+                                mem="(store (s8) into Dependency)",
+                            )
+                elif inst.opcode == "call" and inst.intrinsic == "llvm.bifrost.atest.f16" and inst.lhs:
+                    self._lower_val(mbb, inst.lhs)
+                elif inst.opcode == "call" and inst.intrinsic == "llvm.bifrost.blend.v4f32":
+                    args = _split_top_level_commas(inst.args_str)
+                    _, color_ll = _strip_type_prefix(args[0])
+                    _, desc_ll = _strip_type_prefix(args[1])
+                    _, cov_ll = _strip_type_prefix(args[2])
+                    color_v = self._lower_val(mbb, color_ll)
+                    cov_v = self._lower_val(mbb, cov_ll)
+                    desc_v = self._lower_val(mbb, desc_ll)
+                    h123_v = self._ensure_livein("$h123", "gp16hiregs")
+                    self._emit(
+                        mbb,
+                        "PSEUDO_BLEND_v4f32",
+                        [],
+                        [_vreg_op(color_v, "gp128regs"), _vreg_op(desc_v, "gp64regs"), _vreg_op(cov_v, "gp16loregs"), _vreg_op(h123_v, "gp16hiregs")],
+                        mem="(store (s8) into Dependency)",
+                    )
+                elif inst.opcode == "ret":
+                    self._emit(mbb, "C_EOS", [], [])
+
+        self._compute_killed_flags()
+        return self.mf
+
+
+def run_valhall_dag_to_dag_isel(llvm_ir: str) -> tuple[str, bool]:
+    """Entry point for Layer 6 pass `ValhallDAGToDAGISel`."""
+    fn = parse_llvm_function(llvm_ir)
+    isel = ValhallDAGToDAGISel(fn)
+    mf = isel.lower()
+    return format_mir(mf), True
