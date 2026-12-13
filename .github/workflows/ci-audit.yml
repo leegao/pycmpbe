@@ -23,7 +23,7 @@ jobs:
         run: |
           mkdir -p predownloaded oracle_cache waterfall_logs
           curl -fsSL -o predownloaded/pycmpbe-prebuilts-r54p3-bookworm.tar.xz \
-            "https://github.com/leegao/mali_ddk_compilers-x86-64/releases/download/release-v0.62-pycmpbe-prebuilts/pycmpbe-prebuilts-r54p3-bookworm.tar.xz"
+            "https://github.com/leegao/mali_ddk_compilers-x86-64/releases/download/release-v0.63-pycmpbe-prebuilts/pycmpbe-prebuilts-r54p3-bookworm.tar.xz"
           tar -xf predownloaded/pycmpbe-prebuilts-r54p3-bookworm.tar.xz -C .
           chmod +x third_party/prebuilts/r54p3/ddk_google_r54p3_compiler \
                    third_party/prebuilts/r54p3/ddk_google_r54p3_compiler_tracing
