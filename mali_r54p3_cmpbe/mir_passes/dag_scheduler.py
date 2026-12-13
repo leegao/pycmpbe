@@ -1,0 +1,529 @@
+"""Valhall SelectionDAG bottom-up register-reduction list scheduler.
+
+Models ARM DDK r54p3 ``createValhallDAGScheduler`` (0x1f72880),
+``ValhallDAGScheduler_Priority`` (0x1f72910), ``ScheduleDAGRRList::ListScheduleBottomUp``
+(0x253fcd0), ``CustomRegReductionPriorityQueue::pop`` (0x2547620), and
+``BURRSort`` (0x2546100).
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+from typing import Dict, List, Optional, Set, Tuple
+
+from .mir_ir import MachineBasicBlock, MachineFunction, MachineInstr
+
+
+# Exact opcode sets from ValhallDAGScheduler_Priority (0x1f72910 in libGLES_mali.so):
+#   +1 (earliest in forward order / held back in bottom-up): ATEST, DISCARD, ZS_EMIT
+#   -1 (latest in forward order / popped first in bottom-up): PSEUDO_BLEND_*, PSEUDO_UBLEND_*
+#    0: all other machine opcodes
+_PRIORITY_PLUS_ONE_OPCODES: Set[str] = {
+    "PSEUDO_ATEST",
+    "PSEUDO_ATEST_XHX",
+    "ATEST",
+    "ATEST_XXHX",
+    "DISCARD_f32",
+    "DISCARD_HH_f32",
+    "DISCARD_HX_f32",
+    "DISCARD_XH_f32",
+    "ZS_EMIT",
+    "ZS_EMIT_HXHH",
+}
+
+_TERMINATOR_OPCODES: Set[str] = {
+    "BRANCH",
+    "BRANCH_HX",
+    "BRANCHZ_i16",
+    "JUMP_LOCAL",
+    "RETURN",
+    "END_SHADER",
+    "C_EOS",
+}
+
+# Side-effecting opcodes threaded on the SelectionDAG token chain.
+_CHAIN_PREFIXES: Tuple[str, ...] = (
+    "STORE",
+    "ST_",
+    "DISCARD",
+    "ATEST",
+    "PSEUDO_ATEST",
+    "ZS_EMIT",
+    "PSEUDO_BLEND",
+    "PSEUDO_UBLEND",
+    "BARRIER",
+    "ATOM",
+    "IMAGE_STORE",
+    "TEX_STORE",
+)
+
+
+def valhall_dag_scheduler_priority(opcode: str) -> int:
+    """Return ValhallDAGScheduler_Priority (0x1f72910) for a Valhall MIR opcode.
+
+    Returns:
+        +1 for ATEST/DISCARD/ZS_EMIT (schedule earliest in forward order),
+        -1 for PSEUDO_BLEND_*/PSEUDO_UBLEND_* (schedule latest in forward order),
+         0 for all other opcodes.
+    """
+    if opcode in _PRIORITY_PLUS_ONE_OPCODES:
+        return 1
+    if opcode.startswith("PSEUDO_BLEND") or opcode.startswith("PSEUDO_UBLEND"):
+        return -1
+    return 0
+
+
+def _is_chain_op(mi: MachineInstr) -> bool:
+    op = mi.opcode
+    if op.startswith(_CHAIN_PREFIXES):
+        return True
+    if op.startswith("LOAD_") and "invariant" not in mi.mem_operands:
+        return True
+    if mi.mem_operands and "store" in mi.mem_operands:
+        return True
+    return False
+
+
+def _is_entry_phys_copy(mi: MachineInstr) -> bool:
+    return (
+        mi.opcode == "COPY"
+        and len(mi.uses) == 1
+        and mi.uses[0].kind == "physreg"
+    )
+
+
+@dataclass
+class _SUnit:
+    idx: int
+    instrs: List[MachineInstr]
+    custom_prio: int
+    is_copy_to_reg: bool = False
+    is_constant_like: bool = False
+    is_schedule_high: bool = False
+    ext_vreg_uses: int = 0
+    data_preds: List[int] = field(default_factory=list)
+    chain_preds: List[int] = field(default_factory=list)
+    data_succs: List[int] = field(default_factory=list)
+    chain_succs: List[int] = field(default_factory=list)
+    sethi_ullman: int = 0
+    height: int = 0
+    depth: int = 0
+    num_succs_left: int = 0
+    sched_cycle: int = -1
+
+
+def _group_body_instrs(body: List[MachineInstr]) -> List[List[MachineInstr]]:
+    """Glue IMPLICIT_DEF preambles emitted directly before REG_SEQUENCE into one SUnit."""
+    groups: List[List[MachineInstr]] = []
+    i = 0
+    n = len(body)
+    while i < n:
+        if body[i].opcode == "IMPLICIT_DEF":
+            j = i
+            while j < n and body[j].opcode == "IMPLICIT_DEF":
+                j += 1
+            if j < n and body[j].opcode == "REG_SEQUENCE":
+                groups.append(body[i : j + 1])
+                i = j + 1
+                continue
+        groups.append([body[i]])
+        i += 1
+    return groups
+
+
+def _compute_sethi_ullman(units: List[_SUnit], def_to_su: Dict[int, int]) -> None:
+    """Compute bottom-up Sethi-Ullman register pressure numbers (ScheduleDAGRRList.cpp)."""
+    for su in units:
+        if su.is_constant_like and not su.data_preds:
+            su.sethi_ullman = 0
+            continue
+        ext_vregs: Set[int] = set()
+        for mi in su.instrs:
+            for u in mi.uses:
+                if u.kind == "vreg" and u.vreg is not None and u.vreg not in def_to_su:
+                    ext_vregs.add(u.vreg)
+        su.ext_vreg_uses = len(ext_vregs)
+        if not su.data_preds:
+            su.sethi_ullman = max(1, len(ext_vregs))
+            continue
+        seen: Set[int] = set()
+        pred_info: List[Tuple[int, int]] = []
+        for p_idx in su.data_preds:
+            if p_idx in seen:
+                continue
+            seen.add(p_idx)
+            p = units[p_idx]
+            extra = 0 if (p.is_constant_like and not p.data_preds) else 1
+            pred_info.append((p.sethi_ullman, extra))
+        pred_info.sort(key=lambda x: x[0])
+        num = 0
+        for p_su, extra in pred_info:
+            if p_su > num:
+                num = p_su
+            else:
+                num += extra
+        su.sethi_ullman = max(1, num)
+
+
+def _compute_depths_and_heights(units: List[_SUnit]) -> None:
+    for su in units:
+        d = 0
+        for p_idx in su.data_preds:
+            cand = units[p_idx].depth + 1
+            if cand > d:
+                d = cand
+        for p_idx in su.chain_preds:
+            cand = units[p_idx].depth + 1
+            if cand > d:
+                d = cand
+        su.depth = d
+
+    for su in reversed(units):
+        op = su.instrs[-1].opcode
+        lat = 1 if (
+            op.startswith(("PSEUDO_FRECIP", "PSEUDO_FSQRT", "PSEUDO_FLOG2", "PSEUDO_FEXP2", "PSEUDO_FSIN", "PSEUDO_FCOS", "TEX_", "LD_VAR", "LD_ATTR"))
+        ) else 0
+        h = 0
+        for s_idx in su.data_succs:
+            cand = units[s_idx].height + lat
+            if cand > h:
+                h = cand
+        for s_idx in su.chain_succs:
+            cand = units[s_idx].height + lat
+            if cand > h:
+                h = cand
+        su.height = h
+
+
+def _closest_succ(su: _SUnit, units: List[_SUnit]) -> int:
+    """Return the highest bottom-up schedule cycle among scheduled data successors."""
+    best = -1
+    for s_idx in su.data_succs:
+        c = units[s_idx].sched_cycle
+        if c > best:
+            best = c
+    return best
+
+
+def _burr_key(su: _SUnit, units: List[_SUnit]) -> Tuple[int, int, int, int, int, int, int, int]:
+    """Return a comparison tuple where LARGER tuple is popped FIRST in bottom-up scheduling.
+
+    Matches ``CustomRegReductionPriorityQueue::pop`` (0x2547620) + ``BURRSort`` (0x2546100):
+    1. ``-ValhallDAGScheduler_Priority``: -1 (BLEND) popped first (latest in forward order),
+       +1 (ATEST/DISCARD/ZS_EMIT) popped last (earliest in forward order).
+    2. ``is_copy_to_reg``: CopyToReg / cross-BB exports popped early in bottom-up.
+    3. ``-sethi_ullman``: smaller Sethi-Ullman popped first in bottom-up so heavier subtrees
+       execute earlier in forward program order (minimizing peak live registers).
+    4. ``closest_succ``: finish scheduling predecessors of the most recently scheduled consumer.
+    5. ``-num_data_preds``: fewer data predecessors popped first in bottom-up.
+    6. ``-height``: smaller height popped first in bottom-up.
+    7. ``depth``: larger depth popped first in bottom-up.
+    8. ``idx``: later original IR index popped first in bottom-up (preserves forward IR order on ties).
+    """
+    has_any_vreg_use = any(u.kind == "vreg" for mi in su.instrs for u in mi.uses)
+    is_chain_root = not su.data_succs and bool(su.data_preds)
+    if is_chain_root:
+        burr_prio = 0xFFFF
+    elif not su.data_preds and su.data_succs and not has_any_vreg_use:
+        burr_prio = 0
+    else:
+        burr_prio = su.sethi_ullman
+    cs = _closest_succ(su, units)
+    return (
+        -su.custom_prio,
+        1 if su.is_copy_to_reg else 0,
+        -1 if is_chain_root else 0,
+        -(burr_prio + (1 if su.is_schedule_high else 0)),
+        cs,
+        -(len(su.data_preds) + su.ext_vreg_uses),
+        -su.height,
+        su.depth,
+        su.idx,
+    )
+
+
+def schedule_mbb_bottom_up(
+    mbb: MachineBasicBlock,
+    exported_vregs: Optional[Set[int]] = None,
+) -> List[MachineInstr]:
+    """Schedule a single MachineBasicBlock using Valhall bottom-up register-reduction scheduling."""
+    exported = exported_vregs or set()
+    prefix: List[MachineInstr] = []
+    suffix: List[MachineInstr] = []
+
+    i = 0
+    n = len(mbb.instrs)
+    while i < n and (mbb.instrs[i].opcode == "PHI" or _is_entry_phys_copy(mbb.instrs[i])):
+        prefix.append(mbb.instrs[i])
+        i += 1
+    end = n
+    while end > i and mbb.instrs[end - 1].opcode in _TERMINATOR_OPCODES:
+        end -= 1
+    body = mbb.instrs[i:end]
+    suffix = mbb.instrs[end:]
+
+    groups = _group_body_instrs(body)
+    if len(groups) <= 1:
+        return prefix + body + suffix
+
+    units: List[_SUnit] = []
+    def_to_su: Dict[int, int] = {}
+    last_chain_su: Optional[int] = None
+
+    for idx, grp in enumerate(groups):
+        main_mi = grp[-1]
+        prio = valhall_dag_scheduler_priority(main_mi.opcode)
+        is_c2r = (
+            main_mi.opcode == "COPY"
+            and bool(main_mi.defs)
+            and main_mi.defs[0].vreg in exported
+        )
+        is_const = main_mi.opcode == "IMPLICIT_DEF"
+        has_hw_phys_use = any(
+            u.kind == "physreg" and not (u.text or "").startswith("$blenddescriptor")
+            for mi in grp for u in mi.uses
+        )
+        su = _SUnit(
+            idx=idx,
+            instrs=grp,
+            custom_prio=prio,
+            is_copy_to_reg=is_c2r,
+            is_constant_like=is_const,
+            is_schedule_high=has_hw_phys_use,
+        )
+        units.append(su)
+        for mi in grp:
+            for d in mi.defs:
+                if d.kind == "vreg" and d.vreg is not None:
+                    def_to_su[d.vreg] = idx
+
+    for idx, su in enumerate(units):
+        seen_data: Set[int] = set()
+        for mi in su.instrs:
+            for u in mi.uses:
+                if u.kind == "vreg" and u.vreg is not None:
+                    p_idx = def_to_su.get(u.vreg)
+                    if p_idx is not None and p_idx != idx and p_idx not in seen_data:
+                        seen_data.add(p_idx)
+                        su.data_preds.append(p_idx)
+                        units[p_idx].data_succs.append(idx)
+
+        if any(_is_chain_op(mi) for mi in su.instrs):
+            if last_chain_su is not None and last_chain_su not in seen_data:
+                su.chain_preds.append(last_chain_su)
+                units[last_chain_su].chain_succs.append(idx)
+            last_chain_su = idx
+
+    _compute_sethi_ullman(units, def_to_su)
+    _compute_depths_and_heights(units)
+
+    ready: List[int] = []
+    for su in units:
+        uniq_succs = set(su.data_succs) | set(su.chain_succs)
+        su.num_succs_left = len(uniq_succs)
+        if su.num_succs_left == 0:
+            ready.append(su.idx)
+
+    bottom_up_order: List[_SUnit] = []
+    cycle = 0
+    while ready:
+        best_pos = 0
+        best_key = _burr_key(units[ready[0]], units)
+        for pos in range(1, len(ready)):
+            cand_key = _burr_key(units[ready[pos]], units)
+            if cand_key > best_key:
+                best_key = cand_key
+                best_pos = pos
+        chosen_idx = ready.pop(best_pos)
+        chosen = units[chosen_idx]
+        chosen.sched_cycle = cycle
+        cycle += 1
+        bottom_up_order.append(chosen)
+
+        for p_idx in set(chosen.data_preds) | set(chosen.chain_preds):
+            p = units[p_idx]
+            p.num_succs_left -= 1
+            if p.num_succs_left == 0:
+                ready.append(p_idx)
+
+    if len(bottom_up_order) < len(units):
+        scheduled_set = {su.idx for su in bottom_up_order}
+        for su in reversed(units):
+            if su.idx not in scheduled_set:
+                bottom_up_order.append(su)
+
+    forward_body: List[MachineInstr] = []
+    for su in reversed(bottom_up_order):
+        forward_body.extend(su.instrs)
+    return prefix + forward_body + suffix
+
+
+def _renumber_mbb_local_vregs(
+    mbb: MachineBasicBlock,
+    mf: MachineFunction,
+    skip_defs: Set[int],
+    reserved_ids: Set[int],
+    next_id: int,
+    vreg_map: Dict[int, int],
+    new_classes: Dict[int, str],
+) -> int:
+    """Assign sequential local vreg IDs for one MBB in EmitSchedule order.
+
+    Preserves LLVM's ``EmitSubregNode`` ordering where ``REG_SEQUENCE`` allocates
+    its output vreg before emitting its preceding ``IMPLICIT_DEF`` operands.
+    """
+    instrs = mbb.instrs
+    i = 0
+    n = len(instrs)
+    while i < n:
+        # Handle IMPLICIT_DEF* + REG_SEQUENCE group: allocate REG_SEQUENCE def first
+        if instrs[i].opcode == "IMPLICIT_DEF":
+            j = i
+            while j < n and instrs[j].opcode == "IMPLICIT_DEF":
+                j += 1
+            if j < n and instrs[j].opcode == "REG_SEQUENCE":
+                order = [instrs[j]] + instrs[i:j]
+                for mi in order:
+                    for d in mi.defs:
+                        if d.kind == "vreg" and d.vreg is not None and d.vreg not in skip_defs:
+                            if d.vreg not in vreg_map:
+                                while next_id in reserved_ids:
+                                    next_id += 1
+                                vreg_map[d.vreg] = next_id
+                                new_classes[next_id] = d.reg_class or mf.vreg_classes.get(d.vreg, "gpregs")
+                                next_id += 1
+                i = j + 1
+                continue
+        mi = instrs[i]
+        for d in mi.defs:
+            if d.kind == "vreg" and d.vreg is not None and d.vreg not in skip_defs:
+                if d.vreg not in vreg_map:
+                    while next_id in reserved_ids:
+                        next_id += 1
+                    vreg_map[d.vreg] = next_id
+                    new_classes[next_id] = d.reg_class or mf.vreg_classes.get(d.vreg, "gpregs")
+                    next_id += 1
+        i += 1
+    return next_id
+
+
+def schedule_and_renumber_function(
+    mf: MachineFunction,
+    fixed_vregs: Set[int],
+    bb_order: Optional[List[int]] = None,
+    bb_liveins: Optional[Dict[int, List[int]]] = None,
+) -> None:
+    """Schedule every MBB in ``mf`` and renumber local + per-BB live-in vregs in EmitSchedule order.
+
+    ``fixed_vregs`` are cross-BB exported values and PHIs allocated by ``FunctionLoweringInfo::set``.
+    ``bb_liveins`` maps ``bb_idx -> [livein_vregs_discovered_in_bb]`` (allocated by ``MF.addLiveIn``
+    during ``SelectionDAG::Legalize`` of that BB, immediately before that BB's ``EmitSchedule``).
+    """
+    order = bb_order if bb_order is not None else list(range(len(mf.blocks)))
+    bb_li = bb_liveins or {}
+
+    for bb_idx in order:
+        mbb = mf.blocks[bb_idx]
+        mbb.instrs = schedule_mbb_bottom_up(mbb, exported_vregs=fixed_vregs)
+
+    next_id = (max(fixed_vregs) + 1) if fixed_vregs else 0
+    vreg_map: Dict[int, int] = {}
+    new_classes: Dict[int, str] = {
+        v: rc for v, rc in mf.vreg_classes.items() if v in fixed_vregs
+    }
+
+    # All live-ins discovered per BB are renumbered at the start of their discovering BB
+    # (matching LLVM SelectionDAG::Legalize -> EmitSchedule per BB).
+    all_bb_li: Set[int] = set()
+    for vs in bb_li.values():
+        all_bb_li.update(vs)
+    skip_in_body = fixed_vregs | all_bb_li
+
+    # Order each BB's newly discovered live-ins by root-down right-to-left use order
+    # (matching SelectionDAGLegalize::LegalizeDAG's stack worklist traversal).
+    old_to_phys: Dict[int, str] = {v: phys for phys, v in mf.live_ins}
+    ordered_live_ins: List[Tuple[str, int]] = []
+    seen_li_ordered: Set[int] = set()
+
+    for bb_idx in order:
+        raw_li = bb_li.get(bb_idx, [])
+        if len(raw_li) > 1:
+            raw_set = set(raw_li)
+            mbb_ins = mf.blocks[bb_idx].instrs
+            def_map: Dict[int, MachineInstr] = {}
+            for mi in mbb_ins:
+                if _is_entry_phys_copy(mi):
+                    continue
+                for d in mi.defs:
+                    if d.kind == "vreg" and d.vreg is not None:
+                        def_map[d.vreg] = mi
+            discovered: List[int] = []
+            visited_v: Set[int] = set()
+
+            def _dfs_rtl(mi: MachineInstr) -> None:
+                for u in reversed(mi.uses):
+                    if u.kind != "vreg" or u.vreg is None:
+                        continue
+                    v = u.vreg
+                    if v in raw_set:
+                        if v not in discovered:
+                            discovered.append(v)
+                    elif v in def_map and v not in visited_v:
+                        visited_v.add(v)
+                        _dfs_rtl(def_map[v])
+
+            for mi in reversed(mbb_ins):
+                if _is_entry_phys_copy(mi):
+                    continue
+                _dfs_rtl(mi)
+            for lv in raw_li:
+                if lv not in discovered:
+                    discovered.append(lv)
+            bb_li_ordered = discovered
+        else:
+            bb_li_ordered = raw_li
+
+        for lv in bb_li_ordered:
+            if lv not in vreg_map:
+                while next_id in fixed_vregs:
+                    next_id += 1
+                vreg_map[lv] = next_id
+                new_classes[next_id] = mf.vreg_classes.get(lv, "gpregs")
+                next_id += 1
+            if lv not in seen_li_ordered and lv in old_to_phys:
+                seen_li_ordered.add(lv)
+                ordered_live_ins.append((old_to_phys[lv], vreg_map[lv]))
+        next_id = _renumber_mbb_local_vregs(
+            mf.blocks[bb_idx], mf, skip_in_body, fixed_vregs, next_id, vreg_map, new_classes
+        )
+
+    if vreg_map:
+        for mbb in mf.blocks:
+            for mi in mbb.instrs:
+                for d in mi.defs:
+                    if d.kind == "vreg" and d.vreg in vreg_map:
+                        d.vreg = vreg_map[d.vreg]
+                for u in mi.uses:
+                    if u.kind == "vreg" and u.vreg in vreg_map:
+                        u.vreg = vreg_map[u.vreg]
+        if ordered_live_ins:
+            mf.live_ins = ordered_live_ins
+            if mf.blocks:
+                entry = mf.blocks[0]
+                entry.liveins = [phys for phys, _ in ordered_live_ins]
+                # Rebuild entry COPY $phys prefix in reverse order of Function Live Ins (MF.addLiveIn prepend)
+                non_copy = [mi for mi in entry.instrs if not _is_entry_phys_copy(mi)]
+                from .mir_ir import MachineOperand
+                copies = [
+                    MachineInstr(
+                        "COPY",
+                        [MachineOperand("vreg", vreg=v, reg_class=new_classes.get(v, "gpregs"), is_def=True)],
+                        [MachineOperand("physreg", text=phys)],
+                    )
+                    for phys, v in reversed(ordered_live_ins)
+                ]
+                entry.instrs = copies + non_copy
+        else:
+            mf.live_ins = [(phys, vreg_map.get(v, v)) for phys, v in mf.live_ins]
+        mf.vreg_classes = new_classes
+        mf.next_vreg = max(next_id, (max(fixed_vregs) + 1) if fixed_vregs else 0)
