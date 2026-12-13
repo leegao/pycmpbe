@@ -133,6 +133,7 @@ def run_audit(
         try:
             rep = compare_waterfall(
                 path,
+                include_mir=False,
                 timeout=timeout,
                 oracle_bin=oracle_bin,
                 ddk_so=ddk_so,

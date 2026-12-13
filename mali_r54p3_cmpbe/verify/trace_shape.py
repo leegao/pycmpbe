@@ -1964,6 +1964,65 @@ for _pname, _extra in _V85_EXTRA_HELPERS.items():
     if _pname in KNOWN_PASS_SHAPES:
         KNOWN_PASS_SHAPES[_pname].expected_helpers.update(_extra)
 
+# Checkpoint v88: Complete NewPM PassShapeSpec coverage on sweep-200 (T0 = 0 NewPM gaps)
+KNOWN_PASS_SHAPES["MaliIDVSVariants"] = PassShapeSpec(
+    pass_name="MaliIDVSVariants",
+    py_symbol="mali_r54p3_cmpbe.llvm_passes.pipeline:_noop_pass",
+    oracle_entry_rva="0x2460a70",
+    expected_helpers={
+        "MaliIDVSVariants": "_noop_pass (IDVS vertex variant pass)",
+        "Mali::MaliIDVSVariantPass::run": "_noop_pass (0x2460a70)",
+        "ValhallTargetMachine::getMaliSubtargetImpl": "_noop_pass (subtarget query helper)",
+        "Mali::FoldVariantSelects": "_noop_pass (0x2413c20)",
+        "Mali::getIntrinsicUsersPredicate<": "_noop_pass (0x2413fa0 helper)",
+    },
+)
+KNOWN_PASS_SHAPES["MaliDeadVectorElementRemoval"] = PassShapeSpec(
+    pass_name="MaliDeadVectorElementRemoval",
+    py_symbol="mali_r54p3_cmpbe.llvm_passes.pipeline:_noop_pass",
+    oracle_entry_rva="0x2431990",
+    expected_helpers={
+        "MaliDeadVectorElementRemoval": "_noop_pass (dead vector element pass)",
+        "Mali::MaliDeadVectorElementRemovalPass::run": "_noop_pass (0x2431990)",
+        "sub_000ba900": "_noop_pass (0xba900 allocator helper)",
+        "sub_000ba8f0": "_noop_pass (0xba8f0 allocator helper)",
+    },
+)
+_V88_EXTRA_HELPERS: dict[str, dict[str, str]] = {
+    "GVNPass": {
+        "FoldBitCast": "dce_gvn.run_gvn_pass (0x2b271f0 ConstantFold FoldBitCast helper)",
+    },
+    "MaliPilotShader": {
+        "MaliPilotShaderImpl::trimAndGuard": "pilot_shader.run_mali_pilot_shader (0x249d0c0)",
+        "Mali::getByteSizeForPilot": "pilot_shader.run_mali_pilot_shader (0x2470110 helper)",
+        "MaliPilotShaderImpl::initWeightAndHash": "pilot_shader.run_mali_pilot_shader (0x249e7c0)",
+        "MaliPilotShaderImpl::getPilotWeightInfo": "pilot_shader.run_mali_pilot_shader (0x24a2190)",
+        "auto": "pilot_shader.run_mali_pilot_shader (0x24a28c0 weight lambda helper)",
+        "weightLargerCSE": "pilot_shader.run_mali_pilot_shader (0x24984f0)",
+        "weightLarger": "pilot_shader.run_mali_pilot_shader (0x2498bb0)",
+        "UniformAllocator::Allocate": "pilot_shader.run_mali_pilot_shader (0x24a53c0)",
+        "MaliPilotShaderImpl::commitTransformKind": "pilot_shader.run_mali_pilot_shader (0x249c960)",
+        "MaliPilotShaderImpl::transformPilotee": "pilot_shader.run_mali_pilot_shader (0x249cfe0)",
+        "Mali::generateAllocateFAUAndReplaceInstruction": "pilot_shader.run_mali_pilot_shader (0x24c5d20)",
+        "InsertHelper::InsertHelper": "pilot_shader.run_mali_pilot_shader (0x24cd7d0 helper)",
+        "generateFAUAccess<...>": "pilot_shader.run_mali_pilot_shader (0x24d0120)",
+        "assembleScalars": "pilot_shader.run_mali_pilot_shader (0x24cdfb0)",
+    },
+    "MaliIndexAllocation": {
+        "Mali::checkIndices": "index_alloc.run_mali_index_allocation (0x24132d0)",
+        "Mali::isPossibleVarTex": "index_alloc.run_mali_index_allocation (0x2413750 helper)",
+        "Mali::isTexPossibleTexs2D": "index_alloc.run_mali_index_allocation (0x2413710 helper)",
+        "Mali::TexIntrinsic::verifyWithoutIndices": "index_alloc.run_mali_index_allocation (0x246d0e0)",
+        "Mali::DualTexIntrinsic::verifyWithoutIndices": "index_alloc.run_mali_index_allocation (0x246d660)",
+        "getNbrTypeComps": "index_alloc.run_mali_index_allocation (0x2417a30 helper)",
+        "Mali::getSubID": "index_alloc.run_mali_index_allocation (0x2417b50 helper)",
+        "MaliIndexAllocationImpl::mapResourceToIndex": "index_alloc.run_mali_index_allocation (0x246c020)",
+    },
+}
+for _pname, _extra in _V88_EXTRA_HELPERS.items():
+    if _pname in KNOWN_PASS_SHAPES:
+        KNOWN_PASS_SHAPES[_pname].expected_helpers.update(_extra)
+
 def _is_plumbing(canonical: str) -> bool:
     return canonical in _PLUMBING_EXACT or any(canonical.startswith(p) for p in _PLUMBING_PREFIXES)
 

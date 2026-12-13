@@ -72,11 +72,20 @@ def _sha256_file(path: str) -> str:
 class OracleDumpCache:
     """Persistent SHA-256-keyed cache for `OracleRunResult` LIR/NewPM dumps."""
 
-    def __init__(self, cache_dir: str, oracle_bin: str = DEFAULT_ORACLE) -> None:
+    def __init__(
+        self,
+        cache_dir: str,
+        oracle_bin: str = DEFAULT_ORACLE,
+        *,
+        oracle_sig: Optional[str] = None,
+    ) -> None:
         self.cache_dir = cache_dir
         self.oracle_bin = oracle_bin
         os.makedirs(cache_dir, exist_ok=True)
-        self._oracle_sig = _sha256_file(oracle_bin) if os.path.isfile(oracle_bin) else "no-oracle"
+        if oracle_sig is not None:
+            self._oracle_sig = oracle_sig
+        else:
+            self._oracle_sig = _sha256_file(oracle_bin) if os.path.isfile(oracle_bin) else "no-oracle"
 
     def _key_path(self, spirv_path: str, emit: str, stop_at: Optional[str]) -> str:
         spv_sig = _sha256_file(spirv_path)
@@ -95,10 +104,19 @@ class OracleDumpCache:
         libcpp_so: str = DEFAULT_LIBCPP,
     ) -> OracleRunResult:
         path = self._key_path(spirv_path, emit, stop_at)
-        if not os.path.isfile(path) and emit == "all" and stop_at == "MaliSplitSelects":
-            alt_path = self._key_path(spirv_path, emit, "SLPVectorizerPass")
-            if os.path.isfile(alt_path):
-                path = alt_path
+        superset_slice_mir = False
+        if not os.path.isfile(path) and emit == "all":
+            if stop_at == "MaliSplitSelects":
+                for alt_stop in ("SLPVectorizerPass", "ValhallFinalize", "ValhallGlobalConstProp"):
+                    alt_path = self._key_path(spirv_path, emit, alt_stop)
+                    if os.path.isfile(alt_path):
+                        path = alt_path
+                        break
+            elif stop_at in ALL_MIR_PASSES and stop_at != "ValhallFinalize":
+                fin_path = self._key_path(spirv_path, emit, "ValhallFinalize")
+                if os.path.isfile(fin_path):
+                    path = fin_path
+                    superset_slice_mir = True
         if os.path.isfile(path):
             os.utime(path, None)
             with open(path, "r", encoding="utf-8") as f:
@@ -106,6 +124,23 @@ class OracleDumpCache:
             need_newpm = emit == "all" and stop_at not in (None, "DummyModulePass")
             need_mir = emit == "all" and (stop_at in ALL_MIR_PASSES or stop_at in MIR_END_ALIASES)
             if (not need_newpm or "newpm_dumps" in data) and (not need_mir or "mir_dumps" in data):
+                mir_list = [
+                    OracleMIRDump(
+                        pass_name=d["pass_name"],
+                        occurrence=d["occurrence"],
+                        changed=bool(d.get("changed", False)),
+                        body=d["body"],
+                    )
+                    for d in data.get("mir_dumps", [])
+                ]
+                if superset_slice_mir and stop_at:
+                    stop_base = strip_stop_occurrence(stop_at)
+                    sliced: list[OracleMIRDump] = []
+                    for md in mir_list:
+                        sliced.append(md)
+                        if md.pass_name == stop_base:
+                            break
+                    mir_list = sliced
                 return OracleRunResult(
                     returncode=int(data.get("returncode", 0)),
                     stdout="",
@@ -113,7 +148,7 @@ class OracleDumpCache:
                     pass_dumps=[OraclePassDump(**{"pass_num": 0, "num_bbs": 0, "num_nodes": 0, **d}) for d in data.get("pass_dumps", [])],
                     llvm_ir=data.get("llvm_ir"),
                     newpm_dumps=[OracleNewPMDump(pass_name=d["pass_name"], occurrence=d["occurrence"], body=d["body"]) for d in data.get("newpm_dumps", [])],
-                    mir_dumps=[OracleMIRDump(pass_name=d["pass_name"], occurrence=d["occurrence"], changed=bool(d.get("changed", False)), body=d["body"]) for d in data.get("mir_dumps", [])],
+                    mir_dumps=mir_list,
                 )
         res = run_oracle(
             spirv_path,
@@ -132,8 +167,10 @@ class OracleDumpCache:
             "newpm_dumps": [asdict(d) for d in res.newpm_dumps],
             "mir_dumps": [asdict(d) for d in res.mir_dumps],
         }
-        with open(path, "w", encoding="utf-8") as f:
+        tmp_path = f"{path}.{os.getpid()}.tmp"
+        with open(tmp_path, "w", encoding="utf-8") as f:
             json.dump(payload, f)
+        os.replace(tmp_path, path)
         os.utime(path, None)
         return res
 
@@ -181,6 +218,7 @@ def triage_shader_lir(
     spirv_path: str,
     *,
     stop_at: str = "vectorizer",
+    start_from: Optional[str] = None,
     cache: Optional[OracleDumpCache] = None,
     timeout: int = 15,
     oracle_bin: str = DEFAULT_ORACLE,
@@ -226,6 +264,45 @@ def triage_shader_lir(
                 oracle_bin=oracle_bin,
                 ddk_so=ddk_so,
                 libcpp_so=libcpp_so,
+            )
+        if start_from == "mir":
+            if not ores.newpm_dumps or not ores.mir_dumps:
+                return TriageResult(
+                    shader=shader,
+                    path=spirv_path,
+                    stage=stage,
+                    error="oracle emitted no NewPM/MIR dumps",
+                    elapsed_sec=round(time.time() - t0, 2),
+                )
+            last_llvm_ir = ores.newpm_dumps[-1].body
+            mir_seq = [d.pass_name for d in ores.mir_dumps]
+            _, py_mir_snaps = run_mir_pipeline(
+                last_llvm_ir,
+                pass_sequence=mir_seq,
+                stop_at=None if want_mir_end else stop_at,
+            )
+            for msnap, od_mir in zip(py_mir_snaps, ores.mir_dumps):
+                py_m = "\n".join(normalize_mir_body(msnap.mir_text))
+                or_m = "\n".join(normalize_mir_body(od_mir.body))
+                if py_m != or_m:
+                    return TriageResult(
+                        shader=shader,
+                        path=spirv_path,
+                        stage=stage,
+                        exact=False,
+                        first_pass=od_mir.pass_name,
+                        first_occ=od_mir.occurrence,
+                        diff_signature=classify_diff_signature(py_m, or_m),
+                        py_lines=len(py_m.splitlines()),
+                        oracle_lines=len(or_m.splitlines()),
+                        elapsed_sec=round(time.time() - t0, 2),
+                    )
+            return TriageResult(
+                shader=shader,
+                path=spirv_path,
+                stage=stage,
+                exact=True,
+                elapsed_sec=round(time.time() - t0, 2),
             )
         legalize_dumps = ores.legalize_dumps()
         if not legalize_dumps:
@@ -372,10 +449,18 @@ class CorpusTriageReport:
     results: list[TriageResult] = field(default_factory=list)
 
 
-def _triage_worker(args: tuple[str, str, Optional[str], int]) -> TriageResult:
-    spirv_path, stop_at, cache_dir, timeout = args
-    cache = OracleDumpCache(cache_dir) if cache_dir else None
-    return triage_shader_lir(spirv_path, stop_at=stop_at, cache=cache, timeout=timeout)
+def _triage_worker(
+    args: tuple[str, str, Optional[str], Optional[str], Optional[str], int]
+) -> TriageResult:
+    spirv_path, stop_at, start_from, cache_dir, oracle_sig, timeout = args
+    cache = OracleDumpCache(cache_dir, oracle_sig=oracle_sig) if cache_dir else None
+    return triage_shader_lir(
+        spirv_path,
+        stop_at=stop_at,
+        start_from=start_from,
+        cache=cache,
+        timeout=timeout,
+    )
 
 
 def triage_corpus(
@@ -383,18 +468,28 @@ def triage_corpus(
     *,
     corpus_label: str = "custom",
     stop_at: str = "vectorizer",
+    start_from: Optional[str] = None,
     cache_dir: Optional[str] = None,
-    max_workers: int = 2,
+    max_workers: int = 0,
     timeout: int = 15,
 ) -> CorpusTriageReport:
-    """Run early-exit LIR triage across a list of SPIR-V files."""
+    """Run early-exit triage across a list of SPIR-V files using multiprocessing."""
     t0 = time.time()
-    workers = max(1, min(max_workers, os.cpu_count() or 2))
+    cpu_cnt = os.cpu_count() or 2
+    workers = max(1, max_workers if max_workers > 0 else cpu_cnt)
+    oracle_sig = (
+        (_sha256_file(DEFAULT_ORACLE) if os.path.isfile(DEFAULT_ORACLE) else "no-oracle")
+        if cache_dir
+        else None
+    )
     if workers == 1:
-        cache = OracleDumpCache(cache_dir) if cache_dir else None
-        results = [triage_shader_lir(p, stop_at=stop_at, cache=cache, timeout=timeout) for p in spirv_paths]
+        cache = OracleDumpCache(cache_dir, oracle_sig=oracle_sig) if cache_dir else None
+        results = [
+            triage_shader_lir(p, stop_at=stop_at, start_from=start_from, cache=cache, timeout=timeout)
+            for p in spirv_paths
+        ]
     else:
-        tasks = [(p, stop_at, cache_dir, timeout) for p in spirv_paths]
+        tasks = [(p, stop_at, start_from, cache_dir, oracle_sig, timeout) for p in spirv_paths]
         with ProcessPoolExecutor(max_workers=workers) as ex:
             results = list(ex.map(_triage_worker, tasks))
     return CorpusTriageReport(
@@ -441,6 +536,20 @@ def format_triage_markdown(report: CorpusTriageReport) -> str:
     for (pname, occ), cnt in by_pass.most_common():
         lines.append(f"| `{pname}` (occ={occ}) | {cnt} |")
     lines.append("")
+    if errors:
+        lines.append("## Error Breakdown")
+        lines.append("")
+        lines.append("| Count | Error Signature | Example Shaders |")
+        lines.append("| ---: | :--- | :--- |")
+        by_err: dict[str, list[str]] = defaultdict(list)
+        for r in errors:
+            esig = _SSA_NUM_RE.sub("%N", (r.error or "unknown"))
+            esig = re.sub(r"\b\d+\b", "N", esig)[:96]
+            by_err[esig].append(r.shader)
+        for esig, shaders in sorted(by_err.items(), key=lambda kv: (-len(kv[1]), kv[0])):
+            ex = ", ".join(f"`{s[:20]}`" for s in shaders[:3])
+            lines.append(f"| {len(shaders)} | `{esig}` | {ex} |")
+        lines.append("")
     return "\n".join(lines)
 
 
@@ -514,7 +623,9 @@ def main(argv: Optional[list[str]] = None) -> int:
     parser.add_argument("--corpus", default="sweep-200", help="Shader directory under shaders/")
     parser.add_argument("--limit", type=int, default=0, help="Optional cap on shader count")
     parser.add_argument("--cache-dir", default=None, help="Directory for persistent oracle dump cache")
-    parser.add_argument("--stop-at", default="vectorizer", help="Stop LIR pass (e.g. mem2reg:1 or simplify_nodes:1)")
+    parser.add_argument("--stop-at", default="vectorizer", help="Stop pass (e.g. mem2reg:1, ValhallGlobalConstProp, ValhallFinalize)")
+    parser.add_argument("--start-from", default=None, help="Optional fast-start stage (e.g. 'mir' to seed from cached oracle NewPM output)")
+    parser.add_argument("--workers", type=int, default=0, help="Worker processes (0 = auto os.cpu_count())")
     parser.add_argument("--timeout", type=int, default=15, help="Per-shader timeout in seconds")
     parser.add_argument("--unhooked", default=None, help="Single SPIR-V file to check for unhooked NewPM passes")
     parser.add_argument("--out", default=None, help="Write Markdown report to this path")
@@ -538,7 +649,15 @@ def main(argv: Optional[list[str]] = None) -> int:
         spvs = sorted(glob.glob(os.path.join("shaders", args.corpus, "*.spv")))
     if args.limit > 0:
         spvs = spvs[: args.limit]
-    rep = triage_corpus(spvs, corpus_label=args.corpus, stop_at=args.stop_at, cache_dir=args.cache_dir, timeout=args.timeout)
+    rep = triage_corpus(
+        spvs,
+        corpus_label=args.corpus,
+        stop_at=args.stop_at,
+        start_from=args.start_from,
+        cache_dir=args.cache_dir,
+        max_workers=args.workers,
+        timeout=args.timeout,
+    )
     md = format_triage_markdown(rep)
     if args.out:
         os.makedirs(os.path.dirname(os.path.abspath(args.out)), exist_ok=True)

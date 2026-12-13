@@ -15,6 +15,10 @@ from __future__ import annotations
 import re
 from typing import Optional
 
+from mali_r54p3_cmpbe.mir_passes.mi_scheduler import (
+    schedule_post_ra_and_rename,
+    schedule_pre_ra_function,
+)
 from mali_r54p3_cmpbe.mir_passes.mir_ir import (
     MachineBasicBlock,
     MachineFunction,
@@ -426,6 +430,10 @@ def _mark_killed_flags(
         live_after, _ = _compute_instr_liveness(bb, live_out[bb.mbb_id])
         # Track active $q defs whose sub-lanes haven't all been overwritten/killed yet
         active_q_lanes: dict[int, set[int]] = {}
+        # Track halves that have been explicitly defined or are live-in to this block
+        known_live_halves: set[int] = set()
+        for li_reg in bb.liveins:
+            known_live_halves |= phys_covered_halves(li_reg.split(":")[0].strip())
         for idx, mi in enumerate(bb.instrs):
             after = live_after[idx]
             def_halves: set[int] = set()
@@ -458,12 +466,14 @@ def _mark_killed_flags(
                             if other_unread:
                                 u.is_kill = False
                                 continue
-                if (halves & live_through) == set() and base not in seen_used:
+                partial_superreg_undef = super_reg_kill_barrier and not (halves <= known_live_halves)
+                if (halves & live_through) == set() and base not in seen_used and not partial_superreg_undef:
                     u.is_kill = True
                     seen_used.add(base)
                 else:
                     u.is_kill = False
 
+            known_live_halves |= def_halves
             # Update active $q lane tracking after processing this instruction's uses
             if super_reg_kill_barrier:
                 for u in mi.uses:
@@ -473,8 +483,10 @@ def _mark_killed_flags(
                         if parsed_u and parsed_u[0] == "r":
                             h0 = 2 * parsed_u[1]
                             if h0 in active_q_lanes:
-                                grp = active_q_lanes[h0]
-                                grp -= phys_covered_halves(base_u)
+                                u_halves = phys_covered_halves(base_u)
+                                if (u_halves & live_through) == set():
+                                    grp = active_q_lanes[h0]
+                                    grp -= u_halves
                 for d in mi.defs:
                     if d.kind == "physreg":
                         parsed_d = parse_gp_phys(d.text)
@@ -608,6 +620,9 @@ def run_valhall_unspiller(mir_text: str) -> tuple[str, bool]:
                     vreg_hints[src.vreg] = phys_subreg(hint_phys, sub)
                 coalesced_reg_seqs.add(dst_v)
 
+    # 3b. Pre-RA MachineScheduler (Valhall critical-path list scheduling)
+    schedule_pre_ra_function(mf)
+
     # 4. Build flattened instruction sequence (with positions) for live-interval analysis
     flat_instrs: list[tuple[int, int, MachineInstr]] = []
     for b_idx, bb in enumerate(mf.blocks):
@@ -677,10 +692,18 @@ def run_valhall_unspiller(mir_text: str) -> tuple[str, bool]:
                 return False
         return True
 
-    # Allocate in definition order
+    # Allocate in RAGreedy priority order: wider register classes first ($q > $p > $d > $r > $h),
+    # then longer live intervals first, breaking ties by definition position.
+    def _ra_priority_key(v: int) -> tuple[int, int, int, int]:
+        rc = _vreg_rc(mf, v)
+        w = _RC_WIDTH_WORDS.get(rc, 1)
+        is_16 = 1 if rc in ("gp16regs", "gp16loregs", "gp16hiregs") else 0
+        span = vreg_end[v] - vreg_start[v]
+        return (-w, is_16, -span, vreg_start[v])
+
     ordered_vregs = sorted(
         [v for v in vreg_start if v not in vreg_to_phys and v not in implicit_defs],
-        key=lambda v: (vreg_start[v], v),
+        key=_ra_priority_key,
     )
 
     for v in ordered_vregs:
@@ -974,6 +997,7 @@ _ASYNC_OP_PREFIXES: tuple[str, ...] = (
     "ST_CVT_",
     "BLEND_FRAG_TERM_",
     "ATEST",
+    "ATOM",
 )
 
 
@@ -1077,6 +1101,18 @@ def _canonicalize_subreg_op(mi: MachineInstr) -> None:
         mi.opcode = "ATEST"
         mi.uses[3].imm = pack_valhall_mods([MOD_HALF_H0])
         mi.uses[3].text = str(mi.uses[3].imm)
+    elif op == "LOAD_HXX_i16" and mi.defs:
+        parsed = parse_gp_phys(mi.defs[0].text)
+        if parsed and parsed[0] == "h" and parsed[1] % 2 == 0:
+            mi.opcode = "LOAD_i16"
+            mi.defs[0].text = f"$r{parsed[1] // 2}"
+            mi.defs[0].is_renamable = False
+    elif op == "F16_TO_F32_XH" and len(mi.uses) >= 1:
+        parsed = parse_gp_phys(mi.uses[0].text)
+        if parsed and parsed[0] == "h" and parsed[1] % 2 == 0:
+            mi.opcode = "F16_TO_F32"
+            mi.uses[0].text = f"$r{parsed[1] // 2}"
+            mi.uses[0].is_renamable = False
 
 
 def _instr_def_halves(mi: MachineInstr) -> set[int]:
@@ -1098,14 +1134,23 @@ def _instr_use_halves(mi: MachineInstr) -> set[int]:
 
 
 def run_valhall_finalize(mir_text: str) -> tuple[str, bool]:
-    """Finalize Valhall MIR: canonicalize subreg ops, assign scoreboard slots/waits, encode END."""
+    """Finalize Valhall MIR: post-RA schedule/rename, canonicalize subreg ops, assign scoreboard slots/waits, encode END."""
     mf = parse_mir(mir_text)
     if "NoVRegs" not in mf.properties:
         return mir_text, False
 
-    has_atest_before_blend = any(
-        mi.opcode.startswith("ATEST") for bb in mf.blocks for mi in bb.instrs
-    )
+    # 0. Post-RA latency-hiding load hoist & anti-dep high-register renaming
+    schedule_post_ra_and_rename(mf)
+
+    # Track whether ATEST is immediately followed by BLEND_FRAG_TERM_ (probe_07)
+    # vs followed by more shader work (cs_atest / cs_discard, which emit NOP 87041).
+    has_atest_immed_before_blend = False
+    for bb in mf.blocks:
+        for i_idx, mi in enumerate(bb.instrs):
+            if mi.opcode.startswith("ATEST"):
+                nxt = bb.instrs[i_idx + 1] if i_idx + 1 < len(bb.instrs) else None
+                if nxt is not None and nxt.opcode.startswith("BLEND_FRAG_TERM_"):
+                    has_atest_immed_before_blend = True
 
     for bb in mf.blocks:
         # 1. Strip C_EOS and remember whether this block terminates the shader
@@ -1118,14 +1163,41 @@ def run_valhall_finalize(mir_text: str) -> tuple[str, bool]:
         for mi in bb.instrs:
             _canonicalize_subreg_op(mi)
 
+        # 2b. Insert NOP 87041 (MOD_FLOW_SKIP) after ATEST when non-BLEND work follows
+        new_instrs: list[MachineInstr] = []
+        for i_idx, mi in enumerate(bb.instrs):
+            new_instrs.append(mi)
+            if mi.opcode == "ATEST":
+                nxt = bb.instrs[i_idx + 1] if i_idx + 1 < len(bb.instrs) else None
+                if nxt is not None and not nxt.opcode.startswith("BLEND_FRAG_TERM_"):
+                    new_instrs.append(
+                        MachineInstr(
+                            opcode="NOP",
+                            defs=[],
+                            uses=[MachineOperand(kind="imm", text=str(pack_valhall_mods([MOD_FLOW_SKIP])), imm=pack_valhall_mods([MOD_FLOW_SKIP]))],
+                        )
+                    )
+        bb.instrs = new_instrs
+
         # 3. Assign scoreboard slots (slot0 / slot1) & post-instruction wait modifiers
         slot0_pending: set[int] = set()
         slot1_pending: set[int] = set()
+        seen_nop_after_atest = False
         n = len(bb.instrs)
         for idx, mi in enumerate(bb.instrs):
             is_last = idx == n - 1
             next_mi = bb.instrs[idx + 1] if idx + 1 < n else None
             next_uses = _instr_use_halves(next_mi) if next_mi is not None else set()
+
+            if mi.opcode == "NOP":
+                seen_nop_after_atest = True
+                continue
+
+            if mi.opcode == "BARRIER":
+                _append_mods(mi, [MOD_SLOT_BARRIER, MOD_WAIT_ALL])
+                slot0_pending.clear()
+                slot1_pending.clear()
+                continue
 
             if mi.opcode.startswith("STORE_"):
                 if had_eos and is_last:
@@ -1155,15 +1227,30 @@ def run_valhall_finalize(mir_text: str) -> tuple[str, bool]:
                 slot1_pending.clear()
                 continue
 
-            if mi.opcode == "MOV_i32" and idx == 0 and has_atest_before_blend and mi.uses and mi.uses[0].text == "$threadlocalpointerw0":
+            if mi.opcode == "MOV_i32" and idx == 0 and has_atest_immed_before_blend and mi.uses and mi.uses[0].text == "$threadlocalpointerw0":
                 _append_mods(mi, [MOD_FLOW_SKIP])
                 continue
 
             if _is_async_op(mi.opcode):
                 my_defs = _instr_def_halves(mi)
-                # Dual-slot overlap: if slot0 is already in-flight and next_mi consumes slot0
-                # (but NOT my_defs), assign this async op to slot1 and wait on slot0 now so
-                # my_defs can stay in flight across next_mi.
+                is_hoisted_d31 = (
+                    mi.opcode == "LD_PKA_i64"
+                    and mi.defs
+                    and mi.defs[0].text == "$d31"
+                )
+                if is_hoisted_d31:
+                    slot1_pending |= my_defs
+                    _append_mods(mi, [MOD_SLOT1])
+                    continue
+                if seen_nop_after_atest and mi.opcode.startswith("LD_VAR_IMM_W_"):
+                    slot1_pending |= my_defs
+                    extra = [MOD_SLOT1]
+                    if next_mi is not None and (slot1_pending & next_uses):
+                        extra.append(MOD_WAIT01)
+                        slot0_pending.clear()
+                        slot1_pending.clear()
+                    _append_mods(mi, extra)
+                    continue
                 if (
                     slot0_pending
                     and not slot1_pending
@@ -1177,7 +1264,14 @@ def run_valhall_finalize(mir_text: str) -> tuple[str, bool]:
                 else:
                     slot0_pending |= my_defs
                     extra = [MOD_SLOT0]
-                    if next_mi is not None and (slot0_pending & next_uses):
+                    need_s0 = next_mi is not None and bool(slot0_pending & next_uses)
+                    need_s1 = next_mi is not None and bool(slot1_pending & next_uses)
+                    if need_s1:
+                        extra.append(MOD_WAIT01)
+                        slot1_pending.clear()
+                        if need_s0:
+                            slot0_pending.clear()
+                    elif need_s0:
                         extra.append(MOD_WAIT0)
                         slot0_pending.clear()
                     elif (
@@ -1189,13 +1283,13 @@ def run_valhall_finalize(mir_text: str) -> tuple[str, bool]:
                         extra.append(MOD_FLOW_SKIP)
                     _append_mods(mi, extra)
             else:
-                # Non-async instruction: check if next instruction needs a pending slot or BLEND_FRAG_TERM_
                 if next_mi is not None and next_mi.opcode.startswith("BLEND_FRAG_TERM_"):
                     _append_mods(mi, [MOD_WAIT_ALL])
                 elif slot1_pending and next_mi is not None and (slot1_pending & next_uses):
                     _append_mods(mi, [MOD_WAIT01])
                     slot1_pending.clear()
-                    slot0_pending.clear()
+                    if slot0_pending & next_uses:
+                        slot0_pending.clear()
                 elif slot0_pending and next_mi is not None and (slot0_pending & next_uses):
                     _append_mods(mi, [MOD_WAIT0])
                     slot0_pending.clear()

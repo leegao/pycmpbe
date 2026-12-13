@@ -465,7 +465,11 @@ def _tex_narrow_single_channel(mf: MachineFunction) -> bool:
         # Find TEX_SINGLE_NOCONV_i128_i64 defs whose only uses are COPY %tex.subreg_0
         tex_defs: dict[int, MachineInstr] = {}
         for mi in bb.instrs:
-            if mi.opcode == "TEX_SINGLE_NOCONV_i128_i64" and mi.defs and mi.defs[0].vreg is not None:
+            if mi.opcode == "MOV_IMM_i32" and mi.uses and mi.uses[0].kind == "imm" and mi.uses[0].imm is not None and mi.uses[0].imm < 0:
+                uval = mi.uses[0].imm & 0xFFFFFFFF
+                mi.uses[0] = MachineOperand(kind="imm", imm=uval, text=str(uval))
+                changed = True
+            if mi.opcode in ("TEX_SINGLE_NOCONV_i128_i64", "TEX_SINGLE_CONV_i128_i64") and mi.defs and mi.defs[0].vreg is not None:
                 tex_defs[mi.defs[0].vreg] = mi
         if not tex_defs:
             continue
@@ -477,7 +481,7 @@ def _tex_narrow_single_channel(mf: MachineFunction) -> bool:
                         uses_by_tex[u.vreg].append(mi)
         for tv, tex_mi in tex_defs.items():
             users = uses_by_tex[tv]
-            if users and all(
+            if tex_mi.opcode == "TEX_SINGLE_NOCONV_i128_i64" and users and all(
                 u_mi.opcode == "COPY" and len(u_mi.uses) == 1 and u_mi.uses[0].subreg == "subreg_0"
                 for u_mi in users
             ):
@@ -488,6 +492,18 @@ def _tex_narrow_single_channel(mf: MachineFunction) -> bool:
                     tex_mi.uses[-1] = MachineOperand(kind="imm", imm=71307452419, text="71307452419")
                 for u_mi in users:
                     u_mi.uses[0] = MachineOperand(kind="vreg", vreg=new_v, reg_class="gpregs")
+                changed = True
+            elif tex_mi.opcode == "TEX_SINGLE_CONV_i128_i64" and users and all(
+                u_mi.opcode == "COPY" and len(u_mi.uses) == 1 and u_mi.uses[0].subreg in ("subreg_0", "subreg_1")
+                for u_mi in users
+            ):
+                new_v = mf.new_vreg("gp64regs")
+                tex_mi.opcode = "TEX_SINGLE_CONV_i64_i64"
+                tex_mi.defs[0] = MachineOperand(kind="vreg", vreg=new_v, reg_class="gp64regs", is_def=True)
+                if tex_mi.uses and tex_mi.uses[-1].kind == "imm" and tex_mi.uses[-1].imm == 45099082106884:
+                    tex_mi.uses[-1] = MachineOperand(kind="imm", imm=19466872475142149, text="19466872475142149")
+                for u_mi in users:
+                    u_mi.uses[0] = MachineOperand(kind="vreg", vreg=new_v, reg_class="gp64regs", subreg=u_mi.uses[0].subreg)
                 changed = True
     return changed
 
@@ -788,6 +804,40 @@ def run_valhall_propagate_output_modifiers(mir_text: str) -> tuple[str, bool]:
                     if u.kind == "vreg" and u.vreg in replace:
                         u.vreg = replace[u.vreg]
 
+    # Fold PSEUDO_FCLAMP_0_1_f32 %x into single-use FP ALU producer (modifier 67585 = clamp_0_1)
+    u_cnt_cl = _vreg_use_counts(mf)
+    def_by_v_cl: dict[int, MachineInstr] = {}
+    for bb in mf.blocks:
+        for mi in bb.instrs:
+            if len(mi.defs) == 1 and mi.defs[0].kind == "vreg" and mi.defs[0].vreg is not None:
+                def_by_v_cl[mi.defs[0].vreg] = mi
+    for bb in mf.blocks:
+        clamp_repl: dict[int, int] = {}
+        clamp_dead: set[int] = set()
+        for idx_c, mi in enumerate(bb.instrs):
+            if mi.opcode == "PSEUDO_FCLAMP_0_1_f32" and len(mi.defs) == 1 and len(mi.uses) == 1:
+                src_v = mi.uses[0].vreg
+                dst_v = mi.defs[0].vreg
+                prod = def_by_v_cl.get(src_v) if src_v is not None else None
+                if (
+                    prod is not None
+                    and prod.opcode in ("FMUL_f32", "FADD_f32", "FSUB_f32", "FMA_f32")
+                    and u_cnt_cl.get(src_v, 0) == 1
+                    and prod.uses
+                    and prod.uses[-1].kind == "imm"
+                    and prod.uses[-1].imm == 0
+                ):
+                    prod.uses[-1] = MachineOperand(kind="imm", imm=67585, text="67585")
+                    clamp_repl[dst_v] = src_v
+                    clamp_dead.add(idx_c)
+                    changed = True
+        if clamp_dead:
+            bb.instrs = [m for i, m in enumerate(bb.instrs) if i not in clamp_dead]
+            for mi in bb.instrs:
+                for u in mi.uses:
+                    if u.kind == "vreg" and u.vreg in clamp_repl:
+                        u.vreg = clamp_repl[u.vreg]
+
     # Lower PSEUDO_FCLAMP_m1_1_f32 %x -> FADD_f32 %x, 0, 2147483648 (-0.0f), 0, 69633 (clamp_m1_1)
     for bb in mf.blocks:
         for mi in bb.instrs:
@@ -893,6 +943,36 @@ def run_valhall_propagate_input_modifiers(mir_text: str) -> tuple[str, bool]:
                 bb.instrs = [
                     mi for mi in bb.instrs
                     if not (mi.opcode == "FABS_f32" and mi.defs and mi.defs[0].vreg in fabs_defs and post_uses.get(mi.defs[0].vreg, 0) == 0)
+                ]
+
+    # Fold FNEG_f32 %x into FMUL_f32 / FADD_f32 / FMA_f32 users (input modifier 236545 = neg)
+    fneg_defs: dict[int, MachineOperand] = {}
+    for bb in mf.blocks:
+        for mi in bb.instrs:
+            if (
+                mi.opcode == "FNEG_f32"
+                and len(mi.defs) == 1 and mi.defs[0].kind == "vreg" and mi.defs[0].vreg is not None
+                and len(mi.uses) >= 1 and mi.uses[0].kind == "vreg"
+            ):
+                fneg_defs[mi.defs[0].vreg] = mi.uses[0]
+    if fneg_defs:
+        folded_fneg: set[int] = set()
+        for bb in mf.blocks:
+            for mi in bb.instrs:
+                if mi.opcode in ("FMUL_f32", "FADD_f32", "FMA_f32"):
+                    for ui in range(0, len(mi.uses) - 1, 2):
+                        u = mi.uses[ui]
+                        if u.kind == "vreg" and u.vreg in fneg_defs and mi.uses[ui + 1].kind == "imm" and mi.uses[ui + 1].imm == 0:
+                            folded_fneg.add(u.vreg)
+                            mi.uses[ui] = fneg_defs[u.vreg].clone()
+                            mi.uses[ui + 1] = MachineOperand(kind="imm", imm=236545, text="236545")
+                            changed = True
+        if folded_fneg:
+            rem_cnt = _vreg_use_counts(mf)
+            for bb in mf.blocks:
+                bb.instrs = [
+                    m for m in bb.instrs
+                    if not (m.opcode == "FNEG_f32" and m.defs and m.defs[0].vreg in folded_fneg and rem_cnt.get(m.defs[0].vreg, 0) == 0)
                 ]
 
     return format_mir(mf), changed

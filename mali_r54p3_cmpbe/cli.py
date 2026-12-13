@@ -789,6 +789,7 @@ def compare_waterfall(
     start_from: Optional[str] = None,
     include_llvm: bool = True,
     include_newpm: bool = True,
+    include_mir: bool = True,
     oracle_bin: str = DEFAULT_ORACLE,
     ddk_so: str = DEFAULT_DDK,
     libcpp_so: str = DEFAULT_LIBCPP,
@@ -804,14 +805,19 @@ def compare_waterfall(
         resolved_stage = STAGE_ALIAS.get(detected or "fragment", "fragment")
 
     stop_base = strip_stop_occurrence(stop_at)
-    want_mir = stop_base in IMPLEMENTED_MIR_PASSES
+    want_mir = (
+        include_llvm
+        and include_newpm
+        and include_mir
+        and (stop_base is None or stop_base in IMPLEMENTED_MIR_PASSES)
+    )
     want_newpm = include_llvm and include_newpm and (stop_base not in IMPLEMENTED_LIR_PASSES) and (stop_base not in IMPLEMENTED_LIR2LLVM_PASSES)
     if stop_base in IMPLEMENTED_LIR_PASSES and (not stop_at or ":" not in stop_at):
         oracle_emit = "lir-full"
         oracle_stop = stop_base
     elif want_mir:
         oracle_emit = "all"
-        oracle_stop = stop_base if (not stop_at or ":" not in stop_at) else "ValhallFinalize"
+        oracle_stop = stop_base if (stop_base in IMPLEMENTED_MIR_PASSES and (not stop_at or ":" not in stop_at)) else "ValhallFinalize"
     elif want_newpm:
         oracle_emit = "all"
         oracle_stop = stop_base if (stop_base in IMPLEMENTED_NEWPM_PASSES and (not stop_at or ":" not in stop_at)) else "MaliSplitSelects"
@@ -877,6 +883,54 @@ def compare_waterfall(
                 report.comparisons.append(comp_npm)
                 if not comp_npm.matched and report.first_divergence is None:
                     report.first_divergence = comp_npm
+            if want_mir and ores.mir_dumps:
+                last_llvm = py_newpm_snaps[-1].ir_text if py_newpm_snaps else ores.llvm_ir
+                mir_seq = [d.pass_name for d in ores.mir_dumps]
+                mir_stop = stop_at if stop_base in IMPLEMENTED_MIR_PASSES else None
+                _, py_mir_snaps = run_mir_pipeline(last_llvm, pass_sequence=mir_seq, stop_at=mir_stop)
+                for idx_m, (msnap, mod) in enumerate(zip(py_mir_snaps, ores.mir_dumps), 1):
+                    py_m = "\n".join(normalize_mir_body(msnap.mir_text))
+                    or_m = "\n".join(normalize_mir_body(mod.body))
+                    m_comp = StageComparison(
+                        stage_label=f"MIR #{idx_m:02d}: {mod.pass_name} (occ={mod.occurrence})",
+                        pass_name=mod.pass_name,
+                        occurrence=mod.occurrence,
+                        layer="MIR",
+                        matched=(py_m == or_m),
+                        py_text=py_m,
+                        oracle_text=or_m,
+                    )
+                    report.comparisons.append(m_comp)
+                    if not m_comp.matched and report.first_divergence is None:
+                        report.first_divergence = m_comp
+        if stop_at is not None and report.comparisons:
+            report.target_comparison = report.comparisons[-1]
+        return report
+
+    if start_base == "mir":
+        report = WaterfallReport(shader=os.path.basename(spirv_path), stage=resolved_stage)
+        if ores.newpm_dumps and ores.mir_dumps:
+            last_llvm = ores.newpm_dumps[-1].body
+            mir_seq = [d.pass_name for d in ores.mir_dumps]
+            mir_stop = stop_at if stop_base in IMPLEMENTED_MIR_PASSES else None
+            _, py_mir_snaps = run_mir_pipeline(last_llvm, pass_sequence=mir_seq, stop_at=mir_stop)
+            for idx_m, (msnap, mod) in enumerate(zip(py_mir_snaps, ores.mir_dumps), 1):
+                py_m = "\n".join(normalize_mir_body(msnap.mir_text))
+                or_m = "\n".join(normalize_mir_body(mod.body))
+                m_comp = StageComparison(
+                    stage_label=f"MIR #{idx_m:02d}: {mod.pass_name} (occ={mod.occurrence})",
+                    pass_name=mod.pass_name,
+                    occurrence=mod.occurrence,
+                    layer="MIR",
+                    matched=(py_m == or_m),
+                    py_text=py_m,
+                    oracle_text=or_m,
+                )
+                report.comparisons.append(m_comp)
+                if not m_comp.matched and report.first_divergence is None:
+                    report.first_divergence = m_comp
+        if stop_at is not None and report.comparisons:
+            report.target_comparison = report.comparisons[-1]
         return report
 
     seed_dumps = legalize_dumps
