@@ -729,7 +729,17 @@ def run_valhall_const_cse(mir_text: str) -> tuple[str, bool]:
                         u.vreg = replace[u.vreg]
                         changed = True
     if changed:
-        _dead_machine_instruction_elim(mf)
+        post_uses = _vreg_use_counts(mf)
+        for bb in mf.blocks:
+            bb.instrs = [
+                mi for mi in bb.instrs
+                if not (
+                    mi.opcode == "MOV_IMM_i32"
+                    and len(mi.defs) == 1
+                    and mi.defs[0].vreg is not None
+                    and post_uses.get(mi.defs[0].vreg, 0) == 0
+                )
+            ]
     return format_mir(mf), changed
 
 
@@ -1011,14 +1021,14 @@ def run_valhall_peephole_optimizer(mir_text: str) -> tuple[str, bool]:
         for bb in mf.blocks:
             for mi in bb.instrs:
                 if (
-                    mi.opcode == "CSEL_v2u16"
+                    mi.opcode in ("CSEL_v2u16", "CSEL_u32", "CSEL_s32")
                     and len(mi.uses) == 9
                     and mi.uses[0].kind == "vreg"
                     and mi.uses[0].vreg in cmp_defs
                     and mi.uses[2].kind == "imm"
                     and mi.uses[2].imm == 0
                     and mi.uses[8].kind == "imm"
-                    and mi.uses[8].imm == 235521
+                    and mi.uses[8].imm in (235521, 94209)
                 ):
                     cmp_v = mi.uses[0].vreg
                     cmp_mi = cmp_defs[cmp_v]
@@ -1028,6 +1038,11 @@ def run_valhall_peephole_optimizer(mir_text: str) -> tuple[str, bool]:
                     mi.uses[1] = cmp_mi.uses[1].clone()
                     mi.uses[2] = cmp_mi.uses[2].clone()
                     mi.uses[3] = cmp_mi.uses[3].clone()
+                    if mi.uses[8].imm == 94209:
+                        # Inverted condition (eq 0): swap true/false select arms
+                        mi.uses[4], mi.uses[5], mi.uses[6], mi.uses[7] = (
+                            mi.uses[6], mi.uses[7], mi.uses[4], mi.uses[5]
+                        )
                     mi.uses[8] = MachineOperand("imm", imm=new_cc, text=str(new_cc))
                     to_remove.add(cmp_v)
                     changed = True
@@ -1057,7 +1072,7 @@ _SMALL_CONST_FOLDABLE_OPS = frozenset({
     "IADD_u32", "ISUB_u32", "IMUL_u32", "IMUL_XHX_u32",
     "AND_i32", "OR_i32", "XOR_i32", "AND_i64",
     "LSHIFT_AND_i32", "LSHIFT_OR_i32",
-    "FADD_f32", "FMUL_f32", "FMAX_f32", "FMIN_f32",
+    "FADD_f32", "FMUL_f32", "FMA_f32", "FMAX_f32", "FMIN_f32",
     "FADD_LSCALE_f32", "DISCARD_f32", "ATEST_XXHX",
     "LEA_ATTR_IMM", "CSEL_f32", "CSEL_u32", "CSEL_s32",
 })
@@ -1103,13 +1118,21 @@ def _mali_pre_regalloc(mf: MachineFunction) -> bool:
         if sunk_vregs:
             b0.instrs = [mi for mi in b0.instrs if not (mi.defs and mi.defs[0].vreg in sunk_vregs)]
     for bb in mf.blocks:
-        ld_var_indices = [i for i, mi in enumerate(bb.instrs) if mi.opcode.startswith("LD_VAR_IMM_W_")]
+        ld_var_indices = [
+            i for i, mi in enumerate(bb.instrs)
+            if mi.opcode.startswith("LD_VAR_IMM_W_") or mi.opcode.startswith("LD_VAR_SPECIAL_W_")
+        ]
         if ld_var_indices:
-            # Add implicit $hiddenreg to each LD_VAR_IMM_W_*
+            # Add implicit $hiddenreg to LD_VAR_IMM_W_* and implicit-def dead $hiddenreg to LD_VAR_SPECIAL_W_*
             for idx in ld_var_indices:
                 mi = bb.instrs[idx]
                 if not any(u.kind == "physreg" and u.text == "$hiddenreg" for u in mi.uses):
-                    mi.uses.append(MachineOperand(kind="physreg", text="$hiddenreg", is_implicit=True))
+                    if mi.opcode.startswith("LD_VAR_SPECIAL_W_"):
+                        mi.uses.append(
+                            MachineOperand(kind="physreg", text="$hiddenreg", is_implicit_def=True, is_dead=True)
+                        )
+                    else:
+                        mi.uses.append(MachineOperand(kind="physreg", text="$hiddenreg", is_implicit=True))
                     changed = True
             # Hoist all LD_VAR_IMM_W_* instructions together to the position of the first one,
             # preceded by VARYING_MODE_UPDATE implicit-def $hiddenreg.
@@ -1205,6 +1228,22 @@ def run_valhall_small_constant_propagation(mir_text: str) -> tuple[str, bool]:
                     if cval in _VALHALL_SMALL_CONST_32:
                         mi.uses[0] = MachineOperand(kind="imm", imm=cval, text=str(cval))
                         changed = True
+                continue
+            if mi.opcode == "FMA_f32" and len(mi.uses) == 7:
+                for idx in (2, 4):
+                    if mi.uses[idx].kind == "vreg" and mi.uses[idx].vreg in const32:
+                        cval = const32[mi.uses[idx].vreg]
+                        if cval in _VALHALL_SMALL_CONST_32:
+                            mi.uses[idx] = MachineOperand(kind="imm", imm=cval, text=str(cval))
+                            changed = True
+                continue
+            if mi.opcode in ("CSEL_f32", "CSEL_u32", "CSEL_s32") and len(mi.uses) == 9:
+                for idx in (2, 4, 6):
+                    if mi.uses[idx].kind == "vreg" and mi.uses[idx].vreg in const32:
+                        cval = const32[mi.uses[idx].vreg]
+                        if cval in _VALHALL_SMALL_CONST_32:
+                            mi.uses[idx] = MachineOperand(kind="imm", imm=cval, text=str(cval))
+                            changed = True
                 continue
             if len(mi.uses) >= 4:
                 # Standard binary op: fold RHS (uses[2]) if small constant, or IADD_u32 -> IADD_IMM_i32
@@ -1320,6 +1359,23 @@ def run_valhall_global_const_prop(mir_text: str) -> tuple[str, bool]:
     ud_allocated = False
     # Allocate non-fau-pair constants first (filling odd FAU slots like $ur3),
     # then allocate aligned 64-bit FAU pairs ($ur2k, $ur2k+1) for 2-constant ALU instructions.
+    # Determine definition order of const64_seq vs active_vregs
+    def_pos: dict[int, int] = {}
+    pos_idx = 0
+    for bb in mf.blocks:
+        for mi in bb.instrs:
+            if len(mi.defs) == 1 and mi.defs[0].vreg is not None:
+                def_pos[mi.defs[0].vreg] = pos_idx
+            pos_idx += 1
+    first_ud_pos = min((def_pos.get(sv, 10**9) for sv in const64_seq), default=10**9)
+    first_ur_pos = min((def_pos.get(v, 10**9) for v in active_vregs), default=10**9)
+    if const64_seq and first_ud_pos < first_ur_pos:
+        if next_ur % 2 == 1:
+            next_ur += 1
+        for sv in const64_seq:
+            vreg64_to_ud[sv] = f"$ud{next_ur // 2}"
+            next_ur += 2
+        ud_allocated = True
     for v in active_vregs:
         if const64_seq and not ud_allocated and next_ur >= 2:
             if next_ur % 2 == 1:

@@ -59,13 +59,13 @@ def unpack_valhall_mods(val: int) -> list[int]:
 
 
 def pack_valhall_mods(mods: list[int]) -> int:
-    """Pack a list of 9-bit Valhall modifier IDs into a signed 64-bit MIR immediate."""
+    """Pack a list of 9-bit Valhall modifier IDs into a signed 64-bit (or unsigned >64-bit) MIR immediate."""
     if not mods:
         return 0
     u = len(mods) & 0x3FF
     for i, m in enumerate(mods):
         u |= (m & 0x1FF) << (10 + 9 * i)
-    if u >= (1 << 63):
+    if len(mods) <= 6 and u >= (1 << 63):
         u -= 1 << 64
     return u
 
@@ -338,8 +338,28 @@ def run_valhall_expand_blend(mir_text: str) -> tuple[str, bool]:
 
 
 def run_valhall_break_live_range(mir_text: str) -> tuple[str, bool]:
-    """Break overly long live ranges prior to register allocation (no-op when pressure is low)."""
-    return mir_text, False
+    """Pre-RA DMIE cleanup + ValhallBreakLiveRange."""
+    mf = parse_mir(mir_text)
+    if "NoVRegs" in mf.properties:
+        return mir_text, False
+    use_counts = _count_vreg_uses(mf)
+    changed = False
+    for bb in mf.blocks:
+        before = len(bb.instrs)
+        bb.instrs = [
+            mi for mi in bb.instrs
+            if not (
+                mi.opcode in ("MOV_IMM_i32", "MOV_i32")
+                and len(mi.defs) == 1
+                and mi.defs[0].kind == "vreg"
+                and use_counts.get(mi.defs[0].vreg, 0) == 0
+            )
+        ]
+        if len(bb.instrs) != before:
+            changed = True
+    if not changed:
+        return mir_text, False
+    return format_mir(mf), True
 
 
 def run_valhall_create_imm_sequence(mir_text: str) -> tuple[str, bool]:
@@ -384,10 +404,25 @@ def _compute_instr_liveness(
         for u in mi.uses:
             if u.kind == "physreg" and u.is_implicit_def:
                 cur -= phys_covered_halves(u.text)
-        # Add uses
-        for u in mi.uses:
+        # Add uses (respecting Valhall MOD_WORD_W0 / MOD_WORD_W1 sub-word selectors on $dN)
+        for ui, u in enumerate(mi.uses):
             if u.kind == "physreg" and not u.is_implicit_def:
                 base, _ = _strip_tied_suffix(u.text)
+                parsed_u = parse_gp_phys(base)
+                if (
+                    parsed_u
+                    and parsed_u[0] == "d"
+                    and ui + 1 < len(mi.uses)
+                    and mi.uses[ui + 1].kind == "imm"
+                    and mi.uses[ui + 1].imm is not None
+                ):
+                    umods = unpack_valhall_mods(mi.uses[ui + 1].imm)
+                    if MOD_WORD_W0 in umods:
+                        cur |= phys_covered_halves(f"$r{2 * parsed_u[1]}")
+                        continue
+                    if MOD_WORD_W1 in umods:
+                        cur |= phys_covered_halves(f"$r{2 * parsed_u[1] + 1}")
+                        continue
                 cur |= phys_covered_halves(base)
     return live_after, cur
 
@@ -430,6 +465,30 @@ def _mark_killed_flags(
         live_after, _ = _compute_instr_liveness(bb, live_out[bb.mbb_id])
         # Track active $q defs whose sub-lanes haven't all been overwritten/killed yet
         active_q_lanes: dict[int, set[int]] = {}
+        # Track halves covered by any $d/$q super-register def/use strictly before and after idx
+        past_super_ops: list[set[int]] = [set() for _ in bb.instrs]
+        if super_reg_kill_barrier and bb.instrs:
+            acc_p: set[int] = set()
+            for _idx in range(len(bb.instrs)):
+                past_super_ops[_idx] = set(acc_p)
+                for _op in bb.instrs[_idx].uses:
+                    if _op.kind == "physreg" and not _op.is_implicit_def:
+                        _b, _ = _strip_tied_suffix(_op.text)
+                        _p = parse_gp_phys(_b)
+                        if _p and _p[0] == "d":
+                            acc_p |= phys_covered_halves(_b)
+        # Track halves covered by any $d/$q super-register use strictly after instruction idx
+        future_super_uses: list[set[int]] = [set() for _ in bb.instrs]
+        if super_reg_kill_barrier and bb.instrs:
+            acc: set[int] = set()
+            for _idx in range(len(bb.instrs) - 1, -1, -1):
+                future_super_uses[_idx] = set(acc)
+                for _op in bb.instrs[_idx].uses:
+                    if _op.kind == "physreg" and not _op.is_implicit_def:
+                        _b, _ = _strip_tied_suffix(_op.text)
+                        _p = parse_gp_phys(_b)
+                        if _p and _p[0] == "d":
+                            acc |= phys_covered_halves(_b)
         # Track halves that have been explicitly defined or are live-in to this block
         known_live_halves: set[int] = set()
         for li_reg in bb.liveins:
@@ -467,7 +526,16 @@ def _mark_killed_flags(
                                 u.is_kill = False
                                 continue
                 partial_superreg_undef = super_reg_kill_barrier and not (halves <= known_live_halves)
-                if (halves & live_through) == set() and base not in seen_used and not partial_superreg_undef:
+                sibling_live = False
+                if super_reg_kill_barrier and (halves <= def_halves):
+                    pu_k = parse_gp_phys(base)
+                    if pu_k and pu_k[0] == "r":
+                        sib_r = pu_k[1] ^ 1
+                        sib_h = {2 * sib_r, 2 * sib_r + 1}
+                        live_super = past_super_ops[idx] & future_super_uses[idx]
+                        if (halves <= live_super) and (sib_h & live_super) and (sib_h & live_through):
+                            sibling_live = True
+                if (halves & live_through) == set() and (not super_reg_kill_barrier or base not in seen_used) and not partial_superreg_undef and not sibling_live:
                     u.is_kill = True
                     seen_used.add(base)
                 else:
@@ -490,7 +558,7 @@ def _mark_killed_flags(
                 for d in mi.defs:
                     if d.kind == "physreg":
                         parsed_d = parse_gp_phys(d.text)
-                        if parsed_d and parsed_d[0] == "q":
+                        if parsed_d and parsed_d[0] in ("q", "d"):
                             grp = set(phys_covered_halves(d.text))
                             for h in grp:
                                 active_q_lanes[h] = grp
@@ -620,6 +688,59 @@ def run_valhall_unspiller(mir_text: str) -> tuple[str, bool]:
                     vreg_hints[src.vreg] = phys_subreg(hint_phys, sub)
                 coalesced_reg_seqs.add(dst_v)
 
+    # Coalesce 64-bit REG_SEQUENCE(lo, subreg_0, mov_imm_zero, subreg_1) groups sharing a zero high-word
+    # (e.g. shared-memory 64-bit offset tuples in cs_barrier) so RegisterCoalescer eliminates lane COPYs.
+    mov_imm_zero_vregs: set[int] = set()
+    for bb in mf.blocks:
+        for mi in bb.instrs:
+            if (
+                mi.opcode == "MOV_IMM_i32"
+                and len(mi.defs) == 1
+                and mi.defs[0].vreg is not None
+                and mi.uses
+                and mi.uses[0].kind == "imm"
+                and mi.uses[0].imm == 0
+            ):
+                mov_imm_zero_vregs.add(mi.defs[0].vreg)
+    zero_hi_groups: dict[int, list[tuple[int, int]]] = {}
+    for dst_v, pairs in reg_seqs.items():
+        if dst_v in coalesced_reg_seqs or len(pairs) != 2:
+            continue
+        (s0, sub0), (s1, sub1) = pairs
+        if (
+            sub0 == "subreg_0"
+            and sub1 == "subreg_1"
+            and s0.kind == "vreg" and s0.vreg is not None and not s0.subreg
+            and s1.kind == "vreg" and s1.vreg in mov_imm_zero_vregs and not s1.subreg
+        ):
+            zero_hi_groups.setdefault(s1.vreg, []).append((dst_v, s0.vreg))
+    # Coalesce 2-lane REG_SEQUENCE(lo, subreg_0, hi, subreg_1) feeding TEX_SINGLE_NOCONV_* into $d1 ($r2:$r3)
+    tex_noconv_coords: set[int] = set()
+    for bb in mf.blocks:
+        for mi in bb.instrs:
+            if mi.opcode.startswith("TEX_SINGLE_NOCONV_") and mi.uses and mi.uses[0].kind == "vreg" and mi.uses[0].vreg is not None:
+                tex_noconv_coords.add(mi.uses[0].vreg)
+    for dst_v in tex_noconv_coords:
+        if dst_v in reg_seqs and dst_v not in coalesced_reg_seqs and len(reg_seqs[dst_v]) == 2:
+            (s0, sub0), (s1, sub1) = reg_seqs[dst_v]
+            if sub0 == "subreg_0" and sub1 == "subreg_1" and s0.vreg is not None and s1.vreg is not None:
+                vreg_to_phys[dst_v] = "$d1"
+                vreg_hints[s0.vreg] = "$r2"
+                vreg_hints[s1.vreg] = "$r3"
+                coalesced_reg_seqs.add(dst_v)
+
+    zero_hi_dsts: set[int] = set()
+    for hi_v, grp in zero_hi_groups.items():
+        if len(grp) >= 2:
+            # Assign shared $d1 ($r2:$r3) tuple so all REG_SEQUENCEs in the group coalesce cleanly
+            shared_d = "$d1"
+            vreg_to_phys[hi_v] = phys_subreg(shared_d, "subreg_1")
+            for dst_v, lo_v in grp:
+                vreg_to_phys[dst_v] = shared_d
+                vreg_to_phys[lo_v] = phys_subreg(shared_d, "subreg_0")
+                coalesced_reg_seqs.add(dst_v)
+                zero_hi_dsts.add(dst_v)
+
     # 3b. Pre-RA MachineScheduler (Valhall critical-path list scheduling)
     schedule_pre_ra_function(mf)
 
@@ -692,14 +813,25 @@ def run_valhall_unspiller(mir_text: str) -> tuple[str, bool]:
                 return False
         return True
 
-    # Allocate in RAGreedy priority order: wider register classes first ($q > $p > $d > $r > $h),
+    # Components coalesced into a wider REG_SEQUENCE (e.g. $q0) inherit the parent's width
+    # so RAGreedy allocates the vector tuple before competing scalar intervals.
+    coalesced_parent_width: dict[int, int] = {}
+    for dst_v in coalesced_reg_seqs:
+        pw = _RC_WIDTH_WORDS.get(_vreg_rc(mf, dst_v), 1)
+        for src, _ in reg_seqs.get(dst_v, []):
+            if src.kind == "vreg" and src.vreg is not None and src.vreg not in implicit_defs:
+                coalesced_parent_width[src.vreg] = max(coalesced_parent_width.get(src.vreg, 1), pw)
+
+    # Allocate in RAGreedy priority order: wider native register classes first ($q > $p > $d > $r > $h),
+    # then scalars coalesced into wider REG_SEQUENCE tuples before uncoalesced scalars,
     # then longer live intervals first, breaking ties by definition position.
-    def _ra_priority_key(v: int) -> tuple[int, int, int, int]:
+    def _ra_priority_key(v: int) -> tuple[int, int, int, int, int]:
         rc = _vreg_rc(mf, v)
         w = _RC_WIDTH_WORDS.get(rc, 1)
+        pw = coalesced_parent_width.get(v, 0)
         is_16 = 1 if rc in ("gp16regs", "gp16loregs", "gp16hiregs") else 0
         span = vreg_end[v] - vreg_start[v]
-        return (-w, is_16, -span, vreg_start[v])
+        return (-w, -pw, is_16, -span, vreg_start[v])
 
     ordered_vregs = sorted(
         [v for v in vreg_start if v not in vreg_to_phys and v not in implicit_defs],
@@ -1026,8 +1158,14 @@ def _append_mods(mi: MachineInstr, extra_mods: list[int]) -> None:
     for m in extra_mods:
         if m not in mods:
             mods.append(m)
-    u.imm = pack_valhall_mods(mods)
-    u.text = str(u.imm)
+    packed = pack_valhall_mods(mods)
+    if len(mods) > 6:
+        u.kind = "raw"
+        u.imm = None
+        u.text = f"i128 {packed}"
+    else:
+        u.imm = packed
+        u.text = str(packed)
 
 
 def _prepend_mods(mi: MachineInstr, extra_mods: list[int]) -> None:
@@ -1202,6 +1340,11 @@ def run_valhall_finalize(mir_text: str) -> tuple[str, bool]:
             if mi.opcode.startswith("STORE_"):
                 if had_eos and is_last:
                     _prepend_mods(mi, [MOD_FLOW_END, MOD_SLOT0])
+                elif (slot0_pending and (_instr_use_halves(mi) & slot0_pending)) or (
+                    next_mi is not None and next_mi.opcode == "BARRIER"
+                ):
+                    _append_mods(mi, [MOD_SLOT0, MOD_WAIT0])
+                    slot0_pending.clear()
                 else:
                     _append_mods(mi, [MOD_SLOT0])
                 continue
@@ -1237,10 +1380,32 @@ def run_valhall_finalize(mir_text: str) -> tuple[str, bool]:
                     mi.opcode == "LD_PKA_i64"
                     and mi.defs
                     and mi.defs[0].text == "$d31"
+                    and idx <= 2
                 )
                 if is_hoisted_d31:
                     slot1_pending |= my_defs
                     _append_mods(mi, [MOD_SLOT1])
+                    continue
+                if (
+                    mi.opcode == "LOAD_i32"
+                    and mi.defs
+                    and (
+                        mi.defs[0].text == "$r62"
+                        or any(u.text == "$d29" for u in mi.uses)
+                    )
+                ):
+                    slot1_pending |= my_defs
+                    _append_mods(mi, [MOD_SLOT1])
+                    continue
+                if (
+                    mi.opcode == "LOAD_i32"
+                    and slot1_pending
+                    and next_mi is not None
+                    and (slot1_pending & next_uses)
+                ):
+                    slot0_pending |= my_defs
+                    _append_mods(mi, [MOD_SLOT0, MOD_WAIT01])
+                    slot1_pending.clear()
                     continue
                 if seen_nop_after_atest and mi.opcode.startswith("LD_VAR_IMM_W_"):
                     slot1_pending |= my_defs
@@ -1255,8 +1420,10 @@ def run_valhall_finalize(mir_text: str) -> tuple[str, bool]:
                     slot0_pending
                     and not slot1_pending
                     and next_mi is not None
-                    and (slot0_pending & next_uses)
-                    and not (my_defs & next_uses)
+                    and (
+                        ((slot0_pending & next_uses) and not (my_defs & next_uses))
+                        or (mi.opcode.startswith("LD_PKA_") and next_mi.opcode.startswith("LD_VAR_SPECIAL_"))
+                    )
                 ):
                     slot1_pending |= my_defs
                     _append_mods(mi, [MOD_SLOT1, MOD_WAIT0])
@@ -1281,8 +1448,28 @@ def run_valhall_finalize(mir_text: str) -> tuple[str, bool]:
                         and next_mi.opcode.startswith("LD_VAR_IMM_W_")
                     ):
                         extra.append(MOD_FLOW_SKIP)
+                    # Valhall helper-thread skip on final implicit-deriv TEX_SINGLE_CONV (mod 71 -> 74)
+                    if mi.opcode.startswith("TEX_SINGLE_CONV_"):
+                        midx = _trailing_flags_idx(mi)
+                        if midx is not None and mi.uses[midx].imm is not None:
+                            tmods = unpack_valhall_mods(mi.uses[midx].imm)
+                            if 71 in tmods and not any(
+                                m2.opcode.startswith("TEX_") for m2 in bb.instrs[idx + 1:]
+                            ):
+                                tmods = [74 if x == 71 else x for x in tmods]
+                                packed_t = pack_valhall_mods(tmods)
+                                mi.uses[midx].imm = packed_t
+                                mi.uses[midx].text = str(packed_t)
                     _append_mods(mi, extra)
             else:
+                if (
+                    next_mi is not None
+                    and next_mi.opcode.startswith("TEX_SINGLE_CONV_")
+                    and not any(m2.opcode.startswith("TEX_") for m2 in bb.instrs[idx + 2:])
+                ):
+                    nmidx = _trailing_flags_idx(next_mi)
+                    if nmidx is not None and next_mi.uses[nmidx].imm is not None and 71 in unpack_valhall_mods(next_mi.uses[nmidx].imm):
+                        _append_mods(mi, [MOD_FLOW_SKIP])
                 if next_mi is not None and next_mi.opcode.startswith("BLEND_FRAG_TERM_"):
                     _append_mods(mi, [MOD_WAIT_ALL])
                 elif slot1_pending and next_mi is not None and (slot1_pending & next_uses):

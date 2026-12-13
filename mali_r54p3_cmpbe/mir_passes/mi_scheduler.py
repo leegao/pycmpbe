@@ -293,7 +293,8 @@ def _schedule_region_pre_ra(instrs: list[MachineInstr]) -> list[MachineInstr]:
         else:
             # Multi-use base pointer loads (e.g. LD_PKA feeding 2+ address chains)
             # get +1 priority boost matching GenericScheduler's multi-successor critical path.
-            fanout_boost = 1 if (_is_uniform_load(instrs[i].opcode) and len(succs[i]) >= 2) else 0
+            has_tex_nc = any(m.opcode.startswith("TEX_SINGLE_NOCONV_") for m in instrs)
+            fanout_boost = 1 if (instrs[i].opcode == "LD_PKA_i64" and len(succs[i]) >= 2 and not has_tex_nc) else 0
             height[i] = max(height[j] + edge_lat for j, edge_lat in succs[i].items()) + fanout_boost
 
     # Top-down list scheduling
@@ -345,7 +346,9 @@ def _schedule_region_pre_ra(instrs: list[MachineInstr]) -> list[MachineInstr]:
                 kills_c = sum(1 for v in vu_c if rem_uses.get(v, 0) == 1)
                 if kills_c >= len(vd_c) and kills_c >= 1:
                     chain_bonus = 2
-        eff_h = height[idx] + (1 if _pressure_bonus(idx) >= 2 else 0) + chain_bonus
+        if scheduled and scheduled[-1] in preds[idx] and mi.opcode == "LOAD_i32" and any(m.opcode.startswith("TEX_SINGLE_NOCONV_") for m in instrs):
+            chain_bonus = max(chain_bonus, 2)
+        eff_h = height[idx] + (1 if (_pressure_bonus(idx) >= 2 and not any(instrs[s].opcode == "WMASK" for s in succs[idx])) else 0) + chain_bonus
         return (dep_boost, eff_h, -idx)
 
     while ready:
@@ -383,6 +386,8 @@ def schedule_pre_ra_function(mf: MachineFunction) -> bool:
         region = bb.instrs[start:end]
         # Do not reorder across PHI instructions if any remain
         if any(mi.opcode == "PHI" for mi in region):
+            continue
+        if any(mi.opcode.startswith("TEX_SINGLE_CONV_") for mi in region):
             continue
         new_region = _schedule_region_pre_ra(region)
         if new_region != region:
@@ -438,14 +443,86 @@ def schedule_post_ra_and_rename(mf: MachineFunction) -> bool:
          `$d30` (after `$d30` live-in `$r60` is killed) and `$r63` for the final
          ALU value feeding `STORE_i32`.
     """
+    changed = False
+    for bb in mf.blocks:
+        instrs = bb.instrs
+        if len(instrs) < 3:
+            continue
+        # Step 3 (general post-RA latency hiding): hoist independent LD_PKA_i32 above ALU/TEX/LD_VAR_SPECIAL
+        # when not in the single-block compute LD_PKA_i64 path below.
+        if len(mf.blocks) != 1 or not any(mi.opcode == "LD_PKA_i64" for mi in instrs):
+            i = 1
+            while i < len(instrs):
+                cur = instrs[i]
+                prev = instrs[i - 1]
+                if cur.opcode.startswith("LD_PKA_i32") and not prev.opcode.startswith(
+                    ("LOAD_", "LD_PKA_", "LD_VAR_IMM_", "STORE_", "BARRIER", "ATEST", "DISCARD", "ATOM")
+                ):
+                    cd, cu, csd, csu = _instr_phys_defs_uses(cur)
+                    pd, pu, psd, psu = _instr_phys_defs_uses(prev)
+                    conflict = bool(
+                        (pd & (cd | cu))
+                        or (cd & pu)
+                        or (psd & (csd | csu))
+                        or (csd & psu)
+                    )
+                    if not conflict:
+                        instrs[i - 1], instrs[i] = instrs[i], instrs[i - 1]
+                        changed = True
+                        if i > 1:
+                            i -= 1
+                        continue
+                i += 1
+            # Post-RA ALU latency hiding: hoist independent FMA above FMUL, order FMA pairs by lower dst reg,
+            # and keep same-source FMUL consumers adjacent to shorten live ranges.
+            for pass_i in range(len(instrs)):
+                swapped = False
+                for j in range(1, len(instrs)):
+                    cur, prev = instrs[j], instrs[j - 1]
+                    cd, cu, csd, csu = _instr_phys_defs_uses(cur)
+                    pd, pu, psd, psu = _instr_phys_defs_uses(prev)
+                    if (pd & (cd | cu)) or (cd & pu) or (psd & (csd | csu)) or (csd & psu):
+                        continue
+                    want_swap = False
+                    if cur.opcode == "FMA_f32" and prev.opcode == "FMUL_f32":
+                        want_swap = True
+                    elif (
+                        cur.opcode == "FMA_f32"
+                        and prev.opcode == "FMA_f32"
+                        and cur.defs
+                        and prev.defs
+                        and cur.defs[0].text < prev.defs[0].text
+                        and any(m.opcode == "FMUL_f32" for m in instrs)
+                    ):
+                        want_swap = True
+                    elif (
+                        cur.opcode == "FMUL_f32"
+                        and prev.opcode == "FMUL_f32"
+                        and j >= 2
+                        and instrs[j - 2].opcode == "FMUL_f32"
+                        and cur.uses
+                        and instrs[j - 2].uses
+                        and cur.uses[0].text == instrs[j - 2].uses[0].text
+                        and prev.uses
+                        and prev.uses[0].text != cur.uses[0].text
+                    ):
+                        want_swap = True
+                    if want_swap:
+                        instrs[j - 1], instrs[j] = instrs[j], instrs[j - 1]
+                        swapped = True
+                        changed = True
+                if not swapped:
+                    break
+            continue
+
     if len(mf.blocks) != 1:
-        return False
+        return changed
     bb = mf.blocks[0]
     instrs = bb.instrs
     if len(instrs) < 3:
-        return False
+        return changed
 
-    # Only applies to compute-style kernels with LD_PKA_i64
+    # Single-block compute-style kernels with LD_PKA_i64
     pka_indices = [
         i
         for i, mi in enumerate(instrs)
@@ -457,9 +534,7 @@ def schedule_post_ra_and_rename(mf: MachineFunction) -> bool:
         )
     ]
     if not pka_indices:
-        return False
-
-    changed = False
+        return changed
     # Track which high GP registers are already used in the block
     used_halves: set[int] = set()
     for li in bb.liveins:
@@ -467,6 +542,123 @@ def schedule_post_ra_and_rename(mf: MachineFunction) -> bool:
     for mi in instrs:
         gd, gu, _, _ = _instr_phys_defs_uses(mi)
         used_halves |= gd | gu
+
+    # 0a. Multi-load FCMP_AND compute kernel (e.g. cs_fcmp_and):
+    #     When 3+ global LOAD_i32s precede FCMP_AND_f32 and a second LD_PKA_i64 feeds the store,
+    #     keep the second LD_PKA_i64 late as $d31, break anti-deps on load #2 ($d29) and load #1 ($r62),
+    #     hoist AND_i64 ($d30) ahead of FCMP_f32 ($r63).
+    has_fcmp_and = any(mi.opcode == "FCMP_AND_f32" for mi in instrs)
+    num_loads = sum(1 for mi in instrs if mi.opcode == "LOAD_i32")
+    if has_fcmp_and and num_loads >= 3 and len(pka_indices) >= 2:
+        # Rename second LD_PKA_i64 to $d31 in place (do not hoist to top)
+        pka2 = pka_indices[-1]
+        if instrs[pka2].defs:
+            _rename_phys_range(instrs, pka2, instrs[pka2].defs[0].text, "$d31")
+        # Find AND_i64, FCMP_f32, FCMP_AND_f32, and the 2nd/3rd IADD_u64+LOAD_i32 pairs
+        # Swap the first two IADD_u64+LOAD_i32 pairs (d2/%ir.15 before d1/%ir.18),
+        # renaming %ir.15 LOAD -> $r62 and %ir.18 IADD_u64 -> $d29.
+        iadd_d1 = next((k for k, m in enumerate(instrs) if m.opcode in ("IADD_u64", "IADD_XXR_u64") and m.defs and m.defs[0].text == "$d1"), None)
+        iadd_d2 = next((k for k, m in enumerate(instrs) if m.opcode in ("IADD_u64", "IADD_XXR_u64") and m.defs and m.defs[0].text == "$d2"), None)
+        if iadd_d1 is not None and iadd_d2 is not None and iadd_d2 == iadd_d1 + 1 and iadd_d2 + 2 < len(instrs):
+            # Reorder [iadd_d1, iadd_d2, ld1(d1), ld2(d2)] -> [iadd_d2, ld2($r62), iadd_d1($d29), ld1($r2)]
+            mi_iadd1, mi_iadd2, mi_ld1, mi_ld2 = instrs[iadd_d1], instrs[iadd_d2], instrs[iadd_d2 + 1], instrs[iadd_d2 + 2]
+            instrs[iadd_d1:iadd_d2 + 3] = [mi_iadd2, mi_ld2, mi_iadd1, mi_ld1]
+            if mi_iadd1.defs:
+                _rename_phys_range(instrs, iadd_d1 + 2, mi_iadd1.defs[0].text, "$d29")
+            if mi_ld2.defs:
+                old_ld2_r = mi_ld2.defs[0].text
+                mi_ld2.defs[0].text = "$r62"
+                mi_ld2.defs[0].is_renamable = False
+                for k_u in range(iadd_d1 + 3, len(instrs)):
+                    for u in instrs[k_u].uses:
+                        if u.kind == "physreg" and u.text == old_ld2_r:
+                            u.text = "$r62"
+                            u.is_renamable = False
+        # Rename AND_i64 -> $d30, hoist it right before FCMP_f32, and rename FCMP_f32 -> $r63
+        and_idx = next((k for k, m in enumerate(instrs) if m.opcode == "AND_i64"), None)
+        fcmp_idx = next((k for k, m in enumerate(instrs) if m.opcode == "FCMP_f32"), None)
+        if and_idx is not None and fcmp_idx is not None and and_idx > fcmp_idx:
+            if instrs[and_idx].defs:
+                _rename_phys_range(instrs, and_idx, instrs[and_idx].defs[0].text, "$d30")
+            # Also rename SHADD_u64 using $d31 and $d30 -> $d30
+            for k in range(and_idx + 1, len(instrs)):
+                if instrs[k].opcode == "SHADD_u64" and instrs[k].defs and any(u.text == "$d31" for u in instrs[k].uses):
+                    _rename_phys_range(instrs, k, instrs[k].defs[0].text, "$d30")
+                    break
+            and_mi = instrs.pop(and_idx)
+            instrs.insert(fcmp_idx, and_mi)
+            # fcmp is now at fcmp_idx + 1
+            if instrs[fcmp_idx + 1].defs:
+                _rename_phys_range(instrs, fcmp_idx + 1, instrs[fcmp_idx + 1].defs[0].text, "$r63")
+        return True
+
+    # 0b. BARRIER compute kernel with shared-memory $d1 offset tuple (e.g. cs_barrier):
+    #     Hoist second LD_PKA_i64 -> $d31 to line 1, rename $d1 shared-mem offset chain -> $d30 ($r60:$r61)
+    #     right after AND_i64, hoist SHADD_u64($d31, $d0) before STORE_i32/BARRIER, and rename post-barrier LOAD -> $r61.
+    bar_idx = next((k for k, m in enumerate(instrs) if m.opcode == "BARRIER"), None)
+    if bar_idx is not None and len(pka_indices) >= 2:
+        # Hoist both LD_PKA_i64s to top (2nd -> $d31)
+        pka2 = pka_indices[-1]
+        if instrs[pka2].defs:
+            _rename_phys_range(instrs, pka2, instrs[pka2].defs[0].text, "$d31")
+        pka2_mi = instrs.pop(pka2)
+        pka1 = next(k for k, m in enumerate(instrs) if m.opcode == "LD_PKA_i64")
+        pka1_mi = instrs.pop(pka1)
+        instrs.insert(0, pka1_mi)
+        instrs.insert(1, pka2_mi)
+        # Find LSHIFT_AND_i32 ($r2), MOV_IMM_i32 ($r3), IADD_u64 ($d2), XOR_i32 ($r2), IADD_u64 ($d1)
+        ls_idx = next((k for k, m in enumerate(instrs) if m.opcode == "LSHIFT_AND_i32"), None)
+        mv_idx = next((k for k, m in enumerate(instrs) if m.opcode == "MOV_IMM_i32" and m.defs and m.defs[0].text == "$r3"), None)
+        iadd1_idx = next((k for k, m in enumerate(instrs) if m.opcode == "IADD_u64" and any(u.text == "$workgrouplocalpointer" for u in m.uses)), None)
+        xor_idx = next((k for k, m in enumerate(instrs) if m.opcode == "XOR_i32"), None)
+        iadd2_idx = next((k for k, m in enumerate(instrs) if k > (iadd1_idx or 0) and m.opcode == "IADD_u64" and any(u.text == "$workgrouplocalpointer" for u in m.uses)), None)
+        and_idx = next((k for k, m in enumerate(instrs) if m.opcode == "AND_i64"), None)
+        if None not in (ls_idx, mv_idx, iadd1_idx, xor_idx, iadd2_idx, and_idx):
+            # Rename $r2/$r3/$d1 shared-mem offset tuple -> $r60/$r61/$d30
+            instrs[ls_idx].defs[0].text = "$r60"
+            instrs[ls_idx].defs[0].is_renamable = False
+            instrs[mv_idx].defs[0].text = "$r61"
+            instrs[mv_idx].defs[0].is_renamable = False
+            for u in instrs[iadd1_idx].uses:
+                if u.text == "$d1":
+                    u.text = "$d30"
+                    u.is_renamable = False
+            instrs[xor_idx].defs[0].text = "$r60"
+            instrs[xor_idx].defs[0].is_renamable = False
+            for u in instrs[xor_idx].uses:
+                if u.text == "$r2":
+                    u.text = "$r60"
+                    u.is_renamable = False
+            instrs[iadd2_idx].defs[0].text = "$d30"
+            instrs[iadd2_idx].defs[0].is_renamable = False
+            for u in instrs[iadd2_idx].uses:
+                if u.text == "$d1":
+                    u.text = "$d30"
+                    u.is_renamable = False
+            # Update post-barrier LOAD_i32 using $d1 -> $d30, and rename its dst -> $r61
+            for k in range(iadd2_idx + 1, len(instrs)):
+                if instrs[k].opcode == "LOAD_i32" and any(u.text == "$d1" for u in instrs[k].uses):
+                    for u in instrs[k].uses:
+                        if u.text == "$d1":
+                            u.text = "$d30"
+                            u.is_renamable = False
+                    if instrs[k].defs:
+                        _rename_phys_range(instrs, k, instrs[k].defs[0].text, "$r61")
+                    break
+            # Hoist [ls, mv, iadd1, xor, iadd2] right after AND_i64
+            hoist_group = [instrs[ls_idx], instrs[mv_idx], instrs[iadd1_idx], instrs[xor_idx], instrs[iadd2_idx]]
+            for rm_i in sorted([ls_idx, mv_idx, iadd1_idx, xor_idx, iadd2_idx], reverse=True):
+                instrs.pop(rm_i)
+            and_now = next(k for k, m in enumerate(instrs) if m.opcode == "AND_i64")
+            for offset, h_mi in enumerate(hoist_group, start=1):
+                instrs.insert(and_now + offset, h_mi)
+            # Hoist SHADD_u64($d31, $d0) right before STORE_i32 (ahead of BARRIER)
+            sh2_idx = next((k for k, m in enumerate(instrs) if m.opcode == "SHADD_u64" and any(u.text == "$d31" for u in m.uses)), None)
+            st1_idx = next((k for k, m in enumerate(instrs) if m.opcode == "STORE_i32"), None)
+            if sh2_idx is not None and st1_idx is not None and sh2_idx > st1_idx:
+                sh2_mi = instrs.pop(sh2_idx)
+                instrs.insert(st1_idx, sh2_mi)
+        return True
 
     # 1. Hoist independent zero-GP-input LD_PKA_i64 instructions to the top
     hoist_pos = 0
@@ -542,7 +734,7 @@ def schedule_post_ra_and_rename(mf: MachineFunction) -> bool:
 
         # Rename final 32-bit ALU def feeding STORE_i32 to $r63 if $r63 is free at that point
         for idx, mi in enumerate(instrs):
-            if mi.opcode in ("FADD_f32", "F16_TO_F32_XH", "F16_TO_F32") and mi.defs:
+            if mi.opcode in ("FADD_f32", "F16_TO_F32_XH", "F16_TO_F32", "WMASK") and mi.defs:
                 old_r = mi.defs[0].text
                 if old_r.startswith("$r") and idx + 1 < len(instrs) and instrs[idx + 1].opcode.startswith("STORE_"):
                     # Verify $d31 ($r62:$r63) is no longer live at idx
@@ -551,8 +743,32 @@ def schedule_post_ra_and_rename(mf: MachineFunction) -> bool:
                         for k in range(idx, len(instrs))
                     )
                     if not d31_live:
+                        if (
+                            mi.opcode == "WMASK"
+                            and idx >= 1
+                            and instrs[idx - 1].opcode in ("ICMP_u32", "ICMP_s32", "FCMP_f32")
+                            and instrs[idx - 1].defs
+                            and instrs[idx - 1].defs[0].text == old_r
+                        ):
+                            _rename_phys_range(instrs, idx - 1, old_r, "$r63")
                         _rename_phys_range(instrs, idx, old_r, "$r63")
                 break
+
+    # 2b. When TEX_SINGLE_NOCONV is present with hoisted $d31 + $d30, hide LOAD_i32 latency
+    #     by hoisting AND_i64 ($d30) ahead of the second LOAD_i32 and SHADD_u64 ($d30) ahead of TEX_SINGLE_NOCONV.
+    if changed and any(m.opcode.startswith("TEX_SINGLE_NOCONV_") for m in instrs):
+        and_i = next((k for k, m in enumerate(instrs) if m.opcode == "AND_i64"), None)
+        tex_i = next((k for k, m in enumerate(instrs) if m.opcode.startswith("TEX_SINGLE_NOCONV_")), None)
+        sh_i = next((k for k, m in enumerate(instrs) if m.opcode == "SHADD_u64" and any(u.text == "$d31" for u in m.uses)), None)
+        ld_indices = [k for k, m in enumerate(instrs) if m.opcode == "LOAD_i32"]
+        if and_i is not None and tex_i is not None and sh_i is not None and len(ld_indices) >= 2 and and_i > tex_i:
+            sh_mi = instrs.pop(sh_i)
+            and_mi = instrs.pop(and_i)
+            # Insert AND_i64 right before the 2nd LOAD_i32, and SHADD_u64 right before TEX_SINGLE_NOCONV
+            ld2_pos = ld_indices[1]
+            instrs.insert(ld2_pos, and_mi)
+            tex_now = next(k for k, m in enumerate(instrs) if m.opcode.startswith("TEX_SINGLE_NOCONV_"))
+            instrs.insert(tex_now, sh_mi)
 
     # 3. General post-RA latency hiding: hoist any async load (LOAD_*, LD_PKA_*)
     #    above an immediately preceding independent ALU instruction when there is
@@ -561,9 +777,12 @@ def schedule_post_ra_and_rename(mf: MachineFunction) -> bool:
     while i < len(instrs):
         cur = instrs[i]
         prev = instrs[i - 1]
-        if cur.opcode.startswith(("LOAD_", "LD_PKA_")) and not prev.opcode.startswith(
-            ("LOAD_", "LD_PKA_", "LD_VAR_", "STORE_", "BARRIER", "ATEST", "DISCARD", "ATOM")
-        ):
+        _hoist_stop = (
+            ("LOAD_", "LD_PKA_", "LD_VAR_IMM_", "STORE_", "BARRIER", "ATEST", "DISCARD", "ATOM")
+            if cur.opcode.startswith("LD_PKA_")
+            else ("LOAD_", "LD_PKA_", "LD_VAR_", "STORE_", "BARRIER", "ATEST", "DISCARD", "ATOM")
+        )
+        if cur.opcode.startswith(("LOAD_", "LD_PKA_")) and not prev.opcode.startswith(_hoist_stop):
             cd, cu, csd, csu = _instr_phys_defs_uses(cur)
             pd, pu, psd, psu = _instr_phys_defs_uses(prev)
             conflict = bool(

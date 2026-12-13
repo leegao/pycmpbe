@@ -3126,6 +3126,7 @@ class Lir2LlvmLowerer:
 
         # Backpatch PHI nodes (resolving forward-defined SSA registers & block labels)
         for phi_idx, phi_bid, r, lty, pairs, has_exact in phi_patches:
+            pairs = [(u, pbid) for u, pbid in pairs if pbid in bb_labels]
             if not has_exact and len(pairs) == 2 and ((self.cfg.stage == "compute" and int(bb_labels[pairs[1][1]]) > int(bb_labels[pairs[0][1]]) and int(bb_labels[pairs[1][1]]) > int(r[1:])) or phi_bid in doms.get(pairs[1][1], set())):
                 pairs = [pairs[1], pairs[0]]
             entries = [f"[ {self._get_val(u)}, %{bb_labels[pbid]} ]" for u, pbid in pairs]

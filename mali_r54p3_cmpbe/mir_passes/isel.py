@@ -64,7 +64,7 @@ _LOAD_RE = re.compile(
     r"^load\s+(?:volatile\s+)?(.+?),\s+(.+?)\s+(%\S+)(.*)$"
 )
 _STORE_RE = re.compile(
-    r"^store\s+(?:volatile\s+)?(.+?)\s+(%\S+|[^,]+),\s+(.+?)\s+(%\S+)(.*)$"
+    r"^store\s+(?:volatile\s+)?(<[^>]+>|\S+)\s+(%\S+|[^,]+),\s+(.+?)\s+(%\S+)(.*)$"
 )
 _ATOMICRMW_RE = re.compile(
     r"^atomicrmw\s+(\w+)\s+(.+?)\s+(%\S+),\s+(.+?)\s+(\S+)\s+(\w+)(.*)$"
@@ -510,10 +510,77 @@ class ValhallDAGToDAGISel:
                     )
                     return v_out
 
-        m = re.match(r"^getelementptr\s+(?:inbounds\s+)?i8,\s+i8\s+addrspace\(\d+\)\*\s+(%\d+),\s+i64\s+(%\d+|\d+)$", inst.raw_rhs)
+        m_arr = re.match(r"^getelementptr\s+(?:inbounds\s+)?\[\d+\s+x\s+i8\],\s+\[\d+\s+x\s+i8\](?:\s+addrspace\(\d+\))?\*\s+(%\d+),\s+i64\s+0,\s+i64\s+(%\d+|\d+)$", inst.raw_rhs)
+        if m_arr:
+            base_v = self._lower_val(mbb, m_arr.group(1))
+            off_s = m_arr.group(2)
+            if off_s.isdigit():
+                byte_off = int(off_s)
+                if byte_off == 0:
+                    return base_v
+                lo_v = self._emit_mov_imm32(mbb, byte_off & 0xFFFFFFFF)
+                hi_v = self._emit_mov_imm32(mbb, (byte_off >> 32) & 0xFFFFFFFF)
+                v_seq = self.mf.new_vreg("gp64regs")
+                self._emit(
+                    mbb, "REG_SEQUENCE", [_vreg_op(v_seq, "gp64regs", is_def=True)],
+                    [_vreg_op(lo_v, "gpregs"), _subreg_op("subreg_0"), _vreg_op(hi_v, "gpregs"), _subreg_op("subreg_1")],
+                )
+                v_out = self.mf.new_vreg("gp64regs")
+                self._emit(
+                    mbb, "IADD_u64", [_vreg_op(v_out, "gp64regs", is_def=True)],
+                    [_vreg_op(base_v, "gp64regs"), _imm_op(0), _vreg_op(v_seq, "gp64regs"), _imm_op(0), _imm_op(0)],
+                )
+                return v_out
+            off_v = self._lower_val(mbb, off_s)
+            v_out = self.mf.new_vreg("gp64regs")
+            self._emit(
+                mbb, "IADD_u64", [_vreg_op(v_out, "gp64regs", is_def=True)],
+                [_vreg_op(base_v, "gp64regs"), _imm_op(0), _vreg_op(off_v, "gp64regs"), _imm_op(0), _imm_op(0)],
+            )
+            return v_out
+
+        m = re.match(r"^getelementptr\s+(?:inbounds\s+)?(.+?),\s+.+?\s+(?:addrspace\(\d+\))?\*\s+(%\d+),\s+i64\s+(%\d+|\d+)$", inst.raw_rhs)
         if not m:
             raise ValueError(f"Unsupported GEP: {inst.raw_rhs}")
-        base_ll, off_ll = m.group(1), m.group(2)
+        elem_ty_str, base_ll, off_ll = m.group(1).strip(), m.group(2), m.group(3)
+        _elem_shift = {
+            "i8": 0,
+            "i16": 1, "half": 1,
+            "i32": 2, "float": 2, "<2 x i16>": 2, "<2 x half>": 2, "<4 x i8>": 2,
+            "i64": 3, "double": 3, "<2 x i32>": 3, "<2 x float>": 3, "<4 x i16>": 3, "<4 x half>": 3,
+            "<4 x i32>": 4, "<4 x float>": 4, "<2 x i64>": 4,
+        }.get(elem_ty_str, 0)
+        if _elem_shift > 0:
+            base_v = self._lower_val(mbb, base_ll)
+            if off_ll.isdigit():
+                byte_off = int(off_ll) << _elem_shift
+                lo_v = self._emit_mov_imm32(mbb, byte_off & 0xFFFFFFFF)
+                hi_v = self._emit_mov_imm32(mbb, (byte_off >> 32) & 0xFFFFFFFF)
+                v_seq = self.mf.new_vreg("gp64regs")
+                self._emit(
+                    mbb, "REG_SEQUENCE", [_vreg_op(v_seq, "gp64regs", is_def=True)],
+                    [_vreg_op(lo_v, "gpregs"), _subreg_op("subreg_0"), _vreg_op(hi_v, "gpregs"), _subreg_op("subreg_1")],
+                )
+                v_out = self.mf.new_vreg("gp64regs")
+                self._emit(
+                    mbb, "IADD_u64", [_vreg_op(v_out, "gp64regs", is_def=True)],
+                    [_vreg_op(base_v, "gp64regs"), _imm_op(0), _vreg_op(v_seq, "gp64regs"), _imm_op(0), _imm_op(0)],
+                )
+                return v_out
+            idx_v = self._lower_val(mbb, off_ll)
+            idx_rc = self.mf.vreg_classes.get(idx_v, "gp64regs")
+            v_out = self.mf.new_vreg("gp64regs")
+            if idx_rc == "gpregs":
+                self._emit(
+                    mbb, "SHADD_XXRX_u64", [_vreg_op(v_out, "gp64regs", is_def=True)],
+                    [_vreg_op(base_v, "gp64regs"), _imm_op(0), _vreg_op(idx_v, "gpregs"), _imm_op(0), _imm_op(_elem_shift), _imm_op(0), _imm_op(0)],
+                )
+            else:
+                self._emit(
+                    mbb, "SHADD_u64", [_vreg_op(v_out, "gp64regs", is_def=True)],
+                    [_vreg_op(base_v, "gp64regs"), _imm_op(0), _vreg_op(idx_v, "gp64regs"), _imm_op(0), _imm_op(_elem_shift), _imm_op(0), _imm_op(0)],
+                )
+            return v_out
         off_inst = self.fn.inst_by_lhs.get(off_ll)
 
         # Pattern 1: off = shl i64 (zext i32/i16 %g to i64), K
@@ -650,6 +717,8 @@ class ValhallDAGToDAGISel:
                 return v_ud
             if v_s == "zeroinitializer":
                 return self._emit_mov_imm32(mbb, 0)
+            if v_s.startswith("0xH"):
+                return self._emit_mov_imm32(mbb, int(v_s[3:], 16))
             if v_s in ("true", "false"):
                 return self._emit_mov_imm32(mbb, 1 if v_s == "true" else 0)
             if re.match(r"^-?\d+$", v_s):
@@ -1134,7 +1203,7 @@ class ValhallDAGToDAGISel:
 
             if intr.startswith("llvm.bifrost.texture."):
                 args = _split_top_level_commas(inst.args_str)
-                if len(args) in (5, 6, 7):
+                if len(args) >= 5:
                     _, u_s = _strip_type_prefix(args[0])
                     _, v_s = _strip_type_prefix(args[1])
                     _, fl_s = _strip_type_prefix(args[2])
@@ -1223,7 +1292,7 @@ class ValhallDAGToDAGISel:
                         75002112: ("TEX_SINGLE_CONV_i128_i64", "gp128regs", 45099082106884),
                         75264256: ("TEX_SINGLE_CONV_i128_i96", "gp128regs", 23083028779943941),
                     }
-                    coord_bits = {5: "i64", 6: "i96", 7: "i128"}[len(args)]
+                    coord_bits = {5: "i64", 6: "i96", 7: "i128", 8: "i128"}.get(len(args), "i128")
                     out_rc_def = "gp64regs" if ".v2f32." in intr else ("gp96regs" if ".v3f32." in intr else "gp128regs")
                     out_bits = {"gp64regs": "i64", "gp96regs": "i96", "gp128regs": "i128"}[out_rc_def]
                     conv_tag = "CONV" if is_conv else "NOCONV"
@@ -1820,6 +1889,78 @@ class ValhallDAGToDAGISel:
                         )
                         return v_out
 
+        if op == "mul":
+            mm16 = re.match(r"^mul\s+(?:(?:nuw|nsw)\s+)*i16\s+([^,]+),\s+(.+)$", inst.raw_rhs)
+            if mm16:
+                av = self._lower_val(mbb, mm16.group(1).strip())
+                bv = self._lower_val(mbb, mm16.group(2).strip())
+                v_out = self.mf.new_vreg("gp16regs")
+                self._emit(
+                    mbb, "IMUL_v2i16", [_vreg_op(v_out, "gp16regs", is_def=True)],
+                    [_vreg_op(av, "gp16regs"), _imm_op(0), _vreg_op(bv, "gp16regs"), _imm_op(0), _imm_op(0)],
+                )
+                return v_out
+
+        if op == "alloca":
+            lo_v = self.mf.new_vreg("gpregs")
+            hi_v = self.mf.new_vreg("gpregs")
+            self._emit(mbb, "MOV_i32", [_vreg_op(lo_v, "gpregs", is_def=True)], [_phys_op("$threadlocalpointerw0"), _imm_op(0), _imm_op(0)])
+            self._emit(mbb, "MOV_i32", [_vreg_op(hi_v, "gpregs", is_def=True)], [_phys_op("$threadlocalpointerw1"), _imm_op(0), _imm_op(0)])
+            v_out = self.mf.new_vreg("gp64regs")
+            self._emit(
+                mbb, "REG_SEQUENCE", [_vreg_op(v_out, "gp64regs", is_def=True)],
+                [_vreg_op(lo_v, "gpregs"), _subreg_op("subreg_0"), _vreg_op(hi_v, "gpregs"), _subreg_op("subreg_1")],
+            )
+            return v_out
+
+        if op == "call" and inst.intrinsic in ("llvm.bifrost.fround.even.f32", "llvm.bifrost.fround.even.f16", "llvm.rint.f32", "llvm.roundeven.f32"):
+            _, a0 = _strip_type_prefix(inst.args_str)
+            sv = self._lower_val(mbb, a0)
+            v_out = self.mf.new_vreg("gpregs")
+            self._emit(mbb, "FROUND_f32", [_vreg_op(v_out, "gpregs", is_def=True)], [_vreg_op(sv, "gpregs"), _imm_op(0), _imm_op(0)])
+            return v_out
+
+        if op == "select":
+            msel_h = re.match(r"^select\s+i1\s+([^,]+),\s+half\s+([^,]+),\s+half\s+(.+)$", inst.raw_rhs)
+            if msel_h:
+                cv = self._lower_val(mbb, msel_h.group(1).strip())
+                tv = self._lower_val(mbb, msel_h.group(2).strip())
+                fv = self._lower_val(mbb, msel_h.group(3).strip())
+                v_out = self.mf.new_vreg("gp16regs")
+                self._emit(
+                    mbb, "CSEL_v2u16", [_vreg_op(v_out, "gp16regs", is_def=True)],
+                    [_vreg_op(cv, "gpregs"), _imm_op(0), _imm_op(0), _imm_op(0), _vreg_op(tv, "gp16regs"), _imm_op(0), _vreg_op(fv, "gp16regs"), _imm_op(0), _imm_op(235521)],
+                )
+                return v_out
+
+        if op == "call" and inst.intrinsic == "llvm.bifrost.get.sample.position.array":
+            v_out = self.mf.new_vreg("gp64regs")
+            self._emit(mbb, "COPY", [_vreg_op(v_out, "gp64regs", is_def=True)], [_phys_op("$samplepositionarray")])
+            return v_out
+
+        if op == "shl":
+            msh64 = re.match(r"^shl\s+(?:(?:nuw|nsw)\s+)*i64\s+([^,]+),\s+(.+)$", inst.raw_rhs)
+            if msh64:
+                av = self._lower_val(mbb, msh64.group(1).strip())
+                bv = self._lower_val(mbb, msh64.group(2).strip())
+                v_out = self.mf.new_vreg("gp64regs")
+                self._emit(
+                    mbb, "LSHIFT_OR_i64", [_vreg_op(v_out, "gp64regs", is_def=True)],
+                    [_vreg_op(av, "gp64regs"), _imm_op(0), _vreg_op(bv, "gpregs"), _imm_op(0), _imm_op(0), _imm_op(0), _imm_op(0)],
+                )
+                return v_out
+
+        if op == "sext":
+            msx = re.match(r"^sext\s+i(?:16|32)\s+([^\s]+)\s+to\s+i64$", inst.raw_rhs)
+            if msx:
+                sv = self._lower_val(mbb, msx.group(1).strip())
+                v_out = self.mf.new_vreg("gp64regs")
+                self._emit(
+                    mbb, "S32_TO_S64", [_vreg_op(v_out, "gp64regs", is_def=True)],
+                    [_vreg_op(sv, "gpregs"), _imm_op(0), _imm_op(0)],
+                )
+                return v_out
+
         raise NotImplementedError(f"ValhallDAGToDAGISel: unhandled LLVM instruction: {inst.raw_line}")
 
     def _should_schedule_store_val_first(self, val_ll: str) -> bool:
@@ -1974,7 +2115,49 @@ class ValhallDAGToDAGISel:
                 if mc:
                     t_id = self.label_to_mbb[mc.group(2)]
                     f_id = self.label_to_mbb[mc.group(3)]
-                    mbb.successors = [f"%bb.{t_id}(0x40000000)", f"%bb.{f_id}(0x40000000); %bb.{t_id}(0.00%), %bb.{f_id}(0.00%)"]
+                    t_w, f_w = 0x40000000, 0x40000000
+                    # LLVM BranchProbabilityInfo: calcReturnHeuristics / calcZeroHeuristics (12/32 vs 20/32)
+                    def _is_ret_bb(bid: int) -> bool:
+                        ins = self.fn.blocks[bid].insts
+                        return bool(ins) and ins[-1].opcode == "ret"
+                    t_ret, f_ret = _is_ret_bb(t_id), _is_ret_bb(f_id)
+                    if t_ret != f_ret:
+                        # Exclude simple diamond `if (c) { ... } ret` where other arm jumps directly to ret block
+                        other_id = f_id if t_ret else t_id
+                        ret_id = t_id if t_ret else f_id
+                        other_ins = self.fn.blocks[other_id].insts
+                        other_jumps_to_ret = (
+                            bool(other_ins)
+                            and other_ins[-1].opcode == "br"
+                            and other_ins[-1].raw_rhs == f"br label %{self.fn.blocks[ret_id].label}"
+                        )
+                        if not other_jumps_to_ret:
+                            if t_ret:
+                                t_w, f_w = 0x30000000, 0x50000000
+                            else:
+                                t_w, f_w = 0x50000000, 0x30000000
+                    else:
+                        # Exact LLVM BranchProbabilityInfo::calcZeroHeuristics (ZH_TAKEN=20, ZH_NONTAKEN=12 -> 0x50000000 / 0x30000000)
+                        cond_inst = self.fn.inst_by_lhs.get(mc.group(1))
+                        if cond_inst is not None and cond_inst.opcode == "icmp":
+                            m_ic = re.match(r"^icmp\s+(\w+)\s+i\d+\s+[^,]+,\s+(-?\d+)$", cond_inst.raw_rhs)
+                            if m_ic:
+                                pred, rhs_c = m_ic.group(1), int(m_ic.group(2))
+                                if (
+                                    (pred == "eq" and rhs_c in (0, -1))
+                                    or (pred in ("slt", "sle") and rhs_c == 0)
+                                    or (pred == "slt" and rhs_c == 1)
+                                    or (pred == "ugt" and rhs_c == 0 and False)
+                                ):
+                                    t_w, f_w = 0x30000000, 0x50000000
+                                elif (
+                                    (pred == "ne" and rhs_c in (0, -1))
+                                    or (pred in ("sgt", "sge") and rhs_c == 0)
+                                    or (pred == "sgt" and rhs_c == -1)
+                                    or (pred == "sge" and rhs_c == 1)
+                                ):
+                                    t_w, f_w = 0x50000000, 0x30000000
+                    mbb.successors = [f"%bb.{t_id}(0x{t_w:08x})", f"%bb.{f_id}(0x{f_w:08x}); %bb.{t_id}(0.00%), %bb.{f_id}(0.00%)"]
                     preds_map[t_id].append(bb_idx)
                     preds_map[f_id].append(bb_idx)
                 elif mu:
@@ -2021,6 +2204,25 @@ class ValhallDAGToDAGISel:
                 if inst.opcode == "store":
                     ms = _STORE_RE.match(inst.raw_rhs)
                     if not ms:
+                        mbc = re.match(
+                            r"^store\s+(?:volatile\s+)?(<[^>]+>|\S+)\s+(%\d+|[^,]+),\s+.+?\s+addrspace\((\d+)\)\*\s+bitcast\s*\(.*?@([A-Za-z0-9_.$]+).*?\)",
+                            inst.raw_rhs,
+                        )
+                        if mbc:
+                            st_ty, val_ll, as_num, gsym = mbc.group(1), mbc.group(2).strip(), int(mbc.group(3)), mbc.group(4)
+                            val_v = self._lower_val(mbb, val_ll)
+                            ptr_v = self.mf.new_vreg("gp64regs")
+                            self._emit(
+                                mbb, "COPY", [_vreg_op(ptr_v, "gp64regs", is_def=True)],
+                                [_phys_op("$workgrouplocalpointer" if as_num == 3 else "$threadlocalpointer")],
+                            )
+                            mem = f"(store (s32) into %{gsym}, addrspace {as_num})"
+                            self._emit(
+                                mbb, "STORE_i32", [],
+                                [_vreg_op(val_v, "gpregs"), _imm_op(0), _vreg_op(ptr_v, "gp64regs"), _imm_op(0), _imm_op(0), _imm_op(0), _imm_op(0)],
+                                mem=mem,
+                            )
+                            continue
                         raise ValueError(f"Unsupported store: {inst.raw_rhs}")
                     val_ll = ms.group(2).strip()
                     ptr_ll = inst.mem_ptr or ""

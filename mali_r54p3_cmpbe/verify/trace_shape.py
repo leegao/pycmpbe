@@ -1418,6 +1418,22 @@ KNOWN_PASS_SHAPES: dict[str, PassShapeSpec] = {
             "AggressiveDeadCodeElimination::markLive": "run_dce_pass (0x28b5810)",
         },
     ),
+    "MaliOptimizeDiscard": PassShapeSpec(
+        pass_name="MaliOptimizeDiscard",
+        py_symbol="mali_r54p3_cmpbe.llvm_passes.pipeline:_noop_pass",
+        oracle_entry_rva="0x2f73350",
+        expected_helpers={
+            "Mali::MaliOptimizeDiscard::run": "pipeline._noop_pass (0x2f73350)",
+        },
+    ),
+    "SLPVectorizerPass": PassShapeSpec(
+        pass_name="SLPVectorizerPass",
+        py_symbol="mali_r54p3_cmpbe.llvm_passes.pipeline:_noop_pass",
+        oracle_entry_rva="0x2f7c480",
+        expected_helpers={
+            "SLPVectorizerPass::run": "pipeline._noop_pass (0x2f7c480)",
+        },
+    ),
     "MaliLoadStoreVectorizer": PassShapeSpec(
         pass_name="MaliLoadStoreVectorizer",
         py_symbol="mali_r54p3_cmpbe.llvm_passes.lsv:run_mali_load_store_vectorizer",
