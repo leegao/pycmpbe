@@ -412,6 +412,7 @@ def schedule_and_renumber_function(
     fixed_vregs: Set[int],
     bb_order: Optional[List[int]] = None,
     bb_liveins: Optional[Dict[int, List[int]]] = None,
+    bb_phi_consts: Optional[Dict[int, List[int]]] = None,
 ) -> None:
     """Schedule every MBB in ``mf`` and renumber local + per-BB live-in vregs in EmitSchedule order.
 
@@ -432,58 +433,31 @@ def schedule_and_renumber_function(
         v: rc for v, rc in mf.vreg_classes.items() if v in fixed_vregs
     }
 
-    # All live-ins discovered per BB are renumbered at the start of their discovering BB
-    # (matching LLVM SelectionDAG::Legalize -> EmitSchedule per BB).
+    # All live-ins and HandlePHINodesInSuccessorBlocks constants discovered per BB
+    # are renumbered at the start of their discovering BB (matching LLVM
+    # SelectionDAGBuilder::HandlePHINodesInSuccessorBlocks -> SelectionDAG::Legalize -> EmitSchedule).
+    bb_pc = bb_phi_consts or {}
     all_bb_li: Set[int] = set()
     for vs in bb_li.values():
         all_bb_li.update(vs)
-    skip_in_body = fixed_vregs | all_bb_li
+    all_bb_pc: Set[int] = set()
+    for vs in bb_pc.values():
+        all_bb_pc.update(vs)
+    skip_in_body = fixed_vregs | all_bb_li | all_bb_pc
 
-    # Order each BB's newly discovered live-ins by root-down right-to-left use order
-    # (matching SelectionDAGLegalize::LegalizeDAG's stack worklist traversal).
     old_to_phys: Dict[int, str] = {v: phys for phys, v in mf.live_ins}
     ordered_live_ins: List[Tuple[str, int]] = []
     seen_li_ordered: Set[int] = set()
 
     for bb_idx in order:
-        raw_li = bb_li.get(bb_idx, [])
-        if len(raw_li) > 1:
-            raw_set = set(raw_li)
-            mbb_ins = mf.blocks[bb_idx].instrs
-            def_map: Dict[int, MachineInstr] = {}
-            for mi in mbb_ins:
-                if _is_entry_phys_copy(mi):
-                    continue
-                for d in mi.defs:
-                    if d.kind == "vreg" and d.vreg is not None:
-                        def_map[d.vreg] = mi
-            discovered: List[int] = []
-            visited_v: Set[int] = set()
-
-            def _dfs_rtl(mi: MachineInstr) -> None:
-                for u in reversed(mi.uses):
-                    if u.kind != "vreg" or u.vreg is None:
-                        continue
-                    v = u.vreg
-                    if v in raw_set:
-                        if v not in discovered:
-                            discovered.append(v)
-                    elif v in def_map and v not in visited_v:
-                        visited_v.add(v)
-                        _dfs_rtl(def_map[v])
-
-            for mi in reversed(mbb_ins):
-                if _is_entry_phys_copy(mi):
-                    continue
-                _dfs_rtl(mi)
-            for lv in raw_li:
-                if lv not in discovered:
-                    discovered.append(lv)
-            bb_li_ordered = discovered
-        else:
-            bb_li_ordered = raw_li
-
-        for lv in bb_li_ordered:
+        for pv in bb_pc.get(bb_idx, []):
+            if pv not in vreg_map:
+                while next_id in fixed_vregs:
+                    next_id += 1
+                vreg_map[pv] = next_id
+                new_classes[next_id] = mf.vreg_classes.get(pv, "gpregs")
+                next_id += 1
+        for lv in bb_li.get(bb_idx, []):
             if lv not in vreg_map:
                 while next_id in fixed_vregs:
                     next_id += 1
