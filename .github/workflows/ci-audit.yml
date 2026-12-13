@@ -149,7 +149,7 @@ jobs:
             {
               echo "### \`${short}\`"
               echo '```text'
-              head -n 60 "$log"
+              head -n 500 "$log"
               echo '```'
             } >> "$GITHUB_STEP_SUMMARY"
           done
