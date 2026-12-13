@@ -2826,6 +2826,62 @@ def _run_mali_ic_once(ir_text: str, allow_bc_commute: bool = True, after_pilot: 
         if _cyc_cloned:
             new_work = [sub for ln in new_work for sub in ln.split("\n") if sub]
 
+    # 2c2. Upstream InstCombinerImpl::FoldOpIntoSelect (0x2260d50) for BitCastInst i32 -> float:
+    #      bitcast i32 (select i1 %C, i32 TV, i32 FV) to float (single-use select, >=1 ConstantInt arm)
+    #      -> bitcast non-const arm to float + select i1 %C, float TV_f, float FV_f
+    _fios_uses = _count_uses(new_work)
+    _fios_sels: dict[str, tuple[int, str, str, str]] = {}
+    _fios_sel_re = re.compile(r"^(%[a-zA-Z0-9_.]+)\s*=\s*select\s+i1\s+(%[a-zA-Z0-9_.]+),\s*i32\s+([^,]+),\s*i32\s+(.+)$")
+    _fios_bc_re = re.compile(r"^(%[a-zA-Z0-9_.]+)\s*=\s*bitcast\s+i32\s+(%[a-zA-Z0-9_.]+)\s+to\s+float$")
+    for _fi, _fl in enumerate(new_work):
+        _ms = _fios_sel_re.match(_fl.strip())
+        if _ms:
+            _fios_sels[_ms.group(1)] = (_fi, _ms.group(2), _ms.group(3).strip(), _ms.group(4).strip())
+    _fios_changed = False
+    for _fi, _fl in enumerate(new_work):
+        _mb = _fios_bc_re.match(_fl.strip())
+        if not _mb:
+            continue
+        _bdst, _bsrc = _mb.groups()
+        if _bsrc not in _fios_sels or _fios_uses.get(_bsrc, 0) != 1:
+            continue
+        _sli, _sc, _stv, _sfv = _fios_sels[_bsrc]
+        _tv_c = re.match(r"^-?\d+$", _stv) is not None
+        _fv_c = re.match(r"^-?\d+$", _sfv) is not None
+        if not (_tv_c ^ _fv_c):
+            continue
+        _const_str = _stv if _tv_c else _sfv
+        _var_str = _sfv if _tv_c else _stv
+        if not _var_str.startswith("%"):
+            continue
+        _cf32 = _i32_const_to_f32_str(_const_str)
+        if _cf32 is None:
+            continue
+        _tmp_bc = f"%_fios_bc_{_fi}"
+        _ftv = _cf32 if _tv_c else _tmp_bc
+        _ffv = _tmp_bc if _tv_c else _cf32
+        new_work[_sli] = ""
+        new_work[_fi] = f"  {_tmp_bc} = bitcast i32 {_var_str} to float\n  {_bdst} = select i1 {_sc}, float {_ftv}, float {_ffv}"
+        _fios_changed = True
+        changed = True
+    if _fios_changed:
+        new_work = [sub for ln in new_work for sub in ln.split("\n") if sub]
+
+    # 2c3. Upstream InstCombinerImpl::visitSelectInst (select i1 A, i1 B, i1 false -> and i1 A, B
+    #      when B is guaranteed not to be poison, e.g. fcmp without nnan/ninf).
+    _non_poison_i1: set[str] = set()
+    for _fl in new_work:
+        _fs = _fl.strip()
+        _mfc = re.match(r"^(%[a-zA-Z0-9_.]+)\s*=\s*fcmp\s+(.+)$", _fs)
+        if _mfc and not re.search(r"\b(?:nnan|ninf)\b", _mfc.group(2)):
+            _non_poison_i1.add(_mfc.group(1))
+    _s2a_re = re.compile(r"^(%[a-zA-Z0-9_.]+)\s*=\s*select\s+i1\s+(%[a-zA-Z0-9_.]+),\s*i1\s+(%[a-zA-Z0-9_.]+),\s*i1\s+false$")
+    for _fi, _fl in enumerate(new_work):
+        _ms2a = _s2a_re.match(_fl.strip())
+        if _ms2a and _ms2a.group(3) in _non_poison_i1:
+            new_work[_fi] = f"  {_ms2a.group(1)} = and i1 {_ms2a.group(2)}, {_ms2a.group(3)}"
+            changed = True
+
     # 2d. InstCombinerImpl::foldOpIntoPhi(BitCastInst):
     #     For `%bc = bitcast i32 %phi to float` where `%phi` has single use `%bc`,
     #     at least one incoming arm is poison/undef/const/bitcast(float->i32), and every

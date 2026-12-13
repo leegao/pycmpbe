@@ -368,6 +368,8 @@ def run_newpm_pipeline(
             cur_ir, _jt_ch = run_eliminate_dead_stores(cur_ir)
         elif pname == "MaliIC" and occ == 2:
             cur_ir, _jt_ch = run_mali_simplifycfg(cur_ir)
+        elif pname == "MaliPilotShader" and occ == 1 and occ_counts.get("LoopUnrollPass", 0) >= 1 and occ_counts.get("MaliIC", 0) < 2:
+            cur_ir, _jt_ch = run_mali_simplifycfg(cur_ir, allow_hoist=False)
         elif pname == "MaliUniformAllocation":
             cur_ir, _jt_ch = run_mali_hoist_atest(cur_ir)
         else:

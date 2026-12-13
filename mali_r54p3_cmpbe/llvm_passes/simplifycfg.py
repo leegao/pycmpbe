@@ -21,7 +21,7 @@ from mali_r54p3_cmpbe.llvm_passes.dce_gvn import _renumber_function_lines
 
 _HDR_RE = re.compile(r"^(\d+):\s*(?:;\s*preds\s*=\s*(.*))?$")
 _UNCOND_BR_RE = re.compile(r"^br\s+label\s+%(\d+)$")
-_COND_BR_RE = re.compile(r"^br\s+i1\s+([^,\s]+),\s*label\s+%(\d+),\s*label\s+%(\d+)$")
+_COND_BR_RE = re.compile(r"^br\s+i1\s+([^,\s]+),\s*label\s+%(\d+),\s*label\s+%(\d+)(?:,\s*!.*)?$")
 _PHI_RE = re.compile(r"^(%\d+)\s*=\s*phi\s+(.+?)\s+(\[.+\])$")
 _PHI_PAIR_RE = re.compile(r"\[\s*([^,\]]+?)\s*,\s*%(\d+)\s*\]")
 _DEF_RE = re.compile(r"^(%\d+)\s*=\s*(\S+)\s+(.*)$")
@@ -1002,7 +1002,15 @@ def _constant_fold_terminators_and_prune(
             new_insns.append(ins)
         blocks[bi] = (lbl, new_insns)
 
+    repl_map = dict(repls)
+    resolved_repls: list[tuple[str, str]] = []
     for old_r, new_v in repls:
+        seen_r = {old_r}
+        while new_v in repl_map and new_v not in seen_r:
+            seen_r.add(new_v)
+            new_v = repl_map[new_v]
+        resolved_repls.append((old_r, new_v))
+    for old_r, new_v in resolved_repls:
         pat = re.compile(rf"(?<!\w){re.escape(old_r)}(?!\w)")
         for bi, (lbl, insns) in enumerate(blocks):
             blocks[bi] = (
@@ -1049,7 +1057,7 @@ def _eliminate_duplicate_phis(blocks: list[tuple[str, list[str]]]) -> bool:
     return changed
 
 
-def run_mali_simplifycfg(ir_text: str, *, allow_speculate: bool = True) -> tuple[str, bool]:
+def run_mali_simplifycfg(ir_text: str, *, allow_speculate: bool = True, allow_hoist: bool = True) -> tuple[str, bool]:
     """Run upstream-equivalent SimplifyCFGOpt transformations on @__start."""
     m = re.search(r"(define void @__start\(\)[^{]*\{\n)(.*?)(\n\})", ir_text, re.S)
     if not m:
@@ -1104,7 +1112,7 @@ def run_mali_simplifycfg(ir_text: str, *, allow_speculate: bool = True) -> tuple
         if _try_fold_value_cmp_to_switch(blocks, orig_preds, pred_counts, by_lbl):
             changed = True
             continue
-        if _try_hoist_then_else_code_to_if(blocks, pred_counts, by_lbl):
+        if allow_hoist and _try_hoist_then_else_code_to_if(blocks, pred_counts, by_lbl):
             changed = True
             continue
         if _try_fold_branch_to_common_dest(blocks, orig_preds, pred_counts, by_lbl, next_id):
