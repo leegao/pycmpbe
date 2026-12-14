@@ -1988,6 +1988,7 @@ _V85_EXTRA_HELPERS: dict[str, dict[str, str]] = {
         "AggressiveDeadCodeElimination::performDeadCodeElimination": "run_adce_pass",
     },
     "MaliIndexAllocation": {
+        "Mali::MaliTexCombineAnalysisImpl::findTexRec": "run_mali_index_allocation (findTexRec)",
         "Mali::MaliTexCombineAnalysis::run": "run_mali_index_allocation (TexCombineAnalysis)",
         "Mali::MaliTexCombineResult::MaliTexCombineResult": "run_mali_index_allocation (TexCombineResult)",
         "MaliIndexAllocationImpl::run": "run_mali_index_allocation",

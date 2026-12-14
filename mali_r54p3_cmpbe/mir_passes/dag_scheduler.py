@@ -107,6 +107,7 @@ class _SUnit:
     is_phi_const_c2r: bool = False
     is_constant_like: bool = False
     is_schedule_high: bool = False
+    is_virtual: bool = False
     ext_vreg_uses: int = 0
     data_preds: List[int] = field(default_factory=list)
     chain_preds: List[int] = field(default_factory=list)
@@ -147,6 +148,9 @@ def _compute_sethi_ullman(units: List[_SUnit], def_to_su: Dict[int, int]) -> Non
     and increments Extra only when PredSU == MaxSU.
     """
     for su in units:
+        if su.is_virtual:
+            su.sethi_ullman = 0
+            continue
         if su.is_constant_like and not su.data_preds:
             su.sethi_ullman = 1
             continue
@@ -211,10 +215,13 @@ def _compute_depths_and_heights(units: List[_SUnit]) -> None:
         su.depth = d
 
     for su in reversed(units):
+        if su.is_virtual:
+            su.height = 0
+            continue
         lat = _sched_latency(su.instrs[-1])
         h = 0
         for s_idx in su.data_succs:
-            cand = units[s_idx].height + lat
+            cand = units[s_idx].height + (0 if units[s_idx].is_virtual else lat)
             if cand > h:
                 h = cand
         for s_idx in su.chain_succs:
@@ -238,7 +245,7 @@ def _closest_succ(su: _SUnit, units: List[_SUnit]) -> int:
     return best
 
 
-def _burr_key(su: _SUnit, units: List[_SUnit], cur_cycle: int = 0) -> Tuple[int, int, int, int, int, int, int, int, int, int]:
+def _burr_key(su: _SUnit, units: List[_SUnit], cur_cycle: int = 0) -> Tuple[int, int, int, int, int, int, int, int, int, int, int, int]:
     """Return a comparison tuple where LARGER tuple is popped FIRST in bottom-up scheduling.
 
     Matches ``CustomRegReductionPriorityQueue::pop`` (0x2547620) + ``BURRSort`` (0x2546100):
@@ -263,7 +270,10 @@ def _burr_key(su: _SUnit, units: List[_SUnit], cur_cycle: int = 0) -> Tuple[int,
         burr_prio = su.sethi_ullman
     cs = _closest_succ(su, units)
     num_dp = len(su.data_preds) + su.ext_vreg_uses + (1 if su.is_phi_const_c2r and not su.data_preds else 0)
+    if su.is_virtual:
+        return (1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, -su.node_queue_id)
     return (
+        0,
         -su.custom_prio,
         1 if su.is_copy_to_reg else 0,
         -1 if is_chain_root else 0,
@@ -273,7 +283,7 @@ def _burr_key(su: _SUnit, units: List[_SUnit], cur_cycle: int = 0) -> Tuple[int,
         -(1 if su.height > cur_cycle else 0),
         -su.height,
         su.depth,
-        -(0 if su.instrs[-1].opcode in ("COPY", "REG_SEQUENCE", "IMPLICIT_DEF") else 1),
+        -(0 if ((su.instrs[-1].opcode == "COPY" and not (su.instrs[-1].uses and su.instrs[-1].uses[0].subreg)) or su.instrs[-1].opcode in ("REG_SEQUENCE", "IMPLICIT_DEF")) else 1),
         -su.node_queue_id,
     )
 
@@ -375,21 +385,58 @@ def schedule_mbb_bottom_up(
                 units[last_chain_su].chain_succs.append(idx)
             pending_loads.append(idx)
 
+    # Synthesize virtual CopyToReg SUnits for cross-BB exported defs and a virtual
+    # BRANCH SUnit for conditional terminators using local defs. In LLVM SelectionDAG
+    # (BURRSort 0x2546100, bitmask 0x1000000000b04), CopyToReg has burr_prio = 0 and
+    # gives its producer a data successor (NumSuccs > 0), preventing the producer from
+    # being misclassified as a chain root (burr_prio = 0xFFFF).
+    num_real = len(units)
+    for idx in range(num_real):
+        su = units[idx]
+        if su.is_copy_to_reg or su.is_phi_const_c2r:
+            continue
+        if any(
+            d.kind == "vreg" and d.vreg in exported
+            for mi in su.instrs
+            for d in mi.defs
+        ):
+            v_idx = len(units)
+            v_su = _SUnit(
+                idx=v_idx,
+                instrs=[],
+                custom_prio=0,
+                is_copy_to_reg=True,
+                is_virtual=True,
+                data_preds=[idx],
+            )
+            units.append(v_su)
+            su.data_succs.append(v_idx)
+
+    term_preds: List[int] = []
+    for t_mi in suffix:
+        for u in t_mi.uses:
+            if u.kind == "vreg" and u.vreg is not None:
+                p_idx = def_to_su.get(u.vreg)
+                if p_idx is not None and p_idx not in term_preds:
+                    term_preds.append(p_idx)
+    if term_preds:
+        v_idx = len(units)
+        v_su = _SUnit(
+            idx=v_idx,
+            instrs=[],
+            custom_prio=0,
+            is_virtual=True,
+            data_preds=term_preds,
+        )
+        units.append(v_su)
+        for p_idx in term_preds:
+            units[p_idx].data_succs.append(v_idx)
+
     _compute_sethi_ullman(units, def_to_su)
     _compute_depths_and_heights(units)
     for su in units:
         if su.is_phi_const_c2r and not su.data_preds:
             su.depth = 1
-        elif (
-            not su.is_copy_to_reg
-            and not su.data_succs
-            and not su.chain_succs
-            and su.instrs[-1].opcode != "COPY"
-            and su.instrs[-1].defs
-            and su.instrs[-1].defs[0].vreg in exported
-        ):
-            # Exported vreg root has an elided CopyToReg consumer in SelectionDAG (+1 depth)
-            su.depth += 1
 
     ready: List[int] = []
     next_queue_id = 1
@@ -402,7 +449,7 @@ def schedule_mbb_bottom_up(
             ready.append(su.idx)
 
     bottom_up_order: List[_SUnit] = []
-    cycle = 0
+    cycle = 1
     while ready:
         best_pos = 0
         best_key = _burr_key(units[ready[0]], units, cycle)
@@ -413,10 +460,13 @@ def schedule_mbb_bottom_up(
                 best_pos = pos
         chosen_idx = ready.pop(best_pos)
         chosen = units[chosen_idx]
-        chosen.sched_cycle = cycle
-        if chosen.height < cycle:
-            chosen.height = cycle
-        bottom_up_order.append(chosen)
+        if chosen.is_virtual:
+            chosen.sched_cycle = 0
+        else:
+            chosen.sched_cycle = cycle
+            if chosen.height < cycle:
+                chosen.height = cycle
+            bottom_up_order.append(chosen)
 
         seen_p: Set[int] = set()
         for p_idx in chosen.chain_preds + chosen.data_preds:
@@ -424,7 +474,7 @@ def schedule_mbb_bottom_up(
                 continue
             seen_p.add(p_idx)
             p = units[p_idx]
-            p_lat = _sched_latency(p.instrs[-1])
+            p_lat = 0 if (p.is_virtual or chosen.is_virtual) else _sched_latency(p.instrs[-1])
             if p.height < chosen.height + p_lat:
                 p.height = chosen.height + p_lat
             p.num_succs_left -= 1
@@ -432,11 +482,12 @@ def schedule_mbb_bottom_up(
                 p.node_queue_id = next_queue_id
                 next_queue_id += 1
                 ready.append(p_idx)
-        cycle += 1
+        if not chosen.is_virtual:
+            cycle += 1
 
-    if len(bottom_up_order) < len(units):
+    if len(bottom_up_order) < num_real:
         scheduled_set = {su.idx for su in bottom_up_order}
-        for su in reversed(units):
+        for su in reversed(units[:num_real]):
             if su.idx not in scheduled_set:
                 bottom_up_order.append(su)
 
