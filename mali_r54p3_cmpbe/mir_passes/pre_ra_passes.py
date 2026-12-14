@@ -10,7 +10,7 @@ from __future__ import annotations
 from typing import Optional
 
 from mali_r54p3_cmpbe.mir_passes.mir_ir import (
-    MachineFunction,
+    MachineBasicBlock, MachineFunction,
     MachineInstr,
     MachineOperand,
     format_mir,
@@ -117,6 +117,20 @@ def _finalize_isel(mf: MachineFunction) -> bool:
             ):
                 hi_regseq[mi.defs[0].vreg] = mi.uses[2].clone()
 
+    hi_regseq_copies: set[int] = set()
+    if hi_regseq:
+        for bb in mf.blocks:
+            for mi in bb.instrs:
+                if (
+                    mi.opcode == "COPY"
+                    and len(mi.defs) == 1 and mi.defs[0].vreg is not None
+                    and len(mi.uses) == 1 and mi.uses[0].kind == "vreg"
+                    and not mi.uses[0].subreg
+                    and mi.uses[0].vreg in hi_regseq
+                ):
+                    hi_regseq[mi.defs[0].vreg] = hi_regseq[mi.uses[0].vreg]
+                    hi_regseq_copies.add(mi.defs[0].vreg)
+
     for bb in mf.blocks:
         new_instrs: list[MachineInstr] = []
         for mi in bb.instrs:
@@ -184,7 +198,6 @@ def _finalize_isel(mf: MachineFunction) -> bool:
                 and len(mi.defs) == 1
                 and len(mi.uses) == 1
                 and mi.uses[0].kind == "physreg"
-                and mi.uses[0].text.startswith("$blenddescriptor")
             ):
                 bname = mi.uses[0].text
                 v_lo = mf.new_vreg("gpregs")
@@ -314,6 +327,52 @@ def _finalize_isel(mf: MachineFunction) -> bool:
                 mi.opcode = "FRSQ_f32"
                 changed = True
                 new_instrs.append(mi)
+            elif mi.opcode == "PSEUDO_FSQRT_FAST_f32" and len(mi.defs) == 1 and len(mi.uses) >= 1:
+                x_op = mi.uses[0].clone()
+                x_op.is_kill = False
+                fl = list(mi.flags)
+                v_rsq = mf.new_vreg("gpregs")
+                new_instrs.extend([
+                    MachineInstr("FRSQ_f32", [MachineOperand("vreg", vreg=v_rsq, reg_class="gpregs", is_def=True)], [x_op, MachineOperand("imm", imm=0, text="0"), MachineOperand("imm", imm=0, text="0")], flags=fl),
+                    MachineInstr("FRCP_f32", [mi.defs[0].clone()], [MachineOperand("vreg", vreg=v_rsq, reg_class="gpregs"), MachineOperand("imm", imm=0, text="0"), MachineOperand("imm", imm=0, text="0")], flags=fl),
+                ])
+                changed = True
+            elif mi.opcode == "PSEUDO_CUBEMAP" and len(mi.defs) == 1 and len(mi.uses) >= 3:
+                x_op = mi.uses[0].clone()
+                y_op = mi.uses[1].clone()
+                z_op = mi.uses[2].clone()
+                for op in (x_op, y_op, z_op):
+                    op.is_kill = False
+                im0 = lambda: MachineOperand("imm", imm=0, text="0")
+                imv = lambda n: MachineOperand("imm", imm=n, text=str(n))
+                vr = lambda v: MachineOperand("vreg", vreg=v, reg_class="gpregs")
+                vd = lambda v: MachineOperand("vreg", vreg=v, reg_class="gpregs", is_def=True)
+                v_f1 = mf.new_vreg("gpregs")
+                v_f2 = mf.new_vreg("gpregs")
+                v_rcp = mf.new_vreg("gpregs")
+                v_half = mf.new_vreg("gpregs")
+                v_sc = mf.new_vreg("gpregs")
+                v_ssel = mf.new_vreg("gpregs")
+                v_s = mf.new_vreg("gpregs")
+                v_tsel = mf.new_vreg("gpregs")
+                v_t = mf.new_vreg("gpregs")
+                v_mask = mf.new_vreg("gpregs")
+                v_mux = mf.new_vreg("gpregs")
+                new_instrs.extend([
+                    MachineInstr("CUBEFACE1", [vd(v_f1)], [x_op.clone(), im0(), y_op.clone(), im0(), z_op.clone(), im0(), im0()]),
+                    MachineInstr("CUBEFACE2", [vd(v_f2)], [x_op.clone(), im0(), y_op.clone(), im0(), z_op.clone(), im0(), im0()]),
+                    MachineInstr("FRCP_f32", [vd(v_rcp)], [vr(v_f1), im0(), im0()]),
+                    MachineInstr("MOV_IMM_i32", [vd(v_half)], [imv(1056964608), im0(), im0()]),
+                    MachineInstr("FMUL_f32", [vd(v_sc)], [vr(v_rcp), im0(), vr(v_half), im0(), im0()]),
+                    MachineInstr("CUBE_SSEL", [vd(v_ssel)], [z_op.clone(), im0(), x_op.clone(), im0(), vr(v_f2), im0(), im0()]),
+                    MachineInstr("FMA_f32", [vd(v_s)], [vr(v_sc), im0(), vr(v_ssel), im0(), vr(v_half), im0(), imv(67585)]),
+                    MachineInstr("CUBE_TSEL", [vd(v_tsel)], [y_op.clone(), im0(), z_op.clone(), im0(), vr(v_f2), im0(), im0()]),
+                    MachineInstr("FMA_f32", [vd(v_t)], [vr(v_sc), im0(), vr(v_tsel), im0(), vr(v_half), im0(), imv(67585)]),
+                    MachineInstr("MOV_IMM_i32", [vd(v_mask)], [imv(536870911), im0(), im0()]),
+                    MachineInstr("MUX_i32", [vd(v_mux)], [vr(v_s), im0(), vr(v_f2), im0(), vr(v_mask), im0(), imv(62465)]),
+                    MachineInstr("REG_SEQUENCE", [mi.defs[0].clone()], [vr(v_mux), MachineOperand("subreg", text="%subreg.subreg_0"), vr(v_t), MachineOperand("subreg", text="%subreg.subreg_1")]),
+                ])
+                changed = True
             elif mi.opcode == "PSEUDO_FEXP2_FAST" and len(mi.defs) == 1 and len(mi.uses) >= 1:
                 x_op = mi.uses[0].clone()
                 x_op.is_kill = False
@@ -326,6 +385,22 @@ def _finalize_isel(mf: MachineFunction) -> bool:
                     MachineInstr("LDEXP_f32", [MachineOperand("vreg", vreg=v_ldexp, reg_class="gpregs", is_def=True)], [x_op.clone(), MachineOperand("imm", imm=0, text="0"), MachineOperand("vreg", vreg=v24, reg_class="gpregs"), MachineOperand("imm", imm=0, text="0"), MachineOperand("imm", imm=0, text="0")], flags=fl),
                     MachineInstr("F32_TO_S32", [MachineOperand("vreg", vreg=v_s32, reg_class="gpregs", is_def=True)], [MachineOperand("vreg", vreg=v_ldexp, reg_class="gpregs"), MachineOperand("imm", imm=0, text="0"), MachineOperand("imm", imm=0, text="0")], flags=fl),
                     MachineInstr("FEXP_f32", [mi.defs[0].clone()], [MachineOperand("vreg", vreg=v_s32, reg_class="gpregs"), MachineOperand("imm", imm=0, text="0"), x_op.clone(), MachineOperand("imm", imm=0, text="0"), MachineOperand("imm", imm=0, text="0")], flags=fl),
+                ])
+                changed = True
+            elif mi.opcode == "PSEUDO_FEXP2_MUL_FAST" and len(mi.defs) == 1 and len(mi.uses) >= 3:
+                a_op = mi.uses[0].clone()
+                b_op = mi.uses[2].clone()
+                a_op.is_kill = False
+                b_op.is_kill = False
+                fl = list(mi.flags)
+                v24 = mf.new_vreg("gpregs")
+                v_mul = mf.new_vreg("gpregs")
+                v_s32 = mf.new_vreg("gpregs")
+                new_instrs.extend([
+                    MachineInstr("MOV_IMM_i32", [MachineOperand("vreg", vreg=v24, reg_class="gpregs", is_def=True)], [MachineOperand("imm", imm=24, text="24"), MachineOperand("imm", imm=0, text="0"), MachineOperand("imm", imm=0, text="0")], flags=fl),
+                    MachineInstr("FMUL_RSCALE_f32", [MachineOperand("vreg", vreg=v_mul, reg_class="gpregs", is_def=True)], [a_op, MachineOperand("imm", imm=0, text="0"), b_op, MachineOperand("imm", imm=0, text="0"), MachineOperand("vreg", vreg=v24, reg_class="gpregs"), MachineOperand("imm", imm=0, text="0"), MachineOperand("imm", imm=0, text="0")], flags=fl),
+                    MachineInstr("F32_TO_S32", [MachineOperand("vreg", vreg=v_s32, reg_class="gpregs", is_def=True)], [MachineOperand("vreg", vreg=v_mul, reg_class="gpregs"), MachineOperand("imm", imm=0, text="0"), MachineOperand("imm", imm=0, text="0")], flags=fl),
+                    MachineInstr("FEXP_f32", [mi.defs[0].clone()], [MachineOperand("vreg", vreg=v_s32, reg_class="gpregs"), MachineOperand("imm", imm=0, text="0"), MachineOperand("vreg", vreg=v_mul, reg_class="gpregs"), MachineOperand("imm", imm=0, text="0"), MachineOperand("imm", imm=0, text="0")], flags=fl),
                 ])
                 changed = True
             elif mi.opcode == "PSEUDO_FLOG2_FAST" and len(mi.defs) == 1 and len(mi.uses) >= 1:
@@ -390,6 +465,50 @@ def _finalize_isel(mf: MachineFunction) -> bool:
                         MachineInstr("FADD_f32", [mi.defs[0].clone()], [vr(v_t2), im0(), vr(v_ct), im0(), im0()], flags=fl),
                     ])
                 changed = True
+            elif mi.opcode == "PSEUDO_FSINCOS_GLES" and len(mi.defs) == 1 and len(mi.uses) >= 1:
+                x_op = mi.uses[0].clone()
+                x_op.is_kill = False
+                fl = list(mi.flags)
+                im0 = lambda: MachineOperand("imm", imm=0, text="0")
+                imv = lambda n: MachineOperand("imm", imm=n, text=str(n))
+                vr = lambda v: MachineOperand("vreg", vreg=v, reg_class="gpregs")
+                vd = lambda v: MachineOperand("vreg", vreg=v, reg_class="gpregs", is_def=True)
+                v_c0 = mf.new_vreg("gpregs")
+                v_c1 = mf.new_vreg("gpregs")
+                v_k = mf.new_vreg("gpregs")
+                v_kf = mf.new_vreg("gpregs")
+                v_c2 = mf.new_vreg("gpregs")
+                v_r = mf.new_vreg("gpregs")
+                v_st = mf.new_vreg("gpregs")
+                v_ct = mf.new_vreg("gpregs")
+                v_r2 = mf.new_vreg("gpregs")
+                v_s1 = mf.new_vreg("gpregs")
+                v_s2 = mf.new_vreg("gpregs")
+                v_sin = mf.new_vreg("gpregs")
+                v_t1 = mf.new_vreg("gpregs")
+                v_t2 = mf.new_vreg("gpregs")
+                v_cos = mf.new_vreg("gpregs")
+                new_instrs.extend([
+                    MachineInstr("MOV_IMM_i32", [vd(v_c0)], [imv(1059256707), im0(), im0()], flags=fl),
+                    MachineInstr("MOV_IMM_i32", [vd(v_c1)], [imv(1228931072), im0(), im0()], flags=fl),
+                    MachineInstr("FMA_f32", [vd(v_k)], [x_op.clone(), im0(), vr(v_c0), im0(), vr(v_c1), im0(), im0()], flags=fl),
+                    MachineInstr("FADD_IMM_f32", [vd(v_kf)], [vr(v_k), im0(), imv(3376414720), im0(), im0()], flags=fl),
+                    MachineInstr("MOV_IMM_i32", [vd(v_c2)], [imv(3217625051), im0(), im0()], flags=fl),
+                    MachineInstr("FMA_f32", [vd(v_r)], [vr(v_kf), im0(), vr(v_c2), im0(), x_op.clone(), im0(), im0()], flags=fl),
+                    MachineInstr("FSIN_TABLE_u6", [vd(v_st)], [vr(v_k), im0(), im0()], flags=fl),
+                    MachineInstr("FCOS_TABLE_u6", [vd(v_ct)], [vr(v_k), im0(), im0()], flags=fl),
+                    MachineInstr("FMUL_RSCALE_f32", [vd(v_r2)], [vr(v_r), im0(), vr(v_r), im0(), imv(-1), im0(), im0()], flags=fl),
+                    MachineInstr("FMUL_f32", [vd(v_s1)], [vr(v_r2), im0(), vr(v_st), imv(236545), im0()], flags=fl),
+                    MachineInstr("FMA_f32", [vd(v_s2)], [vr(v_r), im0(), vr(v_ct), imv(236545), vr(v_s1), imv(236545), imv(69633)], flags=fl),
+                    MachineInstr("FADD_f32", [vd(v_sin)], [vr(v_s2), imv(236545), vr(v_st), im0(), im0()], flags=fl),
+                    MachineInstr("FMUL_f32", [vd(v_t1)], [vr(v_r2), im0(), vr(v_ct), imv(236545), im0()], flags=fl),
+                    MachineInstr("FMA_f32", [vd(v_t2)], [vr(v_r), im0(), vr(v_st), imv(236545), vr(v_t1), im0(), imv(69633)], flags=fl),
+                    MachineInstr("FADD_f32", [vd(v_cos)], [vr(v_t2), im0(), vr(v_ct), im0(), im0()], flags=fl),
+                    MachineInstr("IMPLICIT_DEF", [MachineOperand("vreg", vreg=(v_undef := mf.new_vreg("gp64regs")), reg_class="gp64regs", is_def=True)], []),
+                    MachineInstr("INSERT_SUBREG", [MachineOperand("vreg", vreg=(v_ins0 := mf.new_vreg("gp64regs")), reg_class="gp64regs", is_def=True)], [MachineOperand("vreg", vreg=v_undef, reg_class="gp64regs"), vr(v_sin), MachineOperand("subreg", text="%subreg.subreg_0")]),
+                    MachineInstr("INSERT_SUBREG", [mi.defs[0].clone()], [MachineOperand("vreg", vreg=v_ins0, reg_class="gp64regs"), vr(v_cos), MachineOperand("subreg", text="%subreg.subreg_1")]),
+                ])
+                changed = True
             elif mi.opcode in ("LD_VAR_IMM_W_v4f32", "LD_VAR_IMM_W_v3f32", "LD_VAR_IMM_W_v2f32", "LD_VAR_IMM_W_f32") and mi.uses and mi.uses[0].vreg in hi_regseq:
                 mi.opcode = mi.opcode.replace("LD_VAR_IMM_W_", "LD_VAR_IMM_W_XHXX_")
                 hi_op = hi_regseq[mi.uses[0].vreg].clone()
@@ -415,7 +534,19 @@ def _finalize_isel(mf: MachineFunction) -> bool:
         for bb in mf.blocks:
             bb.instrs = [
                 mi for mi in bb.instrs
-                if not (mi.opcode == "REG_SEQUENCE" and mi.defs and mi.defs[0].vreg in hi_regseq and post_uses.get(mi.defs[0].vreg, 0) == 0)
+                if not (
+                    mi.opcode == "REG_SEQUENCE"
+                    and mi.defs
+                    and mi.defs[0].vreg in hi_regseq
+                    and mi.defs[0].vreg not in hi_regseq_copies
+                    and post_uses.get(mi.defs[0].vreg, 0) == 0
+                )
+                and not (
+                    mi.opcode == "COPY"
+                    and mi.defs
+                    and mi.defs[0].vreg in hi_regseq_copies
+                    and post_uses.get(mi.defs[0].vreg, 0) == 0
+                )
             ]
     return changed
 
@@ -424,10 +555,311 @@ def _finalize_isel(mf: MachineFunction) -> bool:
 # Pre-RA Valhall MIR passes
 # ---------------------------------------------------------------------------
 
-def _machine_cse_imm0(mf: MachineFunction) -> bool:
-    """Unhooked MachineCSE for duplicate `MOV_IMM_i32 0, 0, 0` within a basic block."""
+# Valhall::TexWriteMask::getWMask (0x1fb6320) lookup table from libGLES_mali.so @ 0x478144
+# Maps 4-bit RGBA write mask (1..15) -> 9-bit Valhall ModWrapper modifier ID.
+_TEX_WMASK_TO_MOD_ID: dict[int, int] = {
+    0b0001: 0x109,  # r
+    0b0010: 0x072,  # g
+    0b0011: 0x114,  # rg
+    0b0100: 0x019,  # b
+    0b0101: 0x10B,  # rb
+    0b0110: 0x078,  # gb
+    0b0111: 0x116,  # rgb
+    0b1000: 0x002,  # a
+    0b1001: 0x10A,  # ra
+    0b1010: 0x073,  # ga
+    0b1011: 0x115,  # rga
+    0b1100: 0x03A,  # ba
+    0b1101: 0x10C,  # rba
+    0b1110: 0x079,  # gba
+    0b1111: 0x117,  # rgba
+}
+_TEX_MOD_ID_TO_WMASK: dict[int, int] = {v: k for k, v in _TEX_WMASK_TO_MOD_ID.items()}
+
+_TEX_WIDTH_TO_REGS: dict[str, int] = {"i32": 1, "i64": 2, "i96": 3, "i128": 4}
+_TEX_REGS_TO_WIDTH_RC: dict[int, tuple[str, str]] = {
+    1: ("i32", "gpregs"),
+    2: ("i64", "gp64regs"),
+    3: ("i96", "gp96regs"),
+    4: ("i128", "gp128regs"),
+}
+
+
+def _unpack_mod_wrapper(text: str) -> list[int]:
+    """Decode Valhall ModWrapper packed immediate: bits[0..9]=count, bits[10+9*i..18+9*i]=mod_id."""
+    if text.startswith("i128 "):
+        val = int(text[5:])
+    else:
+        val = int(text)
+        if val < 0:
+            val &= (1 << 64) - 1
+    n = val & 0x3FF
+    return [(val >> (10 + i * 9)) & 0x1FF for i in range(n)]
+
+
+def _pack_mod_wrapper(mods: list[int]) -> tuple[Optional[int], str]:
+    """Encode Valhall ModWrapper packed immediate -> (imm_int_or_None, text)."""
+    n = len(mods)
+    val = n
+    for i, m in enumerate(mods):
+        val |= (m & 0x1FF) << (10 + i * 9)
+    if 10 + n * 9 > 64:
+        return None, f"i128 {val}"
+    if val >= (1 << 63):
+        val -= (1 << 64)
+    return val, str(val)
+
+
+def _valhall_truncate_immediates(mf: MachineFunction) -> bool:
+    """`ValhallTruncateImmediates` (`0x1fb7f60`): truncate negative 32-bit immediates to u32."""
     changed = False
     for bb in mf.blocks:
+        for mi in bb.instrs:
+            if (
+                mi.opcode.startswith("MOV_IMM_")
+                and mi.uses
+                and mi.uses[0].kind == "imm"
+                and mi.uses[0].imm is not None
+                and mi.uses[0].imm < 0
+            ):
+                uval = mi.uses[0].imm & 0xFFFFFFFF
+                mi.uses[0] = MachineOperand(kind="imm", imm=uval, text=str(uval))
+                changed = True
+    return changed
+
+
+def _parse_succ_probs(bb: MachineBasicBlock) -> list[tuple[int, int]]:
+    """Parse successor (mbb_id, weight) pairs from bb.successors."""
+    res: list[tuple[int, int]] = []
+    seen: set[int] = set()
+    for raw in bb.successors:
+        # Stop at semicolon comment part if attached (e.g. "%bb.2(0x50000000); %bb.2(62.50%)")
+        part = raw.split(";", 1)[0].strip()
+        if not part.startswith("%bb."):
+            continue
+        rest = part[4:]
+        if "(" in rest:
+            id_s, w_s = rest.split("(", 1)
+            w_s = w_s.rstrip(")")
+            try:
+                w = int(w_s, 0)
+            except ValueError:
+                w = 1
+        else:
+            id_s = rest
+            w = 1
+        if id_s.isdigit():
+            mid = int(id_s)
+            if mid not in seen:
+                seen.add(mid)
+                res.append((mid, w))
+    return res
+
+
+def _machine_block_placement(mf: MachineFunction) -> bool:
+    """`MachineBlockPlacement` (`0x2776a60`): buildCFGChains + updateTerminators."""
+    n = len(mf.blocks)
+    if n <= 1:
+        return False
+
+    by_id: dict[int, MachineBasicBlock] = {b.mbb_id: b for b in mf.blocks}
+    succs: dict[int, list[tuple[int, int]]] = {}
+    preds: dict[int, list[int]] = {b.mbb_id: [] for b in mf.blocks}
+    for b in mf.blocks:
+        sp = _parse_succ_probs(b)
+        succs[b.mbb_id] = sp
+        for sid, _ in sp:
+            if sid in preds and b.mbb_id not in preds[sid]:
+                preds[sid].append(b.mbb_id)
+
+    # Record original implicit fallthrough target for every block before reordering.
+    orig_ft: dict[int, Optional[int]] = {}
+    for i, b in enumerate(mf.blocks):
+        nxt = mf.blocks[i + 1].mbb_id if i + 1 < n else None
+        succ_ids = [sid for sid, _ in succs[b.mbb_id]]
+        if not b.instrs:
+            orig_ft[b.mbb_id] = nxt if nxt in succ_ids else None
+        elif b.instrs[-1].opcode == "JUMP_LOCAL":
+            orig_ft[b.mbb_id] = None
+        elif b.instrs[-1].opcode == "BRANCH":
+            t_id = int(b.instrs[-1].uses[2].text[4:]) if b.instrs[-1].uses[2].text.startswith("%bb.") else -1
+            other = [s for s in succ_ids if s != t_id]
+            orig_ft[b.mbb_id] = other[0] if other else (nxt if nxt in succ_ids else None)
+        elif b.instrs[-1].opcode in ("C_EOS", "RET", "RETURN"):
+            orig_ft[b.mbb_id] = None
+        else:
+            orig_ft[b.mbb_id] = nxt if nxt in succ_ids else (succ_ids[0] if len(succ_ids) == 1 else None)
+
+    # Precompute reachability to identify loop backedges (p -> s is backedge iff s can reach p).
+    def _can_reach(start: int, target: int) -> bool:
+        if start == target:
+            return True
+        vis = {start}
+        stack = [start]
+        while stack:
+            u = stack.pop()
+            for v, _ in succs.get(u, []):
+                if v == target:
+                    return True
+                if v not in vis:
+                    vis.add(v)
+                    stack.append(v)
+        return False
+
+    backedges: set[tuple[int, int]] = set()
+    for b in mf.blocks:
+        for sid, _ in succs[b.mbb_id]:
+            if _can_reach(sid, b.mbb_id):
+                backedges.add((b.mbb_id, sid))
+
+    def _has_unplaced_forward_pred(cur_id: int, cand_id: int, placed: set[int]) -> bool:
+        for p in preds.get(cand_id, []):
+            if p != cur_id and p not in placed and (p, cand_id) not in backedges:
+                return True
+        return False
+
+    # LLVM MachineBlockPlacement::buildChain greedy layout.
+    placed: set[int] = set()
+    layout: list[MachineBasicBlock] = []
+    worklist: list[int] = []
+    in_wl: set[int] = set()
+
+    cur_id: Optional[int] = mf.blocks[0].mbb_id
+    while cur_id is not None:
+        placed.add(cur_id)
+        layout.append(by_id[cur_id])
+
+        # Select best viable successor of cur_id.
+        best_succ: Optional[int] = None
+        best_weight = -1
+        for sid, w in succs.get(cur_id, []):
+            if sid in placed or (cur_id, sid) in backedges:
+                continue
+            if _has_unplaced_forward_pred(cur_id, sid, placed):
+                continue
+            if w > best_weight:
+                best_weight = w
+                best_succ = sid
+
+        # Queue remaining unplaced successors onto worklist.
+        for sid, _ in succs.get(cur_id, []):
+            if sid != best_succ and sid not in placed and sid not in in_wl:
+                worklist.append(sid)
+                in_wl.add(sid)
+
+        if best_succ is not None:
+            cur_id = best_succ
+            continue
+
+        # Pop next ready block from worklist (prefer one with all forward preds placed).
+        nxt_pick: Optional[int] = None
+        for idx, wid in enumerate(worklist):
+            if wid in placed:
+                continue
+            if not _has_unplaced_forward_pred(-1, wid, placed):
+                nxt_pick = wid
+                worklist.pop(idx)
+                break
+        if nxt_pick is None:
+            while worklist:
+                wid = worklist.pop(0)
+                if wid not in placed:
+                    nxt_pick = wid
+                    break
+        if nxt_pick is None:
+            for b in mf.blocks:
+                if b.mbb_id not in placed:
+                    nxt_pick = b.mbb_id
+                    break
+        cur_id = nxt_pick
+
+    changed = [b.mbb_id for b in layout] != [b.mbb_id for b in mf.blocks]
+    mf.blocks = layout
+
+    # Update terminators for the new block order.
+    for i, b in enumerate(mf.blocks):
+        next_id = mf.blocks[i + 1].mbb_id if i + 1 < n else None
+        ft_id = orig_ft.get(b.mbb_id)
+        if (
+            len(b.instrs) >= 2
+            and b.instrs[-2].opcode == "BRANCH"
+            and b.instrs[-1].opcode == "JUMP_LOCAL"
+        ):
+            br = b.instrs[-2]
+            jmp = b.instrs[-1]
+            t_id = int(br.uses[2].text[4:]) if br.uses[2].text.startswith("%bb.") else -1
+            f_id = int(jmp.uses[2].text[4:]) if jmp.uses[2].text.startswith("%bb.") else -1
+            if f_id == next_id:
+                b.instrs.pop()
+                changed = True
+            elif t_id == next_id:
+                br.uses[2] = MachineOperand(kind="mbb", text=f"%bb.{f_id}")
+                cur_mod = br.uses[4].imm if br.uses[4].imm is not None else 0
+                new_mod = 0 if cur_mod == 237569 else 237569
+                br.uses[4] = MachineOperand(kind="imm", imm=new_mod, text=str(new_mod))
+                b.instrs.pop()
+                changed = True
+        elif b.instrs and b.instrs[-1].opcode == "BRANCH":
+            br = b.instrs[-1]
+            t_id = int(br.uses[2].text[4:]) if br.uses[2].text.startswith("%bb.") else -1
+            if ft_id is not None:
+                if ft_id == next_id:
+                    pass
+                elif t_id == next_id:
+                    br.uses[2] = MachineOperand(kind="mbb", text=f"%bb.{ft_id}")
+                    cur_mod = br.uses[4].imm if br.uses[4].imm is not None else 0
+                    new_mod = 0 if cur_mod == 237569 else 237569
+                    br.uses[4] = MachineOperand(kind="imm", imm=new_mod, text=str(new_mod))
+                    changed = True
+                else:
+                    b.instrs.append(
+                        MachineInstr(
+                            opcode="JUMP_LOCAL",
+                            defs=[],
+                            uses=[
+                                MachineOperand(kind="imm", imm=-1, text="-1"),
+                                MachineOperand(kind="imm", imm=0, text="0"),
+                                MachineOperand(kind="mbb", text=f"%bb.{ft_id}"),
+                                MachineOperand(kind="imm", imm=0, text="0"),
+                                MachineOperand(kind="imm", imm=0, text="0"),
+                            ],
+                        )
+                    )
+                    changed = True
+        elif b.instrs and b.instrs[-1].opcode == "JUMP_LOCAL":
+            jmp = b.instrs[-1]
+            t_id = int(jmp.uses[2].text[4:]) if jmp.uses[2].text.startswith("%bb.") else -1
+            if t_id == next_id:
+                b.instrs.pop()
+                changed = True
+        elif ft_id is not None and ft_id != next_id:
+            b.instrs.append(
+                MachineInstr(
+                    opcode="JUMP_LOCAL",
+                    defs=[],
+                    uses=[
+                        MachineOperand(kind="imm", imm=-1, text="-1"),
+                        MachineOperand(kind="imm", imm=0, text="0"),
+                        MachineOperand(kind="mbb", text=f"%bb.{ft_id}"),
+                        MachineOperand(kind="imm", imm=0, text="0"),
+                        MachineOperand(kind="imm", imm=0, text="0"),
+                    ],
+                )
+            )
+            changed = True
+    return changed
+
+
+def _machine_cse_imm0_regseq(mf: MachineFunction) -> bool:
+    """CSE duplicate `MOV_IMM_i32 0, 0, 0` within a BB when all uses of both defs are `REG_SEQUENCE`."""
+    changed = False
+    for bb in mf.blocks:
+        users_by_vreg: dict[int, list[MachineInstr]] = {}
+        for b2 in mf.blocks:
+            for mi in b2.instrs:
+                for u in mi.uses:
+                    if u.kind == "vreg" and u.vreg is not None:
+                        users_by_vreg.setdefault(u.vreg, []).append(mi)
         first_zero: Optional[int] = None
         replace: dict[int, int] = {}
         for mi in bb.instrs:
@@ -439,14 +871,9 @@ def _machine_cse_imm0(mf: MachineFunction) -> bool:
                 and mi.uses[0].kind == "imm"
                 and mi.uses[0].imm == 0
             ):
-                # Only CSE imm0s that feed REG_SEQUENCE (e.g. expanded PSEUDO_MOV_i64 / TEX desc);
-                # general MOV_IMM_i32 CSE runs later in ValhallConstCSE.
                 v_id = mi.defs[0].vreg
-                used_by_regseq = any(
-                    u_mi.opcode == "REG_SEQUENCE" and any(u.kind == "vreg" and u.vreg == v_id for u in u_mi.uses)
-                    for u_mi in bb.instrs
-                )
-                if not used_by_regseq:
+                us = users_by_vreg.get(v_id, [])
+                if not us or not all(u_mi.opcode == "REG_SEQUENCE" for u_mi in us):
                     continue
                 if first_zero is None:
                     first_zero = v_id
@@ -465,191 +892,671 @@ def _machine_cse_imm0(mf: MachineFunction) -> bool:
     return changed
 
 
-def _tex_narrow_single_channel(mf: MachineFunction) -> bool:
-    """`ValhallTexCombine` (`0x1fa39c0`): narrow `TEX_SINGLE_NOCONV_i128_i64` to `_i32_i64` when only lane 0 is read."""
+def _parse_subreg_lanes(subreg: str) -> Optional[list[int]]:
+    """Map a Valhall MIR subreg name to the list of 32-bit lane indices it reads, or None if unknown."""
+    if not subreg:
+        return None
+    if subreg.startswith("subreg_"):
+        parts = subreg[len("subreg_"):].split("_")
+        if all(p.isdigit() for p in parts):
+            return [int(p) for p in parts]
+    if subreg.startswith("halfreg_"):
+        rest = subreg[len("halfreg_"):]
+        if rest.isdigit():
+            return [int(rest) // 2]
+    return None
+
+
+def _remap_subreg(subreg: str, lane_map: dict[int, int], new_num_regs: int) -> str:
+    """`Valhall::TexWriteMask::getUpdatedSubReg` (`0x1fb6380`): remap subreg after narrowing."""
+    if subreg.startswith("subreg_"):
+        parts = [int(p) for p in subreg[len("subreg_"):].split("_")]
+        mapped = [lane_map[p] for p in parts]
+        if len(mapped) == 1 and new_num_regs == 1:
+            return ""
+        return "subreg_" + "_".join(str(x) for x in mapped)
+    if subreg.startswith("halfreg_"):
+        h = int(subreg[len("halfreg_"):])
+        new_lane = lane_map[h // 2]
+        return f"halfreg_{new_lane * 2 + (h % 2)}"
+    return subreg
+
+
+def _tex_try_optimize_output(mf: MachineFunction) -> bool:
+    """`ValhallTexCombine::tryOptimizeTexOutput` (`0x1fa73b0`): narrow TEX_* outputs via TexWriteMask."""
     changed = False
+    # Collect all narrowable TEX_* definitions across the function.
+    tex_defs: dict[int, MachineInstr] = {}
     for bb in mf.blocks:
-        # Find TEX_SINGLE_NOCONV_i128_i64 defs whose only uses are COPY %tex.subreg_0
-        tex_defs: dict[int, MachineInstr] = {}
         for mi in bb.instrs:
-            if mi.opcode == "MOV_IMM_i32" and mi.uses and mi.uses[0].kind == "imm" and mi.uses[0].imm is not None and mi.uses[0].imm < 0:
-                uval = mi.uses[0].imm & 0xFFFFFFFF
-                mi.uses[0] = MachineOperand(kind="imm", imm=uval, text=str(uval))
-                changed = True
-            if mi.opcode in ("TEX_SINGLE_NOCONV_i128_i64", "TEX_SINGLE_CONV_i128_i64") and mi.defs and mi.defs[0].vreg is not None:
-                tex_defs[mi.defs[0].vreg] = mi
-        if not tex_defs:
+            if not (mi.defs and mi.defs[0].vreg is not None and mi.uses):
+                continue
+            if not mi.opcode.startswith(("TEX_SINGLE_", "TEX_GRADIENT_", "TEX_GATHER_")):
+                continue
+            parts = mi.opcode.split("_")
+            if len(parts) < 5 or parts[-2] not in _TEX_WIDTH_TO_REGS:
+                continue
+            tex_defs[mi.defs[0].vreg] = mi
+
+    if not tex_defs:
+        return False
+
+    uses_by_tex: dict[int, list[tuple[MachineInstr, MachineOperand]]] = {v: [] for v in tex_defs}
+    for bb in mf.blocks:
+        for mi in bb.instrs:
+            for u in mi.uses:
+                if u.kind == "vreg" and u.vreg in uses_by_tex:
+                    uses_by_tex[u.vreg].append((mi, u))
+
+    for tv, tex_mi in tex_defs.items():
+        user_ops = uses_by_tex[tv]
+        if not user_ops:
             continue
-        uses_by_tex: dict[int, list[MachineInstr]] = {v: [] for v in tex_defs}
-        for b2 in mf.blocks:
-            for mi in b2.instrs:
-                for u in mi.uses:
-                    if u.kind == "vreg" and u.vreg in uses_by_tex:
-                        uses_by_tex[u.vreg].append(mi)
-        for tv, tex_mi in tex_defs.items():
-            users = uses_by_tex[tv]
-            if tex_mi.opcode == "TEX_SINGLE_NOCONV_i128_i64" and users and all(
-                u_mi.opcode == "COPY" and len(u_mi.uses) == 1 and u_mi.uses[0].subreg == "subreg_0"
-                for u_mi in users
-            ):
-                new_v = mf.new_vreg("gpregs")
-                tex_mi.opcode = "TEX_SINGLE_NOCONV_i32_i64"
-                tex_mi.defs[0] = MachineOperand(kind="vreg", vreg=new_v, reg_class="gpregs", is_def=True)
-                if tex_mi.uses and tex_mi.uses[-1].kind == "imm" and tex_mi.uses[-1].imm == 172056578:
-                    tex_mi.uses[-1] = MachineOperand(kind="imm", imm=71307452419, text="71307452419")
-                for u_mi in users:
-                    u_mi.uses[0] = MachineOperand(kind="vreg", vreg=new_v, reg_class="gpregs")
-                changed = True
-            elif tex_mi.opcode == "TEX_SINGLE_CONV_i128_i64" and users and all(
-                u_mi.opcode == "COPY" and len(u_mi.uses) == 1 and u_mi.uses[0].subreg in ("subreg_0", "subreg_1")
-                for u_mi in users
-            ):
-                new_v = mf.new_vreg("gp64regs")
-                tex_mi.opcode = "TEX_SINGLE_CONV_i64_i64"
-                tex_mi.defs[0] = MachineOperand(kind="vreg", vreg=new_v, reg_class="gp64regs", is_def=True)
-                if tex_mi.uses and tex_mi.uses[-1].kind == "imm" and tex_mi.uses[-1].imm == 45099082106884:
-                    tex_mi.uses[-1] = MachineOperand(kind="imm", imm=19466872475142149, text="19466872475142149")
-                for u_mi in users:
-                    u_mi.uses[0] = MachineOperand(kind="vreg", vreg=new_v, reg_class="gp64regs", subreg=u_mi.uses[0].subreg)
-                changed = True
+        parts = tex_mi.opcode.split("_")
+        cur_width_str = parts[-2]
+        cur_num_regs = _TEX_WIDTH_TO_REGS[cur_width_str]
+        if cur_num_regs <= 1:
+            continue
+
+        # Every use must specify a known subregister (cannot narrow full-vector uses).
+        used_lanes: set[int] = set()
+        can_narrow = True
+        for _, u in user_ops:
+            lanes = _parse_subreg_lanes(u.subreg)
+            if lanes is None:
+                can_narrow = False
+                break
+            used_lanes.update(lanes)
+        if not can_narrow or not used_lanes:
+            continue
+
+        # Decode existing ModWrapper immediate to find any pre-existing WriteMask modifier.
+        mod_op = tex_mi.uses[-1]
+        if mod_op.kind not in ("imm", "raw"):
+            continue
+        try:
+            mods = _unpack_mod_wrapper(mod_op.text)
+        except ValueError:
+            continue
+
+        existing_wmask_idx: Optional[int] = None
+        existing_wmask = (1 << cur_num_regs) - 1
+        for idx, mid in enumerate(mods):
+            if mid in _TEX_MOD_ID_TO_WMASK:
+                existing_wmask_idx = idx
+                existing_wmask = _TEX_MOD_ID_TO_WMASK[mid]
+                break
+
+        # Map packed register lane indices -> physical RGBA channel bits in existing_wmask.
+        active_channels = [ch for ch in range(4) if (existing_wmask >> ch) & 1]
+        if len(active_channels) != cur_num_regs:
+            # 16-bit packed texel (e.g. f16 RGBA in gp64regs): skip unless lane mapping matches 32-bit channels.
+            continue
+
+        sorted_used = sorted(used_lanes)
+        if any(l >= len(active_channels) for l in sorted_used):
+            continue
+        new_num_regs = len(sorted_used)
+        if new_num_regs >= cur_num_regs:
+            continue
+
+        new_wmask = 0
+        for l in sorted_used:
+            new_wmask |= 1 << active_channels[l]
+        if new_wmask not in _TEX_WMASK_TO_MOD_ID:
+            continue
+
+        new_width_str, new_rc = _TEX_REGS_TO_WIDTH_RC[new_num_regs]
+        new_mod_id = _TEX_WMASK_TO_MOD_ID[new_wmask]
+        if existing_wmask_idx is not None:
+            mods[existing_wmask_idx] = new_mod_id
+        else:
+            mods.append(new_mod_id)
+
+        new_imm, new_text = _pack_mod_wrapper(mods)
+        new_v = mf.new_vreg(new_rc)
+        parts[-2] = new_width_str
+        tex_mi.opcode = "_".join(parts)
+        tex_mi.defs[0] = MachineOperand(kind="vreg", vreg=new_v, reg_class=new_rc, is_def=True)
+        tex_mi.uses[-1] = MachineOperand(
+            kind="imm" if new_imm is not None else "raw",
+            imm=new_imm,
+            text=new_text,
+        )
+
+        lane_map = {old_l: new_l for new_l, old_l in enumerate(sorted_used)}
+        for _, u in user_ops:
+            u.vreg = new_v
+            u.reg_class = new_rc
+            u.subreg = _remap_subreg(u.subreg, lane_map, new_num_regs)
+        changed = True
     return changed
 
 
-def _peephole_copy_and_branch_fold(mf: MachineFunction) -> bool:
-    """Unhooked PeepholeOptimizer copy-prop + dominator MachineCSE + BranchFolder."""
+def _peephole_insert_subreg_rewriter(mf: MachineFunction) -> bool:
+    """`PeepholeOptimizer::InsertSubregRewriter`: fold `COPY %ins.subreg_k` through `INSERT_SUBREG` chains and erase dead `INSERT_SUBREG`/`IMPLICIT_DEF`."""
     changed = False
-    copy_repl: dict[int, int] = {}
+    ins_map: dict[int, tuple[Optional[int], str, MachineOperand]] = {}
     for bb in mf.blocks:
         for mi in bb.instrs:
             if (
-                mi.opcode == "COPY"
-                and len(mi.defs) == 1 and mi.defs[0].kind == "vreg" and mi.defs[0].vreg is not None
-                and len(mi.uses) == 1 and mi.uses[0].kind == "vreg" and mi.uses[0].vreg is not None
-                and not mi.uses[0].subreg
-                and mf.vreg_classes.get(mi.defs[0].vreg) == mf.vreg_classes.get(mi.uses[0].vreg)
+                mi.opcode == "INSERT_SUBREG"
+                and mi.defs
+                and mi.defs[0].vreg is not None
+                and len(mi.uses) == 3
+                and mi.uses[0].kind == "vreg"
+                and mi.uses[1].kind == "vreg"
+                and mi.uses[2].kind == "subreg"
+                and mi.uses[2].text.startswith("%subreg.")
             ):
-                copy_repl[mi.defs[0].vreg] = mi.uses[0].vreg
-    if copy_repl:
-        for bb in mf.blocks:
-            for mi in bb.instrs:
-                for u in mi.uses:
-                    if u.kind == "vreg" and u.vreg in copy_repl:
-                        u.vreg = copy_repl[u.vreg]
-                        changed = True
-            bb.instrs = [mi for mi in bb.instrs if not (mi.opcode == "COPY" and mi.defs and mi.defs[0].vreg in copy_repl)]
+                ins_map[mi.defs[0].vreg] = (
+                    mi.uses[0].vreg,
+                    mi.uses[2].text[len("%subreg."):],
+                    mi.uses[1],
+                )
+    if not ins_map:
+        return False
 
-    if len(mf.blocks) > 1:
-        entry_imms: dict[int, int] = {}
-        for mi in mf.blocks[0].instrs:
-            if (
-                mi.opcode == "MOV_IMM_i32"
-                and len(mi.defs) == 1 and mi.defs[0].vreg is not None
-                and len(mi.uses) >= 1 and mi.uses[0].kind == "imm" and mi.uses[0].imm is not None
-                and mi.uses[0].imm != 0
-            ):
-                entry_imms.setdefault(mi.uses[0].imm, mi.defs[0].vreg)
-        dom_repl: dict[int, int] = {}
-        for bb in mf.blocks[1:]:
-            for mi in bb.instrs:
-                if (
-                    mi.opcode == "MOV_IMM_i32"
-                    and len(mi.defs) == 1 and mi.defs[0].vreg is not None
-                    and len(mi.uses) >= 1 and mi.uses[0].kind == "imm" and mi.uses[0].imm in entry_imms
-                ):
-                    dom_repl[mi.defs[0].vreg] = entry_imms[mi.uses[0].imm]
-        if dom_repl:
-            for bb in mf.blocks[1:]:
-                for mi in bb.instrs:
-                    for u in mi.uses:
-                        if u.kind == "vreg" and u.vreg in dom_repl:
-                            u.vreg = dom_repl[u.vreg]
-                            changed = True
-                bb.instrs = [mi for mi in bb.instrs if not (mi.opcode == "MOV_IMM_i32" and mi.defs and mi.defs[0].vreg in dom_repl)]
+    def _lookup_lane(vreg: int, subreg: str) -> Optional[MachineOperand]:
+        cur: Optional[int] = vreg
+        seen: set[int] = set()
+        while cur is not None and cur in ins_map and cur not in seen:
+            seen.add(cur)
+            base_v, ins_sub, val_op = ins_map[cur]
+            if ins_sub == subreg:
+                return val_op
+            cur = base_v
+        return None
 
-        if len(mf.blocks) == 3:
-            b0, b1, b2 = mf.blocks[0], mf.blocks[1], mf.blocks[2]
-            if (
-                len(b0.instrs) >= 2
-                and b0.instrs[-2].opcode == "BRANCH"
-                and b0.instrs[-1].opcode == "JUMP_LOCAL"
-                and b0.instrs[-2].uses[2].text == f"%bb.{b2.mbb_id}"
-                and b0.instrs[-1].uses[2].text == f"%bb.{b1.mbb_id}"
-                and b2.instrs and b2.instrs[-1].opcode == "JUMP_LOCAL"
-                and b2.instrs[-1].uses[2].text == f"%bb.{b1.mbb_id}"
-                and not any(mi.opcode == "PHI" for mi in b1.instrs)
-            ):
-                b0.instrs[-2].uses[2] = MachineOperand(kind="mbb", text=f"%bb.{b1.mbb_id}")
-                b0.instrs[-2].uses[4] = MachineOperand(kind="imm", imm=237569, text="237569")
-                b0.instrs.pop()
-                b2.instrs.pop()
-                mf.blocks = [b0, b2, b1]
-                changed = True
-    return changed
-
-
-def run_valhall_tex_combine(mir_text: str) -> tuple[str, bool]:
-    """`ValhallTexCombine` (`0x1fa39c0`) preceded by unhooked DMIE + FinalizeISel/Peephole + MachineCSE + MaliRemoveKillFlag."""
-    mf = parse_mir(mir_text)
-    c1 = _dead_machine_instruction_elim(mf)
-    c2 = _finalize_isel(mf)
-    c3 = _machine_cse_imm0(mf)
-    c3b = _peephole_copy_and_branch_fold(mf)
-    c4 = _mali_remove_kill_flag(mf)
-    c5 = _tex_narrow_single_channel(mf)
-    return format_mir(mf), (c1 or c2 or c3 or c3b or c4 or c5)
-
-
-def run_valhall_machine_optimize_node(mir_text: str) -> tuple[str, bool]:
-    """`ValhallMachineOptimizeNode` (`0x1f0b930`): fold subregister COPYs into uses and constrain regclasses."""
-    mf = parse_mir(mir_text)
-    changed = False
-
-    # Fold subregister COPYs (`COPY %src.halfreg_0`, `COPY %src.subreg_N`) into uses.
-    # For `gp16even32regs = COPY %src.halfreg_0:gpregs`, constrain %src from gpregs -> gploregs.
-    subreg_copies: dict[int, tuple[int, str, Optional[str]]] = {}
+    touched: set[int] = set()
     for bb in mf.blocks:
         for mi in bb.instrs:
             if (
                 mi.opcode == "COPY"
                 and len(mi.defs) == 1
                 and len(mi.uses) == 1
-                and mi.defs[0].kind == "vreg"
                 and mi.uses[0].kind == "vreg"
-                and (mi.uses[0].subreg or mi.defs[0].reg_class == mi.uses[0].reg_class)
+                and mi.uses[0].vreg in ins_map
+                and mi.uses[0].subreg
             ):
-                dst_v = mi.defs[0].vreg
-                src_v = mi.uses[0].vreg
-                if dst_v is not None and src_v is not None:
-                    new_rc = "gploregs" if mi.defs[0].reg_class == "gp16even32regs" else None
-                    subreg_copies[dst_v] = (src_v, mi.uses[0].subreg, new_rc)
+                src_op = _lookup_lane(mi.uses[0].vreg, mi.uses[0].subreg)
+                if src_op is not None and not src_op.subreg:
+                    touched.add(mi.uses[0].vreg)
+                    rep = src_op.clone()
+                    rep.is_kill = False
+                    mi.uses[0] = rep
+                    changed = True
 
-    if subreg_copies:
-        for dst_v, (src_v, subreg, new_rc) in subreg_copies.items():
-            if new_rc is not None:
-                mf.set_vreg_class(src_v, new_rc)
-            src_rc = mf.vreg_classes.get(src_v, "")
+    if touched:
+        # Iteratively erase dead INSERT_SUBREG / IMPLICIT_DEF fed by touched chains (DMIE).
+        for _ in range(4):
+            post_uses = _vreg_use_counts(mf)
+            erased = False
+            for bb in mf.blocks:
+                kept = []
+                for mi in bb.instrs:
+                    if (
+                        mi.opcode in ("INSERT_SUBREG", "IMPLICIT_DEF")
+                        and mi.defs
+                        and mi.defs[0].vreg is not None
+                        and post_uses.get(mi.defs[0].vreg, 0) == 0
+                    ):
+                        erased = True
+                        continue
+                    kept.append(mi)
+                bb.instrs = kept
+            if not erased:
+                break
+    return changed
+
+
+
+_MIR_NEXT_VREG: dict[int, int] = {}
+
+
+def _record_next_vreg(mir_text: str, next_vreg: int) -> None:
+    if len(_MIR_NEXT_VREG) > 128:
+        _MIR_NEXT_VREG.clear()
+    _MIR_NEXT_VREG[hash(mir_text)] = next_vreg
+
+
+def _restore_next_vreg(mir_text: str, mf: MachineFunction) -> None:
+    prev = _MIR_NEXT_VREG.get(hash(mir_text))
+    if prev is not None and prev > mf.next_vreg:
+        mf.next_vreg = prev
+
+
+def run_valhall_tex_combine(mir_text: str) -> tuple[str, bool]:
+    """`ValhallTexCombine` (`0x1fa39c0`) preceded by unhooked FinalizeISel + MachineBlockPlacement + DMIE + ValhallTruncateImmediates + PeepholeOptimizer + MaliRemoveKillFlag."""
+    mf = parse_mir(mir_text)
+    c1 = _dead_machine_instruction_elim(mf)
+    c2 = _finalize_isel(mf)
+    c3 = _machine_block_placement(mf)
+    c3b = _machine_cse_imm0_regseq(mf)
+    c4 = _valhall_truncate_immediates(mf)
+    c4b = _peephole_insert_subreg_rewriter(mf)
+    c5 = _mali_remove_kill_flag(mf)
+    c6 = _tex_try_optimize_output(mf)
+    out = format_mir(mf)
+    _record_next_vreg(out, mf.next_vreg)
+    return out, (c1 or c2 or c3 or c3b or c4 or c4b or c5 or c6)
+
+
+_SUB_REGCLASS_MAP: dict[tuple[str, str], Optional[str]] = {
+    ("gp16loregs", "gp16regs"): "gp16loregs",
+    ("gp16hiregs", "gp16regs"): "gp16hiregs",
+    ("gp16even32regs", "gp16regs"): "gp16even32regs",
+    ("gploregs", "gpregs"): "gploregs",
+    ("gphiregs", "gpregs"): "gphiregs",
+    ("gp16regs", "gp16loregs"): None,
+    ("gp16regs", "gp16hiregs"): None,
+    ("gp16regs", "gp16even32regs"): None,
+    ("gpregs", "gploregs"): None,
+    ("gpregs", "gphiregs"): None,
+}
+
+
+def _compose_subregs(outer: str, inner: str) -> Optional[str]:
+    """Compose two Valhall subregister indices (e.g. `subreg_2` + `halfreg_0` -> `halfreg_4`)."""
+    if not inner:
+        return outer
+    if not outer:
+        return inner
+    m_out = _re.match(r"^(subreg|halfreg)_(\d+)$", outer)
+    m_in = _re.match(r"^(subreg|halfreg)_(\d+)$", inner)
+    if not m_out or not m_in:
+        return None
+    ok, oi = m_out.group(1), int(m_out.group(2))
+    ik, ii = m_in.group(1), int(m_in.group(2))
+    if ok == "subreg" and ik == "halfreg":
+        return f"halfreg_{oi * 2 + ii}"
+    if ok == "subreg" and ik == "subreg":
+        return f"subreg_{oi + ii}"
+    return None
+
+
+def run_valhall_machine_optimize_node(mir_text: str) -> tuple[str, bool]:
+    """`ValhallMachineOptimizeNode` (`0x1f0b930`): fold COPYs/subregs, REG_SEQUENCE lanes, and redundant ICMP_u32 != 0."""
+    mf = parse_mir(mir_text)
+    _restore_next_vreg(mir_text, mf)
+    changed = False
+
+    for _ in range(4):
+        iter_changed = False
+
+        # 1. Fold COPYs: subregister COPYs, same-class COPYs, and sub-regclass COPYs (e.g. gp16loregs = COPY gp16regs).
+        subreg_copies: dict[int, tuple[int, str, Optional[str]]] = {}
+        for bb in mf.blocks:
+            for mi in bb.instrs:
+                if (
+                    mi.opcode == "COPY"
+                    and len(mi.defs) == 1
+                    and len(mi.uses) == 1
+                    and mi.defs[0].kind == "vreg"
+                    and mi.uses[0].kind == "vreg"
+                    and mi.defs[0].vreg is not None
+                    and mi.uses[0].vreg is not None
+                ):
+                    dst_v = mi.defs[0].vreg
+                    src_v = mi.uses[0].vreg
+                    dst_rc = mi.defs[0].reg_class or ""
+                    src_rc = mi.uses[0].reg_class or ""
+                    sub = mi.uses[0].subreg or ""
+                    if sub:
+                        new_rc = "gploregs" if dst_rc == "gp16even32regs" else None
+                        subreg_copies[dst_v] = (src_v, sub, new_rc)
+                    elif dst_rc == src_rc:
+                        subreg_copies[dst_v] = (src_v, "", None)
+                    elif (dst_rc, src_rc) in _SUB_REGCLASS_MAP:
+                        subreg_copies[dst_v] = (src_v, "", _SUB_REGCLASS_MAP[(dst_rc, src_rc)])
+
+        if subreg_copies:
+            for dst_v, (src_v, subreg, new_rc) in subreg_copies.items():
+                if new_rc is not None:
+                    mf.set_vreg_class(src_v, new_rc)
+                src_rc = mf.vreg_classes.get(src_v, "")
+                for bb in mf.blocks:
+                    for mi in bb.instrs:
+                        for u in mi.uses:
+                            if u.kind == "vreg" and u.vreg == dst_v:
+                                composed = _compose_subregs(subreg, u.subreg or "")
+                                if composed is None:
+                                    continue
+                                u.vreg = src_v
+                                u.subreg = composed
+                                u.reg_class = src_rc
+                                iter_changed = True
+            post_uses = _vreg_use_counts(mf)
+            for bb in mf.blocks:
+                new_instrs = []
+                for mi in bb.instrs:
+                    if mi.opcode == "COPY" and mi.defs and mi.defs[0].vreg in subreg_copies and post_uses.get(mi.defs[0].vreg, 0) == 0:
+                        iter_changed = True
+                        continue
+                    new_instrs.append(mi)
+                bb.instrs = new_instrs
+
+        # 2. Forward REG_SEQUENCE subreg uses (`%r.subreg_k` -> lane operand) and erase dead REG_SEQUENCE.
+        regseq_lanes: dict[int, dict[str, MachineOperand]] = {}
+        for bb in mf.blocks:
+            for mi in bb.instrs:
+                if mi.opcode == "REG_SEQUENCE" and mi.defs and mi.defs[0].vreg is not None:
+                    lanes: dict[str, MachineOperand] = {}
+                    for i in range(0, len(mi.uses) - 1, 2):
+                        val_op, sub_op = mi.uses[i], mi.uses[i + 1]
+                        if val_op.kind == "vreg" and sub_op.kind == "subreg" and sub_op.text.startswith("%subreg."):
+                            lanes[sub_op.text[len("%subreg."):]] = val_op
+                    if lanes:
+                        regseq_lanes[mi.defs[0].vreg] = lanes
+
+        if regseq_lanes:
             for bb in mf.blocks:
                 for mi in bb.instrs:
-                    for u in mi.uses:
-                        if u.kind == "vreg" and u.vreg == dst_v:
-                            u.vreg = src_v
-                            u.subreg = subreg
-                            u.reg_class = src_rc
-                            changed = True
-        # Remove only the folded COPY instructions (preserve any unrelated IMPLICIT_DEF until later DMIE)
-        post_uses = _vreg_use_counts(mf)
-        for bb in mf.blocks:
-            bb.instrs = [
-                mi for mi in bb.instrs
-                if not (mi.opcode == "COPY" and mi.defs and mi.defs[0].vreg in subreg_copies and post_uses.get(mi.defs[0].vreg, 0) == 0)
-            ]
+                    for idx, u in enumerate(mi.uses):
+                        if u.kind == "vreg" and u.vreg in regseq_lanes and u.subreg:
+                            src_op = regseq_lanes[u.vreg].get(u.subreg)
+                            if src_op is not None:
+                                rep = src_op.clone()
+                                rep.is_kill = False
+                                mi.uses[idx] = rep
+                                iter_changed = True
+            post_uses = _vreg_use_counts(mf)
+            for bb in mf.blocks:
+                new_instrs = []
+                for mi in bb.instrs:
+                    if mi.opcode == "REG_SEQUENCE" and mi.defs and mi.defs[0].vreg is not None and post_uses.get(mi.defs[0].vreg, 0) == 0:
+                        iter_changed = True
+                        continue
+                    new_instrs.append(mi)
+                bb.instrs = new_instrs
 
-    return format_mir(mf), changed
+        # 3. Eliminate redundant `ICMP_u32 %x, 0, %zero, 0, 117151746` (`x != 0`) feeding
+        #    FCMP_AND_* / FCMP_OR_* / ICMP_AND_* / ICMP_OR_* boolean accumulator (operand 4).
+        zero_vregs: set[int] = set()
+        for bb in mf.blocks:
+            for mi in bb.instrs:
+                if (
+                    mi.opcode == "MOV_IMM_i32"
+                    and mi.defs
+                    and mi.defs[0].vreg is not None
+                    and len(mi.uses) >= 3
+                    and mi.uses[0].kind == "imm"
+                    and mi.uses[0].imm == 0
+                    and mi.uses[1].imm == 0
+                    and mi.uses[2].imm == 0
+                ):
+                    zero_vregs.add(mi.defs[0].vreg)
+
+        icmp_ne0: dict[int, MachineOperand] = {}
+        for bb in mf.blocks:
+            for mi in bb.instrs:
+                if (
+                    mi.opcode == "ICMP_u32"
+                    and mi.defs
+                    and mi.defs[0].vreg is not None
+                    and len(mi.uses) == 5
+                    and mi.uses[4].kind == "imm"
+                    and mi.uses[4].imm == 117151746
+                    and mi.uses[1].imm == 0
+                    and mi.uses[3].imm == 0
+                ):
+                    if mi.uses[2].kind == "vreg" and mi.uses[2].vreg in zero_vregs and mi.uses[0].kind == "vreg":
+                        icmp_ne0[mi.defs[0].vreg] = mi.uses[0]
+                    elif mi.uses[0].kind == "vreg" and mi.uses[0].vreg in zero_vregs and mi.uses[2].kind == "vreg":
+                        icmp_ne0[mi.defs[0].vreg] = mi.uses[2]
+
+        if icmp_ne0:
+            for bb in mf.blocks:
+                for mi in bb.instrs:
+                    if (
+                        mi.opcode.startswith(("FCMP_AND_", "FCMP_OR_", "ICMP_AND_", "ICMP_OR_"))
+                        and len(mi.uses) >= 6
+                        and mi.uses[4].kind == "vreg"
+                        and mi.uses[4].vreg in icmp_ne0
+                        and not mi.uses[4].subreg
+                    ):
+                        rep = icmp_ne0[mi.uses[4].vreg].clone()
+                        rep.is_kill = False
+                        mi.uses[4] = rep
+                        iter_changed = True
+            post_uses = _vreg_use_counts(mf)
+            for bb in mf.blocks:
+                new_instrs = []
+                for mi in bb.instrs:
+                    if mi.opcode == "ICMP_u32" and mi.defs and mi.defs[0].vreg in icmp_ne0 and post_uses.get(mi.defs[0].vreg, 0) == 0:
+                        iter_changed = True
+                        continue
+                    new_instrs.append(mi)
+                bb.instrs = new_instrs
+
+        if not iter_changed:
+            break
+        changed = True
+
+    out = format_mir(mf)
+    _record_next_vreg(out, mf.next_vreg)
+    return out, changed
+
+
+_SINK_FORBIDDEN_PREFIXES = (
+    "ST_", "LD_ATTR", "LD_TILE", "LD_CVT", "LD_BUFFER", "LD_TEX",
+    "TEX_", "DISCARD", "ATEST", "BLEND", "BRANCH", "JUMP",
+    "RET", "CALL", "PHI", "ALLOCATE_FAU", "VARYING_MODE", "BARRIER", "ATOMIC",
+)
+
+
+def _machine_sink(mf: MachineFunction) -> bool:
+    """Unhooked `llvm::MachineSinking` before `ValhallAllocateFAU`: sink pure defs into a dominating single-pred successor, splitting critical edges for PHI-only uses."""
+    if len(mf.blocks) < 2:
+        return False
+
+    def _parse_bb_ids(items: list[str]) -> list[int]:
+        out: list[int] = []
+        seen: set[int] = set()
+        for item in items:
+            m = _re.match(r"^%bb\.([0-9]+)", item.split(";", 1)[0].strip())
+            if m:
+                bid = int(m.group(1))
+                if bid not in seen:
+                    seen.add(bid)
+                    out.append(bid)
+        return out
+
+    def _rebuild_cfg():
+        bb_by_id = {bb.mbb_id: bb for bb in mf.blocks}
+        idom, _ = _compute_dom_tree(mf)
+        preds_map = {bb.mbb_id: _parse_bb_ids(bb.predecessors) for bb in mf.blocks}
+        succs_map = {bb.mbb_id: _parse_bb_ids(bb.successors) for bb in mf.blocks}
+        return bb_by_id, idom, preds_map, succs_map
+
+    bb_by_id, idom, preds_map, succs_map = _rebuild_cfg()
+
+    def _dominates(a: int, b: int) -> bool:
+        cur = b
+        seen: set[int] = set()
+        while cur not in seen:
+            if cur == a:
+                return True
+            seen.add(cur)
+            nxt = idom.get(cur)
+            if nxt is None or nxt == cur:
+                return False
+            cur = nxt
+        return False
+
+    def _split_critical_edge(src_bb: MachineBasicBlock, dst_id: int) -> MachineBasicBlock:
+        nonlocal bb_by_id, idom, preds_map, succs_map
+        new_id = max(b.mbb_id for b in mf.blocks) + 1
+        dst_bb = bb_by_id[dst_id]
+        jmp = MachineInstr(
+            opcode="JUMP_LOCAL",
+            uses=[
+                MachineOperand(kind="imm", imm=-1, text="-1"),
+                MachineOperand(kind="imm", imm=0, text="0"),
+                MachineOperand(kind="mbb", text=f"%bb.{dst_id}"),
+                MachineOperand(kind="imm", imm=0, text="0"),
+                MachineOperand(kind="imm", imm=0, text="0"),
+            ],
+        )
+        new_bb = MachineBasicBlock(
+            mbb_id=new_id,
+            predecessors=[f"%bb.{src_bb.mbb_id}"],
+            successors=[f"%bb.{dst_id}(0x80000000); %bb.{dst_id}(100.00%)"],
+            instrs=[jmp],
+        )
+        src_pos = mf.blocks.index(src_bb)
+        old_fallthrough_id = mf.blocks[src_pos + 1].mbb_id if src_pos + 1 < len(mf.blocks) else None
+        mf.blocks.insert(src_pos + 1, new_bb)
+
+        # Update terminator of src_bb: new_bb is now the fallthrough of src_bb
+        if src_bb.instrs:
+            term = src_bb.instrs[-1]
+            if term.opcode == "BRANCH" and len(term.uses) >= 5 and term.uses[2].text == f"%bb.{dst_id}":
+                if old_fallthrough_id is not None:
+                    term.uses[2] = MachineOperand(kind="mbb", text=f"%bb.{old_fallthrough_id}")
+                    if term.uses[4].kind == "imm" and term.uses[4].imm is not None:
+                        flipped = 0 if term.uses[4].imm == 237569 else 237569
+                        term.uses[4] = MachineOperand(kind="imm", imm=flipped, text=str(flipped))
+            elif term.opcode == "JUMP_LOCAL" and len(term.uses) >= 3 and term.uses[2].text == f"%bb.{dst_id}":
+                src_bb.instrs.pop()
+
+        # Replace %bb.<dst_id> with %bb.<new_id> in src_bb.successors
+        pat_dst = _re.compile(rf"%bb\.{dst_id}\b")
+        src_bb.successors = [pat_dst.sub(f"%bb.{new_id}", s) for s in src_bb.successors]
+
+        # Remove %bb.<src_bb> and append %bb.<new_id> in dst_bb.predecessors (LLVM SplitCriticalEdge)
+        dst_bb.predecessors = [p for p in dst_bb.predecessors if p.strip() != f"%bb.{src_bb.mbb_id}"]
+        dst_bb.predecessors.append(f"%bb.{new_id}")
+        for pmi in dst_bb.instrs:
+            if pmi.opcode != "PHI":
+                break
+            for i in range(1, len(pmi.uses), 2):
+                if pmi.uses[i].kind == "mbb" and pmi.uses[i].text == f"%bb.{src_bb.mbb_id}":
+                    pmi.uses[i] = MachineOperand(kind="mbb", text=f"%bb.{new_id}")
+
+        bb_by_id, idom, preds_map, succs_map = _rebuild_cfg()
+        return new_bb
+
+    def _instr_use_vregs(mi: MachineInstr) -> list[int]:
+        res: list[int] = []
+        for u in mi.uses:
+            if u.kind == "vreg" and u.vreg is not None:
+                res.append(u.vreg)
+            elif u.text.startswith("%"):
+                _m = _re.match(r"^%([0-9]+)", u.text)
+                if _m:
+                    res.append(int(_m.group(1)))
+        return res
+
+    changed = False
+    for _ in range(8):
+        iter_changed = False
+        # Build non-PHI use counts per (vreg, bb_id) and PHI incoming edges per vreg
+        non_phi_counts: dict[int, dict[int, int]] = {}
+        phi_edges: dict[int, set[tuple[int, int]]] = {}
+        for bb in mf.blocks:
+            for mi in bb.instrs:
+                if mi.opcode == "PHI":
+                    for i in range(0, len(mi.uses) - 1, 2):
+                        u_op, b_op = mi.uses[i], mi.uses[i + 1]
+                        if u_op.kind == "vreg" and u_op.vreg is not None and b_op.kind == "mbb" and b_op.text.startswith("%bb."):
+                            phi_edges.setdefault(u_op.vreg, set()).add((int(b_op.text[4:]), bb.mbb_id))
+                else:
+                    for uv in _instr_use_vregs(mi):
+                        d = non_phi_counts.setdefault(uv, {})
+                        d[bb.mbb_id] = d.get(bb.mbb_id, 0) + 1
+
+        for bb in list(mf.blocks):
+            succs = succs_map.get(bb.mbb_id, [])
+            if len(succs) < 2:
+                continue
+            to_remove_idx: set[int] = set()
+            for idx in range(len(bb.instrs) - 1, -1, -1):
+                mi = bb.instrs[idx]
+                if len(mi.defs) != 1 or mi.defs[0].kind != "vreg" or mi.defs[0].vreg is None:
+                    continue
+                if mi.opcode.startswith(_SINK_FORBIDDEN_PREFIXES):
+                    continue
+                if mi.mem_operands:
+                    continue
+                if any(u.kind == "physreg" for u in mi.uses):
+                    continue
+                v = mi.defs[0].vreg
+                np_ubs = set(non_phi_counts.get(v, {}).keys())
+                p_edges = phi_edges.get(v, set())
+                if bb.mbb_id in np_ubs:
+                    continue
+                # All effective use blocks: non-PHI blocks + PHI incoming pred blocks
+                # (except PHI edges directly from bb -> s, which are satisfied by sinking into s)
+                target_succ = None
+                for s in succs:
+                    if s == bb.mbb_id or s not in bb_by_id:
+                        continue
+                    if len(preds_map.get(s, [])) != 1:
+                        continue
+                    ok = all(_dominates(s, ub) for ub in np_ubs)
+                    if ok:
+                        for pred_id, phi_bb_id in p_edges:
+                            if pred_id == bb.mbb_id and phi_bb_id == s:
+                                continue
+                            if not _dominates(s, pred_id):
+                                ok = False
+                                break
+                    if ok:
+                        target_succ = s
+                        break
+
+                # Case B: Critical-edge split if only used in a PHI of a multi-pred successor s along edge (bb -> s)
+                if (
+                    target_succ is None
+                    and not np_ubs
+                    and p_edges
+                    and mi.opcode not in ("COPY", "IMPLICIT_DEF", "MOV_IMM_i32", "MOV_IMM_HX_v2i16")
+                ):
+                    edge_dsts = {phi_bb_id for (pred_id, phi_bb_id) in p_edges if pred_id == bb.mbb_id}
+                    if (
+                        len(p_edges) == len(edge_dsts)
+                        and len(edge_dsts) == 1
+                    ):
+                        crit_dst = next(iter(edge_dsts))
+                        if crit_dst in succs and crit_dst != bb.mbb_id and len(preds_map.get(crit_dst, [])) > 1:
+                            new_bb = _split_critical_edge(bb, crit_dst)
+                            succs = succs_map.get(bb.mbb_id, [])
+                            target_succ = new_bb.mbb_id
+                            # Update phi_edges for ALL vregs that had edge (bb -> crit_dst)
+                            for pv, edges in phi_edges.items():
+                                if (bb.mbb_id, crit_dst) in edges:
+                                    edges.discard((bb.mbb_id, crit_dst))
+                                    edges.add((new_bb.mbb_id, crit_dst))
+
+                if target_succ is not None:
+                    tgt_bb = bb_by_id[target_succ]
+                    ins_pos = 0
+                    while ins_pos < len(tgt_bb.instrs) and tgt_bb.instrs[ins_pos].opcode == "PHI":
+                        ins_pos += 1
+                    tgt_bb.instrs.insert(ins_pos, mi)
+                    to_remove_idx.add(idx)
+                    for uv in _instr_use_vregs(mi):
+                        d = non_phi_counts.setdefault(uv, {})
+                        if bb.mbb_id in d:
+                            d[bb.mbb_id] -= 1
+                            if d[bb.mbb_id] <= 0:
+                                del d[bb.mbb_id]
+                        d[target_succ] = d.get(target_succ, 0) + 1
+                    iter_changed = True
+            if to_remove_idx:
+                bb.instrs = [m for i, m in enumerate(bb.instrs) if i not in to_remove_idx]
+        if not iter_changed:
+            break
+        changed = True
+    return changed
 
 
 def run_valhall_allocate_fau(mir_text: str) -> tuple[str, bool]:
-    """`ValhallAllocateFAU` (`0x1e485d0`): assign `$urN` slots to `ALLOCATE_FAU_i32`."""
+    """`ValhallAllocateFAU` (`0x1e485d0`) preceded by unhooked `MachineSink`: assign `$urN` slots to `ALLOCATE_FAU_i32`."""
     mf = parse_mir(mir_text)
+    _restore_next_vreg(mir_text, mf)
+    sunk = _machine_sink(mf)
     fau_defs: dict[int, tuple[int, int, int, MachineInstr]] = {}
     for bb in mf.blocks:
         for mi in bb.instrs:
@@ -663,7 +1570,7 @@ def run_valhall_allocate_fau(mir_text: str) -> tuple[str, bool]:
             ):
                 fau_defs[mi.defs[0].vreg] = (mi.uses[0].imm, mi.uses[1].imm, mi.uses[2].imm, mi)
     if not fau_defs:
-        return mir_text, False
+        return (format_mir(mf), True) if sunk else (mir_text, False)
 
     # Pair any two ALLOCATE_FAU_i32 vregs consumed by the same instruction into aligned ($ur2k, $ur2k+1)
     paired_groups: list[tuple[int, int]] = []
@@ -718,48 +1625,159 @@ def run_valhall_allocate_fau(mir_text: str) -> tuple[str, bool]:
     return format_mir(mf), True
 
 
+def _compute_dom_tree(mf: MachineFunction) -> tuple[dict[int, int], dict[int, list[int]]]:
+    """Compute immediate dominators and dominator-tree children (Cooper-Harvey-Kennedy)."""
+    if not mf.blocks:
+        return {}, {}
+    bb_ids = [bb.mbb_id for bb in mf.blocks]
+    entry = bb_ids[0]
+    def _parse_bb_ids(items: list[str]) -> list[int]:
+        out: list[int] = []
+        seen_ids: set[int] = set()
+        for item in items:
+            head = item.split(";", 1)[0]
+            m = _re.match(r"^%bb\.(\d+)", head.strip())
+            if m:
+                bid = int(m.group(1))
+                if bid not in seen_ids:
+                    seen_ids.add(bid)
+                    out.append(bid)
+        return out
+    preds: dict[int, list[int]] = {b.mbb_id: _parse_bb_ids(b.predecessors) for b in mf.blocks}
+    succs: dict[int, list[int]] = {b.mbb_id: _parse_bb_ids(b.successors) for b in mf.blocks}
+    visited: set[int] = set()
+    postorder: list[int] = []
+    def _dfs(u: int) -> None:
+        visited.add(u)
+        for s in succs.get(u, []):
+            if s not in visited and s in preds:
+                _dfs(s)
+        postorder.append(u)
+    _dfs(entry)
+    rpo = list(reversed(postorder))
+    rpo_idx = {b: i for i, b in enumerate(rpo)}
+    idom: dict[int, int] = {entry: entry}
+
+    def _intersect(b1: int, b2: int) -> int:
+        f1, f2 = b1, b2
+        while f1 != f2:
+            while rpo_idx[f1] > rpo_idx[f2]:
+                f1 = idom[f1]
+            while rpo_idx[f2] > rpo_idx[f1]:
+                f2 = idom[f2]
+        return f1
+
+    changed = True
+    while changed:
+        changed = False
+        for b in rpo[1:]:
+            processed_preds = [p for p in preds.get(b, []) if p in idom]
+            if not processed_preds:
+                continue
+            new_idom = processed_preds[0]
+            for p in processed_preds[1:]:
+                new_idom = _intersect(p, new_idom)
+            if idom.get(b) != new_idom:
+                idom[b] = new_idom
+                changed = True
+
+    children: dict[int, list[int]] = {b: [] for b in bb_ids}
+    for b in rpo[1:]:
+        p = idom.get(b)
+        if p is not None and p != b:
+            children[p].append(b)
+    return idom, children
+
+
 def run_valhall_const_cse(mir_text: str) -> tuple[str, bool]:
-    """`ValhallConstCSE` (`0x1e5ec40`): CSE identical `MOV_IMM_i32` within a basic block."""
+    """`ValhallConstCSE` (`0x1e5ec40`): dominator-tree CSE for `MOV_IMM_*` with PHI-local-def guard."""
     mf = parse_mir(mir_text)
-    changed = False
+    if not mf.blocks:
+        return mir_text, False
+
+    bb_by_id = {bb.mbb_id: bb for bb in mf.blocks}
+    _, dom_children = _compute_dom_tree(mf)
+
+    def_bb: dict[int, int] = {}
+    uses_info: dict[int, list[tuple[int, bool]]] = {}
     for bb in mf.blocks:
-        seen: dict[int, int] = {}
-        replace: dict[int, int] = {}
+        for mi in bb.instrs:
+            if mi.defs and mi.defs[0].vreg is not None:
+                def_bb[mi.defs[0].vreg] = bb.mbb_id
+            if mi.opcode == "PHI":
+                for i in range(0, len(mi.uses) - 1, 2):
+                    u_op, b_op = mi.uses[i], mi.uses[i + 1]
+                    if u_op.kind == "vreg" and u_op.vreg is not None and b_op.kind == "mbb" and b_op.text.startswith("%bb."):
+                        uses_info.setdefault(u_op.vreg, []).append((int(b_op.text[4:]), True))
+            else:
+                for u in mi.uses:
+                    if u.kind == "vreg" and u.vreg is not None:
+                        uses_info.setdefault(u.vreg, []).append((bb.mbb_id, False))
+
+    def _can_cse_with(dom_v: int, cur_v: int) -> bool:
+        """Exact `MaliConstCSE` (`0x1e5f500`) guard: don't extend a PHI-only local constant across blocks."""
+        dom_b = def_bb.get(dom_v)
+        d_uses = uses_info.get(dom_v, [])
+        has_phi = any(is_phi for _, is_phi in d_uses)
+        has_nonlocal = any(ub != dom_b for ub, _ in d_uses)
+        if has_phi and not has_nonlocal:
+            c_uses = uses_info.get(cur_v, [])
+            if any(ub != dom_b for ub, _ in c_uses):
+                return False
+        return True
+
+    stacks: dict[tuple[str, int, str], list[int]] = {}
+    replace: dict[int, int] = {}
+    erased_vregs: set[int] = set()
+
+    def _walk_dom(bb_id: int) -> None:
+        bb = bb_by_id[bb_id]
+        pushed_keys: list[tuple[str, int, str]] = []
         for mi in bb.instrs:
             if (
-                mi.opcode == "MOV_IMM_i32"
+                mi.opcode in ("MOV_IMM_i32", "MOV_IMM_HX_v2i16", "MOV_IMM_i16")
                 and len(mi.defs) == 1
                 and mi.defs[0].kind == "vreg"
                 and mi.defs[0].vreg is not None
-                and len(mi.uses) >= 1
+                and len(mi.uses) >= 3
                 and mi.uses[0].kind == "imm"
                 and mi.uses[0].imm is not None
+                and mi.uses[1].imm == 0
+                and mi.uses[2].imm == 0
             ):
-                val = mi.uses[0].imm
-                if val in seen:
-                    replace[mi.defs[0].vreg] = seen[val]
+                cur_v = mi.defs[0].vreg
+                if not uses_info.get(cur_v):
+                    continue
+                key = (mi.opcode, mi.uses[0].imm, mi.defs[0].reg_class or "")
+                stk = stacks.get(key)
+                if stk and _can_cse_with(stk[-1], cur_v):
+                    dom_v = stk[-1]
+                    replace[cur_v] = dom_v
+                    erased_vregs.add(cur_v)
+                    uses_info.setdefault(dom_v, []).extend(uses_info.get(cur_v, []))
                 else:
-                    seen[val] = mi.defs[0].vreg
-        if replace:
-            for mi in bb.instrs:
-                for u in mi.uses:
-                    if u.kind == "vreg" and u.vreg in replace:
-                        u.vreg = replace[u.vreg]
-                        changed = True
-    if changed:
-        post_uses = _vreg_use_counts(mf)
-        for bb in mf.blocks:
-            bb.instrs = [
-                mi for mi in bb.instrs
-                if not (
-                    mi.opcode == "MOV_IMM_i32"
-                    and len(mi.defs) == 1
-                    and mi.defs[0].vreg is not None
-                    and post_uses.get(mi.defs[0].vreg, 0) == 0
-                )
-            ]
-    return format_mir(mf), changed
+                    stacks.setdefault(key, []).append(cur_v)
+                    pushed_keys.append(key)
+        for child_id in dom_children.get(bb_id, []):
+            _walk_dom(child_id)
+        for key in reversed(pushed_keys):
+            stacks[key].pop()
 
+    _walk_dom(mf.blocks[0].mbb_id)
+
+    if not replace:
+        return mir_text, False
+
+    for bb in mf.blocks:
+        for mi in bb.instrs:
+            for u in mi.uses:
+                if u.kind == "vreg" and u.vreg in replace:
+                    u.vreg = replace[u.vreg]
+        bb.instrs = [
+            mi for mi in bb.instrs
+            if not (mi.defs and mi.defs[0].vreg in erased_vregs)
+        ]
+    return format_mir(mf), True
 
 def run_valhall_optimize_reg_sequence(mir_text: str) -> tuple[str, bool]:
     """`ValhallOptimizeRegSequence` (`0x1f1d630`)."""
@@ -832,40 +1850,54 @@ def run_valhall_propagate_output_modifiers(mir_text: str) -> tuple[str, bool]:
                     if u.kind == "vreg" and u.vreg in replace:
                         u.vreg = replace[u.vreg]
 
-    # Fold PSEUDO_FCLAMP_0_1_f32 %x into single-use FP ALU producer (modifier 67585 = clamp_0_1)
+    # Fold PSEUDO_FCLAMP_*_f32 %x into single-use FP ALU producer (clamp_0_1=66, clamp_0_inf=67, clamp_m1_1=68)
     u_cnt_cl = _vreg_use_counts(mf)
     def_by_v_cl: dict[int, MachineInstr] = {}
     for bb in mf.blocks:
         for mi in bb.instrs:
             if len(mi.defs) == 1 and mi.defs[0].kind == "vreg" and mi.defs[0].vreg is not None:
                 def_by_v_cl[mi.defs[0].vreg] = mi
+    _clamp_mod_ids = {
+        "PSEUDO_FCLAMP_0_1_f32": 66,
+        "PSEUDO_FCLAMP_0_inf_f32": 67,
+        "PSEUDO_FCLAMP_m1_1_f32": 68,
+    }
+    _CLAMPABLE_PRODS = (
+        "FMUL_f32", "FADD_f32", "FSUB_f32", "FMA_f32",
+        "FMIN_f32", "FMAX_f32", "FADD_IMM_f32", "FMUL_RSCALE_f32",
+    )
+    clamp_repl: dict[int, int] = {}
     for bb in mf.blocks:
-        clamp_repl: dict[int, int] = {}
         clamp_dead: set[int] = set()
-        _clamp_mods = {
-            "PSEUDO_FCLAMP_0_1_f32": 67585,
-            "PSEUDO_FCLAMP_m1_1_f32": 69633,
-        }
         for idx_c, mi in enumerate(bb.instrs):
-            if mi.opcode in _clamp_mods and len(mi.defs) == 1 and len(mi.uses) == 1:
+            if mi.opcode in _clamp_mod_ids and len(mi.defs) == 1 and len(mi.uses) == 1 and not mi.uses[0].subreg:
                 src_v = mi.uses[0].vreg
                 dst_v = mi.defs[0].vreg
                 prod = def_by_v_cl.get(src_v) if src_v is not None else None
                 if (
                     prod is not None
-                    and prod.opcode in ("FMUL_f32", "FADD_f32", "FSUB_f32", "FMA_f32")
+                    and prod.opcode in _CLAMPABLE_PRODS
                     and u_cnt_cl.get(src_v, 0) == 1
                     and prod.uses
-                    and prod.uses[-1].kind == "imm"
-                    and prod.uses[-1].imm == 0
+                    and prod.uses[-1].kind in ("imm", "raw")
                 ):
-                    cmod = _clamp_mods[mi.opcode]
-                    prod.uses[-1] = MachineOperand(kind="imm", imm=cmod, text=str(cmod))
+                    try:
+                        mods = _unpack_mod_wrapper(prod.uses[-1].text)
+                    except ValueError:
+                        continue
+                    cmod_id = _clamp_mod_ids[mi.opcode]
+                    if any(m in (66, 67, 68) for m in mods):
+                        continue
+                    mods.append(cmod_id)
+                    new_imm, new_text = _pack_mod_wrapper(mods)
+                    prod.uses[-1] = MachineOperand(kind="imm" if new_imm is not None else "raw", imm=new_imm, text=new_text)
                     clamp_repl[dst_v] = src_v
                     clamp_dead.add(idx_c)
                     changed = True
         if clamp_dead:
             bb.instrs = [m for i, m in enumerate(bb.instrs) if i not in clamp_dead]
+    if clamp_repl:
+        for bb in mf.blocks:
             for mi in bb.instrs:
                 for u in mi.uses:
                     if u.kind == "vreg" and u.vreg in clamp_repl:
@@ -874,6 +1906,7 @@ def run_valhall_propagate_output_modifiers(mir_text: str) -> tuple[str, bool]:
     # Lower unfolded PSEUDO_FCLAMP_*_f32 %x -> FADD_f32 %x, 0, 2147483648 (-0.0f), 0, <clamp_mod>
     _UNFOLDED_CLAMP_MODS = {
         "PSEUDO_FCLAMP_0_1_f32": 67585,
+        "PSEUDO_FCLAMP_0_inf_f32": 68609,
         "PSEUDO_FCLAMP_m1_1_f32": 69633,
     }
     for bb in mf.blocks:
@@ -891,7 +1924,9 @@ def run_valhall_propagate_output_modifiers(mir_text: str) -> tuple[str, bool]:
                 ]
                 changed = True
 
-    return format_mir(mf), changed
+    out = format_mir(mf)
+    _record_next_vreg(out, mf.next_vreg)
+    return out, changed
 
 
 def run_valhall_propagate_input_modifiers(mir_text: str) -> tuple[str, bool]:
@@ -936,11 +1971,58 @@ def run_valhall_propagate_input_modifiers(mir_text: str) -> tuple[str, bool]:
                     if not (mi.opcode == "U16_TO_U32_XH" and mi.defs and mi.defs[0].vreg in u16_defs and post_uses.get(mi.defs[0].vreg, 0) == 0)
                 ]
 
-    # Fold FABS_f32 %src, 0, 0 into float ALU/compare input modifier (7169 = 0x1C01 abs)
-    _FABS_CONSUMERS = frozenset({
+    # Fold FNEG_f32 %x into FP ALU/compare users (mod_id 231 = neg), then FABS_f32 (mod_id 7 = abs)
+    _FP_MOD_CONSUMERS = frozenset({
         "FADD_f32", "FMUL_f32", "FMA_f32", "FMAX_f32", "FMIN_f32",
         "FCMP_f32", "FCMP_AND_f32", "FCMP_OR_f32",
+        "FMUL_RSCALE_f32", "FADD_IMM_f32",
     })
+    fneg_defs: dict[int, MachineOperand] = {}
+    for bb in mf.blocks:
+        for mi in bb.instrs:
+            if (
+                mi.opcode == "FNEG_f32"
+                and len(mi.defs) == 1 and mi.defs[0].kind == "vreg" and mi.defs[0].vreg is not None
+                and len(mi.uses) == 3 and mi.uses[0].kind == "vreg"
+                and mi.uses[1].kind == "imm" and mi.uses[1].imm == 0
+                and mi.uses[2].kind == "imm" and mi.uses[2].imm == 0
+            ):
+                fneg_defs[mi.defs[0].vreg] = mi.uses[0].clone()
+    if fneg_defs:
+        folded_fneg: set[int] = set()
+        for bb in mf.blocks:
+            for mi in bb.instrs:
+                if mi.opcode not in _FP_MOD_CONSUMERS:
+                    continue
+                max_pair = 6 if mi.opcode == "FMA_f32" else (2 if mi.opcode == "FADD_IMM_f32" else 4)
+                for ui in range(0, min(max_pair, len(mi.uses) - 1), 2):
+                    u = mi.uses[ui]
+                    mod = mi.uses[ui + 1]
+                    if u.kind == "vreg" and u.vreg in fneg_defs and mod.kind in ("imm", "raw"):
+                        try:
+                            mods = _unpack_mod_wrapper(mod.text)
+                        except ValueError:
+                            continue
+                        if 231 in mods:
+                            mods.remove(231)
+                        else:
+                            mods.append(231)
+                        new_imm, new_text = _pack_mod_wrapper(mods)
+                        folded_fneg.add(u.vreg)
+                        mi.uses[ui] = fneg_defs[u.vreg].clone()
+                        mi.uses[ui + 1] = MachineOperand(kind="imm" if new_imm is not None else "raw", imm=new_imm, text=new_text)
+                        changed = True
+        if folded_fneg:
+            rem_cnt = _vreg_use_counts(mf)
+            for bb in mf.blocks:
+                bb.instrs = [
+                    m for m in bb.instrs
+                    if not (m.opcode == "FNEG_f32" and m.defs and m.defs[0].vreg in folded_fneg and rem_cnt.get(m.defs[0].vreg, 0) == 0)
+                ]
+
+    # Fold FABS_f32 %src, 0, 0 into float ALU/compare/log/frexp input modifiers (mod_id 7 = abs)
+    _FABS_CONSUMERS = _FP_MOD_CONSUMERS | frozenset({"FLOGD_f32", "FADD_LSCALE_f32", "FRCP_f32"})
+    _FABS_SIGN_INVARIANT = frozenset({"FREXPE_f32"})
     fabs_defs: dict[int, MachineOperand] = {}
     for bb in mf.blocks:
         for mi in bb.instrs:
@@ -958,21 +2040,28 @@ def run_valhall_propagate_input_modifiers(mir_text: str) -> tuple[str, bool]:
         fabs_folded = False
         for bb in mf.blocks:
             for mi in bb.instrs:
+                if mi.opcode in _FABS_SIGN_INVARIANT:
+                    if len(mi.uses) >= 2 and mi.uses[0].kind == "vreg" and mi.uses[0].vreg in fabs_defs:
+                        mi.uses[0] = fabs_defs[mi.uses[0].vreg].clone()
+                        fabs_folded = True
+                        changed = True
+                    continue
                 if mi.opcode not in _FABS_CONSUMERS:
                     continue
-                # Operand pairs are (val, mod) at indices (0,1), (2,3), (4,5)
-                max_pair = 6 if mi.opcode == "FMA_f32" else 4
+                max_pair = 6 if mi.opcode == "FMA_f32" else (2 if mi.opcode in ("FLOGD_f32", "FADD_IMM_f32", "FRCP_f32") else 4)
                 for idx in range(0, min(max_pair, len(mi.uses) - 1), 2):
                     u = mi.uses[idx]
                     mod = mi.uses[idx + 1]
-                    if (
-                        u.kind == "vreg"
-                        and u.vreg in fabs_defs
-                        and mod.kind == "imm"
-                        and mod.imm == 0
-                    ):
+                    if u.kind == "vreg" and u.vreg in fabs_defs and mod.kind in ("imm", "raw"):
+                        try:
+                            mods = _unpack_mod_wrapper(mod.text)
+                        except ValueError:
+                            continue
+                        if 7 not in mods:
+                            mods.append(7)
+                        new_imm, new_text = _pack_mod_wrapper(mods)
                         mi.uses[idx] = fabs_defs[u.vreg].clone()
-                        mi.uses[idx + 1] = MachineOperand(kind="imm", imm=7169, text="7169")
+                        mi.uses[idx + 1] = MachineOperand(kind="imm" if new_imm is not None else "raw", imm=new_imm, text=new_text)
                         fabs_folded = True
                         changed = True
         if fabs_folded:
@@ -981,36 +2070,6 @@ def run_valhall_propagate_input_modifiers(mir_text: str) -> tuple[str, bool]:
                 bb.instrs = [
                     mi for mi in bb.instrs
                     if not (mi.opcode == "FABS_f32" and mi.defs and mi.defs[0].vreg in fabs_defs and post_uses.get(mi.defs[0].vreg, 0) == 0)
-                ]
-
-    # Fold FNEG_f32 %x into FMUL_f32 / FADD_f32 / FMA_f32 users (input modifier 236545 = neg)
-    fneg_defs: dict[int, MachineOperand] = {}
-    for bb in mf.blocks:
-        for mi in bb.instrs:
-            if (
-                mi.opcode == "FNEG_f32"
-                and len(mi.defs) == 1 and mi.defs[0].kind == "vreg" and mi.defs[0].vreg is not None
-                and len(mi.uses) >= 1 and mi.uses[0].kind == "vreg"
-            ):
-                fneg_defs[mi.defs[0].vreg] = mi.uses[0]
-    if fneg_defs:
-        folded_fneg: set[int] = set()
-        for bb in mf.blocks:
-            for mi in bb.instrs:
-                if mi.opcode in ("FMUL_f32", "FADD_f32", "FMA_f32"):
-                    for ui in range(0, len(mi.uses) - 1, 2):
-                        u = mi.uses[ui]
-                        if u.kind == "vreg" and u.vreg in fneg_defs and mi.uses[ui + 1].kind == "imm" and mi.uses[ui + 1].imm == 0:
-                            folded_fneg.add(u.vreg)
-                            mi.uses[ui] = fneg_defs[u.vreg].clone()
-                            mi.uses[ui + 1] = MachineOperand(kind="imm", imm=236545, text="236545")
-                            changed = True
-        if folded_fneg:
-            rem_cnt = _vreg_use_counts(mf)
-            for bb in mf.blocks:
-                bb.instrs = [
-                    m for m in bb.instrs
-                    if not (m.opcode == "FNEG_f32" and m.defs and m.defs[0].vreg in folded_fneg and rem_cnt.get(m.defs[0].vreg, 0) == 0)
                 ]
 
     return format_mir(mf), changed
@@ -1029,7 +2088,6 @@ def run_valhall_peephole_optimizer(mir_text: str) -> tuple[str, bool]:
                 mi.opcode in ("ICMP_u32", "ICMP_s32", "FCMP_f32")
                 and len(mi.defs) == 1
                 and mi.defs[0].vreg is not None
-                and uses.get(mi.defs[0].vreg, 0) == 1
                 and len(mi.uses) == 5
                 and mi.uses[1].kind == "imm" and mi.uses[1].imm == 0
                 and mi.uses[3].kind == "imm" and mi.uses[3].imm == 0
@@ -1075,10 +2133,11 @@ def run_valhall_peephole_optimizer(mir_text: str) -> tuple[str, bool]:
                     to_remove.add(cmp_v)
                     changed = True
         if to_remove:
+            post_uses = _vreg_use_counts(mf)
             for bb in mf.blocks:
                 bb.instrs = [
                     mi for mi in bb.instrs
-                    if not (mi.defs and mi.defs[0].vreg in to_remove)
+                    if not (mi.defs and mi.defs[0].vreg in to_remove and post_uses.get(mi.defs[0].vreg, 0) == 0)
                 ]
 
     return format_mir(mf), changed
@@ -1087,23 +2146,35 @@ def run_valhall_peephole_optimizer(mir_text: str) -> tuple[str, bool]:
 # Valhall FAU inline small constants (32-bit and 64-bit) encodable directly in instruction slots
 _VALHALL_SMALL_CONST_32 = frozenset({
     *range(0, 33),
-    48, 64, 128, 255, 256, 32768, 65535,
+    48, 52, 64, 128, 255, 256, 16448, 32768, 65535,
     0x3F800000,  # 1.0f
     0x40000000,  # 2.0f
     0x40800000,  # 4.0f
     0xBF800000,  # -1.0f
+    0xC0000000,  # -2.0f
+    0xC0800000,  # -4.0f
     0x3F000000,  # 0.5f
-    0x38000000,  # 2^-15 (3.0517578125e-5f)
+    0xBF000000,  # -0.5f
+    0x3E800000,  # 0.25f
+    0x38000000, 0x3DCCCCCD,  # 2^-15 (3.0517578125e-5f)
+    0x437F0000,  # 255.0f
+    0x43800000,  # 256.0f
+    0xFFFFFFFF,  # -1
+    252,
 })
 
 _SMALL_CONST_FOLDABLE_OPS = frozenset({
-    "IADD_u32", "ISUB_u32", "IMUL_u32", "IMUL_XHX_u32",
-    "AND_i32", "OR_i32", "XOR_i32", "AND_i64",
-    "LSHIFT_AND_i32", "LSHIFT_OR_i32",
+    "IADD_u32", "IADD_s32", "ISUB_u32", "ISUB_s32", "IMUL_u32", "IMUL_s32", "IMUL_XHX_u32",
+    "AND_i32", "AND_XHX_i32", "OR_i32", "XOR_i32", "AND_i64",
+    "LSHIFT_AND_i32", "LSHIFT_OR_i32", "RSHIFT_AND_i32", "RSHIFT_OR_i32",
     "FADD_f32", "FMUL_f32", "FMA_f32", "FMAX_f32", "FMIN_f32",
-    "FADD_LSCALE_f32", "DISCARD_f32", "ATEST_XXHX",
-    "LEA_ATTR_IMM", "CSEL_f32", "CSEL_u32", "CSEL_s32",
+    "FADD_LSCALE_f32", "FMUL_RSCALE_f32", "LSHIFT_i32", "RSHIFT_i32", "ARSHIFT_i32",
+    "FCMP_f32", "FCMP_AND_f32", "FCMP_OR_f32",
+    "ICMP_s32", "ICMP_u32", "ICMP_AND_s32", "ICMP_AND_u32", "ICMP_OR_s32", "ICMP_OR_u32",
+    "DISCARD_f32", "ATEST_XXHX",
+    "LEA_ATTR_IMM", "CSEL_f32", "CSEL_u32", "CSEL_s32", "CSEL_v2u16",
     "LD_PKA_i8", "LD_PKA_i16", "LD_PKA_i32", "LD_PKA_i64", "LD_PKA_i96", "LD_PKA_i128",
+    "IADD_XHX_u32", "ICMP_HHH_v4u8",
 })
 
 
@@ -1146,13 +2217,15 @@ def _mali_pre_regalloc(mf: MachineFunction) -> bool:
                             changed = True
         if sunk_vregs:
             b0.instrs = [mi for mi in b0.instrs if not (mi.defs and mi.defs[0].vreg in sunk_vregs)]
+    emitted_vmu = False
     for bb in mf.blocks:
+        if any(mi.opcode == "VARYING_MODE_UPDATE" for mi in bb.instrs):
+            emitted_vmu = True
         ld_var_indices = [
             i for i, mi in enumerate(bb.instrs)
             if mi.opcode.startswith("LD_VAR_IMM_W_") or mi.opcode.startswith("LD_VAR_SPECIAL_W_")
         ]
         if ld_var_indices:
-            # Add implicit $hiddenreg to LD_VAR_IMM_W_* and implicit-def dead $hiddenreg to LD_VAR_SPECIAL_W_*
             for idx in ld_var_indices:
                 mi = bb.instrs[idx]
                 if not any(u.kind == "physreg" and u.text == "$hiddenreg" for u in mi.uses):
@@ -1163,28 +2236,31 @@ def _mali_pre_regalloc(mf: MachineFunction) -> bool:
                     else:
                         mi.uses.append(MachineOperand(kind="physreg", text="$hiddenreg", is_implicit=True))
                     changed = True
-            # Hoist all LD_VAR_IMM_W_* instructions together to the position of the first one,
-            # preceded by VARYING_MODE_UPDATE implicit-def $hiddenreg.
+            # Partition LD_VAR_SPECIAL_W_XH_* (clobbers $hiddenreg -> before VARYING_MODE_UPDATE)
+            # vs LD_VAR_IMM_W_* / LD_VAR_SPECIAL_W_* (after VARYING_MODE_UPDATE).
             first_ld = ld_var_indices[0]
-            if len(ld_var_indices) > 1:
-                hoisted = [bb.instrs[idx] for idx in ld_var_indices[1:]]
-                for idx in reversed(ld_var_indices[1:]):
-                    bb.instrs.pop(idx)
-                for offset, h_mi in enumerate(hoisted, start=1):
-                    bb.instrs.insert(first_ld + offset, h_mi)
-                changed = True
-            last_ld = first_ld + len(ld_var_indices) - 1
-            if first_ld == 0 or bb.instrs[first_ld - 1].opcode != "VARYING_MODE_UPDATE":
-                bb.instrs.insert(
-                    first_ld,
+            all_ld = [bb.instrs[idx] for idx in ld_var_indices]
+            special_xh = [m for m in all_ld if m.opcode.startswith("LD_VAR_SPECIAL_W_XH_")]
+            other_ld = [m for m in all_ld if not m.opcode.startswith("LD_VAR_SPECIAL_W_XH_")]
+            has_imm_w = any(m.opcode.startswith("LD_VAR_IMM_W_") for m in other_ld)
+            for idx in reversed(ld_var_indices):
+                bb.instrs.pop(idx)
+            ins_seq: list[MachineInstr] = []
+            ins_seq.extend(special_xh)
+            if has_imm_w and not emitted_vmu and (first_ld == 0 or bb.instrs[first_ld - 1].opcode != "VARYING_MODE_UPDATE"):
+                ins_seq.append(
                     MachineInstr(
                         opcode="VARYING_MODE_UPDATE",
                         defs=[],
                         uses=[MachineOperand(kind="physreg", text="$hiddenreg", is_implicit_def=True)],
-                    ),
+                    )
                 )
-                last_ld += 1
-                changed = True
+                emitted_vmu = True
+            ins_seq.extend(other_ld)
+            for offset, h_mi in enumerate(ins_seq):
+                bb.instrs.insert(first_ld + offset, h_mi)
+            last_ld = first_ld + len(ins_seq) - 1
+            changed = True
             # Sink `$h120` COPY past the LD_VAR group if it sits before first_ld and isn't used inside
             for i in range(first_ld):
                 mi = bb.instrs[i]
@@ -1232,6 +2308,14 @@ def run_valhall_small_constant_propagation(mir_text: str) -> tuple[str, bool]:
         for mi in bb.instrs:
             if mi.opcode not in _SMALL_CONST_FOLDABLE_OPS:
                 continue
+            if mi.opcode == "ICMP_HHH_v4u8" and len(mi.uses) == 5:
+                for idx in (0, 2):
+                    if mi.uses[idx].kind == "vreg" and mi.uses[idx].vreg in const32:
+                        c16 = const32[mi.uses[idx].vreg] & 0xFFFF
+                        if c16 in _VALHALL_SMALL_CONST_32:
+                            mi.uses[idx] = MachineOperand(kind="imm", imm=c16, text=str(c16))
+                            changed = True
+                continue
             if mi.opcode == "AND_i64" and len(mi.uses) == 5:
                 # Commute `AND_i64 %reg, 0, %const64, 0, 0` -> `AND_i64 <imm>, 0, %reg, 0, 0`
                 if mi.uses[2].kind == "vreg" and mi.uses[2].vreg in const64:
@@ -1272,19 +2356,43 @@ def run_valhall_small_constant_propagation(mir_text: str) -> tuple[str, bool]:
                     changed = True
                 continue
             if mi.opcode in ("CSEL_f32", "CSEL_u32", "CSEL_s32") and len(mi.uses) == 9:
+                _csel_consts = {
+                    0, 0xFFFFFFFF, 0x3F800000, 0x40000000, 0xBF800000,
+                    0x3F000000, 0xBF000000, 0x3E800000, 0x40800000,
+                    0xC0000000, 0xC0800000, 0x437F0000, 0x43800000,
+                }
+                # Valhall hardware allows at most 1 distinct non-zero FAU constant per CSEL (0 is hardware zero)
+                used_fau_const = None
+                for idx in (0, 2, 4, 6):
+                    if mi.uses[idx].kind == "imm" and mi.uses[idx].imm not in (None, 0):
+                        used_fau_const = mi.uses[idx].imm
+                        break
                 for idx in (2, 4, 6):
                     if mi.uses[idx].kind == "vreg" and mi.uses[idx].vreg in const32:
                         cval = const32[mi.uses[idx].vreg]
-                        if cval in _VALHALL_SMALL_CONST_32:
+                        if cval in _csel_consts and (cval == 0 or used_fau_const is None or used_fau_const == cval):
                             mi.uses[idx] = MachineOperand(kind="imm", imm=cval, text=str(cval))
+                            if cval != 0:
+                                used_fau_const = cval
                             changed = True
                 continue
             if len(mi.uses) >= 4:
-                # Standard binary op: fold RHS (uses[2]) if small constant, or IADD_u32 -> IADD_IMM_i32
+                # Standard binary op: fold LHS (uses[0]) for non-commutative ops (ICMP, ISUB, FCMP) and RHS (uses[2])
+                if (
+                    mi.opcode in ("ICMP_s32", "ICMP_u32", "ISUB_u32", "ISUB_s32", "FCMP_f32")
+                    and mi.uses[0].kind == "vreg"
+                    and mi.uses[0].vreg in const32
+                ):
+                    cval0 = const32[mi.uses[0].vreg]
+                    if cval0 in _VALHALL_SMALL_CONST_32:
+                        mi.uses[0] = MachineOperand(kind="imm", imm=cval0, text=str(cval0))
+                        changed = True
                 if mi.uses[2].kind == "vreg" and mi.uses[2].vreg in const32:
                     cval = const32[mi.uses[2].vreg]
                     if cval in _VALHALL_SMALL_CONST_32:
                         if mi.opcode in ("XOR_i32", "AND_i32", "OR_i32") and mi.uses[0].kind == "vreg":
+                            if cval == 0xC0000000:
+                                continue
                             reg_op = mi.uses[0].clone()
                             mi.uses[0] = MachineOperand(kind="imm", imm=cval, text=str(cval))
                             mi.uses[2] = reg_op
@@ -1293,6 +2401,15 @@ def run_valhall_small_constant_propagation(mir_text: str) -> tuple[str, bool]:
                         changed = True
                     elif mi.opcode == "IADD_u32" and -(1 << 31) <= cval < (1 << 31):
                         mi.opcode = "IADD_IMM_i32"
+                        mi.uses[2] = MachineOperand(kind="imm", imm=cval, text=str(cval))
+                        changed = True
+                    elif (
+                        mi.opcode == "FADD_f32"
+                        and len(mi.uses) == 5
+                        and mi.uses[3].kind == "imm"
+                        and mi.uses[3].imm == 0
+                    ):
+                        mi.opcode = "FADD_IMM_f32"
                         mi.uses[2] = MachineOperand(kind="imm", imm=cval, text=str(cval))
                         changed = True
 
@@ -1306,13 +2423,14 @@ def run_valhall_global_const_prop(mir_text: str) -> tuple[str, bool]:
     mf = parse_mir(mir_text)
     changed = False
 
-    # Collect MOV_IMM_i32 definitions that have at least one foldable (non-REG_SEQUENCE/PHI) use
+    # Collect MOV_IMM_i32 / MOV_IMM_HX_v2i16 definitions with at least one foldable use
     imm_defs: dict[int, int] = {}
+    half_imm_vregs: set[int] = set()
     imm_order: list[int] = []
     for bb in mf.blocks:
         for mi in bb.instrs:
             if (
-                mi.opcode == "MOV_IMM_i32"
+                mi.opcode in ("MOV_IMM_i32", "MOV_IMM_HX_v2i16")
                 and len(mi.defs) == 1
                 and mi.defs[0].kind == "vreg"
                 and mi.defs[0].vreg is not None
@@ -1320,7 +2438,11 @@ def run_valhall_global_const_prop(mir_text: str) -> tuple[str, bool]:
                 and mi.uses[0].kind == "imm"
                 and mi.uses[0].imm is not None
             ):
+                if mi.opcode == "MOV_IMM_HX_v2i16" and mi.uses[0].imm == 0:
+                    continue
                 imm_defs[mi.defs[0].vreg] = mi.uses[0].imm
+                if mi.opcode == "MOV_IMM_HX_v2i16":
+                    half_imm_vregs.add(mi.defs[0].vreg)
                 imm_order.append(mi.defs[0].vreg)
 
     foldable_uses: dict[int, int] = {}
@@ -1330,7 +2452,7 @@ def run_valhall_global_const_prop(mir_text: str) -> tuple[str, bool]:
     fau_pair_groups: list[tuple[int, int]] = []
     for bb in mf.blocks:
         for mi in bb.instrs:
-            if mi.opcode in ("REG_SEQUENCE", "PHI"):
+            if mi.opcode in ("REG_SEQUENCE", "PHI") or mi.opcode.startswith(("ST_", "BLEND_", "ATEST_")):
                 continue
             c_in_mi = [u.vreg for u in mi.uses if u.kind == "vreg" and u.vreg in imm_defs]
             for v in c_in_mi:
@@ -1339,7 +2461,7 @@ def run_valhall_global_const_prop(mir_text: str) -> tuple[str, bool]:
                 if mi.opcode.startswith("LD_PKA"):
                     for v in c_in_mi:
                         paired_consts.add(imm_defs[v])
-                else:
+                elif imm_defs[c_in_mi[0]] != imm_defs[c_in_mi[1]]:
                     # Pair in reverse operand order (c_add -> even $ur2k, c_mul -> odd $ur2k+1)
                     fau_pair_groups.append((imm_defs[c_in_mi[1]], imm_defs[c_in_mi[0]]))
 
@@ -1464,7 +2586,11 @@ def run_valhall_global_const_prop(mir_text: str) -> tuple[str, bool]:
             cval = imm_defs[v]
             if cval not in const_to_ur:
                 const_to_ur[cval] = _alloc_ur32()
-            vreg_to_ur[v] = const_to_ur[cval]
+            ur_reg = const_to_ur[cval]
+            if v in half_imm_vregs and ur_reg.startswith("$ur"):
+                vreg_to_ur[v] = f"$uh{2 * int(ur_reg[3:])}"
+            else:
+                vreg_to_ur[v] = ur_reg
 
     # Allocate aligned 64-bit FAU pairs ($ur2k, $ur2k+1) for 2-constant ALU instructions.
     for c_even, c_odd in fau_pair_groups:
@@ -1478,7 +2604,11 @@ def run_valhall_global_const_prop(mir_text: str) -> tuple[str, bool]:
             const_to_ur[c_odd] = _alloc_ur32()
     for v in active_vregs:
         if v not in vreg_to_ur and imm_defs[v] in const_to_ur:
-            vreg_to_ur[v] = const_to_ur[imm_defs[v]]
+            ur_reg = const_to_ur[imm_defs[v]]
+            if v in half_imm_vregs and ur_reg.startswith("$ur"):
+                vreg_to_ur[v] = f"$uh{2 * int(ur_reg[3:])}"
+            else:
+                vreg_to_ur[v] = ur_reg
 
     # Fold REG_SEQUENCE(MOV_i32 $blenddescriptorNw0, MOV_i32 $blenddescriptorNw1) -> $blenddescriptorN
     mov_phys: dict[int, str] = {}
@@ -1516,7 +2646,7 @@ def run_valhall_global_const_prop(mir_text: str) -> tuple[str, bool]:
     if vreg64_to_ud:
         for bb in mf.blocks:
             for mi in bb.instrs:
-                if mi.opcode in ("REG_SEQUENCE", "PHI"):
+                if mi.opcode in ("REG_SEQUENCE", "PHI") or mi.opcode.startswith(("ST_", "BLEND_", "ATEST_")):
                     continue
                 for idx, u in enumerate(mi.uses):
                     if u.kind == "vreg" and u.vreg in vreg64_to_ud:
@@ -1560,7 +2690,7 @@ def run_valhall_global_const_prop(mir_text: str) -> tuple[str, bool]:
             for bb in mf.blocks:
                 bb.instrs = [
                     mi for mi in bb.instrs
-                    if not (mi.opcode == "MOV_IMM_i32" and mi.defs and mi.defs[0].vreg in vreg_to_ur and post_uses.get(mi.defs[0].vreg, 0) == 0)
+                    if not (mi.opcode in ("MOV_IMM_i32", "MOV_IMM_HX_v2i16") and mi.defs and mi.defs[0].vreg in vreg_to_ur and post_uses.get(mi.defs[0].vreg, 0) == 0)
                 ]
 
     return format_mir(mf), changed
