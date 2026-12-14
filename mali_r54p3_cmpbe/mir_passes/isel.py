@@ -401,6 +401,7 @@ class ValhallDAGToDAGISel:
         self._bb_fneg_cache: dict[int, tuple[int, MachineInstr]] = {}
         self._bb_sincos_pairs: set[str] = set()
         self._bb_sincos_cache: dict[str, int] = {}
+        self._bb_fexp2_mul_cache: dict[tuple[int, int], int] = {}
         self._bb_i1_ne0_cache: dict[int, int] = {}
         self._bb_sd_cse: dict[tuple, int] = {}
         self._bb_sd_cse_vreg_to_key: dict[int, tuple] = {}
@@ -485,9 +486,18 @@ class ValhallDAGToDAGISel:
                     ):
                         return True
                 if u.opcode == "br":
-                    # If texture result controls a conditional branch in a fragment shader,
-                    # Valhall keeps helper lanes active (.skip not set).
-                    return True
+                    # Helper lanes only need to stay active across a branch if the function
+                    # actually contains a helper-lane consumer (implicit-LOD .conv. texture or derivative).
+                    if not hasattr(self, "_fn_has_helper_consumer"):
+                        self._fn_has_helper_consumer = any(
+                            iu.opcode == "call" and iu.intrinsic and (
+                                ".texture.conv." in iu.intrinsic
+                                or any(k in iu.intrinsic for k in ("dfdx", "dfdy", "quad"))
+                            )
+                            for bu in self.fn.blocks for iu in bu.insts
+                        )
+                    if self._fn_has_helper_consumer:
+                        return True
                 if u.lhs:
                     stack.append(u.lhs)
         return False
@@ -1522,7 +1532,7 @@ class ValhallDAGToDAGISel:
                 _, a2 = _strip_type_prefix(args[2])
                 # DAGCombiner::visitFMA: fma(a, fsub(C, x), fneg(c)) -> fneg(fma(a, fadd(x, -C), c))
                 # (and symmetric fma(fsub(C, x), b, fneg(c)) -> fneg(fma(fadd(x, -C), b, c)))
-                a2_i = self.fn.inst_by_lhs.get(a2) if a2.startswith("%") else None
+                a2_i = self.fn.inst_by_lhs.get(a2) if (a2.startswith("%") and self.val_bb.get(a2, self.cur_bb_idx) == self.cur_bb_idx) else None
                 if (
                     a2_i and a2_i.opcode == "fneg"
                     and a2 not in self.val_vreg
@@ -1532,7 +1542,7 @@ class ValhallDAGToDAGISel:
                     if m_cneg:
                         c_inner = m_cneg.group(1)
                         for sub_cand, other_cand, sub_is_a0 in ((a0, a1, True), (a1, a0, False)):
-                            sub_i = self.fn.inst_by_lhs.get(sub_cand) if sub_cand.startswith("%") else None
+                            sub_i = self.fn.inst_by_lhs.get(sub_cand) if (sub_cand.startswith("%") and self.val_bb.get(sub_cand, self.cur_bb_idx) == self.cur_bb_idx) else None
                             if (
                                 sub_i and sub_i.opcode == "fsub"
                                 and sub_cand not in self.val_vreg
@@ -1574,8 +1584,8 @@ class ValhallDAGToDAGISel:
                                     return v_out
                 # DAGCombiner::visitFMA double-negation: fma(A, B, C) -> fma(-A, -B, C)
                 # when A = single-use fma(x, neg_const, const) and B = single-use fmul(y, fneg(z))
-                a0_i = self.fn.inst_by_lhs.get(a0) if a0.startswith("%") else None
-                a1_i = self.fn.inst_by_lhs.get(a1) if a1.startswith("%") else None
+                a0_i = self.fn.inst_by_lhs.get(a0) if (a0.startswith("%") and self.val_bb.get(a0, self.cur_bb_idx) == self.cur_bb_idx) else None
+                a1_i = self.fn.inst_by_lhs.get(a1) if (a1.startswith("%") and self.val_bb.get(a1, self.cur_bb_idx) == self.cur_bb_idx) else None
                 if (
                     a0_i and a0_i.opcode == "call" and a0_i.intrinsic == "llvm.fma.f32"
                     and self.use_counts.get(a0, 0) == 1
@@ -1594,7 +1604,7 @@ class ValhallDAGToDAGISel:
                             x &= 0xFFFFFFFF
                             return x - 0x100000000 if x >= 0x80000000 else x
                         fa_s, fb_s = mi_fm.group(1).strip(), mi_fm.group(2).strip()
-                        fb_i = self.fn.inst_by_lhs.get(fb_s) if fb_s.startswith("%") else None
+                        fb_i = self.fn.inst_by_lhs.get(fb_s) if (fb_s.startswith("%") and self.val_bb.get(fb_s, self.cur_bb_idx) == self.cur_bb_idx) else None
                         neg_b = re.match(r"^fneg\s+(?:(?:" + "|".join(_LL_FLAGS) + r")\s+)*float\s+(%\d+)$", fb_i.raw_rhs) if (fb_i and fb_i.opcode == "fneg") else None
                         if (u1 & 0x80000000) and neg_b:
                             v2 = self._lower_val(mbb, a2) if a2.startswith("%") else self._emit_mov_imm32(mbb, _float_to_u32(a2), is_fp=True)
@@ -1749,7 +1759,7 @@ class ValhallDAGToDAGISel:
                         [_vreg_op(v_sc, "gp64regs", subreg=sub)],
                     )
                     return v_out
-                if intr == "llvm.bifrost.exp2.fast.f32" and a0.startswith("%") and self.use_counts.get(a0, 0) == 1 and self.val_bb.get(a0, self.cur_bb_idx) == self.cur_bb_idx:
+                if intr == "llvm.bifrost.exp2.fast.f32" and a0.startswith("%") and self.val_bb.get(a0, self.cur_bb_idx) == self.cur_bb_idx:
                     a0_inst = self.fn.inst_by_lhs.get(a0)
                     if a0_inst and a0_inst.opcode == "fmul":
                         mm = re.match(r"^fmul\s+(?:(?:" + "|".join(_LL_FLAGS) + r")\s+)*float\s+([^,]+),\s+(.+)$", a0_inst.raw_rhs)
@@ -1757,7 +1767,30 @@ class ValhallDAGToDAGISel:
                             ma_s, mb_s = mm.group(1).strip(), mm.group(2).strip()
                             ma_v = self._lower_val(mbb, ma_s) if ma_s.startswith("%") else self._emit_mov_imm32(mbb, _float_to_u32(ma_s), is_fp=True)
                             mb_v = self._lower_val(mbb, mb_s) if mb_s.startswith("%") else self._emit_mov_imm32(mbb, _float_to_u32(mb_s), is_fp=True)
-                            v_out = self.mf.new_vreg("gpregs")
+                            key = (ma_v, mb_v)
+                            cached = self._bb_fexp2_mul_cache.get(key)
+                            if cached is not None:
+                                return cached
+                            exp_v_cand: Optional[int] = None
+                            if inst.lhs and inst.lhs in self.exported_vregs and self.mf.vreg_classes.get(self.exported_vregs[inst.lhs]) == "gpregs":
+                                exp_v_cand = self.exported_vregs[inst.lhs]
+                            else:
+                                cur_ll_bb = self.fn.blocks[self.cur_bb_idx] if self.cur_bb_idx < len(self.fn.blocks) else None
+                                if cur_ll_bb is not None:
+                                    for sib in cur_ll_bb.insts:
+                                        if (
+                                            sib.lhs and sib.lhs in self.exported_vregs
+                                            and sib.opcode == "call" and sib.intrinsic == "llvm.bifrost.exp2.fast.f32"
+                                            and self.mf.vreg_classes.get(self.exported_vregs[sib.lhs]) == "gpregs"
+                                        ):
+                                            _, sa0 = _strip_type_prefix(sib.args_str)
+                                            sa0_i = self.fn.inst_by_lhs.get(sa0) if sa0.startswith("%") else None
+                                            if sa0_i and sa0_i.opcode == "fmul":
+                                                smm = re.match(r"^fmul\s+(?:(?:" + "|".join(_LL_FLAGS) + r")\s+)*float\s+([^,]+),\s+(.+)$", sa0_i.raw_rhs)
+                                                if smm and smm.group(1).strip() == ma_s and smm.group(2).strip() == mb_s:
+                                                    exp_v_cand = self.exported_vregs[sib.lhs]
+                                                    break
+                            v_out = exp_v_cand if exp_v_cand is not None else self.mf.new_vreg("gpregs")
                             self._emit(
                                 mbb,
                                 "PSEUDO_FEXP2_MUL_FAST",
@@ -1765,6 +1798,7 @@ class ValhallDAGToDAGISel:
                                 [_vreg_op(ma_v, "gpregs"), _imm_op(0), _vreg_op(mb_v, "gpregs"), _imm_op(0), _imm_op(0)],
                                 flags=_mir_flags(inst.flags),
                             )
+                            self._bb_fexp2_mul_cache[key] = v_out
                             return v_out
                 sv = self._lower_val(mbb, a0)
                 v_out = self.mf.new_vreg("gpregs")
@@ -1969,6 +2003,7 @@ class ValhallDAGToDAGISel:
                         71332096: ("TEX_SINGLE_NOCONV_i128_i96", "gp128regs", 10882956707844),
                         71856384: ("TEX_SINGLE_NOCONV_i128_i96", "gp128regs", tex_noconv_i96_mod),
                         73953536: ("TEX_SINGLE_NOCONV_i128_i64", "gp128regs", 172056578),
+                        74084608: ("TEX_SINGLE_NOCONV_i128_i96", "gp128regs", 88054784515 if needs_helpers else 45084049721348),
                         73941248: ("TEX_GRADIENT_NOCONV_i64_i128", "gp64regs", 45102133239812),
                         73945344: ("TEX_GRADIENT_CONV_i64_i64", "gp64regs", tex_grad_i64_mod),
                         70807808: ("TEX_SINGLE_NOCONV_i128_i128", "gp128regs", 45113040750596),
@@ -3525,6 +3560,12 @@ class ValhallDAGToDAGISel:
             return "gp128regs"
         if inst.raw_rhs.startswith("phi i1 ") or (inst.lhs and inst.lhs in getattr(self, "_phi_i1_incoming", ())):
             return "gp16regs"
+        if (
+            inst.lhs
+            and (inst.ret_type == "i1" or inst.raw_rhs.startswith(("and i1 ", "or i1 ", "xor i1 ")))
+            and inst.lhs in getattr(self, "_br_only_i1_exports", ())
+        ):
+            return "gp16regs"
         if inst.ret_type in ("i16", "half"):
             return "gp16loregs"
         return "gpregs"
@@ -3598,7 +3639,9 @@ class ValhallDAGToDAGISel:
             def _is_sinkable_cmp_user(u: LLInst) -> bool:
                 if u.opcode in ("br", "select"):
                     return True
-                if u.opcode == "xor" and u.raw_rhs.startswith("xor i1 ") and u.raw_rhs.endswith(", true"):
+                if u.opcode in ("and", "or", "xor") and u.raw_rhs.startswith(f"{u.opcode} i1 "):
+                    return True
+                if u.opcode in ("sext", "zext") and u.raw_rhs.startswith(f"{u.opcode} i1 "):
                     return True
                 return False
             if inst.opcode in ("icmp", "fcmp") and all(_is_sinkable_cmp_user(u) for _, u in users):
@@ -3607,6 +3650,19 @@ class ValhallDAGToDAGISel:
                     if tok in self.val_bb and any(ubi != self.val_bb[tok] for ubi, _ in users):
                         extra_cross.add(tok)
 
+        self._br_only_i1_exports: set[str] = set()
+        for lhs, users in cross_users.items():
+            inst_u = self.fn.inst_by_lhs.get(lhs)
+            if inst_u is None:
+                continue
+            if inst_u.ret_type == "i1" or inst_u.raw_rhs.startswith(("and i1 ", "or i1 ", "xor i1 ")):
+                # Check ALL users across the function (not just cross-BB)
+                all_u = [
+                    u for b_u in self.fn.blocks for u in b_u.insts
+                    if re.search(rf"{re.escape(lhs)}\b", u.raw_rhs)
+                ]
+                if all_u and all(u.opcode == "br" for u in all_u):
+                    self._br_only_i1_exports.add(lhs)
         cross_used -= self.sunk_vals
         cross_used -= set(self.static_allocas.keys())
         cross_used |= extra_cross
@@ -4066,18 +4122,16 @@ class ValhallDAGToDAGISel:
         postorder: list[int] = []
         def _dfs_rpo(u: int) -> None:
             visited_bb.add(u)
-            for s in self.mf.blocks[u].successors:
-                for m_s in re.findall(r"%bb\.(\d+)\(0x", s):
-                    v = int(m_s)
-                    if v not in visited_bb:
-                        _dfs_rpo(v)
+            for v in succs_cfg[u]:
+                if v not in visited_bb:
+                    _dfs_rpo(v)
             postorder.append(u)
         if self.fn.blocks:
             _dfs_rpo(0)
+        rpo_order = list(reversed(postorder))
         for i in range(len(self.fn.blocks)):
             if i not in visited_bb:
-                postorder.append(i)
-        rpo_order = list(reversed(postorder))
+                rpo_order.append(i)
         rpo_pos = {b: idx for idx, b in enumerate(rpo_order)}
         for bb_idx, plist in preds_map.items():
             if plist:
@@ -4107,6 +4161,7 @@ class ValhallDAGToDAGISel:
             self._tex_desc_cache = {}
             self._bb_fneg_cache = {}
             self._bb_sincos_cache = {}
+            self._bb_fexp2_mul_cache = {}
             self._bb_sd_cse = {}
             self._bb_sd_cse_vreg_to_key = {}
             self._bb_vreg_alias = {}

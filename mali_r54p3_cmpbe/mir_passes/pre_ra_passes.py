@@ -922,6 +922,244 @@ def _remap_subreg(subreg: str, lane_map: dict[int, int], new_num_regs: int) -> s
     return subreg
 
 
+
+# TEX_DUAL primary write-mask ModId table (1..15) dumped from libGLES_mali.so @ 0x478124.
+_TEX_DUAL_PRIMARY_WMASK: dict[int, int] = {
+    1: 251, 2: 247, 3: 255, 4: 241, 5: 253, 6: 249, 7: 257, 8: 240,
+    9: 252, 10: 248, 11: 256, 12: 242, 13: 254, 14: 250, 15: 258,
+}
+# TEX_DUAL secondary write-mask ModId table (prefix masks 1=r, 3=rg, 7=rgb; 15=rgba omitted).
+_TEX_DUAL_SECONDARY_WMASK: dict[int, int] = {
+    1: 295, 3: 296, 7: 297,
+}
+_TEX_DUAL_REGS_TO_WIDTH_RC: dict[int, tuple[str, str]] = {
+    2: ("i64", "gp64regs"),
+    3: ("i96", "gp96regs"),
+    4: ("i128", "gp128regs"),
+    5: ("i160", "gp160regs"),
+    6: ("i192", "gp192regs"),
+    7: ("i224", "gp224regs"),
+    8: ("i256", "gp256regs"),
+}
+
+
+def _tex_combine_dual(mf: MachineFunction) -> bool:
+    """`ValhallTexCombine` (`0x1fa39c0`): pair two `TEX_SINGLE_CONV_*_i64` sharing coordinates into `TEX_DUAL_CONV_*_i64`."""
+    changed = False
+    # Map MOV_IMM_i32 vreg -> imm, and REG_SEQUENCE(desc_lo, 0) vreg -> desc_lo imm.
+    imm32: dict[int, int] = {}
+    desc_lo_map: dict[int, int] = {}
+    uses_by_vreg: dict[int, list[tuple[MachineInstr, MachineOperand]]] = {}
+    for bb in mf.blocks:
+        for mi in bb.instrs:
+            if (
+                mi.opcode == "MOV_IMM_i32"
+                and len(mi.defs) == 1
+                and mi.defs[0].vreg is not None
+                and mi.uses
+                and mi.uses[0].kind == "imm"
+                and mi.uses[0].imm is not None
+            ):
+                imm32[mi.defs[0].vreg] = mi.uses[0].imm
+            elif (
+                mi.opcode == "REG_SEQUENCE"
+                and len(mi.defs) == 1
+                and mi.defs[0].vreg is not None
+                and len(mi.uses) == 4
+                and mi.uses[0].vreg in imm32
+                and mi.uses[2].vreg in imm32
+                and imm32[mi.uses[2].vreg] == 0
+                and mi.uses[1].text == "%subreg.subreg_0"
+                and mi.uses[3].text == "%subreg.subreg_1"
+            ):
+                desc_lo_map[mi.defs[0].vreg] = imm32[mi.uses[0].vreg]
+            for u in mi.uses:
+                if u.kind == "vreg" and u.vreg is not None:
+                    uses_by_vreg.setdefault(u.vreg, []).append((mi, u))
+
+    def _used_lanes_of(tv: int) -> Optional[list[int]]:
+        uops = uses_by_vreg.get(tv, [])
+        if not uops:
+            return None
+        lanes: set[int] = set()
+        for _, u in uops:
+            ls = _parse_subreg_lanes(u.subreg)
+            if ls is None:
+                return None
+            lanes.update(ls)
+        return sorted(lanes) if lanes else None
+
+    for bb in mf.blocks:
+        # Partition each basic block into barrier-delimited segments of combinable TEX_SINGLE_CONV.
+        segments: list[list[tuple[int, MachineInstr, int, tuple[int, ...], list[int]]]] = [[]]
+        for idx_in_bb, mi in enumerate(bb.instrs):
+            if mi.opcode.startswith(("PSEUDO_ATEST", "ATEST", "DISCARD", "BLEND_", "ST_", "STORE_", "ATOMIC_", "C_BARRIER", "BRANCH", "JUMP_")):
+                if segments[-1]:
+                    segments.append([])
+                continue
+            if (
+                mi.opcode == "TEX_SINGLE_CONV_i128_i64"
+                and len(mi.defs) == 1
+                and mi.defs[0].vreg is not None
+                and len(mi.uses) == 5
+                and mi.uses[0].kind == "vreg"
+                and mi.uses[0].vreg is not None
+                and mi.uses[2].kind == "vreg"
+                and mi.uses[2].vreg in desc_lo_map
+            ):
+                tv = mi.defs[0].vreg
+                lanes = _used_lanes_of(tv)
+                if lanes is None:
+                    continue
+                try:
+                    mods = tuple(_unpack_mod_wrapper(mi.uses[-1].text))
+                except ValueError:
+                    continue
+                # Must be standard single-conv modifiers ([88, 71, 328] or [306, 88, 71, 328])
+                if not (88 in mods and 71 in mods and 328 in mods):
+                    continue
+                desc_lo = desc_lo_map[mi.uses[2].vreg]
+                segments[-1].append((idx_in_bb, mi, desc_lo, mods, lanes))
+
+        to_remove: set[int] = set()
+        insertions: list[tuple[MachineInstr, list[MachineInstr]]] = []  # (anchor_T1, new_instrs)
+
+        for seg in segments:
+            if len(seg) < 2:
+                continue
+            # Two-pass pairing within each segment:
+            # Pass 1 pairs exact modifier matches (e.g. both `.skip` or both non-`.skip`).
+            # Pass 2 pairs remaining unmatched textures ignoring `.skip` (ModId 306).
+            paired_indices: set[int] = set()
+            pairs: list[tuple[tuple[int, MachineInstr, int, tuple[int, ...], list[int]], tuple[int, MachineInstr, int, tuple[int, ...], list[int]]]] = []
+            for strict in (True, False):
+                for i in range(len(seg)):
+                    if i in paired_indices:
+                        continue
+                    idx1, t1, d1, m1, l1 = seg[i]
+                    base1 = tuple(m for m in m1 if m != 306)
+                    for j in range(i + 1, len(seg)):
+                        if j in paired_indices:
+                            continue
+                        idx2, t2, d2, m2, l2 = seg[j]
+                        if t1.uses[0].vreg != t2.uses[0].vreg or t1.uses[0].subreg != t2.uses[0].subreg:
+                            continue
+                        if strict:
+                            if m1 != m2:
+                                continue
+                        else:
+                            if tuple(m for m in m2 if m != 306) != base1:
+                                continue
+                        paired_indices.add(i)
+                        paired_indices.add(j)
+                        pairs.append((seg[i], seg[j]))
+                        break
+
+            # Emit in program order of the anchor (first) texture for deterministic vreg numbering.
+            pairs.sort(key=lambda p: p[0][0])
+            for (_, t1, d1, m1, l1), (_, mi, desc_lo, mods, lanes) in pairs:
+                tv = mi.defs[0].vreg
+                wmask1 = 0
+                for l in l1:
+                    wmask1 |= 1 << l
+                n1 = len(l1)
+                # Secondary texture write mask must be a contiguous prefix 0..max_l2
+                max_l2 = max(lanes)
+                n2 = max_l2 + 1
+                wmask2_legal = (1 << n2) - 1
+                total_regs = n1 + n2
+                if total_regs not in _TEX_DUAL_REGS_TO_WIDTH_RC or wmask1 not in _TEX_DUAL_PRIMARY_WMASK:
+                    continue
+
+                width_str, dual_rc = _TEX_DUAL_REGS_TO_WIDTH_RC[total_regs]
+                # Allocate vregs in exact Oracle ValhallTexCombine order: dual dst first, then d1, d2, regseq.
+                v_dual = mf.new_vreg(dual_rc)
+                v_d1 = mf.new_vreg("gpregs")
+                v_d2 = mf.new_vreg("gpregs")
+                v_desc = mf.new_vreg("gp64regs")
+
+                dual_mods: list[int] = [244]
+                if 306 in m1 and 306 in mods:
+                    dual_mods.append(306)
+                dual_mods.extend([328, 71])
+                if wmask1 != 15:
+                    dual_mods.append(_TEX_DUAL_PRIMARY_WMASK[wmask1])
+                if wmask2_legal != 15:
+                    dual_mods.append(_TEX_DUAL_SECONDARY_WMASK[wmask2_legal])
+                dual_mods.append(292)
+                dual_imm, dual_text = _pack_mod_wrapper(dual_mods)
+
+                mi_d1 = MachineInstr(
+                    opcode="MOV_IMM_i32",
+                    defs=[MachineOperand(kind="vreg", vreg=v_d1, reg_class="gpregs", is_def=True)],
+                    uses=[
+                        MachineOperand(kind="imm", imm=d1, text=str(d1)),
+                        MachineOperand(kind="imm", imm=0, text="0"),
+                        MachineOperand(kind="imm", imm=0, text="0"),
+                    ],
+                )
+                mi_d2 = MachineInstr(
+                    opcode="MOV_IMM_i32",
+                    defs=[MachineOperand(kind="vreg", vreg=v_d2, reg_class="gpregs", is_def=True)],
+                    uses=[
+                        MachineOperand(kind="imm", imm=desc_lo, text=str(desc_lo)),
+                        MachineOperand(kind="imm", imm=0, text="0"),
+                        MachineOperand(kind="imm", imm=0, text="0"),
+                    ],
+                )
+                mi_desc = MachineInstr(
+                    opcode="REG_SEQUENCE",
+                    defs=[MachineOperand(kind="vreg", vreg=v_desc, reg_class="gp64regs", is_def=True)],
+                    uses=[
+                        MachineOperand(kind="vreg", vreg=v_d1, reg_class="gpregs"),
+                        MachineOperand(kind="subreg", text="%subreg.subreg_0"),
+                        MachineOperand(kind="vreg", vreg=v_d2, reg_class="gpregs"),
+                        MachineOperand(kind="subreg", text="%subreg.subreg_1"),
+                    ],
+                )
+                coord_op = t1.uses[0].clone()
+                coord_op.is_kill = False
+                mi_dual = MachineInstr(
+                    opcode=f"TEX_DUAL_CONV_{width_str}_i64",
+                    defs=[MachineOperand(kind="vreg", vreg=v_dual, reg_class=dual_rc, is_def=True)],
+                    uses=[
+                        coord_op,
+                        MachineOperand(kind="imm", imm=0, text="0"),
+                        MachineOperand(kind="vreg", vreg=v_desc, reg_class="gp64regs"),
+                        MachineOperand(kind="imm", imm=0, text="0"),
+                        MachineOperand(kind="imm" if dual_imm is not None else "raw", imm=dual_imm, text=dual_text),
+                    ],
+                )
+                insertions.append((t1, [mi_d1, mi_d2, mi_desc, mi_dual]))
+                to_remove.add(id(t1))
+                to_remove.add(id(mi))
+
+                # Remap all uses of T1 (0..n1-1) and T2 (n1..n1+n2-1)
+                lane_map1 = {old_l: new_l for new_l, old_l in enumerate(l1)}
+                for _, u in uses_by_vreg.get(t1.defs[0].vreg, []):
+                    u.vreg = v_dual
+                    u.reg_class = dual_rc
+                    u.subreg = _remap_subreg(u.subreg, lane_map1, total_regs)
+                lane_map2 = {old_l: n1 + old_l for old_l in range(n2)}
+                for _, u in uses_by_vreg.get(tv, []):
+                    u.vreg = v_dual
+                    u.reg_class = dual_rc
+                    u.subreg = _remap_subreg(u.subreg, lane_map2, total_regs)
+                changed = True
+
+        if insertions:
+            ins_by_anchor = {id(anchor): seq for anchor, seq in insertions}
+            new_instrs: list[MachineInstr] = []
+            for mi in bb.instrs:
+                if id(mi) in ins_by_anchor:
+                    new_instrs.extend(ins_by_anchor[id(mi)])
+                if id(mi) in to_remove:
+                    continue
+                new_instrs.append(mi)
+            bb.instrs = new_instrs
+    return changed
+
+
 def _tex_try_optimize_output(mf: MachineFunction) -> bool:
     """`ValhallTexCombine::tryOptimizeTexOutput` (`0x1fa73b0`): narrow TEX_* outputs via TexWriteMask."""
     changed = False
@@ -1136,10 +1374,11 @@ def run_valhall_tex_combine(mir_text: str) -> tuple[str, bool]:
     c4 = _valhall_truncate_immediates(mf)
     c4b = _peephole_insert_subreg_rewriter(mf)
     c5 = _mali_remove_kill_flag(mf)
+    c5b = _tex_combine_dual(mf)
     c6 = _tex_try_optimize_output(mf)
     out = format_mir(mf)
     _record_next_vreg(out, mf.next_vreg)
-    return out, (c1 or c2 or c3 or c3b or c4 or c4b or c5 or c6)
+    return out, (c1 or c2 or c3 or c3b or c4 or c4b or c5 or c5b or c6)
 
 
 _SUB_REGCLASS_MAP: dict[tuple[str, str], Optional[str]] = {
@@ -1339,9 +1578,9 @@ def run_valhall_machine_optimize_node(mir_text: str) -> tuple[str, bool]:
 
 
 _SINK_FORBIDDEN_PREFIXES = (
-    "ST_", "LD_ATTR", "LD_TILE", "LD_CVT", "LD_BUFFER", "LD_TEX",
-    "TEX_", "DISCARD", "ATEST", "BLEND", "BRANCH", "JUMP",
-    "RET", "CALL", "PHI", "ALLOCATE_FAU", "VARYING_MODE", "BARRIER", "ATOMIC",
+    "ST_", "STORE_", "LD_TILE", "LD_CVT", "LD_BUFFER", "LD_TEX",
+    "DISCARD", "ATEST", "PSEUDO_ATEST", "BLEND", "BRANCH", "JUMP",
+    "RET", "CALL", "PHI", "ALLOCATE_FAU", "VARYING_MODE", "BARRIER", "C_BARRIER", "ATOMIC",
 )
 
 
@@ -1362,14 +1601,125 @@ def _machine_sink(mf: MachineFunction) -> bool:
                     out.append(bid)
         return out
 
+    def _compute_postdom_and_loops(
+        bb_ids: list[int],
+        idom: dict[int, int],
+        preds_map: dict[int, list[int]],
+        succs_map: dict[int, list[int]],
+    ) -> tuple[dict[int, int], dict[int, int], dict[int, list[int]]]:
+        # Dominator-tree children in block order
+        dom_children: dict[int, list[int]] = {bid: [] for bid in bb_ids}
+        for bid in bb_ids:
+            p = idom.get(bid)
+            if p is not None and p != bid and p in dom_children:
+                dom_children[p].append(bid)
+
+        def _dom_check(a: int, b: int) -> bool:
+            cur = b
+            seen: set[int] = set()
+            while cur not in seen:
+                if cur == a:
+                    return True
+                seen.add(cur)
+                nxt = idom.get(cur)
+                if nxt is None or nxt == cur:
+                    return False
+                cur = nxt
+            return False
+
+        # Natural loops via back-edges (u -> h where h dominates u)
+        loop_bodies: dict[int, set[int]] = {}
+        for u in bb_ids:
+            for h in succs_map.get(u, []):
+                if _dom_check(h, u):
+                    body = loop_bodies.setdefault(h, {h})
+                    if u not in body:
+                        stack = [u]
+                        body.add(u)
+                        while stack:
+                            cur = stack.pop()
+                            for p in preds_map.get(cur, []):
+                                if p not in body:
+                                    body.add(p)
+                                    stack.append(p)
+        loop_depth: dict[int, int] = {bid: 0 for bid in bb_ids}
+        for body in loop_bodies.values():
+            for bid in body:
+                if bid in loop_depth:
+                    loop_depth[bid] += 1
+
+        # Post-dominator tree using Cooper-Harvey-Kennedy on reversed CFG with virtual exit -1
+        VEXIT = -1
+        rev_preds: dict[int, list[int]] = {bid: list(succs_map.get(bid, [])) for bid in bb_ids}
+        exits = [bid for bid in bb_ids if not rev_preds[bid]]
+        for bid in exits:
+            rev_preds[bid].append(VEXIT)
+        rev_succs: dict[int, list[int]] = {VEXIT: list(exits)}
+        for bid in bb_ids:
+            rev_succs[bid] = list(preds_map.get(bid, []))
+
+        # Postorder from VEXIT on reversed CFG
+        visited: set[int] = set()
+        postorder: list[int] = []
+
+        def _dfs(n: int) -> None:
+            stack_dfs: list[tuple[int, int]] = [(n, 0)]
+            visited.add(n)
+            while stack_dfs:
+                node, idx = stack_dfs[-1]
+                nbrs = rev_succs.get(node, [])
+                if idx < len(nbrs):
+                    stack_dfs[-1] = (node, idx + 1)
+                    nxt = nbrs[idx]
+                    if nxt not in visited:
+                        visited.add(nxt)
+                        stack_dfs.append((nxt, 0))
+                else:
+                    stack_dfs.pop()
+                    postorder.append(node)
+
+        _dfs(VEXIT)
+        rpo = list(reversed(postorder))
+        rpo_idx = {n: i for i, n in enumerate(rpo)}
+        ipdom: dict[int, int] = {VEXIT: VEXIT}
+
+        def _intersect(b1: int, b2: int) -> int:
+            f1, f2 = b1, b2
+            while f1 != f2:
+                while rpo_idx[f1] > rpo_idx[f2]:
+                    f1 = ipdom[f1]
+                while rpo_idx[f2] > rpo_idx[f1]:
+                    f2 = ipdom[f2]
+            return f1
+
+        p_changed = True
+        while p_changed:
+            p_changed = False
+            for n in rpo:
+                if n == VEXIT:
+                    continue
+                processed = [p for p in rev_preds.get(n, []) if p in ipdom]
+                if not processed:
+                    continue
+                new_id = processed[0]
+                for p in processed[1:]:
+                    new_id = _intersect(p, new_id)
+                if ipdom.get(n) != new_id:
+                    ipdom[n] = new_id
+                    p_changed = True
+
+        return ipdom, loop_depth, dom_children
+
     def _rebuild_cfg():
         bb_by_id = {bb.mbb_id: bb for bb in mf.blocks}
+        bb_ids = [bb.mbb_id for bb in mf.blocks]
         idom, _ = _compute_dom_tree(mf)
         preds_map = {bb.mbb_id: _parse_bb_ids(bb.predecessors) for bb in mf.blocks}
         succs_map = {bb.mbb_id: _parse_bb_ids(bb.successors) for bb in mf.blocks}
-        return bb_by_id, idom, preds_map, succs_map
+        ipdom, loop_depth, dom_children = _compute_postdom_and_loops(bb_ids, idom, preds_map, succs_map)
+        return bb_by_id, idom, preds_map, succs_map, ipdom, loop_depth, dom_children
 
-    bb_by_id, idom, preds_map, succs_map = _rebuild_cfg()
+    bb_by_id, idom, preds_map, succs_map, ipdom, loop_depth, dom_children = _rebuild_cfg()
 
     def _dominates(a: int, b: int) -> bool:
         cur = b
@@ -1384,8 +1734,21 @@ def _machine_sink(mf: MachineFunction) -> bool:
             cur = nxt
         return False
 
+    def _postdominates(a: int, b: int) -> bool:
+        cur = b
+        seen: set[int] = set()
+        while cur not in seen:
+            if cur == a:
+                return True
+            seen.add(cur)
+            nxt = ipdom.get(cur)
+            if nxt is None or nxt == cur or nxt == -1:
+                return False
+            cur = nxt
+        return False
+
     def _split_critical_edge(src_bb: MachineBasicBlock, dst_id: int) -> MachineBasicBlock:
-        nonlocal bb_by_id, idom, preds_map, succs_map
+        nonlocal bb_by_id, idom, preds_map, succs_map, ipdom, loop_depth, dom_children
         new_id = max(b.mbb_id for b in mf.blocks) + 1
         dst_bb = bb_by_id[dst_id]
         jmp = MachineInstr(
@@ -1434,7 +1797,7 @@ def _machine_sink(mf: MachineFunction) -> bool:
                 if pmi.uses[i].kind == "mbb" and pmi.uses[i].text == f"%bb.{src_bb.mbb_id}":
                     pmi.uses[i] = MachineOperand(kind="mbb", text=f"%bb.{new_id}")
 
-        bb_by_id, idom, preds_map, succs_map = _rebuild_cfg()
+        bb_by_id, idom, preds_map, succs_map, ipdom, loop_depth, dom_children = _rebuild_cfg()
         return new_bb
 
     def _instr_use_vregs(mi: MachineInstr) -> list[int]:
@@ -1448,8 +1811,26 @@ def _machine_sink(mf: MachineFunction) -> bool:
                     res.append(int(_m.group(1)))
         return res
 
+    # Check if the function has any global/buffer memory store or Dependency store (DISCARD/ATEST).
+    fn_has_global_store = any(
+        (
+            mi.opcode.startswith(("STORE_", "ATOMIC_", "BARRIER", "C_BARRIER"))
+            or (mi.mem_operands and ("store" in mi.mem_operands or "volatile" in mi.mem_operands) and "Dependency" not in mi.mem_operands)
+        )
+        for bb in mf.blocks
+        for mi in bb.instrs
+    )
+    fn_has_dep_store = any(
+        (
+            mi.opcode.startswith(("DISCARD", "ATEST", "PSEUDO_ATEST", "BLEND"))
+            or (mi.mem_operands and "store" in mi.mem_operands and "Dependency" in mi.mem_operands)
+        )
+        for bb in mf.blocks
+        for mi in bb.instrs
+    )
+
     changed = False
-    for _ in range(8):
+    for _ in range(24):
         iter_changed = False
         # Build non-PHI use counts per (vreg, bb_id) and PHI incoming edges per vreg
         non_phi_counts: dict[int, dict[int, int]] = {}
@@ -1468,8 +1849,30 @@ def _machine_sink(mf: MachineFunction) -> bool:
 
         for bb in list(mf.blocks):
             succs = succs_map.get(bb.mbb_id, [])
-            if len(succs) < 2:
+            if not succs:
                 continue
+            # LLVM MachineSinking::GetAllSortedSuccessors (`0x27de6d0`):
+            # CFG successors + dominator-tree children not already in CFG successors,
+            # stably sorted by ascending loop depth.
+            # Compute approximate MachineBlockFrequencyInfo (`0x27de6d0` sorts by ascending block freq)
+            block_freq: dict[int, float] = {mf.blocks[0].mbb_id: 1.0}
+            for _bf_bb in mf.blocks:
+                bf = block_freq.get(_bf_bb.mbb_id, 0.0)
+                if bf <= 0.0:
+                    continue
+                for s_txt in _bf_bb.successors:
+                    m_w = _re.match(r"^%bb\.([0-9]+)\(0x([0-9a-fA-F]+)\)", s_txt.split(";", 1)[0].strip())
+                    if m_w:
+                        sid = int(m_w.group(1))
+                        prob = int(m_w.group(2), 16) / float(0x80000000)
+                        if sid != _bf_bb.mbb_id and not _dominates(sid, _bf_bb.mbb_id):
+                            block_freq[sid] = block_freq.get(sid, 0.0) + bf * prob
+            all_succs = list(succs)
+            for dc in dom_children.get(bb.mbb_id, []):
+                if dc not in all_succs:
+                    all_succs.append(dc)
+            all_succs.sort(key=lambda s_id: (round(block_freq.get(s_id, 1.0), 6), loop_depth.get(s_id, 0)))
+
             to_remove_idx: set[int] = set()
             for idx in range(len(bb.instrs) - 1, -1, -1):
                 mi = bb.instrs[idx]
@@ -1478,7 +1881,25 @@ def _machine_sink(mf: MachineFunction) -> bool:
                 if mi.opcode.startswith(_SINK_FORBIDDEN_PREFIXES):
                     continue
                 if mi.mem_operands:
-                    continue
+                    # Pure read-only LOAD_* (non-volatile, non-Dependency) is safe to sink when no global stores exist.
+                    is_pure_load = (
+                        not fn_has_global_store
+                        and mi.opcode.startswith("LOAD_")
+                        and "load" in mi.mem_operands
+                        and "store" not in mi.mem_operands
+                        and "volatile" not in mi.mem_operands
+                        and "Dependency" not in mi.mem_operands
+                    )
+                    # Read-only LD_ATTR_* (Dependency load) is safe to sink when no Dependency stores (DISCARD/ATEST) exist.
+                    is_pure_attr = (
+                        not fn_has_dep_store
+                        and mi.opcode.startswith("LD_ATTR")
+                        and "load" in mi.mem_operands
+                        and "store" not in mi.mem_operands
+                        and "volatile" not in mi.mem_operands
+                    )
+                    if not (is_pure_load or is_pure_attr):
+                        continue
                 if any(u.kind == "physreg" for u in mi.uses):
                     continue
                 v = mi.defs[0].vreg
@@ -1488,27 +1909,39 @@ def _machine_sink(mf: MachineFunction) -> bool:
                     continue
                 # All effective use blocks: non-PHI blocks + PHI incoming pred blocks
                 # (except PHI edges directly from bb -> s, which are satisfied by sinking into s)
+                bb_ld = loop_depth.get(bb.mbb_id, 0)
                 target_succ = None
-                for s in succs:
+                for s in all_succs:
                     if s == bb.mbb_id or s not in bb_by_id:
                         continue
-                    if len(preds_map.get(s, [])) != 1:
+                    # Never sink into a deeper loop
+                    s_ld = loop_depth.get(s, 0)
+                    if s_ld > bb_ld:
+                        continue
+                    # Legality: bb must properly dominate s (covers both single-pred CFG succs
+                    # and multi-pred dominator-tree children such as diamond merge blocks).
+                    if not _dominates(bb.mbb_id, s):
                         continue
                     ok = all(_dominates(s, ub) for ub in np_ubs)
                     if ok:
                         for pred_id, phi_bb_id in p_edges:
-                            if pred_id == bb.mbb_id and phi_bb_id == s:
-                                continue
                             if not _dominates(s, pred_id):
                                 ok = False
                                 break
-                    if ok:
-                        target_succ = s
-                        break
+                    if not ok:
+                        continue
+                    # Profitability (`MachineSinking::isProfitableToSinkTo`, `0x27ddd30`):
+                    # Profitable if s does NOT post-dominate bb, OR sinking out of a loop,
+                    # OR v has no non-PHI use in s (allows sinking further down the dom tree).
+                    if _postdominates(s, bb.mbb_id) and bb_ld <= s_ld and s in np_ubs:
+                        continue
+                    target_succ = s
+                    break
 
-                # Case B: Critical-edge split if only used in a PHI of a multi-pred successor s along edge (bb -> s)
+                # Case B: Critical-edge split if only used in a PHI of a multi-pred successor s along critical edge (bb -> s)
                 if (
                     target_succ is None
+                    and len(succs) > 1
                     and not np_ubs
                     and p_edges
                     and mi.opcode not in ("COPY", "IMPLICIT_DEF", "MOV_IMM_i32", "MOV_IMM_HX_v2i16")
@@ -2072,6 +2505,54 @@ def run_valhall_propagate_input_modifiers(mir_text: str) -> tuple[str, bool]:
                     if not (mi.opcode == "FABS_f32" and mi.defs and mi.defs[0].vreg in fabs_defs and post_uses.get(mi.defs[0].vreg, 0) == 0)
                 ]
 
+    # Fold AND_i32(REG_SEQUENCE(lo:gp16regs, halfreg_0, IMPLICIT_DEF, halfreg_1), rhs) -> AND_XHX_i32
+    imp_defs: set[int] = {
+        mi.defs[0].vreg
+        for bb in mf.blocks
+        for mi in bb.instrs
+        if mi.opcode == "IMPLICIT_DEF" and len(mi.defs) == 1 and mi.defs[0].vreg is not None
+    }
+    regseq_lo16: dict[int, MachineOperand] = {}
+    for bb in mf.blocks:
+        for mi in bb.instrs:
+            if (
+                mi.opcode == "REG_SEQUENCE"
+                and len(mi.defs) == 1
+                and mi.defs[0].vreg is not None
+                and len(mi.uses) == 4
+                and mi.uses[0].kind == "vreg"
+                and mi.uses[0].reg_class == "gp16regs"
+                and mi.uses[1].text == "%subreg.halfreg_0"
+                and mi.uses[2].kind == "vreg"
+                and mi.uses[2].vreg in imp_defs
+                and mi.uses[3].text == "%subreg.halfreg_1"
+            ):
+                regseq_lo16[mi.defs[0].vreg] = mi.uses[0]
+    if regseq_lo16:
+        rs_uses = _vreg_use_counts(mf)
+        rs_folded = False
+        for bb in mf.blocks:
+            for mi in bb.instrs:
+                if (
+                    mi.opcode == "AND_i32"
+                    and len(mi.uses) == 5
+                    and mi.uses[0].kind == "vreg"
+                    and mi.uses[0].vreg in regseq_lo16
+                    and rs_uses.get(mi.uses[0].vreg, 0) == 1
+                    and mi.uses[1].kind == "imm" and mi.uses[1].imm == 0
+                ):
+                    mi.opcode = "AND_XHX_i32"
+                    mi.uses[0] = regseq_lo16[mi.uses[0].vreg].clone()
+                    rs_folded = True
+                    changed = True
+        if rs_folded:
+            post_uses = _vreg_use_counts(mf)
+            for bb in mf.blocks:
+                bb.instrs = [
+                    mi for mi in bb.instrs
+                    if not (mi.opcode == "REG_SEQUENCE" and mi.defs and mi.defs[0].vreg in regseq_lo16 and post_uses.get(mi.defs[0].vreg, 0) == 0)
+                ]
+
     return format_mir(mf), changed
 
 
@@ -2144,9 +2625,13 @@ def run_valhall_peephole_optimizer(mir_text: str) -> tuple[str, bool]:
 
 
 # Valhall FAU inline small constants (32-bit and 64-bit) encodable directly in instruction slots
+# Derived from Valhall 31-entry FAU small-constant hardware table (`0x3032fe0` in libGLES_mali.so)
+# via zero-extended byte/half lanes (.b0-.b3, .h0-.h1) and 32-bit float constants.
 _VALHALL_SMALL_CONST_32 = frozenset({
     *range(0, 33),
-    48, 52, 64, 128, 255, 256, 16448, 32768, 65535,
+    48, 52, 56, 60, 64, 68, 72, 80, 96, 112, 128,
+    144, 160, 176, 192, 248, 250, 252, 253, 254, 255, 256,
+    16448, 32768, 65535,
     0x3F800000,  # 1.0f
     0x40000000,  # 2.0f
     0x40800000,  # 4.0f
@@ -2156,21 +2641,31 @@ _VALHALL_SMALL_CONST_32 = frozenset({
     0x3F000000,  # 0.5f
     0xBF000000,  # -0.5f
     0x3E800000,  # 0.25f
-    0x38000000, 0x3DCCCCCD,  # 2^-15 (3.0517578125e-5f)
+    0x2E660000, 0x34000000, 0x38000000, 0x3C000000,  # 0xff18..0xff1b
+    0x3DCCCCCD, 0x3EA2F983, 0x3F317218, 0x40490FDB,  # 0.1f, 1/pi, ln(2), pi (0xff11..0xff14)
+    0x42480000, 0x44000000, 0x477FFF00, 0x48000000,  # 50.0f, 512.0f, 65535.0f, 131072.0f (0xff1f, 0xff1d, 0xff16, 0xff1e)
     0x437F0000,  # 255.0f
     0x43800000,  # 256.0f
     0xFFFFFFFF,  # -1
-    252,
+})
+# Sign-extended negative byte lanes from kFAFCFDFE (-2,-3,-4,-6) and k255f256f (-8),
+# which SmallConstantEncoder::addAltOpcode folds into IADD_s32 instead of IADD_u32.
+_VALHALL_SMALL_CONST_S32_SIGNED = frozenset({
+    0xFFFFFFFE,  # -2
+    0xFFFFFFFD,  # -3
+    0xFFFFFFFC,  # -4
+    0xFFFFFFFA,  # -6
+    0xFFFFFFF8,  # -8
 })
 
 _SMALL_CONST_FOLDABLE_OPS = frozenset({
     "IADD_u32", "IADD_s32", "ISUB_u32", "ISUB_s32", "IMUL_u32", "IMUL_s32", "IMUL_XHX_u32",
-    "AND_i32", "AND_XHX_i32", "OR_i32", "XOR_i32", "AND_i64",
+    "AND_i32", "OR_i32", "XOR_i32", "AND_i64",
     "LSHIFT_AND_i32", "LSHIFT_OR_i32", "RSHIFT_AND_i32", "RSHIFT_OR_i32",
     "FADD_f32", "FMUL_f32", "FMA_f32", "FMAX_f32", "FMIN_f32",
     "FADD_LSCALE_f32", "FMUL_RSCALE_f32", "LSHIFT_i32", "RSHIFT_i32", "ARSHIFT_i32",
     "FCMP_f32", "FCMP_AND_f32", "FCMP_OR_f32",
-    "ICMP_s32", "ICMP_u32", "ICMP_AND_s32", "ICMP_AND_u32", "ICMP_OR_s32", "ICMP_OR_u32",
+    "ICMP_s32", "ICMP_u32", "ICMP_AND_s32", "ICMP_AND_u32", "ICMP_OR_s32", "ICMP_OR_u32", "ICMP_OR_HHHH_v2u16", "ICMP_AND_HHHH_v2u16",
     "DISCARD_f32", "ATEST_XXHX",
     "LEA_ATTR_IMM", "CSEL_f32", "CSEL_u32", "CSEL_s32", "CSEL_v2u16",
     "LD_PKA_i8", "LD_PKA_i16", "LD_PKA_i32", "LD_PKA_i64", "LD_PKA_i96", "LD_PKA_i128",
@@ -2236,18 +2731,51 @@ def _mali_pre_regalloc(mf: MachineFunction) -> bool:
                     else:
                         mi.uses.append(MachineOperand(kind="physreg", text="$hiddenreg", is_implicit=True))
                     changed = True
-            # Partition LD_VAR_SPECIAL_W_XH_* (clobbers $hiddenreg -> before VARYING_MODE_UPDATE)
-            # vs LD_VAR_IMM_W_* / LD_VAR_SPECIAL_W_* (after VARYING_MODE_UPDATE).
+            # Partition LD_VAR_SPECIAL_W_XH_* (clobbers $hiddenreg -> before VARYING_MODE_UPDATE),
+            # LD_VAR_IMM_W_* (reads implicit $hiddenreg -> immediately after VARYING_MODE_UPDATE),
+            # and LD_VAR_SPECIAL_W_* (implicit-def dead $hiddenreg -> after all LD_VAR_IMM_W_*).
             first_ld = ld_var_indices[0]
             all_ld = [bb.instrs[idx] for idx in ld_var_indices]
-            special_xh = [m for m in all_ld if m.opcode.startswith("LD_VAR_SPECIAL_W_XH_")]
-            other_ld = [m for m in all_ld if not m.opcode.startswith("LD_VAR_SPECIAL_W_XH_")]
-            has_imm_w = any(m.opcode.startswith("LD_VAR_IMM_W_") for m in other_ld)
+            first_imm_pos = next((i for i, m in enumerate(all_ld) if m.opcode.startswith("LD_VAR_IMM_W_")), len(all_ld))
+            special_xh = [m for i, m in enumerate(all_ld) if m.opcode.startswith("LD_VAR_SPECIAL_W_XH_") and i < first_imm_pos]
+            imm_w_ld = [m for m in all_ld if m.opcode.startswith("LD_VAR_IMM_W_")]
+            special_tail_ld = [
+                m for i, m in enumerate(all_ld)
+                if not m.opcode.startswith("LD_VAR_IMM_W_") and not (m.opcode.startswith("LD_VAR_SPECIAL_W_XH_") and i < first_imm_pos)
+            ]
+            has_imm_w = bool(imm_w_ld)
             for idx in reversed(ld_var_indices):
                 bb.instrs.pop(idx)
+            # Determine earliest legal hoist point in bb after all vreg inputs of all_ld are defined.
+            ld_used_vregs = {
+                u.vreg for m in all_ld for u in m.uses
+                if u.kind == "vreg" and u.vreg is not None
+            }
+            # In entry bb.0, if all_ld only uses $h123 (and no other local defs), hoist COPY $h123 + LD_VAR_* to top of bb.0.
+            h123_idx = next(
+                (i for i, m in enumerate(bb.instrs) if m.opcode == "COPY" and m.uses and m.uses[0].kind == "physreg" and m.uses[0].text == "$h123"),
+                None,
+            )
+            h123_vreg = bb.instrs[h123_idx].defs[0].vreg if (h123_idx is not None and bb.instrs[h123_idx].defs) else None
+            if bb.mbb_id == 0 and h123_idx is not None and (not ld_used_vregs or ld_used_vregs == {h123_vreg}):
+                if h123_idx > 0:
+                    h123_mi = bb.instrs.pop(h123_idx)
+                    bb.instrs.insert(0, h123_mi)
+                insert_pos = 1
+            else:
+                min_pos = 0
+                for i, m in enumerate(bb.instrs):
+                    if any(d.kind == "vreg" and d.vreg in ld_used_vregs for d in m.defs):
+                        min_pos = i + 1
+                insert_pos = min(first_ld, len(bb.instrs))
+                if min_pos <= insert_pos:
+                    # Keep after PHIs
+                    while min_pos < len(bb.instrs) and bb.instrs[min_pos].opcode == "PHI":
+                        min_pos += 1
+                    insert_pos = min_pos
             ins_seq: list[MachineInstr] = []
             ins_seq.extend(special_xh)
-            if has_imm_w and not emitted_vmu and (first_ld == 0 or bb.instrs[first_ld - 1].opcode != "VARYING_MODE_UPDATE"):
+            if has_imm_w and not emitted_vmu and (insert_pos == 0 or bb.instrs[insert_pos - 1].opcode != "VARYING_MODE_UPDATE"):
                 ins_seq.append(
                     MachineInstr(
                         opcode="VARYING_MODE_UPDATE",
@@ -2256,13 +2784,16 @@ def _mali_pre_regalloc(mf: MachineFunction) -> bool:
                     )
                 )
                 emitted_vmu = True
-            ins_seq.extend(other_ld)
+            ins_seq.extend(imm_w_ld)
+            ins_seq.extend(special_tail_ld)
+            if special_tail_ld:
+                emitted_vmu = False
             for offset, h_mi in enumerate(ins_seq):
-                bb.instrs.insert(first_ld + offset, h_mi)
-            last_ld = first_ld + len(ins_seq) - 1
+                bb.instrs.insert(insert_pos + offset, h_mi)
+            last_ld = insert_pos + len(ins_seq) - 1
             changed = True
-            # Sink `$h120` COPY past the LD_VAR group if it sits before first_ld and isn't used inside
-            for i in range(first_ld):
+            # Sink `$h120` COPY past the LD_VAR group if it sits before insert_pos and isn't used inside
+            for i in range(insert_pos):
                 mi = bb.instrs[i]
                 if mi.opcode == "COPY" and mi.uses and mi.uses[0].kind == "physreg" and mi.uses[0].text == "$h120":
                     copy_mi = bb.instrs.pop(i)
@@ -2279,6 +2810,7 @@ def run_valhall_small_constant_propagation(mir_text: str) -> tuple[str, bool]:
 
     const32: dict[int, int] = {}
     const64: dict[int, int] = {}
+    keep_alive_consts: set[int] = set()
     for bb in mf.blocks:
         for mi in bb.instrs:
             if (
@@ -2327,12 +2859,19 @@ def run_valhall_small_constant_propagation(mir_text: str) -> tuple[str, bool]:
                         changed = True
                 continue
             if mi.opcode in ("LSHIFT_AND_i32", "LSHIFT_OR_i32") and len(mi.uses) == 7:
-                # Fold shift amount (uses[2]) and mask (uses[4]) if small
+                # Valhall hardware allows at most 1 distinct non-zero FAU small constant per instruction.
+                used_fau_c = None
+                for idx in (0, 2, 4):
+                    if mi.uses[idx].kind == "imm" and mi.uses[idx].imm not in (None, 0):
+                        used_fau_c = mi.uses[idx].imm
+                        break
                 for idx in (2, 4):
                     if mi.uses[idx].kind == "vreg" and mi.uses[idx].vreg in const32:
                         cval = const32[mi.uses[idx].vreg]
-                        if cval in _VALHALL_SMALL_CONST_32:
+                        if cval in _VALHALL_SMALL_CONST_32 and (cval == 0 or used_fau_c is None or used_fau_c == cval):
                             mi.uses[idx] = MachineOperand(kind="imm", imm=cval, text=str(cval))
+                            if cval != 0:
+                                used_fau_c = cval
                             changed = True
                 continue
             if mi.opcode == "FADD_LSCALE_f32" and len(mi.uses) >= 4:
@@ -2356,25 +2895,42 @@ def run_valhall_small_constant_propagation(mir_text: str) -> tuple[str, bool]:
                     changed = True
                 continue
             if mi.opcode in ("CSEL_f32", "CSEL_u32", "CSEL_s32") and len(mi.uses) == 9:
-                _csel_consts = {
-                    0, 0xFFFFFFFF, 0x3F800000, 0x40000000, 0xBF800000,
-                    0x3F000000, 0xBF000000, 0x3E800000, 0x40800000,
-                    0xC0000000, 0xC0800000, 0x437F0000, 0x43800000,
-                }
+                if mi.opcode == "CSEL_f32":
+                    _csel_consts = {
+                        0, 0xFFFFFFFF, 0x3F800000, 0x40000000, 0xBF800000,
+                        0x3F000000, 0xBF000000, 0x3E800000, 0x40800000,
+                        0xC0000000, 0xC0800000, 0x437F0000, 0x43800000,
+                    }
+                else:
+                    # Integer CSEL_u32 / CSEL_s32: src1 (idx=2) only takes 0; true/false (idx=4,6) take 32-bit FAU small constants.
+                    _csel_consts = {0, 0xFFFFFFFF, 0x3F800000, 0x40000000, *range(1, 33)}
                 # Valhall hardware allows at most 1 distinct non-zero FAU constant per CSEL (0 is hardware zero)
                 used_fau_const = None
                 for idx in (0, 2, 4, 6):
                     if mi.uses[idx].kind == "imm" and mi.uses[idx].imm not in (None, 0):
                         used_fau_const = mi.uses[idx].imm
                         break
+                replaced_vregs_in_csel: dict[int, int] = {}
                 for idx in (2, 4, 6):
                     if mi.uses[idx].kind == "vreg" and mi.uses[idx].vreg in const32:
-                        cval = const32[mi.uses[idx].vreg]
+                        v = mi.uses[idx].vreg
+                        cval = const32[v]
+                        if mi.opcode != "CSEL_f32" and idx == 2 and cval != 0:
+                            continue
+                        if mi.opcode != "CSEL_f32" and idx in (4, 6) and (
+                            (mi.uses[0].kind == "vreg" and mi.uses[0].vreg == v)
+                            or (mi.uses[2].kind == "vreg" and mi.uses[2].vreg == v)
+                        ):
+                            continue
                         if cval in _csel_consts and (cval == 0 or used_fau_const is None or used_fau_const == cval):
                             mi.uses[idx] = MachineOperand(kind="imm", imm=cval, text=str(cval))
+                            replaced_vregs_in_csel[v] = replaced_vregs_in_csel.get(v, 0) + 1
                             if cval != 0:
                                 used_fau_const = cval
                             changed = True
+                for v, cnt in replaced_vregs_in_csel.items():
+                    if cnt >= 2:
+                        keep_alive_consts.add(v)
                 continue
             if len(mi.uses) >= 4:
                 # Standard binary op: fold LHS (uses[0]) for non-commutative ops (ICMP, ISUB, FCMP) and RHS (uses[2])
@@ -2399,6 +2955,10 @@ def run_valhall_small_constant_propagation(mir_text: str) -> tuple[str, bool]:
                         else:
                             mi.uses[2] = MachineOperand(kind="imm", imm=cval, text=str(cval))
                         changed = True
+                    elif mi.opcode == "IADD_u32" and cval in _VALHALL_SMALL_CONST_S32_SIGNED:
+                        mi.opcode = "IADD_s32"
+                        mi.uses[2] = MachineOperand(kind="imm", imm=cval, text=str(cval))
+                        changed = True
                     elif mi.opcode == "IADD_u32" and -(1 << 31) <= cval < (1 << 31):
                         mi.opcode = "IADD_IMM_i32"
                         mi.uses[2] = MachineOperand(kind="imm", imm=cval, text=str(cval))
@@ -2406,6 +2966,8 @@ def run_valhall_small_constant_propagation(mir_text: str) -> tuple[str, bool]:
                     elif (
                         mi.opcode == "FADD_f32"
                         and len(mi.uses) == 5
+                        and mi.uses[1].kind == "imm"
+                        and mi.uses[1].imm == 0
                         and mi.uses[3].kind == "imm"
                         and mi.uses[3].imm == 0
                     ):
@@ -2414,7 +2976,26 @@ def run_valhall_small_constant_propagation(mir_text: str) -> tuple[str, bool]:
                         changed = True
 
     if changed:
-        _dead_machine_instruction_elim(mf)
+        if keep_alive_consts:
+            # Preserve dead MOV_IMM_i32 whose vreg was replaced multiple times in a single CSEL
+            # (matching processConstInst's allUsesReplaced tracking in ValhallSmallConstantPropagation).
+            saved: list[tuple[int, int, MachineInstr]] = []
+            for bi, bb in enumerate(mf.blocks):
+                for ii, mi in enumerate(bb.instrs):
+                    if mi.opcode == "MOV_IMM_i32" and mi.defs and mi.defs[0].vreg in keep_alive_consts:
+                        saved.append((bi, ii, mi))
+            _dead_machine_instruction_elim(mf)
+            present = {
+                mi.defs[0].vreg
+                for bb in mf.blocks
+                for mi in bb.instrs
+                if mi.defs and mi.defs[0].vreg is not None
+            }
+            for bi, ii, mi in saved:
+                if mi.defs[0].vreg not in present:
+                    mf.blocks[bi].instrs.insert(min(ii, len(mf.blocks[bi].instrs)), mi)
+        else:
+            _dead_machine_instruction_elim(mf)
     return format_mir(mf), changed
 
 
@@ -2445,16 +3026,32 @@ def run_valhall_global_const_prop(mir_text: str) -> tuple[str, bool]:
                     half_imm_vregs.add(mi.defs[0].vreg)
                 imm_order.append(mi.defs[0].vreg)
 
+    imm_def_pos = {v: idx for idx, v in enumerate(imm_order)}
     foldable_uses: dict[int, int] = {}
     paired_consts: set[int] = set()
     # Track 2-constant non-LD_PKA instructions (e.g. FMA_f32 %x, c0, c1) whose two uniforms
     # must share an aligned 64-bit FAU pair ($ur2k, $ur2k+1) on Valhall hardware.
     fau_pair_groups: list[tuple[int, int]] = []
+    # Track CSEL instructions with an inline small constant (which restricts FAU promotion to 1 uniform).
+    csel_single_fau_vregs: dict[int, int] = {}  # id(mi) -> the single allowed vreg to promote
     for bb in mf.blocks:
         for mi in bb.instrs:
             if mi.opcode in ("REG_SEQUENCE", "PHI") or mi.opcode.startswith(("ST_", "BLEND_", "ATEST_")):
                 continue
+            if mi.opcode.startswith("CSEL_") and any(
+                idx < len(mi.uses) and mi.uses[idx].kind == "imm" and mi.uses[idx].imm not in (None, 0)
+                for idx in (0, 2, 4, 6)
+            ):
+                continue
             c_in_mi = [u.vreg for u in mi.uses if u.kind == "vreg" and u.vreg in imm_defs]
+            if mi.opcode.startswith("CSEL_") and len(c_in_mi) >= 2 and any(
+                mi.uses[idx].kind == "imm" for idx in (0, 2, 4, 6) if idx < len(mi.uses)
+            ):
+                # Valhall CSEL with an inline small constant can only promote one uniform (earliest-defined).
+                chosen = min(c_in_mi, key=lambda v: imm_def_pos.get(v, 1 << 30))
+                csel_single_fau_vregs[id(mi)] = chosen
+                foldable_uses[chosen] = foldable_uses.get(chosen, 0) + 1
+                continue
             for v in c_in_mi:
                 foldable_uses[v] = foldable_uses.get(v, 0) + 1
             if len(c_in_mi) >= 2:
@@ -2462,11 +3059,16 @@ def run_valhall_global_const_prop(mir_text: str) -> tuple[str, bool]:
                     for v in c_in_mi:
                         paired_consts.add(imm_defs[v])
                 elif imm_defs[c_in_mi[0]] != imm_defs[c_in_mi[1]]:
-                    # Pair in reverse operand order (c_add -> even $ur2k, c_mul -> odd $ur2k+1)
-                    fau_pair_groups.append((imm_defs[c_in_mi[1]], imm_defs[c_in_mi[0]]))
+                    # Pair in definition order so the earlier-defined constant takes even $ur2k.
+                    v0, v1 = c_in_mi[0], c_in_mi[1]
+                    if imm_def_pos.get(v0, 0) <= imm_def_pos.get(v1, 0):
+                        fau_pair_groups.append((imm_defs[v0], imm_defs[v1]))
+                    else:
+                        fau_pair_groups.append((imm_defs[v1], imm_defs[v0]))
 
     # Detect 64-bit constant REG_SEQUENCE(MOV_IMM_i32 lo, MOV_IMM_i32 hi) used by TEX/64-bit ops -> $udN (aligned 2x32-bit FAU slot)
     const64_seq: dict[int, tuple[int, int]] = {}
+    const64_def_pos: dict[int, int] = {}
     for bb in mf.blocks:
         for mi in bb.instrs:
             if (
@@ -2480,6 +3082,7 @@ def run_valhall_global_const_prop(mir_text: str) -> tuple[str, bool]:
                 and mi.uses[3].text == "%subreg.subreg_1"
             ):
                 const64_seq[mi.defs[0].vreg] = (imm_defs[mi.uses[0].vreg], imm_defs[mi.uses[2].vreg])
+                const64_def_pos[mi.defs[0].vreg] = len(const64_def_pos)
 
     # Assign $ur0, $ur1, ... prioritizing paired/multi-use constants (FAU slot packing),
     # reserving aligned $udN pairs for 64-bit constant REG_SEQUENCEs when encountered.
@@ -2556,12 +3159,31 @@ def run_valhall_global_const_prop(mir_text: str) -> tuple[str, bool]:
                 w = 1
             else:
                 w = 0
+            has_existing_fau = any(
+                uu.kind == "physreg" and uu.text.startswith(("$ud", "$ur", "$uh"))
+                for uu in mi.uses
+            )
             seen_in_mi: set[int] = set()
             for u in mi.uses:
                 if u.kind == "vreg" and u.vreg is not None and u.vreg not in seen_in_mi:
-                    if u.vreg in imm_defs or u.vreg in const64_seq:
+                    if u.vreg in imm_defs:
                         vreg_score[u.vreg] = vreg_score.get(u.vreg, 0) + w
                         seen_in_mi.add(u.vreg)
+            if not has_existing_fau:
+                c64_in_mi = [u.vreg for u in mi.uses if u.kind == "vreg" and u.vreg in const64_seq]
+                if c64_in_mi:
+                    chosen_c64 = min(c64_in_mi, key=lambda v: const64_def_pos.get(v, 1 << 30))
+                    vreg_score[chosen_c64] = vreg_score.get(chosen_c64, 0) + w
+
+    # Map each member of a 2-constant FAU pair to its partner constant so that when the
+    # second member is allocated, NewFAUAllocation::join (`0x1fbd320`) either places it in the
+    # partner's adjacent 64-bit half-slot (if free) or evicts the first member to a fresh
+    # aligned ($ur2k, $ur2k+1) pair (placing second->even, first->odd) and frees the old slot.
+    pair_other: dict[int, int] = {}
+    for c_a, c_b in fau_pair_groups:
+        if c_a not in pair_other and c_b not in pair_other:
+            pair_other[c_a] = c_b
+            pair_other[c_b] = c_a
 
     # Program-order list of (is_64bit, vreg) candidates, stable-sorted descending by score.
     candidates: list[tuple[bool, int]] = []
@@ -2571,7 +3193,7 @@ def run_valhall_global_const_prop(mir_text: str) -> tuple[str, bool]:
                 v = mi.defs[0].vreg
                 if v in const64_seq and vreg_score.get(v, 0) > 0:
                     candidates.append((True, v))
-                elif v in imm_defs and foldable_uses.get(v, 0) > 0 and imm_defs[v] not in fau_pair_cvals:
+                elif v in imm_defs and foldable_uses.get(v, 0) > 0:
                     candidates.append((False, v))
     candidates.sort(key=lambda item: -vreg_score.get(item[1], 0))
 
@@ -2585,23 +3207,34 @@ def run_valhall_global_const_prop(mir_text: str) -> tuple[str, bool]:
         else:
             cval = imm_defs[v]
             if cval not in const_to_ur:
-                const_to_ur[cval] = _alloc_ur32()
+                other = pair_other.get(cval)
+                if other is not None and other in const_to_ur and const_to_ur[other].startswith("$ur"):
+                    other_slot = int(const_to_ur[other][3:])
+                    adj_slot = other_slot ^ 1
+                    if adj_slot >= base_ur and adj_slot not in used_ur:
+                        used_ur.add(adj_slot)
+                        const_to_ur[cval] = f"$ur{adj_slot}"
+                    else:
+                        # NewFAUAllocation::join eviction: free other's old slot, allocate fresh
+                        # aligned pair (even -> new const, odd -> moved other const).
+                        used_ur.discard(other_slot)
+                        u_even, u_odd = _alloc_ur_pair()
+                        const_to_ur[cval] = u_even
+                        const_to_ur[other] = u_odd
+                        # Update any already-mapped vregs pointing to `other`
+                        for prev_v, prev_c in imm_defs.items():
+                            if prev_c == other and prev_v in vreg_to_ur:
+                                if prev_v in half_imm_vregs:
+                                    vreg_to_ur[prev_v] = f"$uh{2 * int(u_odd[3:])}"
+                                else:
+                                    vreg_to_ur[prev_v] = u_odd
+                else:
+                    const_to_ur[cval] = _alloc_ur32()
             ur_reg = const_to_ur[cval]
             if v in half_imm_vregs and ur_reg.startswith("$ur"):
                 vreg_to_ur[v] = f"$uh{2 * int(ur_reg[3:])}"
             else:
                 vreg_to_ur[v] = ur_reg
-
-    # Allocate aligned 64-bit FAU pairs ($ur2k, $ur2k+1) for 2-constant ALU instructions.
-    for c_even, c_odd in fau_pair_groups:
-        if c_even not in const_to_ur and c_odd not in const_to_ur:
-            u_even, u_odd = _alloc_ur_pair()
-            const_to_ur[c_even] = u_even
-            const_to_ur[c_odd] = u_odd
-        elif c_even not in const_to_ur:
-            const_to_ur[c_even] = _alloc_ur32()
-        elif c_odd not in const_to_ur:
-            const_to_ur[c_odd] = _alloc_ur32()
     for v in active_vregs:
         if v not in vreg_to_ur and imm_defs[v] in const_to_ur:
             ur_reg = const_to_ur[imm_defs[v]]
@@ -2626,7 +3259,7 @@ def run_valhall_global_const_prop(mir_text: str) -> tuple[str, bool]:
                 and mi.uses[2].vreg in mov_phys
             ):
                 p0, p1 = mov_phys[mi.uses[0].vreg], mov_phys[mi.uses[2].vreg]
-                if p0.startswith("$blenddescriptor") and p0.endswith("w0") and p1 == p0[:-2] + "w1":
+                if p0.endswith("w0") and p1 == p0[:-2] + "w1":
                     blend_seq[mi.defs[0].vreg] = p0[:-2]
 
     if blend_seq:
@@ -2648,10 +3281,16 @@ def run_valhall_global_const_prop(mir_text: str) -> tuple[str, bool]:
             for mi in bb.instrs:
                 if mi.opcode in ("REG_SEQUENCE", "PHI") or mi.opcode.startswith(("ST_", "BLEND_", "ATEST_")):
                     continue
-                for idx, u in enumerate(mi.uses):
-                    if u.kind == "vreg" and u.vreg in vreg64_to_ud:
-                        mi.uses[idx] = MachineOperand(kind="physreg", text=vreg64_to_ud[u.vreg])
-                        changed = True
+                if any(uu.kind == "physreg" and uu.text.startswith(("$ud", "$ur", "$uh")) for uu in mi.uses):
+                    continue
+                c64_idxs = [
+                    (idx, u.vreg) for idx, u in enumerate(mi.uses)
+                    if u.kind == "vreg" and u.vreg in vreg64_to_ud
+                ]
+                if c64_idxs:
+                    best_idx, best_v = min(c64_idxs, key=lambda pair: const64_def_pos.get(pair[1], 1 << 30))
+                    mi.uses[best_idx] = MachineOperand(kind="physreg", text=vreg64_to_ud[best_v])
+                    changed = True
         post_uses = _vreg_use_counts(mf)
         for bb in mf.blocks:
             bb.instrs = [
@@ -2680,8 +3319,16 @@ def run_valhall_global_const_prop(mir_text: str) -> tuple[str, bool]:
             for mi in bb.instrs:
                 if mi.opcode in ("REG_SEQUENCE", "PHI"):
                     continue
+                if mi.opcode.startswith("CSEL_") and any(
+                    idx < len(mi.uses) and mi.uses[idx].kind == "imm" and mi.uses[idx].imm not in (None, 0)
+                    for idx in (0, 2, 4, 6)
+                ):
+                    continue
+                allowed_csel_v = csel_single_fau_vregs.get(id(mi))
                 for idx, u in enumerate(mi.uses):
                     if u.kind == "vreg" and u.vreg in vreg_to_ur:
+                        if allowed_csel_v is not None and u.vreg != allowed_csel_v:
+                            continue
                         mi.uses[idx] = MachineOperand(kind="physreg", text=vreg_to_ur[u.vreg])
                         changed = True
         if changed:
