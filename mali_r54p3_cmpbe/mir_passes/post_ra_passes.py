@@ -41,14 +41,14 @@ MOD_HALF_H1 = 127
 MOD_FLOW_RECONVERGE = 269
 MOD_VAR_NO_MODE = 274
 MOD_SLOT0 = 307
-MOD_SLOT1 = 309
+MOD_SLOT1 = 308
 MOD_SLOT_BARRIER = 310
 MOD_WORD_W0 = 351
 MOD_WORD_W1 = 352
 MOD_WAIT_ALL = 353
 MOD_WAIT0 = 354
 MOD_WAIT_DISCARD = 357
-MOD_WAIT01 = 361
+MOD_WAIT01 = 359
 
 
 def unpack_valhall_mods(val: int) -> list[int]:
@@ -275,7 +275,7 @@ def run_valhall_expand_blend(mir_text: str) -> tuple[str, bool]:
                 continue
             kept.append(tail_mi)
         bb.instrs = kept
-        bb.successors = [f"{target_label}(0x80000000); {target_label}(0.00%)"]
+        bb.successors = [f"{target_label}(0x80000000); {target_label}(100.00%)"]
 
         # Create address-taken blend-call block
         desc_w1 = f"{desc_op.text}w1" if desc_op.kind == "physreg" else "$blenddescriptor0w1"

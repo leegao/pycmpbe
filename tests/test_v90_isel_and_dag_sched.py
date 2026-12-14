@@ -135,8 +135,8 @@ define void @main() {
 entry:
   %0 = call float @llvm.bifrost.ld.uniform.f32(i32 0, i32 0, i32 0)
   %1 = call float @llvm.bifrost.ld.uniform.f32(i32 0, i32 4, i32 0)
-  %2 = call float @llvm.bifrost.exp2.fast.f32(float %0)
-  %3 = fmul float %2, %1
+  %2 = fmul float %0, %1
+  %3 = call float @llvm.bifrost.exp2.fast.f32(float %2)
   call void @llvm.bifrost.st.cvt.f32(float %3, i32 0, i32 0, i32 0)
   ret void
 }

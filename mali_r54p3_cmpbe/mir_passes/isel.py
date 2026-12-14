@@ -381,6 +381,14 @@ class ValhallDAGToDAGISel:
                 for tok in re.findall(r"%\d+", inst.raw_rhs):
                     self.use_counts[tok] = self.use_counts.get(tok, 0) + 1
 
+    def _fmt_ir_ref(self, ll_name: Optional[str]) -> str:
+        if not ll_name:
+            return "%ir."
+        mapped = getattr(self, "_ir_slot_map", {}).get(ll_name)
+        if mapped is not None:
+            return f"%ir.{mapped}"
+        return f"%ir.{ll_name.lstrip('%')}"
+
     def _demanded_vector_width(self, ll_name: Optional[str]) -> Optional[int]:
         """Return max demanded vector width (1..4) when all uses are constant extractelement."""
         if not ll_name:
@@ -1800,9 +1808,9 @@ class ValhallDAGToDAGISel:
             ptr_v = self._lower_val(mbb, inst.mem_ptr or "")
             inv_prefix = "invariant " if inst.mem_invariant else ""
             as_str = f", addrspace {inst.mem_addrspace}" if inst.mem_addrspace is not None else ""
-            ir_ref = f"%ir.{(inst.mem_ptr or '').lstrip('%')}"
+            ir_ref = self._fmt_ir_ref(inst.mem_ptr)
             if inst.mem_type == "<2 x half>":
-                ir_self = f"%ir.{(inst.lhs or '').lstrip('%')}"
+                ir_self = self._fmt_ir_ref(inst.lhs)
                 al_str = f", align {inst.mem_align}" if inst.mem_align else ""
                 mem = f"({inv_prefix}load (s16) from {ir_self}{al_str}{as_str})"
                 v_out = self.mf.new_vreg("gp16regs")
@@ -1827,7 +1835,7 @@ class ValhallDAGToDAGISel:
 
         if op == "atomicrmw":
             ptr_v = self._lower_val(mbb, inst.mem_ptr or "")
-            ir_ref = f"%ir.{(inst.mem_ptr or '').lstrip('%')}"
+            ir_ref = self._fmt_ir_ref(inst.mem_ptr)
             as_str = f", addrspace {inst.mem_addrspace}" if inst.mem_addrspace is not None else ""
             mem = f"(load store seq_cst (s32) on {ir_ref}{as_str})"
             v_out = self.mf.new_vreg("gpregs")
@@ -2221,7 +2229,7 @@ class ValhallDAGToDAGISel:
                     [_vreg_op(av, "gpregs"), _imm_op(0), _vreg_op(bv, "gpregs"), _imm_op(0), _vreg_op(z_v, "gpregs"), _imm_op(0), _imm_op(0)],
                 )
                 return v_out
-            m = re.match(r"^shl\s+(?:(?:nuw|nsw)\s+)*i32\s+(%\d+),\s+(\d+)$", inst.raw_rhs)
+            m = re.match(r"^shl\s+(?:(?:nuw|nsw)\s+)*i32\s+(%[^\s,]+),\s+(\d+)$", inst.raw_rhs)
             if m:
                 sv = self._lower_val(mbb, m.group(1))
                 sh = int(m.group(2))
@@ -3070,95 +3078,194 @@ class ValhallDAGToDAGISel:
         # Pre-ISel MaliNarrowVarying scalarizes lane-0-only ld.var(.flat).v4f32 into scalar f32,
         # deleting the extractelement instruction and shifting subsequent anonymous %ir-block.N slots.
         scalarized_ldvars: set[str] = set()
-        for bb_u in self.fn.blocks:
+        val_def_bb: dict[str, int] = {}
+        val_use_bbs: dict[str, set[int]] = {}
+        val_nonphi_use_bbs: dict[str, set[int]] = {}
+        for bb_i, bb_u in enumerate(self.fn.blocks):
             for bi in bb_u.insts:
+                if bi.lhs:
+                    val_def_bb[bi.lhs] = bb_i
+                for tok in re.findall(r"%\w+", bi.raw_rhs):
+                    val_use_bbs.setdefault(tok, set()).add(bb_i)
+                    if bi.opcode != "phi":
+                        val_nonphi_use_bbs.setdefault(tok, set()).add(bb_i)
                 if (
                     bi.opcode == "call"
+                    and bi.intrinsic in ("llvm.bifrost.ld.var.v4f32", "llvm.bifrost.ld.var.flat.v4f32", "llvm.bifrost.ld.attr.v4f32")
                     and bi.lhs
-                    and bi.intrinsic in ("llvm.bifrost.ld.var.v4f32", "llvm.bifrost.ld.var.flat.v4f32")
                     and self._demanded_vector_width(bi.lhs) == 1
                 ):
                     scalarized_ldvars.add(bi.lhs)
-        cum_slot_shift = 0
+
+        # Binary-verified MaliCodeGenPrepareImpl::fixupInstruction (libGLES_mali.so 0x240bac0):
+        # Cross-block i1 logical/PHI values are promoted to i32 and fixed up with `icmp ne i32 %v, 0`
+        # in the defining block and each non-PHI using block.
+        promoted_i1: set[str] = set()
+        fixup_slot_delta_by_bb: dict[int, int] = {}
+        for v_name, dbb in val_def_bb.items():
+            inst_v = self.fn.inst_by_lhs.get(v_name)
+            if inst_v is None:
+                continue
+            if (
+                (inst_v.opcode in ("or", "and", "xor", "phi") and re.match(r"^(?:or|and|xor|phi)\s+i1\b", inst_v.raw_rhs))
+                or (inst_v.opcode == "select" and re.match(r"^select\s+i1\s+[^,]+,\s*i1\b", inst_v.raw_rhs))
+            ):
+                ubbs = val_use_bbs.get(v_name, set())
+                if inst_v.opcode == "phi" or any(ub != dbb for ub in ubbs):
+                    promoted_i1.add(v_name)
+                    fixup_slot_delta_by_bb[dbb] = fixup_slot_delta_by_bb.get(dbb, 0) + (
+                        1 if inst_v.opcode == "phi" else 2
+                    )
+                    for ub in val_nonphi_use_bbs.get(v_name, set()):
+                        if ub != dbb:
+                            fixup_slot_delta_by_bb[ub] = fixup_slot_delta_by_bb.get(ub, 0) + 1
+
+        self._ir_slot_map: dict[str, str] = {}
+        cum_slot_delta = 0
         for bb_idx, ll_bb in enumerate(self.fn.blocks):
             self.label_to_mbb[ll_bb.label] = bb_idx
-            if bb_idx > 0 and ll_bb.label.isdigit() and cum_slot_shift > 0:
-                ir_lbl = str(int(ll_bb.label) - cum_slot_shift)
+            if bb_idx > 0 and ll_bb.label.isdigit() and cum_slot_delta != 0:
+                ir_lbl = str(int(ll_bb.label) + cum_slot_delta)
             else:
                 ir_lbl = ll_bb.label
             mbb = MachineBasicBlock(mbb_id=bb_idx, ir_block=f"%ir-block.{ir_lbl}")
+            # MaliCodeGenPrepare inserts non-PHI use fixups at getFirstInsertionPt() (after PHIs)
+            nonphi_fixups_here = sum(
+                1
+                for v_name in promoted_i1
+                if bb_idx != val_def_bb[v_name] and bb_idx in val_nonphi_use_bbs.get(v_name, set())
+            )
+            applied_nonphi_fixups = False
             for bi in ll_bb.insts:
+                if not applied_nonphi_fixups and bi.opcode != "phi":
+                    cum_slot_delta += nonphi_fixups_here
+                    applied_nonphi_fixups = True
                 if bi.opcode == "extractelement" and bi.lhs:
                     m_ex = re.match(r"^extractelement\s+<4 x float>\s+(%\d+),\s+i\d+\s+0$", bi.raw_rhs)
                     if m_ex and m_ex.group(1) in scalarized_ldvars:
-                        cum_slot_shift += 1
+                        cum_slot_delta -= 1
+                        continue
+                if bi.lhs and bi.lhs.startswith("%") and bi.lhs[1:].isdigit():
+                    self._ir_slot_map[bi.lhs] = str(int(bi.lhs[1:]) + cum_slot_delta)
+                if bi.lhs and bi.lhs in promoted_i1:
+                    cum_slot_delta += 1 if bi.opcode == "phi" else 2
+            if not applied_nonphi_fixups:
+                cum_slot_delta += nonphi_fixups_here
             self.mf.blocks.append(mbb)
 
-        preds_map: dict[int, list[int]] = {i: [] for i in range(len(self.fn.blocks))}
+        # Build CFG adjacency & natural loops for exact LLVM BranchProbabilityInfo::calculate (0x2b19770)
+        num_bbs = len(self.fn.blocks)
+        succs_cfg: list[list[int]] = [[] for _ in range(num_bbs)]
+        preds_map: dict[int, list[int]] = {i: [] for i in range(num_bbs)}
+        br_conds: dict[int, tuple[str, int, int]] = {}
         for bb_idx, ll_bb in enumerate(self.fn.blocks):
-            mbb = self.mf.blocks[bb_idx]
             if not ll_bb.insts:
                 continue
             term = ll_bb.insts[-1]
             if term.opcode == "br":
-                mc = re.match(r"^br\s+i1\s+(%\d+),\s+label\s+%([^,\s]+),\s+label\s+%([^,\s]+)$", term.raw_rhs)
+                mc = re.match(r"^br\s+i1\s+(%[^,\s]+),\s+label\s+%([^,\s]+),\s+label\s+%([^,\s]+)$", term.raw_rhs)
                 mu = re.match(r"^br\s+label\s+%([^,\s]+)$", term.raw_rhs)
                 if mc:
                     t_id = self.label_to_mbb[mc.group(2)]
                     f_id = self.label_to_mbb[mc.group(3)]
-                    t_w, f_w = 0x40000000, 0x40000000
-                    # LLVM BranchProbabilityInfo: calcReturnHeuristics / calcZeroHeuristics (12/32 vs 20/32)
-                    def _is_ret_bb(bid: int) -> bool:
-                        ins = self.fn.blocks[bid].insts
-                        return bool(ins) and ins[-1].opcode == "ret"
-                    t_ret, f_ret = _is_ret_bb(t_id), _is_ret_bb(f_id)
-                    if t_ret != f_ret:
-                        # Exclude simple diamond `if (c) { ... } ret` where other arm jumps directly to ret block
-                        other_id = f_id if t_ret else t_id
-                        ret_id = t_id if t_ret else f_id
-                        other_ins = self.fn.blocks[other_id].insts
-                        other_jumps_to_ret = (
-                            bool(other_ins)
-                            and other_ins[-1].opcode == "br"
-                            and other_ins[-1].raw_rhs == f"br label %{self.fn.blocks[ret_id].label}"
-                        )
-                        if not other_jumps_to_ret:
-                            if t_ret:
-                                t_w, f_w = 0x30000000, 0x50000000
-                            else:
-                                t_w, f_w = 0x50000000, 0x30000000
+                    succs_cfg[bb_idx] = [t_id, f_id]
+                    preds_map[t_id].append(bb_idx)
+                    preds_map[f_id].append(bb_idx)
+                    br_conds[bb_idx] = (mc.group(1), t_id, f_id)
+                elif mu:
+                    t_id = self.label_to_mbb[mu.group(1)]
+                    succs_cfg[bb_idx] = [t_id]
+                    preds_map[t_id].append(bb_idx)
+
+        # Iterative DominatorTree + natural loop bodies
+        dom_sets: list[set[int]] = [set(range(num_bbs)) for _ in range(num_bbs)]
+        if num_bbs > 0:
+            dom_sets[0] = {0}
+            dom_changed = True
+            while dom_changed:
+                dom_changed = False
+                for b_i in range(1, num_bbs):
+                    if not preds_map[b_i]:
+                        new_dom = {b_i}
                     else:
-                        # Exact LLVM BranchProbabilityInfo::calcZeroHeuristics (ZH_TAKEN=20, ZH_NONTAKEN=12 -> 0x50000000 / 0x30000000)
-                        cond_inst = self.fn.inst_by_lhs.get(mc.group(1))
+                        new_dom = set.intersection(*(dom_sets[p_i] for p_i in preds_map[b_i])) | {b_i}
+                    if new_dom != dom_sets[b_i]:
+                        dom_sets[b_i] = new_dom
+                        dom_changed = True
+        natural_loops: dict[int, set[int]] = {}
+        for u_i in range(num_bbs):
+            for h_i in succs_cfg[u_i]:
+                if h_i in dom_sets[u_i]:
+                    body = natural_loops.setdefault(h_i, {h_i})
+                    work = [u_i]
+                    while work:
+                        x_i = work.pop()
+                        if x_i not in body:
+                            body.add(x_i)
+                            for p_i in preds_map[x_i]:
+                                work.append(p_i)
+
+        # Populate CFG successors with exact BranchProbabilityInfo weights
+        for bb_idx, ll_bb in enumerate(self.fn.blocks):
+            mbb = self.mf.blocks[bb_idx]
+            if bb_idx in br_conds:
+                cond_v, t_id, f_id = br_conds[bb_idx]
+                t_w, f_w = 0x40000000, 0x40000000
+                # 1. calcLoopBranchHeuristics (LBH_TAKEN=124 -> 0x7c000000, LBH_NONTAKEN=4 -> 0x04000000)
+                in_loops = [body for body in natural_loops.values() if bb_idx in body]
+                loop_matched = False
+                if in_loops:
+                    inner_loop = min(in_loops, key=len)
+                    t_in, f_in = t_id in inner_loop, f_id in inner_loop
+                    if t_in != f_in:
+                        t_w, f_w = (0x7C000000, 0x04000000) if t_in else (0x04000000, 0x7C000000)
+                        loop_matched = True
+                if not loop_matched:
+                    # 2. calcZeroHeuristics (ZH_TAKEN=20 -> 0x50000000, ZH_NONTAKEN=12 -> 0x30000000)
+                    if cond_v in promoted_i1:
+                        t_w, f_w = 0x50000000, 0x30000000
+                    else:
+                        cond_inst = self.fn.inst_by_lhs.get(cond_v)
                         if cond_inst is not None and cond_inst.opcode == "icmp":
-                            m_ic = re.match(r"^icmp\s+(\w+)\s+i\d+\s+[^,]+,\s+(-?\d+)$", cond_inst.raw_rhs)
+                            m_ic = re.match(r"^icmp\s+(\w+)\s+i\d+\s+([^,]+),\s+(-?\d+)$", cond_inst.raw_rhs)
                             if m_ic:
-                                pred, rhs_c = m_ic.group(1), int(m_ic.group(2))
-                                if (
-                                    (pred == "eq" and rhs_c in (0, -1))
-                                    or (pred in ("slt", "sle") and rhs_c == 0)
-                                    or (pred == "slt" and rhs_c == 1)
-                                    or (pred == "ugt" and rhs_c == 0 and False)
-                                ):
-                                    t_w, f_w = 0x30000000, 0x50000000
-                                elif (
-                                    (pred == "ne" and rhs_c in (0, -1))
-                                    or (pred in ("sgt", "sge") and rhs_c == 0)
-                                    or (pred == "sgt" and rhs_c == -1)
-                                    or (pred == "sge" and rhs_c == 1)
-                                ):
-                                    t_w, f_w = 0x50000000, 0x30000000
+                                pred, lhs_s, rhs_c = m_ic.group(1), m_ic.group(2).strip(), int(m_ic.group(3))
+                                # Exclude bit-test `(x & pow2) ==/!= 0` (libGLES_mali.so 0x2b1d9c0: popcount == 1)
+                                skip_bit_test = False
+                                if lhs_s.startswith("%"):
+                                    lhs_inst = self.fn.inst_by_lhs.get(lhs_s)
+                                    if lhs_inst is not None and lhs_inst.opcode == "and":
+                                        m_and = re.match(r"^and\s+i\d+\s+[^,]+,\s+(-?\d+)$", lhs_inst.raw_rhs)
+                                        if m_and:
+                                            mask_u = int(m_and.group(1)) & 0xFFFFFFFF
+                                            if mask_u > 0 and (mask_u & (mask_u - 1)) == 0:
+                                                skip_bit_test = True
+                                if not skip_bit_test:
+                                    if (
+                                        (pred == "eq" and rhs_c in (0, -1))
+                                        or (pred in ("slt", "sle") and rhs_c == 0)
+                                        or (pred == "slt" and rhs_c == 1)
+                                    ):
+                                        t_w, f_w = 0x30000000, 0x50000000
+                                    elif (
+                                        (pred == "ne" and rhs_c in (0, -1))
+                                        or (pred in ("sgt", "sge") and rhs_c == 0)
+                                        or (pred == "sgt" and rhs_c == -1)
+                                        or (pred == "sge" and rhs_c == 1)
+                                    ):
+                                        t_w, f_w = 0x50000000, 0x30000000
                         elif cond_inst is not None and cond_inst.opcode == "fcmp":
+                            # 3. calcFloatingPointHeuristics (libGLES_mali.so 0x2b1db60..0x2b1db9c)
                             m_fc = re.match(r"^fcmp\s+(?:[a-z]+\s+)*(\w+)\s+(?:float|half)\b", cond_inst.raw_rhs)
                             if m_fc and m_fc.group(1) in ("oeq", "ueq", "one", "une"):
                                 t_w, f_w = 0x50000000, 0x30000000
-                    mbb.successors = [f"%bb.{t_id}(0x{t_w:08x})", f"%bb.{f_id}(0x{f_w:08x}); %bb.{t_id}(0.00%), %bb.{f_id}(0.00%)"]
-                    preds_map[t_id].append(bb_idx)
-                    preds_map[f_id].append(bb_idx)
-                elif mu:
-                    t_id = self.label_to_mbb[mu.group(1)]
-                    mbb.successors = [f"%bb.{t_id}(0x80000000); %bb.{t_id}(0.00%)"]
-                    preds_map[t_id].append(bb_idx)
+                mbb.successors = [
+                    f"%bb.{t_id}(0x{t_w:08x})",
+                    f"%bb.{f_id}(0x{f_w:08x}); %bb.{t_id}({t_w / 0x80000000 * 100.0:.2f}%), %bb.{f_id}({f_w / 0x80000000 * 100.0:.2f}%)",
+                ]
+            elif len(succs_cfg[bb_idx]) == 1:
+                t_id = succs_cfg[bb_idx][0]
+                mbb.successors = [f"%bb.{t_id}(0x80000000); %bb.{t_id}(100.00%)"]
         for bb_idx, plist in preds_map.items():
             if plist:
                 self.mf.blocks[bb_idx].predecessors = [f"%bb.{p}" for p in plist]
@@ -3306,7 +3413,7 @@ class ValhallDAGToDAGISel:
                     else:
                         ptr_v = self._lower_val(mbb, ptr_ll)
                         val_v = self._lower_val(mbb, val_ll)
-                    ir_ref = f"%ir.{ptr_ll.lstrip('%')}"
+                    ir_ref = self._fmt_ir_ref(ptr_ll)
                     as_str = f", addrspace {inst.mem_addrspace}" if inst.mem_addrspace is not None else ""
                     mem = f"(store (s32) into {ir_ref}{as_str})"
                     self._emit(
