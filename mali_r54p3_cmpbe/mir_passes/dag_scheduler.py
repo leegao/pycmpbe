@@ -104,6 +104,7 @@ class _SUnit:
     instrs: List[MachineInstr]
     custom_prio: int
     is_copy_to_reg: bool = False
+    is_phi_const_c2r: bool = False
     is_constant_like: bool = False
     is_schedule_high: bool = False
     ext_vreg_uses: int = 0
@@ -185,13 +186,21 @@ def _compute_sethi_ullman(units: List[_SUnit], def_to_su: Dict[int, int]) -> Non
         su.sethi_ullman = max(1, max_su + extra)
 
 
+def _sched_latency(mi: MachineInstr) -> int:
+    """Return Valhall SelectionDAG scheduling latency (0 for transient/pseudo ops, 1 for HW ops)."""
+    op = mi.opcode
+    if op in ("COPY", "REG_SEQUENCE", "IMPLICIT_DEF") or op.startswith("PSEUDO_"):
+        return 0
+    return 1
+
+
 def _compute_depths_and_heights(units: List[_SUnit]) -> None:
     for su in units:
         d = 0
         for p_idx in su.data_preds:
             p_mi = units[p_idx].instrs[-1]
-            # TargetOpcode::EXTRACT_SUBREG (COPY with .subreg) has 0 scheduling latency in SUnit::ComputeDepth
-            edge_lat = 0 if (p_mi.opcode == "COPY" and p_mi.uses and p_mi.uses[0].subreg) else 1
+            # Transient/pseudo ops (COPY, REG_SEQUENCE, IMPLICIT_DEF, PSEUDO_*) have 0 latency in SUnit::ComputeDepth
+            edge_lat = 0 if (p_mi.opcode == "COPY" and p_mi.uses and p_mi.uses[0].subreg) else (0 if p_mi.opcode in ("REG_SEQUENCE", "IMPLICIT_DEF") or p_mi.opcode.startswith("PSEUDO_") else 1)
             cand = units[p_idx].depth + edge_lat
             if cand > d:
                 d = cand
@@ -202,10 +211,7 @@ def _compute_depths_and_heights(units: List[_SUnit]) -> None:
         su.depth = d
 
     for su in reversed(units):
-        op = su.instrs[-1].opcode
-        lat = 24 if (
-            op.startswith(("PSEUDO_FRECIP", "PSEUDO_FSQRT", "PSEUDO_FLOG2", "PSEUDO_FEXP2", "PSEUDO_FSIN", "PSEUDO_FCOS", "TEX_", "LD_VAR"))
-        ) else 0
+        lat = _sched_latency(su.instrs[-1])
         h = 0
         for s_idx in su.data_succs:
             cand = units[s_idx].height + lat
@@ -248,7 +254,7 @@ def _burr_key(su: _SUnit, units: List[_SUnit], cur_cycle: int = 0) -> Tuple[int,
     8. ``idx``: later original IR index popped first in bottom-up (preserves forward IR order on ties).
     """
     has_any_vreg_use = any(u.kind == "vreg" for mi in su.instrs for u in mi.uses)
-    is_chain_root = not su.data_succs and bool(su.data_preds)
+    is_chain_root = not su.data_succs and (bool(su.data_preds) or su.is_phi_const_c2r)
     if is_chain_root:
         burr_prio = 0xFFFF
     elif not su.data_preds and su.data_succs and not has_any_vreg_use:
@@ -256,14 +262,16 @@ def _burr_key(su: _SUnit, units: List[_SUnit], cur_cycle: int = 0) -> Tuple[int,
     else:
         burr_prio = su.sethi_ullman
     cs = _closest_succ(su, units)
+    num_dp = len(su.data_preds) + su.ext_vreg_uses + (1 if su.is_phi_const_c2r and not su.data_preds else 0)
     return (
         -su.custom_prio,
         1 if su.is_copy_to_reg else 0,
         -1 if is_chain_root else 0,
         -burr_prio,
         cs,
-        -(len(su.data_preds) + su.ext_vreg_uses),
-        -(su.height if (su.is_schedule_high or su.height > cur_cycle) else 0),
+        -num_dp,
+        -(1 if su.height > cur_cycle else 0),
+        -su.height,
         su.depth,
         -(0 if su.instrs[-1].opcode in ("COPY", "REG_SEQUENCE", "IMPLICIT_DEF") else 1),
         -su.node_queue_id,
@@ -273,9 +281,11 @@ def _burr_key(su: _SUnit, units: List[_SUnit], cur_cycle: int = 0) -> Tuple[int,
 def schedule_mbb_bottom_up(
     mbb: MachineBasicBlock,
     exported_vregs: Optional[Set[int]] = None,
+    phi_const_vregs: Optional[Set[int]] = None,
 ) -> List[MachineInstr]:
     """Schedule a single MachineBasicBlock using Valhall bottom-up register-reduction scheduling."""
     exported = exported_vregs or set()
+    phi_consts = phi_const_vregs or set()
     prefix: List[MachineInstr] = []
     suffix: List[MachineInstr] = []
 
@@ -302,7 +312,12 @@ def schedule_mbb_bottom_up(
     for idx, grp in enumerate(groups):
         main_mi = grp[-1]
         prio = valhall_dag_scheduler_priority(main_mi.opcode)
-        is_c2r = (
+        is_phi_c2r = (
+            main_mi.opcode == "MOV_IMM_i32"
+            and bool(main_mi.defs)
+            and main_mi.defs[0].vreg in phi_consts
+        )
+        is_c2r = is_phi_c2r or (
             main_mi.opcode == "COPY"
             and bool(main_mi.defs)
             and main_mi.defs[0].vreg in exported
@@ -318,6 +333,7 @@ def schedule_mbb_bottom_up(
             instrs=grp,
             custom_prio=prio,
             is_copy_to_reg=is_c2r,
+            is_phi_const_c2r=is_phi_c2r,
             is_constant_like=is_const,
             is_schedule_high=has_hw_phys_use,
         )
@@ -361,6 +377,19 @@ def schedule_mbb_bottom_up(
 
     _compute_sethi_ullman(units, def_to_su)
     _compute_depths_and_heights(units)
+    for su in units:
+        if su.is_phi_const_c2r and not su.data_preds:
+            su.depth = 1
+        elif (
+            not su.is_copy_to_reg
+            and not su.data_succs
+            and not su.chain_succs
+            and su.instrs[-1].opcode != "COPY"
+            and su.instrs[-1].defs
+            and su.instrs[-1].defs[0].vreg in exported
+        ):
+            # Exported vreg root has an elided CopyToReg consumer in SelectionDAG (+1 depth)
+            su.depth += 1
 
     ready: List[int] = []
     next_queue_id = 1
@@ -385,7 +414,8 @@ def schedule_mbb_bottom_up(
         chosen_idx = ready.pop(best_pos)
         chosen = units[chosen_idx]
         chosen.sched_cycle = cycle
-        cycle += 1
+        if chosen.height < cycle:
+            chosen.height = cycle
         bottom_up_order.append(chosen)
 
         seen_p: Set[int] = set()
@@ -394,11 +424,15 @@ def schedule_mbb_bottom_up(
                 continue
             seen_p.add(p_idx)
             p = units[p_idx]
+            p_lat = _sched_latency(p.instrs[-1])
+            if p.height < chosen.height + p_lat:
+                p.height = chosen.height + p_lat
             p.num_succs_left -= 1
             if p.num_succs_left == 0:
                 p.node_queue_id = next_queue_id
                 next_queue_id += 1
                 ready.append(p_idx)
+        cycle += 1
 
     if len(bottom_up_order) < len(units):
         scheduled_set = {su.idx for su in bottom_up_order}
@@ -477,9 +511,14 @@ def schedule_and_renumber_function(
     order = bb_order if bb_order is not None else list(range(len(mf.blocks)))
     bb_li = bb_liveins or {}
 
+    bb_pc_sched = bb_phi_consts or {}
     for bb_idx in order:
         mbb = mf.blocks[bb_idx]
-        mbb.instrs = schedule_mbb_bottom_up(mbb, exported_vregs=fixed_vregs)
+        mbb.instrs = schedule_mbb_bottom_up(
+            mbb,
+            exported_vregs=fixed_vregs,
+            phi_const_vregs=set(bb_pc_sched.get(bb_idx, [])),
+        )
 
     next_id = (max(fixed_vregs) + 1) if fixed_vregs else 0
     vreg_map: Dict[int, int] = {}
