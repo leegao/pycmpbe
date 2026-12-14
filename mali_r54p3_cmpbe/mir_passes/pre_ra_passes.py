@@ -871,18 +871,23 @@ def run_valhall_propagate_output_modifiers(mir_text: str) -> tuple[str, bool]:
                     if u.kind == "vreg" and u.vreg in clamp_repl:
                         u.vreg = clamp_repl[u.vreg]
 
-    # Lower PSEUDO_FCLAMP_m1_1_f32 %x -> FADD_f32 %x, 0, 2147483648 (-0.0f), 0, 69633 (clamp_m1_1)
+    # Lower unfolded PSEUDO_FCLAMP_*_f32 %x -> FADD_f32 %x, 0, 2147483648 (-0.0f), 0, <clamp_mod>
+    _UNFOLDED_CLAMP_MODS = {
+        "PSEUDO_FCLAMP_0_1_f32": 67585,
+        "PSEUDO_FCLAMP_m1_1_f32": 69633,
+    }
     for bb in mf.blocks:
         for mi in bb.instrs:
-            if mi.opcode == "PSEUDO_FCLAMP_m1_1_f32" and len(mi.uses) == 1:
+            if mi.opcode in _UNFOLDED_CLAMP_MODS and len(mi.uses) == 1:
                 src_op = mi.uses[0].clone()
+                clamp_mod = _UNFOLDED_CLAMP_MODS[mi.opcode]
                 mi.opcode = "FADD_f32"
                 mi.uses = [
                     src_op,
                     MachineOperand(kind="imm", imm=0, text="0"),
                     MachineOperand(kind="imm", imm=2147483648, text="2147483648"),
                     MachineOperand(kind="imm", imm=0, text="0"),
-                    MachineOperand(kind="imm", imm=69633, text="69633"),
+                    MachineOperand(kind="imm", imm=clamp_mod, text=str(clamp_mod)),
                 ]
                 changed = True
 

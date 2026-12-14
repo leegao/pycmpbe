@@ -139,10 +139,15 @@ def _group_body_instrs(body: List[MachineInstr]) -> List[List[MachineInstr]]:
 
 
 def _compute_sethi_ullman(units: List[_SUnit], def_to_su: Dict[int, int]) -> None:
-    """Compute bottom-up Sethi-Ullman register pressure numbers (ScheduleDAGRRList.cpp)."""
+    """Compute bottom-up Sethi-Ullman numbers matching CalcNodeSethiUllmanNumber (0x2545dd0).
+
+    Counts data preds plus external CopyFromReg vreg uses and glued IMPLICIT_DEF
+    leaf SUnits (each with SU = 1): updates MaxSU on strictly larger pred SU,
+    and increments Extra only when PredSU == MaxSU.
+    """
     for su in units:
         if su.is_constant_like and not su.data_preds:
-            su.sethi_ullman = 0
+            su.sethi_ullman = 1
             continue
         ext_vregs: Set[int] = set()
         for mi in su.instrs:
@@ -150,33 +155,44 @@ def _compute_sethi_ullman(units: List[_SUnit], def_to_su: Dict[int, int]) -> Non
                 if u.kind == "vreg" and u.vreg is not None and u.vreg not in def_to_su:
                     ext_vregs.add(u.vreg)
         su.ext_vreg_uses = len(ext_vregs)
-        if not su.data_preds:
-            su.sethi_ullman = max(1, len(ext_vregs))
+        main_used = {u.vreg for u in su.instrs[-1].uses if u.kind == "vreg" and u.vreg is not None}
+        glued_leaves = sum(
+            1 for mi in su.instrs[:-1]
+            if mi.opcode == "IMPLICIT_DEF" and mi.defs and mi.defs[0].vreg in main_used
+        )
+        if not su.data_preds and not su.ext_vreg_uses and not glued_leaves:
+            su.sethi_ullman = 1
             continue
+        max_su = 0
+        extra = 0
         seen: Set[int] = set()
-        pred_info: List[Tuple[int, int]] = []
         for p_idx in su.data_preds:
             if p_idx in seen:
                 continue
             seen.add(p_idx)
-            p = units[p_idx]
-            extra = 0 if ((p.is_constant_like and not p.data_preds) or (su.instrs[-1].opcode == "REG_SEQUENCE" and p.instrs[-1].opcode == "MOV_IMM_i32" and len(p.data_succs) > 1)) else 1
-            pred_info.append((p.sethi_ullman, extra))
-        pred_info.sort(key=lambda x: x[0])
-        num = 0
-        for p_su, extra in pred_info:
-            if p_su > num:
-                num = p_su
-            else:
-                num += extra
-        su.sethi_ullman = max(1, num)
+            p_su = units[p_idx].sethi_ullman
+            if p_su > max_su:
+                max_su = p_su
+                extra = 0
+            elif p_su == max_su:
+                extra += 1
+        for _ in range(su.ext_vreg_uses + glued_leaves):
+            if 1 > max_su:
+                max_su = 1
+                extra = 0
+            elif 1 == max_su:
+                extra += 1
+        su.sethi_ullman = max(1, max_su + extra)
 
 
 def _compute_depths_and_heights(units: List[_SUnit]) -> None:
     for su in units:
         d = 0
         for p_idx in su.data_preds:
-            cand = units[p_idx].depth + 1
+            p_mi = units[p_idx].instrs[-1]
+            # TargetOpcode::EXTRACT_SUBREG (COPY with .subreg) has 0 scheduling latency in SUnit::ComputeDepth
+            edge_lat = 0 if (p_mi.opcode == "COPY" and p_mi.uses and p_mi.uses[0].subreg) else 1
+            cand = units[p_idx].depth + edge_lat
             if cand > d:
                 d = cand
         for p_idx in su.chain_preds:
@@ -203,21 +219,20 @@ def _compute_depths_and_heights(units: List[_SUnit]) -> None:
 
 
 def _closest_succ(su: _SUnit, units: List[_SUnit]) -> int:
-    """Return the highest bottom-up schedule cycle among scheduled data + store-chain successors."""
-    best = -1
+    """Return the highest bottom-up schedule cycle among scheduled data successors.
+
+    Matches closestSucc (libGLES_mali.so 0x25465b0) which skips all ctrl/chain
+    edges ((*puVar5 & 6) == 0).
+    """
+    best = 0
     for s_idx in su.data_succs:
         c = units[s_idx].sched_cycle
         if c > best:
             best = c
-    for s_idx in su.chain_succs:
-        if units[s_idx].instrs[-1].opcode.startswith(("ST_", "STORE_")):
-            c = units[s_idx].sched_cycle
-            if c > best:
-                best = c
     return best
 
 
-def _burr_key(su: _SUnit, units: List[_SUnit], cur_cycle: int = 0) -> Tuple[int, int, int, int, int, int, int, int, int]:
+def _burr_key(su: _SUnit, units: List[_SUnit], cur_cycle: int = 0) -> Tuple[int, int, int, int, int, int, int, int, int, int]:
     """Return a comparison tuple where LARGER tuple is popped FIRST in bottom-up scheduling.
 
     Matches ``CustomRegReductionPriorityQueue::pop`` (0x2547620) + ``BURRSort`` (0x2546100):
@@ -245,11 +260,12 @@ def _burr_key(su: _SUnit, units: List[_SUnit], cur_cycle: int = 0) -> Tuple[int,
         -su.custom_prio,
         1 if su.is_copy_to_reg else 0,
         -1 if is_chain_root else 0,
-        -(burr_prio + (1 if su.is_schedule_high else 0)),
+        -burr_prio,
         cs,
         -(len(su.data_preds) + su.ext_vreg_uses),
         -(su.height if (su.is_schedule_high or su.height > cur_cycle) else 0),
         su.depth,
+        -(0 if su.instrs[-1].opcode in ("COPY", "REG_SEQUENCE", "IMPLICIT_DEF") else 1),
         -su.node_queue_id,
     )
 
@@ -290,6 +306,7 @@ def schedule_mbb_bottom_up(
             main_mi.opcode == "COPY"
             and bool(main_mi.defs)
             and main_mi.defs[0].vreg in exported
+            and not (main_mi.uses and main_mi.uses[0].subreg)
         )
         is_const = main_mi.opcode == "IMPLICIT_DEF"
         has_hw_phys_use = any(
