@@ -2150,6 +2150,8 @@ _VALHALL_ISEL_HELPER_EXACT: dict[str, str] = {
     "foldAndToUsubsat": "isel.ValhallDAGToDAGISel (DAGCombiner)",
     "foldBoolSelectToLogic": "isel.ValhallDAGToDAGISel (DAGCombiner)",
     "foldExtendedSignBitTest": "isel.ValhallDAGToDAGISel (DAGCombiner)",
+    "foldSelectOfConstantsUsingSra": "isel.ValhallDAGToDAGISel (DAGCombiner 0x261d950)",
+    "getCombineLoadStoreParts": "isel.ValhallDAGToDAGISel (DAGCombiner 0x262b8b0)",
     "getCopyFromParts": "isel.ValhallDAGToDAGISel (SelectionDAGBuilder)",
     "getCopyToParts": "isel.ValhallDAGToDAGISel (SelectionDAGBuilder)",
     "isBSwapHWordPair": "isel.ValhallDAGToDAGISel (DAGCombiner)",
@@ -2167,6 +2169,7 @@ _VALHALL_ISEL_HELPER_EXACT: dict[str, str] = {
     "tryToFoldExtendOfConstant": "isel.ValhallDAGToDAGISel (DAGCombiner)",
     "tryToFoldExtendSelectLoad": "isel.ValhallDAGToDAGISel (DAGCombiner)",
     "visitORCommutative": "isel.ValhallDAGToDAGISel (DAGCombiner)",
+    "widenCtPop": "isel.ValhallDAGToDAGISel (DAGCombiner 0x2623ff0)",
 }
 
 def _route_valhall_isel_helper(canonical: str) -> Optional[str]:

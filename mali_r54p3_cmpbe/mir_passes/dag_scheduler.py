@@ -74,16 +74,18 @@ def valhall_dag_scheduler_priority(opcode: str) -> int:
 
 
 def _is_pending_load_op(mi: MachineInstr) -> bool:
-    """Return True for read-only chained dependency loads (LD_ATTR_*) in SelectionDAGBuilder::PendingLoads (+0x68)."""
-    return mi.opcode.startswith("LD_ATTR_") and "load" in mi.mem_operands
+    """Return True for read-only chained loads (LD_ATTR_*, non-invariant LOAD_*) in SelectionDAGBuilder::PendingLoads (+0x68)."""
+    if mi.opcode.startswith("LD_ATTR_") and "load" in mi.mem_operands:
+        return True
+    if mi.opcode.startswith("LOAD_") and "invariant" not in mi.mem_operands:
+        return True
+    return False
 
 
 def _is_chain_op(mi: MachineInstr) -> bool:
     """Return True for side-effecting / store ops that call SelectionDAGBuilder::getRoot() (0x2588980)."""
     op = mi.opcode
     if op.startswith(_CHAIN_PREFIXES):
-        return True
-    if op.startswith("LOAD_") and "invariant" not in mi.mem_operands:
         return True
     if mi.mem_operands and "store" in mi.mem_operands:
         return True
@@ -478,7 +480,7 @@ def schedule_mbb_bottom_up(
         if chosen.is_virtual:
             chosen.sched_cycle = 0
         else:
-            chosen.sched_cycle = cycle
+            chosen.sched_cycle = 0 if (chosen.is_copy_to_reg and not chosen.is_phi_const_c2r) else cycle
             if chosen.height < cycle:
                 chosen.height = cycle
             bottom_up_order.append(chosen)
