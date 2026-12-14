@@ -39,6 +39,7 @@ bb.0 (%ir-block.0):
   %1:gpregs = MOV_IMM_i32 16, 0, 0
   %2:gp96regs = LEA_ATTR %3:gpregs, 0, %0:gpregs, 0, %4:gpregs, 0, 0
   %5:gpregs = nuw LSHIFT_XHX_i32 %6:gp16regs, 0, %1:gpregs, 0, 0
+  STORE_i32 %5:gpregs, 0, %2.subreg_0:gp96regs, 0, 0, 0, 0
   C_EOS
 """
         out, changed = run_valhall_small_constant_propagation(mir)

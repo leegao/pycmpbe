@@ -1580,7 +1580,7 @@ def run_valhall_machine_optimize_node(mir_text: str) -> tuple[str, bool]:
 
 
 _SINK_FORBIDDEN_PREFIXES = (
-    "ST_", "STORE_", "LD_TILE", "LD_CVT", "LD_BUFFER", "LD_TEX",
+    "ST_", "STORE_", "LD_TILE", "LD_CVT", "LD_BUFFER", "LD_TEX", "TEX_GRADIENT",
     "DISCARD", "ATEST", "PSEUDO_ATEST", "BLEND", "BRANCH", "JUMP",
     "RET", "CALL", "PHI", "ALLOCATE_FAU", "VARYING_MODE", "BARRIER", "C_BARRIER", "ATOMIC",
 )
@@ -1832,7 +1832,7 @@ def _machine_sink(mf: MachineFunction) -> bool:
     )
 
     changed = False
-    for _ in range(24):
+    for _ in range(256):
         iter_changed = False
         # Build non-PHI use counts per (vreg, bb_id) and PHI incoming edges per vreg
         non_phi_counts: dict[int, dict[int, int]] = {}
@@ -1876,13 +1876,25 @@ def _machine_sink(mf: MachineFunction) -> bool:
             all_succs.sort(key=lambda s_id: (round(block_freq.get(s_id, 1.0), 6), loop_depth.get(s_id, 0)))
 
             to_remove_idx: set[int] = set()
+            saw_store = False
             for idx in range(len(bb.instrs) - 1, -1, -1):
                 mi = bb.instrs[idx]
+                # Track per-BB SawStore during backward scan (LLVM MachineSinking::ProcessBlock).
+                if (
+                    mi.opcode.startswith(("ST_", "STORE_", "ATOMIC_", "BARRIER", "C_BARRIER", "DISCARD", "ATEST", "PSEUDO_ATEST", "BLEND"))
+                    or (mi.mem_operands and ("store" in mi.mem_operands or "volatile" in mi.mem_operands))
+                ):
+                    saw_store = True
                 if len(mi.defs) != 1 or mi.defs[0].kind != "vreg" or mi.defs[0].vreg is None:
                     continue
-                if mi.opcode.startswith(_SINK_FORBIDDEN_PREFIXES):
+                if mi.opcode.startswith(_SINK_FORBIDDEN_PREFIXES) or (mi.opcode.startswith("TEX_") and "_CONV_" in mi.opcode):
                     continue
-                if mi.mem_operands:
+                if mi.opcode.startswith("LD_ATTR"):
+                    # LD_ATTR is a Dependency load: safe to sink iff no store follows it in this BB
+                    # (matching LLVM MachineSinking SawStore check).
+                    if saw_store or (mi.mem_operands and ("store" in mi.mem_operands or "volatile" in mi.mem_operands)):
+                        continue
+                elif mi.mem_operands:
                     # Pure read-only LOAD_* (non-volatile, non-Dependency) is safe to sink when no global stores exist.
                     is_pure_load = (
                         not fn_has_global_store
@@ -1892,15 +1904,7 @@ def _machine_sink(mf: MachineFunction) -> bool:
                         and "volatile" not in mi.mem_operands
                         and "Dependency" not in mi.mem_operands
                     )
-                    # Read-only LD_ATTR_* (Dependency load) is safe to sink when no Dependency stores (DISCARD/ATEST) exist.
-                    is_pure_attr = (
-                        not fn_has_dep_store
-                        and mi.opcode.startswith("LD_ATTR")
-                        and "load" in mi.mem_operands
-                        and "store" not in mi.mem_operands
-                        and "volatile" not in mi.mem_operands
-                    )
-                    if not (is_pure_load or is_pure_attr):
+                    if not is_pure_load:
                         continue
                 if any(u.kind == "physreg" for u in mi.uses):
                     continue
@@ -2819,9 +2823,11 @@ _VALHALL_SMALL_CONST_32 = frozenset({
     0x3F800000,  # 1.0f
     0x40000000,  # 2.0f
     0x40800000,  # 4.0f
+    0x41000000,  # 8.0f
     0xBF800000,  # -1.0f
     0xC0000000,  # -2.0f
     0xC0800000,  # -4.0f
+    0xC1000000,  # -8.0f
     0x3F000000,  # 0.5f
     0xBF000000,  # -0.5f
     0x3E800000,  # 0.25f
@@ -3414,7 +3420,7 @@ def run_valhall_global_const_prop(mir_text: str) -> tuple[str, bool]:
             ):
                 continue
             csel_inline_imms = (
-                sum(1 for idx in (0, 2, 4, 6) if idx < len(mi.uses) and mi.uses[idx].kind == "imm")
+                len({mi.uses[idx].imm for idx in (0, 2, 4, 6) if idx < len(mi.uses) and mi.uses[idx].kind == "imm"})
                 if mi.opcode.startswith("CSEL_") else 0
             )
             if csel_inline_imms >= 2:
@@ -3499,25 +3505,33 @@ def run_valhall_global_const_prop(mir_text: str) -> tuple[str, bool]:
         base_ur += 1
     used_ur: set[int] = set(range(base_ur))
 
-    def _alloc_ur32() -> str:
+    _MAX_FAU_UR = 128  # Valhall hardware FAU uniform bank limit ($ur0..$ur127)
+
+    def _alloc_ur32() -> str | None:
         slot = base_ur
         while slot in used_ur:
             slot += 1
+        if slot >= _MAX_FAU_UR:
+            return None
         used_ur.add(slot)
         return f"$ur{slot}"
 
-    def _alloc_ud64() -> str:
+    def _alloc_ud64() -> str | None:
         slot = base_ur if base_ur % 2 == 0 else base_ur + 1
         while slot in used_ur or (slot + 1) in used_ur:
             slot += 2
+        if slot + 1 >= _MAX_FAU_UR:
+            return None
         used_ur.add(slot)
         used_ur.add(slot + 1)
         return f"$ud{slot // 2}"
 
-    def _alloc_ur_pair() -> tuple[str, str]:
+    def _alloc_ur_pair() -> tuple[str, str] | None:
         slot = base_ur if base_ur % 2 == 0 else base_ur + 1
         while slot in used_ur or (slot + 1) in used_ur:
             slot += 2
+        if slot + 1 >= _MAX_FAU_UR:
+            return None
         used_ur.add(slot)
         used_ur.add(slot + 1)
         return f"$ur{slot}", f"$ur{slot + 1}"
@@ -3600,7 +3614,10 @@ def run_valhall_global_const_prop(mir_text: str) -> tuple[str, bool]:
         if is_64:
             pair64 = const64_seq[v]
             if pair64 not in const64_to_ud:
-                const64_to_ud[pair64] = _alloc_ud64()
+                ud_s = _alloc_ud64()
+                if ud_s is None:
+                    continue
+                const64_to_ud[pair64] = ud_s
             vreg64_to_ud[v] = const64_to_ud[pair64]
         else:
             cval = imm_defs[v]
@@ -3624,16 +3641,24 @@ def run_valhall_global_const_prop(mir_text: str) -> tuple[str, bool]:
                             cval_has_external_uses = cval_total_uses.get(cval, 0) > len(pair_mis)
                             if cval_has_external_uses:
                                 u_single = _alloc_ur32()
+                                if u_single is None:
+                                    continue
                                 const_to_ur[cval] = u_single
                                 single_slot = int(u_single[3:])
                                 single_adj = single_slot ^ 1
-                                if single_adj >= base_ur and single_adj not in used_ur:
+                                if single_adj >= base_ur and single_adj < _MAX_FAU_UR and single_adj not in used_ur:
                                     used_ur.add(single_adj)
                                     u_cval, u_other = u_single, f"$ur{single_adj}"
                                 else:
-                                    u_cval, u_other = _alloc_ur_pair()
+                                    pair_res = _alloc_ur_pair()
+                                    if pair_res is None:
+                                        continue
+                                    u_cval, u_other = pair_res
                             else:
-                                u_cval, u_other = _alloc_ur_pair()
+                                pair_res = _alloc_ur_pair()
+                                if pair_res is None:
+                                    continue
+                                u_cval, u_other = pair_res
                                 const_to_ur[cval] = u_cval
                             for mid in pair_mis:
                                 pair_clone_ur[(mid, cval)] = u_cval
@@ -3641,8 +3666,11 @@ def run_valhall_global_const_prop(mir_text: str) -> tuple[str, bool]:
                         else:
                             # NewFAUAllocation::join eviction: free other's old slot, allocate fresh
                             # aligned pair (even -> new const, odd -> moved other const).
+                            pair_res = _alloc_ur_pair()
+                            if pair_res is None:
+                                continue
                             used_ur.discard(other_slot)
-                            u_even, u_odd = _alloc_ur_pair()
+                            u_even, u_odd = pair_res
                             const_to_ur[cval] = u_even
                             const_to_ur[other] = u_odd
                             for prev_v, prev_c in imm_defs.items():
@@ -3653,6 +3681,8 @@ def run_valhall_global_const_prop(mir_text: str) -> tuple[str, bool]:
                                         vreg_to_ur[prev_v] = u_odd
                 else:
                     ur_str = _alloc_ur32()
+                    if ur_str is None:
+                        continue
                     const_to_ur[cval] = ur_str
                     slot = int(ur_str[3:])
                     bank = slot // 64
@@ -3664,7 +3694,8 @@ def run_valhall_global_const_prop(mir_text: str) -> tuple[str, bool]:
                         for partner_c in ld_pka_partner_cvals.get(cval, ()):
                             if partner_c in const_to_ur and (bank, partner_c) not in bank_const_to_ur:
                                 dup_ur = _alloc_ur32()
-                                bank_const_to_ur[(bank, partner_c)] = dup_ur
+                                if dup_ur is not None:
+                                    bank_const_to_ur[(bank, partner_c)] = dup_ur
             ur_reg = const_to_ur[cval]
             if ur_reg.startswith("$ur"):
                 bank_const_to_ur.setdefault((int(ur_reg[3:]) // 64, cval), ur_reg)
@@ -3761,9 +3792,9 @@ def run_valhall_global_const_prop(mir_text: str) -> tuple[str, bool]:
                     for idx in (0, 2, 4, 6)
                 ):
                     continue
-                if mi.opcode.startswith("CSEL_") and sum(
-                    1 for idx in (0, 2, 4, 6) if idx < len(mi.uses) and mi.uses[idx].kind == "imm"
-                ) >= 2:
+                if mi.opcode.startswith("CSEL_") and len({
+                    mi.uses[idx].imm for idx in (0, 2, 4, 6) if idx < len(mi.uses) and mi.uses[idx].kind == "imm"
+                }) >= 2:
                     continue
                 allowed_csel_v = csel_single_fau_vregs.get(id(mi))
                 # For 2-uniform LD_PKA, resolve both operands in the highest bank among them.

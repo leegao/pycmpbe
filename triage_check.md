@@ -1,22 +1,19 @@
 # LIR Early-Exit Divergence Triage (`sweep-200`)
 
-**Total:** 100 | **Runnable:** 100 | **LIR Exact:** 68/100 (68.0%) | **Diffs:** 32 | **Errors:** 0 | **Elapsed:** 119.35s
+**Total:** 100 | **Runnable:** 100 | **LIR Exact:** 72/100 (72.0%) | **Diffs:** 28 | **Errors:** 0 | **Elapsed:** 122.88s
 
 ## First-Divergence Clusters
 
 | Count | Pass (occ) | Signature | Example Shaders |
 | ---: | :--- | :--- | :--- |
 | 3 | `ValhallDAGToDAGISel` (occ=1) | `op-mismatch(COPY vs nnan)` | `d2f6b0e3de567148bf75`, `d5acb972ed425d0a1a15`, `d81ecf3e1786a799c4e4` |
-| 2 | `ValhallAllocateFAU` (occ=1) | `operand-diff(nnan)` | `d021cfe321515b685122`, `df0bf5428ea35ca9ce18` |
 | 2 | `ValhallDAGToDAGISel` (occ=1) | `line-diff(Function Live Ins: $h120 in  vs Function Live Ins: $h120 in )` | `d1c1ab8d7e2ee8e377dc`, `df40b355a86137389825` |
 | 2 | `ValhallDAGToDAGISel` (occ=1) | `op-mismatch(nnan vs FCMP_f32)` | `d8dc896d356ab0b979c3`, `ddd2441fa924d0a8ad3f` |
 | 2 | `ValhallDAGToDAGISel` (occ=1) | `operand-diff(MOV_IMM_i32)` | `d3b3de2cfce30e5a7eea`, `d5f8a4f45a4e41c81201` |
 | 2 | `ValhallDAGToDAGISel` (occ=1) | `ssa-id-shift(nnan)` | `dcf460352fb36d09f137`, `df11858037b5515813ea` |
 | 1 | `DummyModulePass` (occ=1) | `line-diff(br i1 %155, label %738, labe vs br i1 %155, label %754, labe)` | `db67dc3b33a7b26113be` |
 | 1 | `DummyModulePass` (occ=1) | `operand-diff(call)` | `d59ce6746a6e08360aa1` |
-| 1 | `ValhallAllocateFAU` (occ=1) | `op-mismatch(LD_ATTR_IMM_CO_v3f32 vs LD_ATTR_IMM_CO_v2f32)` | `da706756bc1854f674c3` |
-| 1 | `ValhallAllocateFAU` (occ=1) | `op-mismatch(LD_VAR_IMM_W_XHXX_v3f32 vs MOV_IMM_i32)` | `dcd9a2202cca3e5381f4` |
-| 1 | `ValhallAllocateFAU` (occ=1) | `operand-diff(MOV_IMM_i32)` | `d3e7ef59deb977ccbd6c` |
+| 1 | `ValhallAllocateFAU` (occ=1) | `operand-diff(nnan)` | `df0bf5428ea35ca9ce18` |
 | 1 | `ValhallDAGToDAGISel` (occ=1) | `line-diff(%322:gpregs = MOV_IMM_i32 0, vs successors: %bb.5(0x2aaaaaab)` | `d83fa6fcd1ad533403c8` |
 | 1 | `ValhallDAGToDAGISel` (occ=1) | `line-diff(Function Live Ins: $h123 in  vs Function Live Ins: $h123 in )` | `d3a8028f6ee6296bb24a` |
 | 1 | `ValhallDAGToDAGISel` (occ=1) | `line-diff(Function Live Ins: $r57 in % vs Function Live Ins: $r57 in %)` | `d7d2b692f1100b1f5558` |
@@ -37,5 +34,5 @@
 | Pass (occ) | First-Divergence Count |
 | :--- | ---: |
 | `ValhallDAGToDAGISel` (occ=1) | 25 |
-| `ValhallAllocateFAU` (occ=1) | 5 |
 | `DummyModulePass` (occ=1) | 2 |
+| `ValhallAllocateFAU` (occ=1) | 1 |
