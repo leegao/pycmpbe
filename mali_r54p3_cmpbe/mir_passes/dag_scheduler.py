@@ -214,9 +214,10 @@ def _compute_depths_and_heights(units: List[_SUnit]) -> None:
                 d = cand
         su.depth = d
 
+    has_virt_branch = any(u.is_virtual and not u.is_copy_to_reg for u in units)
     for su in reversed(units):
         if su.is_virtual:
-            su.height = 0
+            su.height = 1 if (has_virt_branch and su.is_copy_to_reg) else 0
             continue
         lat = _sched_latency(su.instrs[-1])
         h = 0
@@ -391,27 +392,6 @@ def schedule_mbb_bottom_up(
     # gives its producer a data successor (NumSuccs > 0), preventing the producer from
     # being misclassified as a chain root (burr_prio = 0xFFFF).
     num_real = len(units)
-    for idx in range(num_real):
-        su = units[idx]
-        if su.is_copy_to_reg or su.is_phi_const_c2r:
-            continue
-        if any(
-            d.kind == "vreg" and d.vreg in exported
-            for mi in su.instrs
-            for d in mi.defs
-        ):
-            v_idx = len(units)
-            v_su = _SUnit(
-                idx=v_idx,
-                instrs=[],
-                custom_prio=0,
-                is_copy_to_reg=True,
-                is_virtual=True,
-                data_preds=[idx],
-            )
-            units.append(v_su)
-            su.data_succs.append(v_idx)
-
     term_preds: List[int] = []
     for t_mi in suffix:
         for u in t_mi.uses:
@@ -431,6 +411,41 @@ def schedule_mbb_bottom_up(
         units.append(v_su)
         for p_idx in term_preds:
             units[p_idx].data_succs.append(v_idx)
+
+    for idx in range(num_real):
+        su = units[idx]
+        if su.is_phi_const_c2r and su.data_succs:
+            su.is_copy_to_reg = False
+            v_idx = len(units)
+            v_su = _SUnit(
+                idx=v_idx,
+                instrs=[],
+                custom_prio=0,
+                is_copy_to_reg=True,
+                is_virtual=True,
+                data_preds=[idx],
+            )
+            units.append(v_su)
+            su.data_succs.append(v_idx)
+            continue
+        if su.is_copy_to_reg or su.is_phi_const_c2r:
+            continue
+        if any(
+            d.kind == "vreg" and d.vreg in exported
+            for mi in su.instrs
+            for d in mi.defs
+        ):
+            v_idx = len(units)
+            v_su = _SUnit(
+                idx=v_idx,
+                instrs=[],
+                custom_prio=0,
+                is_copy_to_reg=True,
+                is_virtual=True,
+                data_preds=[idx],
+            )
+            units.append(v_su)
+            su.data_succs.append(v_idx)
 
     _compute_sethi_ullman(units, def_to_su)
     _compute_depths_and_heights(units)

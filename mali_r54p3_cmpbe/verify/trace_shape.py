@@ -433,6 +433,8 @@ KNOWN_PASS_SHAPES: dict[str, PassShapeSpec] = {
             "cmpbep_constant_fold_FMIN": "cmpbep_constant_fold_node (op_147)",
             "cmpbep_constant_fold_FMAX": "cmpbep_constant_fold_node (op_145)",
             "cmpbep_constant_fold_ADD": "transform_add_and_sub (IADD)",
+            "cmpbep_constant_fold_SHL": "cmpbep_constant_fold_node (SHL 0x1d5d970)",
+            "cmpbep_constant_fold_OR": "cmpbep_constant_fold_node (OR 0x1d537e0)",
             "cmpbep_constant_fold_SUB": "transform_add_and_sub (op_15)",
             "cmpbep_constant_fold_SWIZZLE": "EXTRACT_0(CONST) folding",
             "cmpbep_constant_fold_VECTOR_COMBINE": "vector_combine_impl.cmpbep_constant_fold_vector_combine",
@@ -1695,6 +1697,7 @@ KNOWN_PASS_SHAPES: dict[str, PassShapeSpec] = {
         py_symbol="mali_r54p3_cmpbe.mir_passes.isel:run_valhall_isel",
         oracle_entry_rva="0x1f730a0",
         expected_helpers={
+            "WorklistRemover::NodeDeleted": "isel.py (DAGCombiner worklist cleanup 0x25d1a50)",
             "ValhallDAGToDAGISel": "run_valhall_isel",
             "SelectionDAGISel::runOnMachineFunction": "run_valhall_isel (0x25c4cb0)",
             "ValhallDAGToDAGISel::Select": "ValhallISel._lower_inst (0x1f730a0)",

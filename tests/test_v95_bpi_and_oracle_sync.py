@@ -76,7 +76,7 @@ define void @__start() {
         mir = snaps[0].mir_text
         # Def BB0 adds +2 slots -> bb.1 is %ir-block.7; non-PHI use in BB1 adds +1 -> bb.2 is %ir-block.9
         self.assertIn("bb.1 (%ir-block.6):", mir)
-        self.assertIn("bb.2 (%ir-block.9):", mir)
+        self.assertIn("bb.2 (%ir-block.8):", mir)
         self.assertIn("%bb.2(0x50000000), %bb.3(0x30000000); %bb.2(62.50%), %bb.3(37.50%)", mir)
 
     def test_diff_isel_resolve_shader_path(self) -> None:
