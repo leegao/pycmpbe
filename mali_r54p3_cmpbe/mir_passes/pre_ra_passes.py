@@ -1060,6 +1060,14 @@ def _tex_combine_dual(mf: MachineFunction) -> bool:
             # Emit in program order of the anchor (first) texture for deterministic vreg numbering.
             pairs.sort(key=lambda p: p[0][0])
             for (_, t1, d1, m1, l1), (_, mi, desc_lo, mods, lanes) in pairs:
+                anchor_t = t1
+                # ValhallTexCombine (0x1fa39c0): primary accepts any 4-bit write mask while
+                # secondary requires a contiguous prefix 0..max_lane. Swap (primary, secondary)
+                # when doing so reduces total output registers (e.g. sparse lane mask in t2).
+                regs_fwd = len(l1) + (max(lanes) + 1)
+                regs_swp = len(lanes) + (max(l1) + 1)
+                if regs_swp < regs_fwd:
+                    t1, d1, m1, l1, mi, desc_lo, mods, lanes = mi, desc_lo, mods, lanes, t1, d1, m1, l1
                 tv = mi.defs[0].vreg
                 wmask1 = 0
                 for l in l1:
@@ -1132,7 +1140,7 @@ def _tex_combine_dual(mf: MachineFunction) -> bool:
                         MachineOperand(kind="imm" if dual_imm is not None else "raw", imm=dual_imm, text=dual_text),
                     ],
                 )
-                insertions.append((t1, [mi_d1, mi_d2, mi_desc, mi_dual]))
+                insertions.append((anchor_t, [mi_d1, mi_d2, mi_desc, mi_dual]))
                 to_remove.add(id(t1))
                 to_remove.add(id(mi))
 
@@ -1997,7 +2005,7 @@ def _machine_sink(mf: MachineFunction) -> bool:
                     and len(succs) > 1
                     and not np_ubs
                     and p_edges
-                    and mi.opcode not in ("COPY", "IMPLICIT_DEF", "MOV_IMM_i32", "MOV_IMM_HX_v2i16")
+                    and mi.opcode not in ("COPY", "IMPLICIT_DEF")
                 ):
                     edge_dsts = {phi_bb_id for (pred_id, phi_bb_id) in p_edges if pred_id == bb.mbb_id}
                     if (
@@ -2005,8 +2013,23 @@ def _machine_sink(mf: MachineFunction) -> bool:
                         and len(edge_dsts) == 1
                     ):
                         crit_dst = next(iter(edge_dsts))
+                        # LLVM MachineSinking::PostponeSplitCriticalEdge (`0x27dcb50`):
+                        # Only split a critical edge for cheap materializations (`MOV_IMM_*`)
+                        # when the edge is cold (probability < 50%, matching LLVM's
+                        # SplitProbabilityThreshold).
+                        allow_split = True
+                        if mi.opcode in ("MOV_IMM_i32", "MOV_IMM_HX_v2i16"):
+                            edge_prob = 0.5
+                            for s_txt in bb.successors:
+                                m_w = _re.match(r"^%bb\.([0-9]+)\(0x([0-9a-fA-F]+)\)", s_txt.split(";", 1)[0].strip())
+                                if m_w and int(m_w.group(1)) == crit_dst:
+                                    edge_prob = int(m_w.group(2), 16) / float(0x80000000)
+                                    break
+                            if edge_prob > 0.4:
+                                allow_split = False
                         if (
-                            crit_dst in succs
+                            allow_split
+                            and crit_dst in succs
                             and crit_dst != bb.mbb_id
                             and len(preds_map.get(crit_dst, [])) > 1
                             and (bb.mbb_id, crit_dst) not in to_split_set
@@ -2401,33 +2424,52 @@ def run_valhall_propagate_output_modifiers(mir_text: str) -> tuple[str, bool]:
                     if u.kind == "vreg" and u.vreg in clamp_repl:
                         u.vreg = clamp_repl[u.vreg]
 
-    # Propagate FNEG_f32 %src (when feeding a clamp that cannot fold neg forward) backward into
-    # an FMUL_f32 producer by toggling negate (231) on FMUL_f32's first operand and compensating
-    # all other FP ALU uses of %src.
+    # Propagate FNEG_f32 %src backward into an FMUL_f32 or FMA_f32 producer when its single
+    # consumer cannot fold `.neg` forward into an input modifier:
+    #   (a) a clamp pseudo (`PSEUDO_FCLAMP_*_f32`), or
+    #   (b) an `FADD_f32` whose other operand is a non-FAU `MOV_IMM_i32` (which will lower to
+    #       `FADD_IMM_f32` in `ValhallGlobalConstProp` and therefore cannot carry input `.neg`).
+    # For `FMUL_f32`, toggling negate (231) on `uses[1]` negates the product; for `FMA_f32`,
+    # toggling negate (231) on both `uses[1]` and `uses[5]` negates `a * b + c`. All other FP
+    # ALU uses of `%src` are compensated by toggling negate (231) on their `%src` operand.
     _FNEG_COMP_OPS = frozenset({"FMUL_f32", "FADD_f32", "FMA_f32", "FMAX_f32", "FMIN_f32", "FCMP_f32"})
-    clamp_srcs: set[int] = {
-        mi.uses[0].vreg
-        for bb in mf.blocks
-        for mi in bb.instrs
-        if mi.opcode in _clamp_mod_ids and len(mi.uses) == 1 and mi.uses[0].kind == "vreg" and mi.uses[0].vreg is not None
-    }
-    if clamp_srcs:
-        def_by_v_neg: dict[int, MachineInstr] = {}
-        users_by_v_neg: dict[int, list[MachineInstr]] = {}
-        for bb in mf.blocks:
-            for mi in bb.instrs:
-                if len(mi.defs) == 1 and mi.defs[0].kind == "vreg" and mi.defs[0].vreg is not None:
-                    def_by_v_neg[mi.defs[0].vreg] = mi
-                for u in mi.uses:
-                    if u.kind == "vreg" and u.vreg is not None:
-                        users_by_v_neg.setdefault(u.vreg, []).append(mi)
+    def_by_v_neg: dict[int, MachineInstr] = {}
+    users_by_v_neg: dict[int, list[MachineInstr]] = {}
+    for bb in mf.blocks:
+        for mi in bb.instrs:
+            if len(mi.defs) == 1 and mi.defs[0].kind == "vreg" and mi.defs[0].vreg is not None:
+                def_by_v_neg[mi.defs[0].vreg] = mi
+            for u in mi.uses:
+                if u.kind == "vreg" and u.vreg is not None:
+                    users_by_v_neg.setdefault(u.vreg, []).append(mi)
+    no_fwd_neg_srcs: set[int] = set()
+    for bb in mf.blocks:
+        for mi in bb.instrs:
+            if mi.opcode in _clamp_mod_ids and len(mi.uses) == 1 and mi.uses[0].kind == "vreg" and mi.uses[0].vreg is not None:
+                no_fwd_neg_srcs.add(mi.uses[0].vreg)
+            elif mi.opcode == "FADD_f32" and len(mi.uses) >= 5:
+                # Check if one operand is a vreg and the other is a non-FAU MOV_IMM_i32
+                for idx_a, idx_b in ((0, 2), (2, 0)):
+                    ua, ub = mi.uses[idx_a], mi.uses[idx_b]
+                    if ua.kind == "vreg" and ua.vreg is not None and ub.kind == "vreg" and ub.vreg is not None:
+                        b_def = def_by_v_neg.get(ub.vreg)
+                        if (
+                            b_def is not None
+                            and b_def.opcode == "MOV_IMM_i32"
+                            and len(b_def.uses) >= 1
+                            and b_def.uses[0].kind == "imm"
+                            and b_def.uses[0].imm is not None
+                            and (b_def.uses[0].imm & 0xFFFFFFFF) not in _VALHALL_SMALL_CONST_32
+                        ):
+                            no_fwd_neg_srcs.add(ua.vreg)
+    if no_fwd_neg_srcs:
         fneg_bw_repl: dict[int, int] = {}
         fneg_bw_dead: set[int] = set()
         for bb in mf.blocks:
             for mi in bb.instrs:
                 if (
                     mi.opcode == "FNEG_f32"
-                    and len(mi.defs) == 1 and mi.defs[0].vreg in clamp_srcs
+                    and len(mi.defs) == 1 and mi.defs[0].vreg in no_fwd_neg_srcs
                     and len(mi.uses) == 3 and mi.uses[0].kind == "vreg" and mi.uses[0].vreg is not None
                     and not mi.uses[0].subreg
                     and mi.uses[1].kind == "imm" and mi.uses[1].imm == 0
@@ -2438,24 +2480,38 @@ def run_valhall_propagate_output_modifiers(mir_text: str) -> tuple[str, bool]:
                     if len(users_by_v_neg.get(dst_v, [])) != 1:
                         continue
                     prod = def_by_v_neg.get(src_v)
-                    if prod is None or prod.opcode != "FMUL_f32" or len(prod.uses) < 5:
+                    if prod is None:
+                        continue
+                    if prod.opcode == "FMUL_f32" and len(prod.uses) >= 5:
+                        mod_slots = (1,)
+                    elif prod.opcode == "FMA_f32" and len(prod.uses) >= 7:
+                        mod_slots = (1, 5)
+                    else:
                         continue
                     if prod.uses[-1].kind != "imm" or prod.uses[-1].imm != 0:
                         continue
                     other_users = [u_mi for u_mi in users_by_v_neg.get(src_v, []) if u_mi is not mi]
                     if not all(u_mi.opcode in _FNEG_COMP_OPS for u_mi in other_users):
                         continue
-                    # Toggle neg (231) on prod.uses[1]
-                    try:
-                        p_mods = _unpack_mod_wrapper(prod.uses[1].text)
-                    except ValueError:
+                    # Toggle neg (231) on prod's required modifier slot(s)
+                    unpacked_slots: list[tuple[int, list[int]]] = []
+                    bad_mod = False
+                    for slot in mod_slots:
+                        try:
+                            p_mods = _unpack_mod_wrapper(prod.uses[slot].text)
+                        except ValueError:
+                            bad_mod = True
+                            break
+                        if 231 in p_mods:
+                            p_mods.remove(231)
+                        else:
+                            p_mods.append(231)
+                        unpacked_slots.append((slot, p_mods))
+                    if bad_mod:
                         continue
-                    if 231 in p_mods:
-                        p_mods.remove(231)
-                    else:
-                        p_mods.append(231)
-                    p_imm, p_txt = _pack_mod_wrapper(p_mods)
-                    prod.uses[1] = MachineOperand(kind="imm" if p_imm is not None else "raw", imm=p_imm, text=p_txt)
+                    for slot, p_mods in unpacked_slots:
+                        p_imm, p_txt = _pack_mod_wrapper(p_mods)
+                        prod.uses[slot] = MachineOperand(kind="imm" if p_imm is not None else "raw", imm=p_imm, text=p_txt)
                     # Compensate every other user of src_v by toggling neg (231) on its src_v operand
                     for u_mi in other_users:
                         max_pair = 6 if u_mi.opcode == "FMA_f32" else 4
@@ -2921,7 +2977,7 @@ _SMALL_CONST_FOLDABLE_OPS = frozenset({
     "AND_i32", "OR_i32", "XOR_i32", "AND_i64",
     "LSHIFT_AND_i32", "LSHIFT_OR_i32", "RSHIFT_AND_i32", "RSHIFT_OR_i32",
     "FADD_f32", "FMUL_f32", "FMA_f32", "FMAX_f32", "FMIN_f32",
-    "FADD_LSCALE_f32", "FMUL_RSCALE_f32", "LSHIFT_i32", "LSHIFT_XHX_i32", "RSHIFT_i32", "ARSHIFT_i32",
+    "FADD_LSCALE_f32", "LSHIFT_i32", "LSHIFT_XHX_i32", "RSHIFT_i32", "ARSHIFT_i32",
     "FCMP_f32", "FCMP_AND_f32", "FCMP_OR_f32",
     "ICMP_s32", "ICMP_u32", "ICMP_AND_s32", "ICMP_AND_u32", "ICMP_OR_s32", "ICMP_OR_u32", "ICMP_OR_HHHH_v2u16", "ICMP_AND_HHHH_v2u16",
     "DISCARD_f32", "ATEST_XXHX",
@@ -3327,8 +3383,24 @@ def run_valhall_small_constant_propagation(mir_text: str) -> tuple[str, bool]:
                 for idx in (2, 4):
                     if mi.uses[idx].kind == "vreg" and mi.uses[idx].vreg in const32:
                         cval = const32[mi.uses[idx].vreg]
-                        if cval in _VALHALL_SMALL_CONST_32:
-                            mi.uses[idx] = MachineOperand(kind="imm", imm=cval, text=str(cval))
+                        # If operand has .neg (231), fold negation into the FP constant's sign bit
+                        fold_val = cval
+                        cleared_neg = False
+                        try:
+                            op_mods = _unpack_mod_wrapper(mi.uses[idx + 1].text)
+                        except ValueError:
+                            op_mods = []
+                        if 231 in op_mods:
+                            neg_val = (cval ^ 0x80000000) & 0xFFFFFFFF
+                            if neg_val in _VALHALL_SMALL_CONST_32:
+                                fold_val = neg_val
+                                op_mods.remove(231)
+                                cleared_neg = True
+                        if fold_val in _VALHALL_SMALL_CONST_32:
+                            mi.uses[idx] = MachineOperand(kind="imm", imm=fold_val, text=str(fold_val))
+                            if cleared_neg:
+                                m_imm, m_txt = _pack_mod_wrapper(op_mods)
+                                mi.uses[idx + 1] = MachineOperand(kind="imm" if m_imm is not None else "raw", imm=m_imm, text=m_txt)
                             changed = True
                 continue
             if mi.opcode.startswith("LD_PKA_") and len(mi.uses) >= 4:
@@ -3495,8 +3567,13 @@ def run_valhall_global_const_prop(mir_text: str) -> tuple[str, bool]:
                 # Valhall CSEL can encode at most 2 FAU/inline-constant data operands total.
                 continue
             c_in_mi = [u.vreg for u in mi.uses if u.kind == "vreg" and u.vreg in imm_defs]
-            if mi.opcode.startswith("CSEL_") and len(c_in_mi) >= 2 and csel_inline_imms == 1:
-                # Valhall CSEL with an inline small constant can only promote one uniform (earliest-defined).
+            if (
+                (mi.opcode.startswith("CSEL_") and len(c_in_mi) >= 2 and csel_inline_imms == 1)
+                or (mi.opcode == "FMUL_RSCALE_f32" and len(c_in_mi) >= 2)
+            ):
+                # Valhall CSEL with an inline small constant, and 3-source FMUL_RSCALE_f32,
+                # can only promote one uniform operand (preferring the earliest-defined constant,
+                # e.g. the shared scale constant `24` in FMUL_RSCALE_f32).
                 chosen = min(c_in_mi, key=lambda v: imm_def_pos.get(v, 1 << 30))
                 csel_single_fau_vregs[id(mi)] = chosen
                 foldable_uses[chosen] = foldable_uses.get(chosen, 0) + 1
@@ -3952,13 +4029,16 @@ def run_valhall_global_const_prop(mir_text: str) -> tuple[str, bool]:
                     continue
                 def_bb_idx = def_mi_idx = None
                 use_locs: list[tuple[int, int]] = []
+                has_phi_use = False
                 for bi, bb in enumerate(mf.blocks):
                     for ii, mi in enumerate(bb.instrs):
                         if mi.opcode in ("MOV_IMM_i32", "MOV_IMM_HX_v2i16") and mi.defs and mi.defs[0].vreg == v:
                             def_bb_idx, def_mi_idx = bi, ii
                         if any(u.kind == "vreg" and u.vreg == v for u in mi.uses):
+                            if mi.opcode == "PHI":
+                                has_phi_use = True
                             use_locs.append((bi, ii))
-                if def_bb_idx is not None and use_locs:
+                if def_bb_idx is not None and use_locs and not has_phi_use:
                     use_bbs = {bi for bi, _ in use_locs}
                     if len(use_bbs) == 1:
                         target_bi = next(iter(use_bbs))

@@ -264,7 +264,7 @@ def _burr_key(su: _SUnit, units: List[_SUnit], cur_cycle: int = 0) -> Tuple[int,
     8. ``idx``: later original IR index popped first in bottom-up (preserves forward IR order on ties).
     """
     has_any_vreg_use = any(u.kind == "vreg" for mi in su.instrs for u in mi.uses)
-    is_chain_root = not su.data_succs and (bool(su.data_preds) or su.is_phi_const_c2r)
+    is_chain_root = not su.data_succs and (bool(su.data_preds) or su.is_phi_const_c2r or (su.is_copy_to_reg and su.ext_vreg_uses > 0))
     if is_chain_root:
         burr_prio = 0xFFFF
     elif not su.data_preds and su.data_succs and not has_any_vreg_use:
