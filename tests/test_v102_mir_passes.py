@@ -26,7 +26,8 @@ bb.0 (%ir-block.0):
   RET_LOCAL 0, implicit %3:gpregs
 # End machine code for function main.
 """
-        out = run_valhall_global_const_prop(mir_in)
+        out, changed = run_valhall_global_const_prop(mir_in)
+        self.assertTrue(changed)
         self.assertIn("CSEL_u32", out)
         self.assertNotIn("$ur128", out)
 
