@@ -101,7 +101,26 @@ def parse_llvm_function(llvm_ir: str) -> LLFunction:
     cur_bb: Optional[LLBlock] = None
     in_fn = False
 
-    for raw in llvm_ir.splitlines():
+    raw_lines = llvm_ir.splitlines()
+    joined_lines: list[str] = []
+    idx_ln = 0
+    while idx_ln < len(raw_lines):
+        ln = raw_lines[idx_ln].rstrip()
+        if ln.strip().startswith("switch ") and "[" in ln and "]" not in ln:
+            buf = [ln.split(";", 1)[0].strip()]
+            idx_ln += 1
+            while idx_ln < len(raw_lines):
+                ln2 = raw_lines[idx_ln].split(";", 1)[0].strip()
+                buf.append(ln2)
+                idx_ln += 1
+                if "]" in ln2:
+                    break
+            joined_lines.append("  " + " ".join(buf))
+            continue
+        joined_lines.append(ln)
+        idx_ln += 1
+
+    for raw in joined_lines:
         line = raw.rstrip()
         if not in_fn:
             if line.startswith("define "):
@@ -4252,6 +4271,23 @@ class ValhallDAGToDAGISel:
                     t_id = self.label_to_mbb[mu.group(1)]
                     succs_cfg[bb_idx] = [t_id]
                     preds_map[t_id].append(bb_idx)
+            elif term.opcode == "switch":
+                m_sw = re.match(r"^switch\s+i\d+\s+([^,\s]+),\s+label\s+%([^\s\[]+)\s*\[(.*)\]$", term.raw_rhs)
+                if m_sw:
+                    def_id = self.label_to_mbb[m_sw.group(2).strip()]
+                    case_pairs = [
+                        (int(c_s), self.label_to_mbb[lbl_s.strip()])
+                        for c_s, lbl_s in re.findall(r"i\d+\s+(-?\d+),\s+label\s+%([^\s\]]+)", m_sw.group(3))
+                    ]
+                    sw_succs: list[int] = []
+                    for _, tid in case_pairs:
+                        if tid not in sw_succs:
+                            sw_succs.append(tid)
+                    if def_id not in sw_succs:
+                        sw_succs.append(def_id)
+                    succs_cfg[bb_idx] = sw_succs
+                    for sid_c in sw_succs:
+                        preds_map[sid_c].append(bb_idx)
 
         # Iterative DominatorTree + natural loop bodies
         dom_sets: list[set[int]] = [set(range(num_bbs)) for _ in range(num_bbs)]
@@ -4362,6 +4398,8 @@ class ValhallDAGToDAGISel:
             if plist:
                 ordered_preds = sorted(plist, key=lambda p: rpo_pos.get(p, p))
                 self.mf.blocks[bb_idx].predecessors = [f"%bb.{p}" for p in ordered_preds]
+        switch_default_remap: dict[tuple[int, int], int] = {}
+        switch_split_insert: dict[int, list[MachineBasicBlock]] = {}
         # Pre-collect incoming constant PHI operands per predecessor BB
         # (matching SelectionDAGBuilder::HandlePHINodesInSuccessorBlocks).
         pred_phi_consts: dict[int, list[str]] = {}
@@ -4739,7 +4777,8 @@ class ValhallDAGToDAGISel:
                                         c_mi = MachineInstr("MOV_IMM_i32", [_vreg_op(v_c, "gpregs", is_def=True)], [_imm_op(imm_v), _imm_op(0), _imm_op(0)])
                                     pred_mbb.instrs.insert(term_idx, c_mi)
                                     in_v = v_c
-                        resolved_pairs.append((pred_id, in_v))
+                        eff_pred_id = switch_default_remap.get((pred_id, bb_idx), pred_id)
+                        resolved_pairs.append((eff_pred_id, in_v))
                     pred_order = {pid: idx for idx, pid in enumerate(mbb.predecessors)}
                     resolved_pairs.sort(key=lambda x: pred_order.get(f"%bb.{x[0]}", x[0]))
                     phi_uses: list[MachineOperand] = []
@@ -4767,7 +4806,7 @@ class ValhallDAGToDAGISel:
                             ci_br = self.fn.inst_by_lhs.get(cond_ll)
                             br_cc_noninv = 0
                             cond_v = None
-                            if ci_br and ci_br.opcode == "icmp" and self.val_bb.get(cond_ll, bb_idx) == bb_idx:
+                            if ci_br and ci_br.opcode == "icmp" and (self.val_bb.get(cond_ll, bb_idx) == bb_idx or cond_ll in self.sunk_vals):
                                 m_eq0 = re.match(r"^icmp\s+eq\s+i32\s+(%\d+),\s+0$", ci_br.raw_rhs)
                                 if m_eq0:
                                     if self.use_counts.get(cond_ll, 0) > 1:
@@ -4800,8 +4839,104 @@ class ValhallDAGToDAGISel:
                         t_id = self.label_to_mbb[mu.group(1)]
                         if t_id != bb_idx + 1:
                             self._emit(mbb, "JUMP_LOCAL", [], [_imm_op(-1), _imm_op(0), _mbb_op(t_id), _imm_op(0), _imm_op(0)])
+                elif inst.opcode == "switch":
+                    m_sw = re.match(r"^switch\s+i\d+\s+([^,\s]+),\s+label\s+%([^\s\[]+)\s*\[(.*)\]$", inst.raw_rhs)
+                    if m_sw:
+                        sw_val_s = m_sw.group(1).strip()
+                        def_id = self.label_to_mbb[m_sw.group(2).strip()]
+                        case_pairs = [
+                            (int(c_s), self.label_to_mbb[lbl_s.strip()])
+                            for c_s, lbl_s in re.findall(r"i\d+\s+(-?\d+),\s+label\s+%([^\s\]]+)", m_sw.group(3))
+                        ]
+                        sw_v = self._lower_val(mbb, sw_val_s)
+                        self._flush_bb_exports(mbb, bb_idx)
+                        if not case_pairs:
+                            mbb.successors = [f"%bb.{def_id}(0x80000000); %bb.{def_id}(100.00%)"]
+                            if def_id != bb_idx + 1:
+                                self._emit(mbb, "JUMP_LOCAL", [], [_imm_op(-1), _imm_op(0), _mbb_op(def_id), _imm_op(0), _imm_op(0)])
+                        else:
+                            cur_mbb = mbb
+                            split_mbbs: list[MachineBasicBlock] = []
+                            n_cases = len(case_pairs)
+                            rem_total = n_cases + 1
+                            seen_case_targets: set[int] = set()
+                            for ci_idx, (c_val, t_id) in enumerate(case_pairs):
+                                v_c = self._emit_mov_imm32(cur_mbb, c_val)
+                                v_cmp = self.mf.new_vreg("gpregs")
+                                self._emit(
+                                    cur_mbb,
+                                    "ICMP_u32",
+                                    [_vreg_op(v_cmp, "gpregs", is_def=True)],
+                                    [_vreg_op(sw_v, "gpregs"), _imm_op(0), _vreg_op(v_c, "gpregs"), _imm_op(0), _imm_op(117010434)],
+                                )
+                                if ci_idx < n_cases - 1:
+                                    next_mbb = MachineBasicBlock(mbb_id=len(self.mf.blocks), ir_block=mbb.ir_block)
+                                    next_mbb.predecessors = [f"%bb.{cur_mbb.mbb_id}"]
+                                    self.mf.blocks.append(next_mbb)
+                                    split_mbbs.append(next_mbb)
+                                    f_id = next_mbb.mbb_id
+                                else:
+                                    f_id = def_id
+                                rem_cnt = rem_total - ci_idx
+                                if ci_idx == 0:
+                                    t_w = (0x80000000 + rem_cnt // 2) // rem_cnt
+                                    f_w = 0x80000000 - t_w
+                                else:
+                                    t_w = (0x80000000 + (rem_cnt - 1)) // rem_cnt
+                                    if rem_cnt == 2:
+                                        t_w = 0x40000001
+                                    f_w = 0x80000000 - t_w
+                                cur_mbb.successors = [
+                                    f"%bb.{t_id}(0x{t_w:08x})",
+                                    f"%bb.{f_id}(0x{f_w:08x}); %bb.{t_id}({t_w / 0x80000000 * 100.0:.2f}%), %bb.{f_id}({f_w / 0x80000000 * 100.0:.2f}%)",
+                                ]
+                                self._emit(cur_mbb, "BRANCH", [], [_vreg_op(v_cmp, "gpregs"), _imm_op(0), _mbb_op(t_id), _imm_op(0), _imm_op(0)])
+                                self._emit(cur_mbb, "JUMP_LOCAL", [], [_imm_op(-1), _imm_op(0), _mbb_op(f_id), _imm_op(0), _imm_op(0)])
+                                if ci_idx > 0:
+                                    t_mbb = self.mf.blocks[t_id]
+                                    if t_id not in seen_case_targets:
+                                        switch_default_remap[(bb_idx, t_id)] = cur_mbb.mbb_id
+                                        t_mbb.predecessors = [
+                                            f"%bb.{cur_mbb.mbb_id}" if p == f"%bb.{bb_idx}" else p
+                                            for p in t_mbb.predecessors
+                                        ]
+                                        for phi_mi in t_mbb.instrs:
+                                            if phi_mi.opcode != "PHI":
+                                                break
+                                            for u in phi_mi.uses:
+                                                if u.kind == "mbb" and u.text == f"%bb.{bb_idx}":
+                                                    u.text = f"%bb.{cur_mbb.mbb_id}"
+                                    elif f"%bb.{cur_mbb.mbb_id}" not in t_mbb.predecessors:
+                                        t_mbb.predecessors.append(f"%bb.{cur_mbb.mbb_id}")
+                                seen_case_targets.add(t_id)
+                                if ci_idx < n_cases - 1:
+                                    cur_mbb = next_mbb
+                            if split_mbbs:
+                                last_split_id = split_mbbs[-1].mbb_id
+                                switch_default_remap[(bb_idx, def_id)] = last_split_id
+                                switch_split_insert[bb_idx] = split_mbbs
+                                def_mbb = self.mf.blocks[def_id]
+                                def_mbb.predecessors = [
+                                    f"%bb.{last_split_id}" if p == f"%bb.{bb_idx}" else p
+                                    for p in def_mbb.predecessors
+                                ]
+                                for phi_mi in def_mbb.instrs:
+                                    if phi_mi.opcode != "PHI":
+                                        break
+                                    for u in phi_mi.uses:
+                                        if u.kind == "mbb" and u.text == f"%bb.{bb_idx}":
+                                            u.text = f"%bb.{last_split_id}"
                 elif inst.opcode == "ret":
                     self._emit(mbb, "C_EOS", [], [])
+
+        if switch_split_insert:
+            new_rpo: list[int] = []
+            for b_id in rpo_order:
+                new_rpo.append(b_id)
+                if b_id in switch_split_insert:
+                    for sm in switch_split_insert[b_id]:
+                        new_rpo.append(sm.mbb_id)
+            rpo_order = new_rpo
 
         fixed_vregs = set(self.exported_vregs.values())
         schedule_and_renumber_function(
@@ -4811,6 +4946,16 @@ class ValhallDAGToDAGISel:
             bb_liveins=self.bb_liveins,
             bb_phi_consts=self.bb_phi_consts,
         )
+        if switch_split_insert:
+            split_ids = {sm.mbb_id for sms in switch_split_insert.values() for sm in sms}
+            reordered: list[MachineBasicBlock] = []
+            for b_obj in self.mf.blocks:
+                if b_obj.mbb_id in split_ids:
+                    continue
+                reordered.append(b_obj)
+                if b_obj.mbb_id in switch_split_insert:
+                    reordered.extend(switch_split_insert[b_obj.mbb_id])
+            self.mf.blocks = reordered
         self.livein_vregs = {phys: v for phys, v in self.mf.live_ins}
         self._compute_killed_flags()
         return self.mf

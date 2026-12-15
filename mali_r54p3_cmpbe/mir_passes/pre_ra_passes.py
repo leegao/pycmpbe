@@ -1849,6 +1849,8 @@ def _machine_sink(mf: MachineFunction) -> bool:
                         d = non_phi_counts.setdefault(uv, {})
                         d[bb.mbb_id] = d.get(bb.mbb_id, 0) + 1
 
+        to_split: list[tuple[int, int]] = []
+        to_split_set: set[tuple[int, int]] = set()
         for bb in list(mf.blocks):
             succs = succs_map.get(bb.mbb_id, [])
             if not succs:
@@ -1944,7 +1946,10 @@ def _machine_sink(mf: MachineFunction) -> bool:
                     target_succ = s
                     break
 
-                # Case B: Critical-edge split if only used in a PHI of a multi-pred successor s along critical edge (bb -> s)
+                # Case B: `MachineSinking::PostponeSplitCriticalEdge` (`0x27dcb50`):
+                # Defer critical-edge splitting until the end of the outer pass iteration so
+                # the next iteration sinks all eligible instructions (including `MOV_IMM_i32`)
+                # into the new split block in exact bottom-up order.
                 if (
                     target_succ is None
                     and len(succs) > 1
@@ -1958,20 +1963,14 @@ def _machine_sink(mf: MachineFunction) -> bool:
                         and len(edge_dsts) == 1
                     ):
                         crit_dst = next(iter(edge_dsts))
-                        if crit_dst in succs and crit_dst != bb.mbb_id and len(preds_map.get(crit_dst, [])) > 1:
-                            new_bb = _split_critical_edge(bb, crit_dst)
-                            succs = succs_map.get(bb.mbb_id, [])
-                            all_succs = list(succs)
-                            for dc in dom_children.get(bb.mbb_id, []):
-                                if dc not in all_succs:
-                                    all_succs.append(dc)
-                            all_succs.sort(key=lambda s_id: (round(block_freq.get(s_id, 1.0), 6), loop_depth.get(s_id, 0)))
-                            target_succ = new_bb.mbb_id
-                            # Update phi_edges for ALL vregs that had edge (bb -> crit_dst)
-                            for pv, edges in phi_edges.items():
-                                if (bb.mbb_id, crit_dst) in edges:
-                                    edges.discard((bb.mbb_id, crit_dst))
-                                    edges.add((new_bb.mbb_id, crit_dst))
+                        if (
+                            crit_dst in succs
+                            and crit_dst != bb.mbb_id
+                            and len(preds_map.get(crit_dst, [])) > 1
+                            and (bb.mbb_id, crit_dst) not in to_split_set
+                        ):
+                            to_split_set.add((bb.mbb_id, crit_dst))
+                            to_split.append((bb.mbb_id, crit_dst))
 
                 if target_succ is not None:
                     tgt_bb = bb_by_id[target_succ]
@@ -1990,6 +1989,19 @@ def _machine_sink(mf: MachineFunction) -> bool:
                     iter_changed = True
             if to_remove_idx:
                 bb.instrs = [m for i, m in enumerate(bb.instrs) if i not in to_remove_idx]
+        if to_split:
+            for src_id, crit_dst in to_split:
+                src_bb = bb_by_id.get(src_id)
+                if src_bb is None or crit_dst not in succs_map.get(src_id, []):
+                    continue
+                if len(preds_map.get(crit_dst, [])) <= 1:
+                    continue
+                new_bb = _split_critical_edge(src_bb, crit_dst)
+                for pv, edges in phi_edges.items():
+                    if (src_id, crit_dst) in edges:
+                        edges.discard((src_id, crit_dst))
+                        edges.add((new_bb.mbb_id, crit_dst))
+                iter_changed = True
         if not iter_changed:
             break
         changed = True

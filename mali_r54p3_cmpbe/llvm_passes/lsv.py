@@ -290,8 +290,15 @@ def _vectorize_as1_loads_in_block(
                 emitted.append(
                     f"  {bc_vec_reg} = bitcast i8 addrspace(1)* {ptr_for_bc} to <{n} x {vec_elem_ty}> addrspace(1)*"
                 )
+                _all_inv = all(
+                    "!invariant.load" in blk_lines[ld_idx]
+                    for lane in range(n)
+                    if (base_off + lane * 4) in off_map
+                    for ld_idx, *_ in off_map[base_off + lane * 4]
+                )
+                _inv_md = ", !invariant.load !0" if _all_inv else ""
                 emitted.append(
-                    f"  {vec_reg} = load <{n} x {vec_elem_ty}>, <{n} x {vec_elem_ty}> addrspace(1)* {bc_vec_reg}, align {align}"
+                    f"  {vec_reg} = load <{n} x {vec_elem_ty}>, <{n} x {vec_elem_ty}> addrspace(1)* {bc_vec_reg}, align {align}{_inv_md}"
                 )
 
                 for lane in range(n - 1, -1, -1):

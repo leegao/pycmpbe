@@ -1133,6 +1133,61 @@ class Lir2LlvmLowerer:
     def _decl(self, name: str, sig: str):
         self.decls[name] = sig
 
+    def _ptr_as1_base_keys(self, uid: int, _seen: Optional[set[int]] = None) -> tuple[set[tuple], bool]:
+        """Trace an addrspace(1) pointer back to its LD_UNIFORM/SYMBOL root descriptor(s)."""
+        if _seen is None:
+            _seen = set()
+        if uid in _seen or uid not in self.nmap:
+            return set(), False
+        _seen.add(uid)
+        _, node = self.nmap[uid]
+        op = node.op
+        if op in ("LD_UNIFORM", "LD_BUF_BASE"):
+            key = (op, tuple(
+                getattr(self.nmap[a][1], "imm", a) if a in self.nmap and self.nmap[a][1].op == "CONST" else a
+                for a in node.args
+            ))
+            return {key}, False
+        if op == "SYMBOL":
+            return {("SYMBOL", getattr(node, "imm", node.uid))}, False
+        if op in ("IADD", "PTR_ADD", "ADD", "BITCAST", "CAST", "COPY", "GEP", "MOV") and node.args:
+            return self._ptr_as1_base_keys(node.args[0], _seen)
+        if op in ("PHI", "SELECT"):
+            keys: set[tuple] = set()
+            unk = False
+            args = node.args[1:] if op == "SELECT" else node.args
+            for a in args:
+                ks, u = self._ptr_as1_base_keys(a, _seen)
+                keys |= ks
+                unk = unk or u
+            return keys, unk
+        return set(), True
+
+    def _is_readonly_as1_ptr(self, ptr_uid: int) -> bool:
+        """Return True when an addrspace(1) pointer has no ST_BUF or atomic writes to its base."""
+        if not hasattr(self, "_written_as1_bases"):
+            written: set[tuple] = set()
+            has_unk = False
+            for _, node in self.nmap.values():
+                if node.op == "ST_BUF" or "ATOMIC" in node.op:
+                    if not node.args or node.args[0] not in self.nmap:
+                        continue
+                    pn = self.nmap[node.args[0]][1]
+                    if pn.ty in ("p5.ptr64", "p6.ptr64", "p9.ptr64"):
+                        continue
+                    ks, u = self._ptr_as1_base_keys(node.args[0])
+                    written |= ks
+                    if u:
+                        has_unk = True
+            self._written_as1_bases = written
+            self._has_unknown_as1_write = has_unk
+        if self._has_unknown_as1_write:
+            return False
+        ks, u = self._ptr_as1_base_keys(ptr_uid)
+        if u or not ks:
+            return False
+        return not any(k in self._written_as1_bases for k in ks)
+
     def _get_val(self, uid: int) -> str:
         if uid in self.val_map:
             return self.val_map[uid]
@@ -1626,7 +1681,15 @@ class Lir2LlvmLowerer:
                         last_cond_reg = r
                     has_exact_phi_preds = bool(n.phi_preds and len(n.phi_preds) == len(n.args))
                     if has_exact_phi_preds:
-                        pairs = list(reversed(list(zip(n.args, n.phi_preds))))
+                        pb_set = set(pred_bbs[b.bb_id])
+                        remapped_preds = []
+                        for _au, _pp in zip(n.args, n.phi_preds):
+                            if _pp in pb_set:
+                                remapped_preds.append(_pp)
+                            else:
+                                _db = self.nmap[_au][0].bb_id if _au in self.nmap else b.bb_id
+                                remapped_preds.append(_db if _db in pb_set else _pp)
+                        pairs = list(reversed(list(zip(n.args, remapped_preds))))
                     else:
                         pb_list = pred_bbs[b.bb_id]
                         pairs = []
@@ -2548,7 +2611,8 @@ class Lir2LlvmLowerer:
                                 lines.append(f"  {bc} = bitcast i8 addrspace({as_num})* {pv} to {lty} addrspace({as_num})*")
                                 r = self._alloc()
                                 self.val_map[n.uid] = r
-                                lines.append(f"  {r} = load {lty}, {lty} addrspace({as_num})* {bc}, align 4")
+                                inv_md = ", !invariant.load !0" if (as_num == 1 and self._is_readonly_as1_ptr(n.args[0])) else ""
+                                lines.append(f"  {r} = load {lty}, {lty} addrspace({as_num})* {bc}, align 4{inv_md}")
                 elif op == "ST_BUF":
                     ptr_n = self.nmap[n.args[0]][1]
                     val_n = self.nmap[n.args[1]][1]
@@ -2821,7 +2885,7 @@ class Lir2LlvmLowerer:
                     elif op == "op_192":
                         iname = "llvm.bifrost.texture.v4f32.f32"
                         self._decl(iname, f"declare <4 x float> @{iname}(float, float, i64 immarg, i32, i32, ...) #1")
-                        samp = (0 if (self._total_op52 == 0 and len(s3bo_syms) == 0) else simg_idx_map.get(n.args[0], 1)) if (self.cfg.stage == "fragment" or (self.cfg.stage == "vertex" and (len(simg_syms) >= 2 or self._total_op52 >= 2))) else 2
+                        samp = (0 if (self._total_op52 == 0 and len(s3bo_syms) == 0) else simg_idx_map.get(n.args[0], 1)) if (self.cfg.stage == "fragment" or (self.cfg.stage == "vertex" and (len(simg_syms) >= 2 or self._total_op52 >= 2))) else simg_idx_map.get(n.args[0], 2)
                         grad_n = self.nmap[n.args[3]][1] if len(n.args) >= 4 and n.args[3] in self.nmap else None
                         if grad_n is not None and grad_n.ty == "i64":
                             # Gradient-based texture sample (op_190 -> i64 -> <2 x float> -> 2 x i32)
@@ -2898,7 +2962,8 @@ class Lir2LlvmLowerer:
                     else:
                         iname = "llvm.bifrost.texture.v4f32.f32"
                         self._decl(iname, f"declare <4 x float> @{iname}(float, float, i64 immarg, i32, i32, ...) #1")
-                        lines.append(f"  {r} = call <4 x float> (float, float, i64, i32, i32, ...) @{iname}(float {u_v}, float {v_v}, i64 73953536, i32 5, i32 2)")
+                        _csamp = simg_idx_map.get(n.args[0], 2)
+                        lines.append(f"  {r} = call <4 x float> (float, float, i64, i32, i32, ...) @{iname}(float {u_v}, float {v_v}, i64 73953536, i32 5, i32 {_csamp})")
                 elif op == "op_214":  # Vertex LD_ATTR
                     vid = self._alloc()
                     self._decl("llvm.bifrost.get.vertex.index", "declare i32 @llvm.bifrost.get.vertex.index() #1")

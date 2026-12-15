@@ -274,7 +274,9 @@ def _burr_key(su: _SUnit, units: List[_SUnit], cur_cycle: int = 0) -> Tuple[int,
     cs = _closest_succ(su, units)
     num_dp = len(su.data_preds) + su.ext_vreg_uses + (1 if su.is_phi_const_c2r and not su.data_preds else 0)
     if su.is_virtual:
-        return (1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, -su.node_queue_id)
+        # Virtual branch SUnit pops before virtual CopyToReg SUnits; virtual CopyToReg
+        # SUnits sort by (-height, depth, -node_queue_id) matching BURRSort + BUCompareLatency.
+        return (1, 0 if su.is_copy_to_reg else 1, 0, 0, 0, 0, 0, 0, -su.height, su.depth, 0, -su.node_queue_id)
     return (
         0,
         -su.custom_prio,
