@@ -4,7 +4,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Callable, Optional
 
-from mali_r54p3_cmpbe.llvm_passes.dce_gvn import run_dce_pass, run_gvn_pass
+from mali_r54p3_cmpbe.llvm_passes.dce_gvn import run_dce_pass, run_adce_pass, run_gvn_pass
 from mali_r54p3_cmpbe.llvm_passes.index_alloc import run_mali_index_allocation
 from mali_r54p3_cmpbe.llvm_passes.invariant_contract import run_mali_invariant_contract
 from mali_r54p3_cmpbe.llvm_passes.lsv import run_mali_load_store_vectorizer
@@ -426,7 +426,7 @@ NEWPM_PASS_REGISTRY: dict[str, NewPMPassFn] = {
     "mali-latesimplifycfg": run_mali_simplifycfg,
     "MaliScalarizer": run_mali_scalarizer,
     "DCEPass": run_dce_pass,
-    "ADCEPass": run_dce_pass,
+    "ADCEPass": run_adce_pass,
     "GVNPass": run_gvn_pass,
     "EarlyCSEPass": lambda ir: run_gvn_pass(ir, block_scan_limit=None),
     # Upstream runs MaliInvariantContract right before MaliTexGatherOptimize

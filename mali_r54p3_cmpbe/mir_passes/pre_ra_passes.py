@@ -26,7 +26,7 @@ from mali_r54p3_cmpbe.mir_passes.mir_ir import (
 _SIDE_EFFECT_OPCODES = frozenset({
     "C_EOS", "STORE_i32", "STORE_i64", "STORE_i128", "ST_CVT_CO_i128",
     "PSEUDO_BLEND_v4f32", "PSEUDO_ATEST_XHX", "DISCARD_f32", "BARRIER",
-    "PSEUDO_ATOM1_i32", "BRANCH", "BRANCH_TRUE", "JUMP_LOCAL",
+    "PSEUDO_ATOM1_i32", "BRANCH", "BRANCH_HX", "BRANCH_TRUE", "JUMP_LOCAL",
 })
 
 
@@ -683,7 +683,7 @@ def _machine_block_placement(mf: MachineFunction) -> bool:
             orig_ft[b.mbb_id] = nxt if nxt in succ_ids else None
         elif b.instrs[-1].opcode == "JUMP_LOCAL":
             orig_ft[b.mbb_id] = None
-        elif b.instrs[-1].opcode == "BRANCH":
+        elif b.instrs[-1].opcode in ("BRANCH", "BRANCH_HX"):
             t_id = int(b.instrs[-1].uses[2].text[4:]) if b.instrs[-1].uses[2].text.startswith("%bb.") else -1
             other = [s for s in succ_ids if s != t_id]
             orig_ft[b.mbb_id] = other[0] if other else (nxt if nxt in succ_ids else None)
@@ -714,10 +714,53 @@ def _machine_block_placement(mf: MachineFunction) -> bool:
             if _can_reach(sid, b.mbb_id):
                 backedges.add((b.mbb_id, sid))
 
+    # Compute forward-DAG block frequencies for LLVM MachineBlockPlacement::hasBetterLayoutPredecessor.
+    succ_prob: dict[tuple[int, int], float] = {}
+    for b in mf.blocks:
+        sp = succs.get(b.mbb_id, [])
+        tot_w = sum(w for _, w in sp)
+        if tot_w > 0:
+            for sid, w in sp:
+                succ_prob[(b.mbb_id, sid)] = succ_prob.get((b.mbb_id, sid), 0.0) + (w / tot_w)
+        elif sp:
+            eq = 1.0 / len(sp)
+            for sid, _ in sp:
+                succ_prob[(b.mbb_id, sid)] = succ_prob.get((b.mbb_id, sid), 0.0) + eq
+
+    fwd_preds: dict[int, list[int]] = {
+        b.mbb_id: [p for p in preds.get(b.mbb_id, []) if (p, b.mbb_id) not in backedges]
+        for b in mf.blocks
+    }
+    block_freq: dict[int, float] = {mf.blocks[0].mbb_id: 1.0}
+    in_deg = {b.mbb_id: len(fwd_preds[b.mbb_id]) for b in mf.blocks}
+    topo_q = [b.mbb_id for b in mf.blocks if in_deg[b.mbb_id] == 0]
+    while topo_q:
+        u = topo_q.pop(0)
+        fu = block_freq.get(u, 0.0)
+        for sid, _ in succs.get(u, []):
+            if (u, sid) in backedges:
+                continue
+            block_freq[sid] = block_freq.get(sid, 0.0) + fu * succ_prob.get((u, sid), 0.0)
+            in_deg[sid] -= 1
+            if in_deg[sid] == 0:
+                topo_q.append(sid)
+
     def _has_unplaced_forward_pred(cur_id: int, cand_id: int, placed: set[int]) -> bool:
         for p in preds.get(cand_id, []):
             if p != cur_id and p not in placed and (p, cand_id) not in backedges:
                 return True
+        return False
+
+    def _has_better_layout_pred(cur_id: int, cand_id: int, placed: set[int]) -> bool:
+        # LLVM MachineBlockPlacement::hasBetterLayoutPredecessor:
+        # allow cur_id -> cand_id to win over unplaced predecessors when cur_id's edge
+        # frequency is at least 4x every unplaced forward predecessor (80% HotProb threshold).
+        cur_ef = block_freq.get(cur_id, 0.0) * succ_prob.get((cur_id, cand_id), 0.0)
+        for p in preds.get(cand_id, []):
+            if p != cur_id and p not in placed and (p, cand_id) not in backedges:
+                p_ef = block_freq.get(p, 0.0) * succ_prob.get((p, cand_id), 0.0)
+                if cur_ef <= 0.0 or cur_ef < 4.0 * p_ef - 1e-12:
+                    return True
         return False
 
     # LLVM MachineBlockPlacement::buildChain greedy layout.
@@ -737,7 +780,7 @@ def _machine_block_placement(mf: MachineFunction) -> bool:
         for sid, w in succs.get(cur_id, []):
             if sid in placed or (cur_id, sid) in backedges:
                 continue
-            if _has_unplaced_forward_pred(cur_id, sid, placed):
+            if _has_better_layout_pred(cur_id, sid, placed):
                 continue
             if w > best_weight:
                 best_weight = w
@@ -784,7 +827,7 @@ def _machine_block_placement(mf: MachineFunction) -> bool:
         ft_id = orig_ft.get(b.mbb_id)
         if (
             len(b.instrs) >= 2
-            and b.instrs[-2].opcode == "BRANCH"
+            and b.instrs[-2].opcode in ("BRANCH", "BRANCH_HX")
             and b.instrs[-1].opcode == "JUMP_LOCAL"
         ):
             br = b.instrs[-2]
@@ -801,7 +844,7 @@ def _machine_block_placement(mf: MachineFunction) -> bool:
                 br.uses[4] = MachineOperand(kind="imm", imm=new_mod, text=str(new_mod))
                 b.instrs.pop()
                 changed = True
-        elif b.instrs and b.instrs[-1].opcode == "BRANCH":
+        elif b.instrs and b.instrs[-1].opcode in ("BRANCH", "BRANCH_HX"):
             br = b.instrs[-1]
             t_id = int(br.uses[2].text[4:]) if br.uses[2].text.startswith("%bb.") else -1
             if ft_id is not None:
@@ -1826,7 +1869,7 @@ def _machine_sink(mf: MachineFunction) -> bool:
         # Update terminator of src_bb: new_bb is now the fallthrough of src_bb
         if src_bb.instrs:
             term = src_bb.instrs[-1]
-            if term.opcode == "BRANCH" and len(term.uses) >= 5 and term.uses[2].text == f"%bb.{dst_id}":
+            if term.opcode in ("BRANCH", "BRANCH_HX") and len(term.uses) >= 5 and term.uses[2].text == f"%bb.{dst_id}":
                 if old_fallthrough_id is not None:
                     term.uses[2] = MachineOperand(kind="mbb", text=f"%bb.{old_fallthrough_id}")
                     if term.uses[4].kind == "imm" and term.uses[4].imm is not None:
@@ -2371,59 +2414,11 @@ def run_valhall_propagate_output_modifiers(mir_text: str) -> tuple[str, bool]:
                     if u.kind == "vreg" and u.vreg in replace:
                         u.vreg = replace[u.vreg]
 
-    # Fold PSEUDO_FCLAMP_*_f32 %x into single-use FP ALU producer (clamp_0_1=66, clamp_0_inf=67, clamp_m1_1=68)
-    u_cnt_cl = _vreg_use_counts(mf)
-    def_by_v_cl: dict[int, MachineInstr] = {}
-    for bb in mf.blocks:
-        for mi in bb.instrs:
-            if len(mi.defs) == 1 and mi.defs[0].kind == "vreg" and mi.defs[0].vreg is not None:
-                def_by_v_cl[mi.defs[0].vreg] = mi
     _clamp_mod_ids = {
         "PSEUDO_FCLAMP_0_1_f32": 66,
         "PSEUDO_FCLAMP_0_inf_f32": 67,
         "PSEUDO_FCLAMP_m1_1_f32": 68,
     }
-    _CLAMPABLE_PRODS = (
-        "FMUL_f32", "FADD_f32", "FSUB_f32", "FMA_f32",
-        "FMIN_f32", "FMAX_f32", "FADD_IMM_f32", "FMUL_RSCALE_f32",
-    )
-    clamp_repl: dict[int, int] = {}
-    for bb in mf.blocks:
-        clamp_dead: set[int] = set()
-        for idx_c, mi in enumerate(bb.instrs):
-            if mi.opcode in _clamp_mod_ids and len(mi.defs) == 1 and len(mi.uses) == 1 and not mi.uses[0].subreg:
-                src_v = mi.uses[0].vreg
-                dst_v = mi.defs[0].vreg
-                prod = def_by_v_cl.get(src_v) if src_v is not None else None
-                if (
-                    prod is not None
-                    and prod.opcode in _CLAMPABLE_PRODS
-                    and u_cnt_cl.get(src_v, 0) == 1
-                    and prod.uses
-                    and prod.uses[-1].kind in ("imm", "raw")
-                ):
-                    try:
-                        mods = _unpack_mod_wrapper(prod.uses[-1].text)
-                    except ValueError:
-                        continue
-                    cmod_id = _clamp_mod_ids[mi.opcode]
-                    if any(m in (66, 67, 68) for m in mods):
-                        continue
-                    mods.append(cmod_id)
-                    new_imm, new_text = _pack_mod_wrapper(mods)
-                    prod.uses[-1] = MachineOperand(kind="imm" if new_imm is not None else "raw", imm=new_imm, text=new_text)
-                    clamp_repl[dst_v] = src_v
-                    clamp_dead.add(idx_c)
-                    changed = True
-        if clamp_dead:
-            bb.instrs = [m for i, m in enumerate(bb.instrs) if i not in clamp_dead]
-    if clamp_repl:
-        for bb in mf.blocks:
-            for mi in bb.instrs:
-                for u in mi.uses:
-                    if u.kind == "vreg" and u.vreg in clamp_repl:
-                        u.vreg = clamp_repl[u.vreg]
-
     # Propagate FNEG_f32 %src backward into an FMUL_f32 or FMA_f32 producer when its single
     # consumer cannot fold `.neg` forward into an input modifier:
     #   (a) a clamp pseudo (`PSEUDO_FCLAMP_*_f32`), or
@@ -2534,6 +2529,54 @@ def run_valhall_propagate_output_modifiers(mir_text: str) -> tuple[str, bool]:
                     for u in m.uses:
                         if u.kind == "vreg" and u.vreg in fneg_bw_repl:
                             u.vreg = fneg_bw_repl[u.vreg]
+
+    # Fold PSEUDO_FCLAMP_*_f32 %x into single-use FP ALU producer (clamp_0_1=66, clamp_0_inf=67, clamp_m1_1=68)
+    u_cnt_cl = _vreg_use_counts(mf)
+    def_by_v_cl: dict[int, MachineInstr] = {}
+    for bb in mf.blocks:
+        for mi in bb.instrs:
+            if len(mi.defs) == 1 and mi.defs[0].kind == "vreg" and mi.defs[0].vreg is not None:
+                def_by_v_cl[mi.defs[0].vreg] = mi
+    _CLAMPABLE_PRODS = (
+        "FMUL_f32", "FADD_f32", "FSUB_f32", "FMA_f32",
+        "FMIN_f32", "FMAX_f32", "FADD_IMM_f32", "FMUL_RSCALE_f32",
+    )
+    clamp_repl: dict[int, int] = {}
+    for bb in mf.blocks:
+        clamp_dead: set[int] = set()
+        for idx_c, mi in enumerate(bb.instrs):
+            if mi.opcode in _clamp_mod_ids and len(mi.defs) == 1 and len(mi.uses) == 1 and not mi.uses[0].subreg:
+                src_v = mi.uses[0].vreg
+                dst_v = mi.defs[0].vreg
+                prod = def_by_v_cl.get(src_v) if src_v is not None else None
+                if (
+                    prod is not None
+                    and prod.opcode in _CLAMPABLE_PRODS
+                    and u_cnt_cl.get(src_v, 0) == 1
+                    and prod.uses
+                    and prod.uses[-1].kind in ("imm", "raw")
+                ):
+                    try:
+                        mods = _unpack_mod_wrapper(prod.uses[-1].text)
+                    except ValueError:
+                        continue
+                    cmod_id = _clamp_mod_ids[mi.opcode]
+                    if any(m in (66, 67, 68) for m in mods):
+                        continue
+                    mods.append(cmod_id)
+                    new_imm, new_text = _pack_mod_wrapper(mods)
+                    prod.uses[-1] = MachineOperand(kind="imm" if new_imm is not None else "raw", imm=new_imm, text=new_text)
+                    clamp_repl[dst_v] = src_v
+                    clamp_dead.add(idx_c)
+                    changed = True
+        if clamp_dead:
+            bb.instrs = [m for i, m in enumerate(bb.instrs) if i not in clamp_dead]
+    if clamp_repl:
+        for bb in mf.blocks:
+            for mi in bb.instrs:
+                for u in mi.uses:
+                    if u.kind == "vreg" and u.vreg in clamp_repl:
+                        u.vreg = clamp_repl[u.vreg]
 
     # Lower unfolded PSEUDO_FCLAMP_*_f32 %x -> FADD_f32 %x, 0, 2147483648 (-0.0f), 0, <clamp_mod>
     _UNFOLDED_CLAMP_MODS = {
@@ -3410,10 +3453,13 @@ def run_valhall_small_constant_propagation(mir_text: str) -> tuple[str, bool]:
                 continue
             if mi.opcode in ("CSEL_f32", "CSEL_u32", "CSEL_s32", "CSEL_HXXHH_f32", "CSEL_HXXHH_u32", "CSEL_HXXHH_s32") and len(mi.uses) == 9:
                 if mi.opcode == "CSEL_f32":
+                    # CSEL_f32 has no fp16 widening (.h0/.h1) or .neg source modifiers,
+                    # so only direct 32-bit FAU table entries (0x3032fe0) can be folded.
                     _csel_consts = {
-                        0, 0xFFFFFFFF, 0x3F800000, 0x40000000, 0xBF800000,
-                        0x3F000000, 0xBF000000, 0x3E800000, 0x40800000,
-                        0xC0000000, 0xC0800000, 0x437F0000, 0x43800000,
+                        0, 0xFFFFFFFF, 0x3F800000, 0x40000000,
+                        0x2E660000, 0x34000000, 0x38000000, 0x3C000000,
+                        0x3DCCCCCD, 0x3EA2F983, 0x3F317218, 0x40490FDB,
+                        0x42480000, 0x44000000, 0x477FFF00, 0x48000000,
                     }
                 else:
                     # Integer CSEL_u32 / CSEL_s32: src1 (idx=2) only takes 0; true/false (idx=4,6) take 32-bit FAU small constants.
@@ -3548,8 +3594,29 @@ def run_valhall_global_const_prop(mir_text: str) -> tuple[str, bool]:
     # must share an aligned 64-bit FAU pair ($ur2k, $ur2k+1) on Valhall hardware.
     fau_pair_groups: list[tuple[int, int]] = []
     fau_pair_mi_ids: dict[frozenset[int], set[int]] = {}
-    # Track CSEL instructions with an inline small constant (which restricts FAU promotion to 1 uniform).
+    # Precompute message-passing priority score per MOV_IMM vreg so single-FAU tie-breaks
+    # match ValhallGlobalConstProp's 2-pass priority order (higher msg score -> Pass 1 -> def order).
+    msg_score: dict[int, int] = {}
+    for bb in mf.blocks:
+        for mi in bb.instrs:
+            if mi.opcode.startswith("TEX_"):
+                mw = 2
+            elif mi.opcode.startswith((
+                "LD_PKA", "LOAD_", "STORE_", "LD_ATTR", "ST_CVT", "LD_VAR",
+                "LEA_ATTR", "BLEND_", "ATEST_", "ATOMIC_", "IMAGE_",
+            )):
+                mw = 1
+            else:
+                continue
+            seen_m: set[int] = set()
+            for u in mi.uses:
+                if u.kind == "vreg" and u.vreg in imm_defs and u.vreg not in seen_m:
+                    msg_score[u.vreg] = msg_score.get(u.vreg, 0) + mw
+                    seen_m.add(u.vreg)
+
+    # Track CSEL/FMUL_RSCALE instructions restricted to promoting 1 uniform operand.
     csel_single_fau_vregs: dict[int, int] = {}  # id(mi) -> the single allowed vreg to promote
+    blocked_fau_vregs: set[int] = set()
     for bb in mf.blocks:
         for mi in bb.instrs:
             if mi.opcode in ("REG_SEQUENCE", "PHI") or mi.opcode.startswith(("ST_", "STORE_", "BLEND_", "ATEST_")):
@@ -3571,12 +3638,19 @@ def run_valhall_global_const_prop(mir_text: str) -> tuple[str, bool]:
                 (mi.opcode.startswith("CSEL_") and len(c_in_mi) >= 2 and csel_inline_imms == 1)
                 or (mi.opcode == "FMUL_RSCALE_f32" and len(c_in_mi) >= 2)
             ):
-                # Valhall CSEL with an inline small constant, and 3-source FMUL_RSCALE_f32,
-                # can only promote one uniform operand (preferring the earliest-defined constant,
-                # e.g. the shared scale constant `24` in FMUL_RSCALE_f32).
-                chosen = min(c_in_mi, key=lambda v: imm_def_pos.get(v, 1 << 30))
+                chosen = min(
+                    c_in_mi,
+                    key=lambda v: (
+                        -msg_score.get(v, 0),
+                        1 if v in blocked_fau_vregs else 0,
+                        imm_def_pos.get(v, 1 << 30),
+                    ),
+                )
                 csel_single_fau_vregs[id(mi)] = chosen
                 foldable_uses[chosen] = foldable_uses.get(chosen, 0) + 1
+                for other_v in c_in_mi:
+                    if other_v != chosen:
+                        blocked_fau_vregs.add(other_v)
                 continue
             for v in c_in_mi:
                 foldable_uses[v] = foldable_uses.get(v, 0) + 1

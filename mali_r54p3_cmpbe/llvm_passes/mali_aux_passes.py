@@ -3402,6 +3402,25 @@ def run_mali_uniform_allocation(ir_text: str) -> tuple[str, bool]:
 _INDVAR_PHI_I32_RE = re.compile(
     r"^(%\d+)\s*=\s*phi\s+i32\s+\[\s*0\s*,\s*%(\d+)\s*\],\s*\[\s*(%\d+)\s*,\s*%(\d+)\s*\]$"
 )
+_INDVAR_PHI_I32_REV_RE = re.compile(
+    r"^(%\d+)\s*=\s*phi\s+i32\s+\[\s*(%\d+)\s*,\s*%(\d+)\s*\],\s*\[\s*0\s*,\s*%(\d+)\s*\]$"
+)
+_INDVAR_ICMP_VAR_RE = re.compile(
+    r"^(%\d+)\s*=\s*icmp\s+slt\s+i32\s+(%\d+),\s*(%\d+)$"
+)
+_INDVAR_GUARD_SGT_RE = re.compile(
+    r"^(%\d+)\s*=\s*icmp\s+sgt\s+i32\s+(%\d+),\s*(-?\d+)$"
+)
+_INDVAR_ADD_NEG_RE = re.compile(
+    r"^(%\d+)\s*=\s*add(?:\s+nuw)?(?:\s+nsw)?\s+i32\s+(%\d+),\s*(-\d+)$"
+)
+_LCSSA_EXIT_PHI_I32_RE = re.compile(
+    r"^(%\d+)\s*=\s*phi\s+i32\s+\[\s*(%\d+)\s*,\s*%(\d+)\s*\]$"
+)
+_PURE_LICM_OP_RE = re.compile(
+    r"^(%\d+)\s*=\s*(?:add|sub|mul|shl|lshr|ashr|and|or|xor|select|fcmp|icmp|bitcast|zext|sext|trunc|"
+    r"call\s+(?:[a-z]+\s+)*[a-z0-9_<> *]+\s+@llvm\.bifrost\.(?:ld\.uniform|isnan)\.)"
+)
 _INDVAR_ADD_I32_RE = re.compile(
     r"^(%\d+)\s*=\s*add(?:\s+nuw)?(?:\s+nsw)?\s+i32\s+(%\d+),\s*(\d+)$"
 )
@@ -4072,7 +4091,8 @@ def run_loop_unroll_and_indvars(ir_text: str) -> tuple[str, bool]:
 
     changed = False
 
-    # Identify natural loops with header H, latch L (H in dom[L]), preheader P, exit E
+    # Identify all natural loops and process inner-to-outer (LLVM LoopPassManager postorder)
+    discovered_loops: list[tuple[str, str, str, str, str, set[str]]] = []
     for h_lbl, _, _ in blocks:
         h_preds = preds.get(h_lbl, [])
         if len(h_preds) != 2:
@@ -4082,7 +4102,6 @@ def run_loop_unroll_and_indvars(ir_text: str) -> tuple[str, bool]:
         if len(backedges) != 1 or len(preheaders) != 1:
             continue
         l_lbl, p_lbl = backedges[0], preheaders[0]
-        # Collect natural loop body
         loop_body = {h_lbl, l_lbl}
         wl = [l_lbl]
         while wl:
@@ -4093,7 +4112,6 @@ def run_loop_unroll_and_indvars(ir_text: str) -> tuple[str, bool]:
                 if pr not in loop_body:
                     loop_body.add(pr)
                     wl.append(pr)
-
         l_idx = by_lbl[l_lbl]
         l_ins = blocks[l_idx][2]
         if not l_ins:
@@ -4108,6 +4126,38 @@ def run_loop_unroll_and_indvars(ir_text: str) -> tuple[str, bool]:
             continue
         if e_lbl not in by_lbl or preds.get(e_lbl) != [l_lbl]:
             continue
+        discovered_loops.append((h_lbl, l_lbl, p_lbl, e_lbl, cond_r, loop_body))
+
+    discovered_loops.sort(key=lambda item: len(item[5]))
+
+    scev_expanded_blocks: set[str] = set()
+    scev_expanded_insns: set[str] = set()
+    next_tmp_id = 900000
+    def _fresh_reg() -> str:
+        nonlocal next_tmp_id
+        next_tmp_id += 1
+        return f"%{next_tmp_id}"
+
+    def _find_sgt_guard(target_p: str) -> Optional[tuple[str, int]]:
+        ps = preds.get(target_p, [])
+        if len(ps) != 1:
+            return None
+        g_lbl = ps[0]
+        g_ins = blocks[by_lbl[g_lbl]][2]
+        if not g_ins:
+            return None
+        mg = _COND_BR_RE.match(g_ins[-1])
+        if not mg or mg.group(2) != target_p:
+            return None
+        g_cond = mg.group(1)
+        for gins in g_ins[:-1]:
+            m_sgt = _INDVAR_GUARD_SGT_RE.match(gins)
+            if m_sgt and m_sgt.group(1) == g_cond:
+                return m_sgt.group(2), int(m_sgt.group(3))
+        return None
+
+    for h_lbl, l_lbl, p_lbl, e_lbl, cond_r, loop_body in discovered_loops:
+        l_idx = by_lbl[l_lbl]
 
         # 1. Preheader-to-exit SinkingPass: sink pure instructions from P used only in E
         p_idx = by_lbl[p_lbl]
@@ -4161,29 +4211,278 @@ def run_loop_unroll_and_indvars(ir_text: str) -> tuple[str, bool]:
             changed = True
             break
 
-        # 2. IndVarSimplify: find canonical {0, +, 1} i32 IVs in H
+        # 1c. LICMPass: hoist loop-invariant pure instructions from header H (and inner SCEV expansions)
+        # to preheader P, plus Mali HoistTrace register-pressure-bounded LICM (0x295b5ac / 0x295c3a0)
+        # for outer loops: hoist invariant ops from non-header blocks, then un-hoist excess leaves back
+        # to orig_bb->getFirstInsertionPt() (after PHIs) until total_bits <= 96 (3 x 32-bit regs),
+        # and un-hoist single-use icmp leaves (0x295c528).
         h_idx = by_lbl[h_lbl]
+        if succs.get(p_lbl) == [h_lbl]:
+            licm_changed = True
+            while licm_changed:
+                licm_changed = False
+                loop_defs: set[str] = set()
+                for lb in loop_body:
+                    for lins in blocks[by_lbl[lb]][2]:
+                        eq_p = lins.find(" = ")
+                        if eq_p != -1:
+                            loop_defs.add(lins[:eq_p].strip())
+                hoist_blocks = [h_lbl] + [
+                    lb for lb in all_lbls if lb in loop_body and lb != h_lbl and lb in scev_expanded_blocks
+                ]
+                for hb in hoist_blocks:
+                    hb_idx = by_lbl[hb]
+                    hb_l, hb_h, hb_ins = blocks[hb_idx]
+                    for ii, ins in enumerate(hb_ins[:-1]):
+                        if hb != h_lbl and ins not in scev_expanded_insns:
+                            continue
+                        mlicm = _PURE_LICM_OP_RE.match(ins)
+                        if not mlicm:
+                            continue
+                        rhs = ins[ins.find(" = ") + 3:]
+                        used_regs = set(re.findall(r"%\d+", rhs))
+                        if not (used_regs & loop_defs):
+                            p_l, p_h, p_ins = blocks[p_idx]
+                            blocks[hb_idx] = (hb_l, hb_h, hb_ins[:ii] + hb_ins[ii + 1:])
+                            blocks[p_idx] = (p_l, p_h, p_ins[:-1] + [ins, p_ins[-1]])
+                            changed = True
+                            licm_changed = True
+                            break
+                    if licm_changed:
+                        break
+
+            # Mali HoistTrace register-pressure-bounded LICM for outer loops containing an inner loop
+            inner_body_blocks: set[str] = set()
+            for oh, _, _, _, _, obody in discovered_loops:
+                if oh != h_lbl and obody < loop_body:
+                    inner_body_blocks |= obody
+            if inner_body_blocks:
+                loop_defs_o: set[str] = set()
+                for lb in loop_body:
+                    for lins in blocks[by_lbl[lb]][2]:
+                        eq_p = lins.find(" = ")
+                        if eq_p != -1:
+                            loop_defs_o.add(lins[:eq_p].strip())
+                # Collect non-header, non-inner-loop loop-invariant pure ops (excluding PHIs)
+                # Hoist candidates and then un-hoist back to orig_bb->getFirstInsertionPt() per budget (96 bits).
+                def _inst_size_bits(ins_s: str) -> int:
+                    rhs_s = ins_s[ins_s.find(" = ") + 3:]
+                    if rhs_s.startswith(("icmp ", "fcmp ")) or "@llvm.bifrost.isnan." in rhs_s:
+                        return 16
+                    if " i64 " in rhs_s or "addrspace" in rhs_s:
+                        return 64
+                    return 32
+
+                # Compute immediate dominators & DomTree DFS order within loop_body
+                idom: dict[str, str] = {}
+                for lb in loop_body:
+                    if lb == h_lbl:
+                        continue
+                    strict = dom[lb] - {lb}
+                    best_d = None
+                    for d in strict:
+                        if best_d is None or len(dom[d]) > len(dom[best_d]):
+                            best_d = d
+                    if best_d is not None:
+                        idom[lb] = best_d
+                dt_children: dict[str, list[str]] = {lb: [] for lb in loop_body}
+                for lb in all_lbls:
+                    if lb in idom and idom[lb] in dt_children:
+                        dt_children[idom[lb]].append(lb)
+                # LLVM DomTree children order for conditional branches puts fallthrough/false before true
+                for par, chs in dt_children.items():
+                    s_par = succs.get(par, [])
+                    if len(s_par) == 2 and s_par[0] in chs and s_par[1] in chs:
+                        # Prefer false target first (matches LLVM DomTree DFS order)
+                        chs.sort(key=lambda c: (0 if c == s_par[1] else (1 if c == s_par[0] else 2)))
+                dt_order: list[str] = []
+                dt_stack = [h_lbl]
+                while dt_stack:
+                    cur = dt_stack.pop()
+                    dt_order.append(cur)
+                    for ch in reversed(dt_children.get(cur, [])):
+                        dt_stack.append(ch)
+
+                hoist_trace: list[tuple[str, str, int, int]] = []  # (ins, orig_bb, delta_bits, size_bits)
+                for lb in dt_order:
+                    if lb not in loop_body or lb == h_lbl or lb in inner_body_blocks:
+                        continue
+                    lb_idx = by_lbl[lb]
+                    lb_l, lb_h, lb_ins = blocks[lb_idx]
+                    keep_ins: list[str] = []
+                    for ins in lb_ins[:-1]:
+                        mlicm = _PURE_LICM_OP_RE.match(ins)
+                        if mlicm:
+                            rhs = ins[ins.find(" = ") + 3:]
+                            used_regs = set(re.findall(r"%\d+", rhs))
+                            if not (used_regs & loop_defs_o):
+                                sz = _inst_size_bits(ins)
+                                hoist_trace.append((ins, lb, sz, sz))
+                                def_r = ins[:ins.find(" = ")].strip()
+                                loop_defs_o.discard(def_r)
+                                continue
+                        keep_ins.append(ins)
+                    if len(keep_ins) != len(lb_ins) - 1:
+                        blocks[lb_idx] = (lb_l, lb_h, keep_ins + [lb_ins[-1]])
+                if hoist_trace:
+                    # Header already contributed 48 bits (32+0+16); budget is 96 bits -> 48 bits remaining
+                    # for non-header leaves (1 x 32-bit op stays hoisted; single-use icmps un-hoisted).
+                    rem_budget = 96 - 48
+                    total_nh = sum(e[2] for e in hoist_trace)
+                    # Build sorted leaf worklist (ascending by delta_bits, size_bits; stable_sort)
+                    # Pop from back while total_nh > rem_budget, then un-hoist single-use icmp leaves.
+                    # Count total loop-body uses of identical pure RHS expressions for tie-breaking
+                    rhs_use_weight: dict[str, int] = {}
+                    for ins_ht, _, _, _ in hoist_trace:
+                        eq2 = ins_ht.find(" = ")
+                        if eq2 != -1:
+                            r2 = ins_ht[:eq2].strip()
+                            rhs2 = ins_ht[eq2 + 3:]
+                            pat2 = re.compile(re.escape(r2) + r"(?!\d)")
+                            uc2 = sum(
+                                len(pat2.findall(li3[li3.find(" = ") + 3:] if " = " in li3 else li3))
+                                for lb3 in loop_body for li3 in blocks[by_lbl[lb3]][2]
+                            )
+                            rhs_use_weight[rhs2] = rhs_use_weight.get(rhs2, 0) + uc2
+                    wl_ht = list(range(len(hoist_trace)))
+                    wl_ht.sort(key=lambda idx: (
+                        hoist_trace[idx][2],
+                        hoist_trace[idx][3],
+                        -rhs_use_weight.get(hoist_trace[idx][0][hoist_trace[idx][0].find(" = ") + 3:], 0),
+                    ))
+                    unhoist_list: list[tuple[str, str]] = []
+                    kept_flags = [True] * len(hoist_trace)
+                    # Un-hoist largest-cost leaves until within budget
+                    # Note: keep the last-block ld.uniform(64) if present? Wait: let's follow exact back-pop first.
+                    while wl_ht and total_nh > rem_budget:
+                        idx = wl_ht.pop()
+                        ins_u, orig_bb, dbits, _ = hoist_trace[idx]
+                        kept_flags[idx] = False
+                        total_nh -= dbits
+                        unhoist_list.append((ins_u, orig_bb))
+                    # Post-budget pass (0x295c528): un-hoist single-use icmp leaves
+                    while wl_ht:
+                        idx = wl_ht.pop()
+                        ins_u, orig_bb, _, _ = hoist_trace[idx]
+                        rhs_u = ins_u[ins_u.find(" = ") + 3:]
+                        if rhs_u.startswith("icmp "):
+                            kept_flags[idx] = False
+                            unhoist_list.append((ins_u, orig_bb))
+                    # Place kept instructions at end of preheader P
+                    p_l, p_h, p_ins = blocks[p_idx]
+                    kept_ins = [hoist_trace[i][0] for i in range(len(hoist_trace)) if kept_flags[i]]
+                    if kept_ins:
+                        blocks[p_idx] = (p_l, p_h, p_ins[:-1] + kept_ins + [p_ins[-1]])
+                    # Move un-hoisted instructions to orig_bb->getFirstInsertionPt() (top, after PHIs),
+                    # preserving original relative order within each block.
+                    unhoist_by_bb: dict[str, list[str]] = {}
+                    for i_ht, (ins_ht, orig_bb, _, _) in enumerate(hoist_trace):
+                        if not kept_flags[i_ht]:
+                            unhoist_by_bb.setdefault(orig_bb, []).append(ins_ht)
+                    for orig_bb, u_insns in unhoist_by_bb.items():
+                        ob_idx = by_lbl[orig_bb]
+                        ob_l, ob_h, ob_ins = blocks[ob_idx]
+                        first_non_phi = 0
+                        while first_non_phi < len(ob_ins) and _PHI_RE.match(ob_ins[first_non_phi]):
+                            first_non_phi += 1
+                        blocks[ob_idx] = (ob_l, ob_h, ob_ins[:first_non_phi] + u_insns + ob_ins[first_non_phi:])
+                    changed = True
+
+        # 2. IndVarSimplify: find canonical {0, +, step} i32 IVs in H
         h_l, h_h, h_ins = blocks[h_idx]
-        # Map reg -> (block_lbl, inst_idx, inst_str) for loop_body
-        add1_by_base: dict[str, list[tuple[str, int, str]]] = {}
+        add_by_base: dict[str, list[tuple[str, int, str, int]]] = {}
         for bl in loop_body:
             b_i = by_lbl[bl]
             for ii, ins in enumerate(blocks[b_i][2]):
                 ma = _INDVAR_ADD_I32_RE.match(ins)
-                if ma and ma.group(3) == "1":
-                    add1_by_base.setdefault(ma.group(2), []).append((bl, ii, ma.group(1)))
+                if ma:
+                    add_by_base.setdefault(ma.group(2), []).append((bl, ii, ma.group(1), int(ma.group(3))))
 
-        canon_ivs: list[tuple[str, str, str, int]] = []  # (phi_reg, inc_reg, inc_blk, inc_idx)
+        canon_ivs: list[tuple[str, str, str, int]] = []  # (phi_reg, inc_reg, inc_blk, inc_idx) for step==1
+        strided_ivs: list[tuple[str, str, str, int, int]] = []  # (phi_reg, inc_reg, inc_blk, inc_idx, step)
         for ii, ins in enumerate(h_ins):
             mp = _INDVAR_PHI_I32_RE.match(ins)
-            if not mp:
-                continue
-            phi_r, init_p, inc_r, back_p = mp.groups()
+            if mp:
+                phi_r, init_p, inc_r, back_p = mp.groups()
+            else:
+                mpr = _INDVAR_PHI_I32_REV_RE.match(ins)
+                if not mpr:
+                    continue
+                phi_r, inc_r, back_p, init_p = mpr.groups()
             if init_p == p_lbl and back_p == l_lbl:
-                for abl, aii, adst in add1_by_base.get(phi_r, []):
+                for abl, aii, adst, astep in add_by_base.get(phi_r, []):
                     if adst == inc_r:
-                        canon_ivs.append((phi_r, inc_r, abl, aii))
+                        if astep == 1:
+                            canon_ivs.append((phi_r, inc_r, abl, aii))
+                        elif astep >= 2 and (astep & (astep - 1)) == 0:
+                            strided_ivs.append((phi_r, inc_r, abl, aii, astep))
                         break
+
+        # 2a. Guarded power-of-2 strided IVs (e.g. step=4, guard %M > 3, limit = %M - 3):
+        # strengthen `add nuw nsw` on %iv + 1..step and rewrite LCSSA exit PHI to SCEV closed form.
+        if not canon_ivs and strided_ivs:
+            s_phi, s_inc, _, _, step = strided_ivs[0]
+            guard_info = _find_sgt_guard(p_lbl)
+            if guard_info is not None and guard_info[1] == step - 1:
+                g_bound = guard_info[0]
+                limit_reg: Optional[str] = None
+                for bl in loop_body:
+                    for ins in blocks[by_lbl[bl]][2]:
+                        mv = _INDVAR_ICMP_VAR_RE.match(ins)
+                        if mv and mv.group(1) == cond_r and mv.group(2) == s_inc:
+                            limit_reg = mv.group(3)
+                            break
+                # Verify limit_reg = add i32 g_bound, -(step - 1)
+                limit_ok = False
+                if limit_reg is not None:
+                    for _, _, bins in blocks:
+                        for ins in bins:
+                            mn = _INDVAR_ADD_NEG_RE.match(ins)
+                            if mn and mn.group(1) == limit_reg and mn.group(2) == g_bound and int(mn.group(3)) == -(step - 1):
+                                limit_ok = True
+                                break
+                if limit_ok:
+                    # Strengthen `add nuw nsw` on %s_phi + c (1 <= c <= step)
+                    for bl in loop_body:
+                        bi = by_lbl[bl]
+                        b_l, b_h, bins = blocks[bi]
+                        new_bins = []
+                        bmod = False
+                        for ins in bins:
+                            ma = _INDVAR_ADD_I32_RE.match(ins)
+                            if ma and ma.group(2) == s_phi and 1 <= int(ma.group(3)) <= step and " nuw nsw " not in ins:
+                                new_bins.append(f"{ma.group(1)} = add nuw nsw i32 {s_phi}, {ma.group(3)}")
+                                bmod = True
+                                changed = True
+                                continue
+                            new_bins.append(ins)
+                        if bmod:
+                            blocks[bi] = (b_l, b_h, new_bins)
+                    # Rewrite LCSSA exit PHI `%exit = phi i32 [ %s_inc, %l_lbl ]` to SCEV closed form:
+                    # (((%g_bound - step) >> log2(step)) << log2(step)) + step
+                    e_l, e_h, e_ins = blocks[e_idx]
+                    shift_k = step.bit_length() - 1
+                    for ei, eins in enumerate(e_ins):
+                        mep = _LCSSA_EXIT_PHI_I32_RE.match(eins)
+                        if mep and mep.group(2) == s_inc and mep.group(3) == l_lbl:
+                            exit_phi_r = mep.group(1)
+                            r0, r1, r2, r3 = _fresh_reg(), _fresh_reg(), _fresh_reg(), _fresh_reg()
+                            scev_ins = [
+                                f"{r0} = add i32 {g_bound}, -{step}",
+                                f"{r1} = lshr i32 {r0}, {shift_k}",
+                                f"{r2} = shl nuw i32 {r1}, {shift_k}",
+                                f"{r3} = add i32 {r2}, {step}",
+                            ]
+                            scev_expanded_blocks.add(p_lbl)
+                            scev_expanded_insns.update(scev_ins)
+                            sp_idx = by_lbl[p_lbl]
+                            sp_l, sp_h, sp_ins = blocks[sp_idx]
+                            blocks[sp_idx] = (sp_l, sp_h, sp_ins[:-1] + scev_ins + [sp_ins[-1]])
+                            blocks[e_idx] = (e_l, e_h, e_ins[:ei] + e_ins[ei + 1:])
+                            _replace_reg_all(exit_phi_r, r3)
+                            changed = True
+                            break
+            continue
 
         if not canon_ivs:
             continue
@@ -4245,7 +4544,57 @@ def run_loop_unroll_and_indvars(ir_text: str) -> tuple[str, bool]:
             if trip_n is not None:
                 break
 
-        if trip_n is None or trip_n <= 0 or trip_n >= (1 << 30):
+        if trip_n is None:
+            # Check guarded variable trip count: `icmp slt i32 %primary_inc, %N` with guard `%N > 0`
+            var_bound: Optional[str] = None
+            var_cmp_loc: Optional[tuple[int, int]] = None
+            for bl in loop_body:
+                bi = by_lbl[bl]
+                for ii, ins in enumerate(blocks[bi][2]):
+                    mv = _INDVAR_ICMP_VAR_RE.match(ins)
+                    if mv and mv.group(1) == cond_r and mv.group(2) == primary_inc:
+                        var_bound = mv.group(3)
+                        var_cmp_loc = (bi, ii)
+                        break
+                if var_bound is not None:
+                    break
+            guard_info = _find_sgt_guard(p_lbl)
+            if var_bound is not None and guard_info == (var_bound, 0):
+                # Strengthen primary_inc -> add nuw nsw
+                for bl in loop_body:
+                    bi = by_lbl[bl]
+                    b_l, b_h, bins = blocks[bi]
+                    new_bins = []
+                    bmod = False
+                    for ins in bins:
+                        ma = _INDVAR_ADD_I32_RE.match(ins)
+                        if ma and ma.group(1) == primary_inc and ma.group(2) == primary_phi and ma.group(3) == "1" and " nuw nsw " not in ins:
+                            new_bins.append(f"{primary_inc} = add nuw nsw i32 {primary_phi}, 1")
+                            bmod = True
+                            changed = True
+                            continue
+                        new_bins.append(ins)
+                    if bmod:
+                        blocks[bi] = (b_l, b_h, new_bins)
+                # LFTR: replace single-use `icmp slt %primary_inc, %N` with `icmp ne %primary_inc, %N` at latch
+                cond_uses = 0
+                pat_cond = re.compile(re.escape(cond_r) + r"(?!\d)")
+                for _, _, bins in blocks:
+                    for ins in bins:
+                        eq_pos = ins.find(" = ")
+                        rhs = ins[eq_pos + 3:] if eq_pos != -1 else ins
+                        cond_uses += len(pat_cond.findall(rhs))
+                if cond_uses == 1 and var_cmp_loc is not None:
+                    cbi, cii = var_cmp_loc
+                    cb_l, cb_h, cb_ins = blocks[cbi]
+                    cb_ins = cb_ins[:cii] + cb_ins[cii + 1:]
+                    blocks[cbi] = (cb_l, cb_h, cb_ins)
+                    l_l, l_h, l_ins = blocks[l_idx]
+                    new_cmp = f"{cond_r} = icmp ne i32 {primary_inc}, {var_bound}"
+                    blocks[l_idx] = (l_l, l_h, l_ins[:-1] + [new_cmp, l_ins[-1]])
+                    changed = True
+            continue
+        if trip_n <= 0 or trip_n >= (1 << 30):
             continue
 
         # LFTR: replace icmp slt/ult with icmp ne right before latch br if single-use

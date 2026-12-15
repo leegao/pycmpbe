@@ -1434,13 +1434,13 @@ KNOWN_PASS_SHAPES: dict[str, PassShapeSpec] = {
     ),
     "ADCEPass": PassShapeSpec(
         pass_name="ADCEPass",
-        py_symbol="mali_r54p3_cmpbe.llvm_passes.dce_gvn:run_dce_pass",
+        py_symbol="mali_r54p3_cmpbe.llvm_passes.dce_gvn:run_adce_pass",
         oracle_entry_rva="0x28b69d0",
         expected_helpers={
-            "ADCEPass": "run_dce_pass",
-            "ADCEPass::run": "run_dce_pass",
-            "AggressiveDeadCodeElimination::performDeadCodeElimination": "run_dce_pass (0x28b1e90)",
-            "AggressiveDeadCodeElimination::markLive": "run_dce_pass (0x28b5810)",
+            "ADCEPass": "run_adce_pass",
+            "ADCEPass::run": "run_adce_pass",
+            "AggressiveDeadCodeElimination::performDeadCodeElimination": "run_adce_pass (0x28b1e90)",
+            "AggressiveDeadCodeElimination::markLive": "run_adce_pass (0x28b5810)",
         },
     ),
     "MaliOptimizeDiscard": PassShapeSpec(

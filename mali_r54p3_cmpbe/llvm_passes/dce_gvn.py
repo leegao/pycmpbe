@@ -187,6 +187,69 @@ def run_dce_pass(ir_text: str) -> tuple[str, bool]:
     new_ir = ir_text[: m.start()] + prefix + "\n".join(renumbered) + suffix + ir_text[m.end() :]
     return new_ir, True
 
+
+def run_adce_pass(ir_text: str) -> tuple[str, bool]:
+    """Aggressive Dead Code Elimination (ADCEPass 0x28b1ba0) via mark-and-sweep from roots.
+
+    Unlike use-count DCE, mark-and-sweep eliminates dead PHI cycles (e.g. dead bitcasted
+    loop-carried accumulators) whose only uses are inside the dead cycle itself.
+    """
+    m = re.search(r"(define void @__start\(\)[^{]*\{\n)(.*?)(\n\})", ir_text, re.S)
+    if not m:
+        return ir_text, False
+
+    prefix, body, suffix = m.group(1), m.group(2), m.group(3)
+    lines = [l.rstrip() for l in body.splitlines() if l.strip()]
+
+    def_rhs: dict[str, str] = {}
+    removable: list[bool] = []
+    live_regs: set[str] = set()
+    worklist: list[str] = []
+
+    for l in lines:
+        s = l.strip()
+        if _BLOCK_HDR_RE.match(s):
+            removable.append(False)
+            continue
+        md = _DEF_RE.match(s)
+        if md and _is_trivially_dead_rhs(md.group(2)):
+            def_rhs[md.group(1)] = md.group(2)
+            removable.append(True)
+        else:
+            removable.append(False)
+            rhs = md.group(2) if md else s
+            for tok in _REG_USE_RE.findall(rhs):
+                if tok not in live_regs:
+                    live_regs.add(tok)
+                    worklist.append(tok)
+
+    while worklist:
+        reg = worklist.pop()
+        rhs = def_rhs.get(reg)
+        if rhs is None:
+            continue
+        for tok in _REG_USE_RE.findall(rhs):
+            if tok not in live_regs:
+                live_regs.add(tok)
+                worklist.append(tok)
+
+    new_lines: list[str] = []
+    changed = False
+    for l, is_rem in zip(lines, removable):
+        if is_rem:
+            md = _DEF_RE.match(l.strip())
+            if md and md.group(1) not in live_regs:
+                changed = True
+                continue
+        new_lines.append(l)
+
+    if not changed:
+        return ir_text, False
+
+    renumbered = _renumber_function_lines(new_lines)
+    new_ir = ir_text[: m.start()] + prefix + "\n".join(renumbered) + suffix + ir_text[m.end() :]
+    return new_ir, True
+
 _BINOP_SIMP_RE = re.compile(
     r"^(add|sub|mul|and|or|xor|shl|lshr|ashr)(?:\s+(?:nuw|nsw|exact))*\s+(i\d+)\s+([^,]+),\s*(.+)$"
 )
