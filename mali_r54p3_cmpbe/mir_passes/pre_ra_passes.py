@@ -1961,6 +1961,11 @@ def _machine_sink(mf: MachineFunction) -> bool:
                         if crit_dst in succs and crit_dst != bb.mbb_id and len(preds_map.get(crit_dst, [])) > 1:
                             new_bb = _split_critical_edge(bb, crit_dst)
                             succs = succs_map.get(bb.mbb_id, [])
+                            all_succs = list(succs)
+                            for dc in dom_children.get(bb.mbb_id, []):
+                                if dc not in all_succs:
+                                    all_succs.append(dc)
+                            all_succs.sort(key=lambda s_id: (round(block_freq.get(s_id, 1.0), 6), loop_depth.get(s_id, 0)))
                             target_succ = new_bb.mbb_id
                             # Update phi_edges for ALL vregs that had edge (bb -> crit_dst)
                             for pv, edges in phi_edges.items():
@@ -2833,6 +2838,7 @@ _VALHALL_SMALL_CONST_32 = frozenset({
     0x3E800000,  # 0.25f
     0x2E660000, 0x34000000, 0x38000000, 0x3C000000,  # 0xff18..0xff1b
     0x3DCCCCCD, 0x3EA2F983, 0x3F317218, 0x40490FDB,  # 0.1f, 1/pi, ln(2), pi (0xff11..0xff14)
+    0xBDCCCCCD,  # -0.1f (negated 0xff11 in Valhall FAU small-constant table 0x540610)
     0x42480000, 0x44000000, 0x477FFF00, 0x48000000,  # 50.0f, 512.0f, 65535.0f, 131072.0f (0xff1f, 0xff1d, 0xff16, 0xff1e)
     0x437F0000,  # 255.0f
     0x43800000,  # 256.0f
@@ -3578,8 +3584,9 @@ def run_valhall_global_const_prop(mir_text: str) -> tuple[str, bool]:
     # aligned ($ur2k, $ur2k+1) pair (placing second->even, first->odd) and frees the old slot.
     pair_other: dict[int, int] = {}
     for c_a, c_b in fau_pair_groups:
-        if c_a not in pair_other and c_b not in pair_other:
+        if c_a not in pair_other:
             pair_other[c_a] = c_b
+        if c_b not in pair_other:
             pair_other[c_b] = c_a
 
     # ValhallGlobalConstProp runs two iterations (`0x1e8a4b0`):

@@ -1742,8 +1742,15 @@ class ValhallDAGToDAGISel:
                         # Only negate ConstantFP(c) when c has one use OR -c already exists in this BB.
                         cur_bb = self.fn.blocks[self.cur_bb_idx]
                         def _const_fp_negatable(c_str: str) -> bool:
+                            neg_u = (_float_to_u32(c_str) ^ 0x80000000) & 0xFFFFFFFF
+                            neg_i32 = neg_u - 0x100000000 if neg_u >= 0x80000000 else neg_u
+                            if ('fp', neg_u) in self.imm32_vreg or ('fp', neg_i32) in self.imm32_vreg or neg_u in self.imm32_vreg or neg_i32 in self.imm32_vreg:
+                                return True
                             neg_s = c_str[1:] if c_str.startswith("-") else ("-" + c_str)
                             if any(neg_s in bi.raw_rhs for bi in cur_bb.insts):
+                                return True
+                            # fsub ..., c_str lowers to fadd ..., -c_str in SelectionDAG, creating ConstantFP(-c)
+                            if any(bi.opcode == "fsub" and c_str in bi.raw_rhs for bi in cur_bb.insts):
                                 return True
                             return sum(bi.raw_rhs.count(c_str) for bi in cur_bb.insts) <= 1
                         if not (_const_fp_negatable(ic1) and _const_fp_negatable(ic2)):
@@ -2452,11 +2459,17 @@ class ValhallDAGToDAGISel:
                         return False
                     return self.label_to_mbb.get(mb.group(2), -1) == b_idx_u + 1
                 eff_users = [u for b_idx_u, u in fcmp_users if not _is_inverted_fallthrough_br(b_idx_u, u)]
-                only_select = bool(eff_users) and all(
+                same_bb_eff = [u for b_idx_u, u in fcmp_users if b_idx_u == self.cur_bb_idx and not _is_inverted_fallthrough_br(b_idx_u, u)]
+                has_same_bb_sel = any(u.opcode == "select" for u in same_bb_eff)
+                only_sel_ext_discard = bool(same_bb_eff) and all(
+                    u.opcode in ("select", "sext", "zext") or (u.opcode == "call" and u.intrinsic == "llvm.bifrost.discard")
+                    for u in same_bb_eff
+                )
+                only_sel_or_discard = bool(eff_users) and all(
                     u.opcode == "select" or (u.opcode == "call" and u.intrinsic == "llvm.bifrost.discard")
                     for u in eff_users
                 )
-                fcmp_flags = [] if only_select else _mir_flags(inst.flags)
+                fcmp_flags = [] if (has_same_bb_sel or only_sel_ext_discard or only_sel_or_discard) else _mir_flags(inst.flags)
                 self._emit(
                     mbb,
                     "FCMP_f32",
@@ -3966,6 +3979,22 @@ class ValhallDAGToDAGISel:
                         "ogt": "ule", "ule": "ogt", "ole": "ugt", "ugt": "ole",
                     }.get(pred)
                 if inv_pred is not None:
+                    # Cross-BB sunk fcmp ogt/oge (with nnan/malinnan) under an inverted branch
+                    # lowers to 1-modifier i1-result FCMP_f32 (126977/124929) + BRANCH.eq (237569)
+                    # rather than inverting to ole/olt + BRANCH.ne (df118580, dbac9033, d8dc896d, ddd2441f).
+                    if self.val_bb.get(cond_ll) != bb_idx and has_nnan and pred in ("ogt", "oge"):
+                        cc_imm_i1 = 126977 if pred == "ogt" else 124929
+                        bv = self._lower_val(mbb, b_s) if b_s.startswith("%") else self._emit_mov_imm32(mbb, _float_to_u32(b_s), is_fp=True)
+                        av = self._lower_val(mbb, a_s) if a_s.startswith("%") else self._emit_mov_imm32(mbb, _float_to_u32(a_s), is_fp=True)
+                        v_out = self.mf.new_vreg("gpregs")
+                        self._emit(
+                            mbb,
+                            "FCMP_f32",
+                            [_vreg_op(v_out, "gpregs", is_def=True)],
+                            [_vreg_op(av, "gpregs"), _imm_op(0), _vreg_op(bv, "gpregs"), _imm_op(0), _imm_op(cc_imm_i1)],
+                            flags=[],
+                        )
+                        return v_out, 237569
                     # Map unordered predicates to Valhall FCMP_f32 encodings
                     if inv_pred == "one" and has_nnan:
                         cc_imm, swap = 117151746, False
