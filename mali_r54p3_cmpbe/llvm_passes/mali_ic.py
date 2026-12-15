@@ -986,6 +986,7 @@ def _sink_single_bb_uses(
             "@llvm.bifrost.ld.attr.",
             "@llvm.bifrost.ld.var.",
             "@llvm.bifrost.get.attribute.index",
+            "@llvm.bifrost.get.workgroup.id",
             "@llvm.bifrost.get.buffer.of",
             "@llvm.bifrost.ld.uniform.",
             "@llvm.bifrost.get.uniform.buffer.offset.",
@@ -1241,6 +1242,60 @@ def _run_mali_ic_once(ir_text: str, allow_bc_commute: bool = True, after_pilot: 
     changed = False
     work = list(raw_lines)
     _initially_live = {r for r, cnt in _count_uses(work).items() if cnt > 0}
+
+    # Pass 0: InstCombinerImpl::freelyInvertAllUsersOf (0x22608a0) on icmp with
+    # `xor i1 %cmp, true` + freely-invertible users (BranchInst/SelectInst).
+    # In upstream LLVM RPO order, visitICmpInst(%cmp) runs before visitXor erases
+    # a dead `xor i1 %cmp, true`, so invert %cmp and swap BranchInst targets here
+    # before Pass 2's _sweep_dead_arith removes dead xor instructions.
+    if is_first_iter:
+        _icmp_inv_p0 = {
+            "eq": "ne", "ne": "eq", "slt": "sge", "sge": "slt",
+            "sgt": "sle", "sle": "sgt", "ult": "uge", "uge": "ult",
+            "ugt": "ule", "ule": "ugt",
+        }
+        _ic_defs_p0: dict[str, tuple[int, str, str, str, str]] = {}
+        _xor_not_p0: list[tuple[int, str, str]] = []
+        for _ip0, _lp0 in enumerate(work):
+            _sp0 = _lp0.strip()
+            _mic0 = re.match(r"^(%[a-zA-Z0-9_.]+)\s*=\s*icmp\s+(\w+)\s+(i\d+)\s+([^,]+),\s*(.+)$", _sp0)
+            if _mic0 and _mic0.group(2) in _icmp_inv_p0:
+                _ic_defs_p0[_mic0.group(1)] = (_ip0, _mic0.group(2), _mic0.group(3), _mic0.group(4).strip(), _mic0.group(5).strip())
+            _mx0 = re.match(r"^(%[a-zA-Z0-9_.]+)\s*=\s*xor\s+i1\s+(%[a-zA-Z0-9_.]+),\s*true$", _sp0)
+            if _mx0:
+                _xor_not_p0.append((_ip0, _mx0.group(1), _mx0.group(2)))
+        if _xor_not_p0:
+            _uses_p0 = _count_uses(work)
+            for _xi0, _xdst0, _xsrc0 in _xor_not_p0:
+                if _xsrc0 not in _ic_defs_p0 or _uses_p0.get(_xdst0, 0) != 0:
+                    continue
+                _xpat0 = re.compile(rf"{re.escape(_xsrc0)}(?![a-zA-Z0-9_.])")
+                _br_users0: list[tuple[int, str]] = []
+                _all_ok0 = True
+                for _ui0, _ul0 in enumerate(work):
+                    if _ui0 == _xi0 or not _ul0.strip():
+                        continue
+                    _us0 = _ul0.strip()
+                    _ueq0 = _us0.find(" = ")
+                    _urhs0 = _us0[_ueq0 + 3:] if _ueq0 != -1 else _us0
+                    if not _xpat0.search(_urhs0):
+                        continue
+                    _mbr0 = re.match(r"^br\s+i1\s+(%[a-zA-Z0-9_.]+),\s*label\s+(%\d+),\s*label\s+(%\d+)$", _us0)
+                    if _mbr0 and _mbr0.group(1) == _xsrc0:
+                        _br_users0.append((_ui0, f"  br i1 {_xsrc0}, label {_mbr0.group(3)}, label {_mbr0.group(2)}"))
+                        continue
+                    _all_ok0 = False
+                    break
+                if _all_ok0 and _br_users0:
+                    _ii0, _ipred0, _ity0, _ia0, _ib0 = _ic_defs_p0[_xsrc0]
+                    work[_ii0] = f"  {_xsrc0} = icmp {_icmp_inv_p0[_ipred0]} {_ity0} {_ia0}, {_ib0}"
+                    _ic_defs_p0[_xsrc0] = (_ii0, _icmp_inv_p0[_ipred0], _ity0, _ia0, _ib0)
+                    for _ui0, _new_br0 in _br_users0:
+                        work[_ui0] = _new_br0
+                    work[_xi0] = ""
+                    changed = True
+            if changed:
+                work = [l for l in work if l]
 
     # Pass 1: Canonicalize extractelement / insertelement constant i32 indices to i64
     for i, l in enumerate(work):
@@ -4072,6 +4127,7 @@ def _run_mali_ic_once(ir_text: str, allow_bc_commute: bool = True, after_pilot: 
     _use_2i = _count_uses(new_work)
     _sel_h_2i: dict[str, tuple[int, str, str, str]] = {}
     _lshr_2i: dict[str, tuple[int, str, int]] = {}
+    _and_i32_2i: dict[str, tuple[int, str, int]] = {}
     _zext_i32_i64_2i: dict[str, tuple[int, str]] = {}
     _zext_i16_i32_2i: dict[str, tuple[int, str]] = {}
     _mul_i32_2i: dict[str, tuple[int, str, str]] = {}
@@ -4095,6 +4151,10 @@ def _run_mali_ic_once(ir_text: str, allow_bc_commute: bool = True, after_pilot: 
         _mls2 = re.match(r"^(%[a-zA-Z0-9_.]+)\s*=\s*lshr(?:\s+exact)?\s+i32\s+(%[a-zA-Z0-9_.]+),\s*(\d+)$", _s2i)
         if _mls2:
             _lshr_2i[_mls2.group(1)] = (_i2i, _mls2.group(2), int(_mls2.group(3)))
+            continue
+        _mand2 = re.match(r"^(%[a-zA-Z0-9_.]+)\s*=\s*and\s+i32\s+(%[a-zA-Z0-9_.]+),\s*(\d+)$", _s2i)
+        if _mand2:
+            _and_i32_2i[_mand2.group(1)] = (_i2i, _mand2.group(2), int(_mand2.group(3)))
             continue
         _mshl2 = re.match(r"^(%[a-zA-Z0-9_.]+)\s*=\s*shl(?:\s+(?:nuw|nsw))*\s+i32\s+%[a-zA-Z0-9_.]+,\s*(\d+)$", _s2i)
         if _mshl2:
@@ -4207,10 +4267,15 @@ def _run_mali_ic_once(ir_text: str, allow_bc_commute: bool = True, after_pilot: 
                 _2i_changed = True
                 changed = True
                 continue
-        # Rule 2a: sext i32 (lshr i32 %x, k>=1) to i64 -> zext i32 (lshr i32 %x, k) to i64
+        # Rule 2a: sext i32 %v to i64 -> zext i32 %v to i64 when sign bit of %v is known 0
+        # (lshr i32 %x, k>=1 OR and i32 %x, C with 0 <= C <= 0x7fffffff)
         _msx = re.match(r"^(%[a-zA-Z0-9_.]+)\s*=\s*sext\s+i32\s+(%[a-zA-Z0-9_.]+)\s+to\s+i64$", _s2i)
-        if _msx and _msx.group(2) in _lshr_2i and _lshr_2i[_msx.group(2)][2] >= 1:
+        if _msx and (
+            (_msx.group(2) in _lshr_2i and _lshr_2i[_msx.group(2)][2] >= 1)
+            or (_msx.group(2) in _and_i32_2i and 0 <= _and_i32_2i[_msx.group(2)][2] <= 0x7FFFFFFF)
+        ):
             new_work[_i2i] = f"  {_msx.group(1)} = zext i32 {_msx.group(2)} to i64"
+            _zext_i32_i64_2i[_msx.group(1)] = (_i2i, _msx.group(2))
             _2i_changed = True
             changed = True
             continue
@@ -4226,6 +4291,18 @@ def _run_mali_ic_once(ir_text: str, allow_bc_commute: bool = True, after_pilot: 
                     if _use_2i.get(_lsreg, 0) == 1:
                         new_work[_lsi] = ""
                     new_work[_i2i] = f"  {_shd} = zext i32 {_xorig} to i64"
+                    _2i_changed = True
+                    changed = True
+                    continue
+            # InstCombinerImpl::EvaluateInDifferentType (0x22b1850):
+            # shl i64 (zext i32 (and i32 %x, (1<<(32-K))-1) to i64), K -> shl i32 %x, K + zext i32 to i64
+            if _lsreg in _and_i32_2i and 1 <= _k64 <= 31 and _use_2i.get(_zreg, 0) == 1 and _use_2i.get(_lsreg, 0) == 1:
+                _andi, _xorig, _andc = _and_i32_2i[_lsreg]
+                if _andc == ((1 << (32 - _k64)) - 1):
+                    _sh32 = f"%_edt_{_i2i}"
+                    new_work[_andi] = ""
+                    new_work[_zi] = ""
+                    new_work[_i2i] = f"  {_sh32} = shl i32 {_xorig}, {_k64}\n  {_shd} = zext i32 {_sh32} to i64"
                     _2i_changed = True
                     changed = True
                     continue
@@ -6529,6 +6606,65 @@ def _run_mali_ic_once(ir_text: str, allow_bc_commute: bool = True, after_pilot: 
             changed = True
 
     new_work = [sub for ln in new_work for sub in ln.split('\n') if sub]
+
+    # (h1z) Fold `icmp eq/ne i32 (xor i32 (and i32 %A, %S), %S), 0` where `%S = sext i1 %C to i32`
+    #       (from `and (xor %A, -1), (sext i1 %C to i32) == 0`):
+    #       `(%A & sext(C)) ^ sext(C) == 0` <=> `!C || (%A == -1)`.
+    _uses_h1z = _count_uses(new_work)
+    _sext_i1_h1z: dict[str, tuple[int, str]] = {}
+    _icmp_h1z: dict[str, tuple[int, str, str, str, str]] = {}
+    _and_h1z: dict[str, tuple[int, str, str]] = {}
+    _xor_h1z: dict[str, tuple[int, str, str]] = {}
+    _icmp_inv_h1z = {
+        "eq": "ne", "ne": "eq", "slt": "sge", "sge": "slt",
+        "sgt": "sle", "sle": "sgt", "ult": "uge", "uge": "ult",
+        "ugt": "ule", "ule": "ugt",
+    }
+    _h1z_changed = False
+    for _iz, _lz in enumerate(new_work):
+        _sz = _lz.strip()
+        _micz = re.match(r"^(%[a-zA-Z0-9_.]+)\s*=\s*icmp\s+(\w+)\s+(i\d+)\s+([^,]+),\s*(.+)$", _sz)
+        if _micz:
+            _dstz, _predz, _tyz, _az, _bz = _micz.group(1), _micz.group(2), _micz.group(3), _micz.group(4).strip(), _micz.group(5).strip()
+            _icmp_h1z[_dstz] = (_iz, _predz, _tyz, _az, _bz)
+            if _predz in ("eq", "ne") and _tyz == "i32" and _bz == "0" and _az in _xor_h1z and _uses_h1z.get(_az, 0) == 1:
+                _xi, _xa, _xb = _xor_h1z[_az]
+                _sreg = _xb if (_xb in _sext_i1_h1z and _xa in _and_h1z) else (_xa if (_xa in _sext_i1_h1z and _xb in _and_h1z) else None)
+                _areg = _xa if _sreg == _xb else _xb
+                if _sreg is not None and _uses_h1z.get(_sreg, 0) == 2 and _uses_h1z.get(_areg, 0) == 1:
+                    _ai, _aa, _ab = _and_h1z[_areg]
+                    if _aa == _sreg or _ab == _sreg:
+                        _other = _ab if _aa == _sreg else _aa
+                        _si, _creg = _sext_i1_h1z[_sreg]
+                        if _creg in _icmp_h1z and _uses_h1z.get(_creg, 0) == 1:
+                            _ci, _cpred, _cty, _ca, _cb = _icmp_h1z[_creg]
+                            if _cpred in _icmp_inv_h1z:
+                                new_work[_si] = ""
+                                new_work[_ai] = ""
+                                new_work[_xi] = ""
+                                _eqm1 = f"%_h1z_{_iz}"
+                                if _predz == "eq":
+                                    new_work[_ci] = f"  {_creg} = icmp {_icmp_inv_h1z[_cpred]} {_cty} {_ca}, {_cb}"
+                                    new_work[_iz] = f"  {_eqm1} = icmp eq i32 {_other}, -1\n  {_dstz} = or i1 {_creg}, {_eqm1}"
+                                else:
+                                    new_work[_iz] = f"  {_eqm1} = icmp ne i32 {_other}, -1\n  {_dstz} = and i1 {_creg}, {_eqm1}"
+                                _h1z_changed = True
+                                changed = True
+            continue
+        _msxz = re.match(r"^(%[a-zA-Z0-9_.]+)\s*=\s*sext\s+i1\s+(%[a-zA-Z0-9_.]+)\s+to\s+i32$", _sz)
+        if _msxz:
+            _sext_i1_h1z[_msxz.group(1)] = (_iz, _msxz.group(2))
+            continue
+        _mandz = re.match(r"^(%[a-zA-Z0-9_.]+)\s*=\s*and\s+i32\s+(%[a-zA-Z0-9_.]+),\s*(%[a-zA-Z0-9_.]+)$", _sz)
+        if _mandz:
+            _and_h1z[_mandz.group(1)] = (_iz, _mandz.group(2), _mandz.group(3))
+            continue
+        _mxorz = re.match(r"^(%[a-zA-Z0-9_.]+)\s*=\s*xor\s+i32\s+(%[a-zA-Z0-9_.]+),\s*(%[a-zA-Z0-9_.]+)$", _sz)
+        if _mxorz:
+            _xor_h1z[_mxorz.group(1)] = (_iz, _mxorz.group(2), _mxorz.group(3))
+            continue
+    if _h1z_changed:
+        new_work = [sub for ln in new_work for sub in ln.split("\n") if sub]
 
     # (h2) InstCombinerImpl::visitSelectInst / visitBranchInst / foldAndOfICmps:
     #   - select(xor(c, true), a, b) -> select(c, b, a)

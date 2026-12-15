@@ -1341,6 +1341,7 @@ def run_gvn_pass(ir_text: str, *, block_scan_limit: Optional[int] = 100) -> tupl
     # upstream worklist insertion order in PREPred and immediately after PN in PhiBB.
     pre_cands: list[tuple] = []
     fadd_nsz_re = re.compile(r"^(fadd\s+(?:[a-z]+\s+)*)(float|half)\s+(%\d+),\s*(%\d+|[-+]?\d+\.\d+e[+-]\d+|0x[0-9A-Fa-f]+)$")
+    add_i32_const_re = re.compile(r"^(add\s+(?:(?:nsw|nuw)\s+)*)(i32)\s+(%\d+),\s*(-?\d+)$")
     fneg_re_pre = re.compile(r"^(fneg\s+(?:[a-z]+\s+)*)(float|half)\s+(%\d+)$")
     # Also track single-use fneg(phi) -> fadd(fneg, const) chains
     fneg_of_phi: dict[str, tuple[str, str, str, str]] = {}
@@ -1362,6 +1363,22 @@ def run_gvn_pass(ir_text: str, *, block_scan_limit: Optional[int] = 100) -> tupl
             if mneg and mneg.group(3) in phi_defs_pre and reg_uses_pre.get(r_p, 0) == 1:
                 fneg_of_phi[r_p] = (bl_p, mneg.group(1), mneg.group(2), mneg.group(3))
                 continue
+            m_add = add_i32_const_re.match(rhs_p)
+            if m_add:
+                add_pfx, ity_p, phi_op, imm_s = m_add.group(1), m_add.group(2), m_add.group(3), m_add.group(4)
+                if phi_op in phi_defs_pre:
+                    phi_bb, pty_p, pairs_p = phi_defs_pre[phi_op]
+                    if pty_p == ity_p and len(pairs_p) >= 2 and phi_bb in dom_pre.get(bl_p, set()) and bl_p != phi_bb:
+                        const_preds = [(v, pl) for v, pl in pairs_p if re.fullmatch(r"-?\d+", v)]
+                        nonconst_preds = [(v, pl) for v, pl in pairs_p if not re.fullmatch(r"-?\d+", v)]
+                        if len(nonconst_preds) == 1 and len(const_preds) >= 1:
+                            nc_val, nc_pred = nonconst_preds[0]
+                            if nc_val.startswith("%") and nc_pred in by_lbl_pre:
+                                # Only hoist when nc_pred is not dominated by bl_p (avoid hoisting into a block we dominate)
+                                # and critical-edge split is safe (not an unreachable/self-edge to phi_bb).
+                                if bl_p not in dom_pre.get(nc_pred, set()):
+                                    pre_cands.append(("add_const", bl_p, r_p, add_pfx, ity_p, imm_s, phi_op, phi_bb, nc_pred, pairs_p, "", ""))
+                                    continue
             mf_p = fadd_nsz_re.match(rhs_p)
             if not mf_p:
                 continue
@@ -1404,10 +1421,49 @@ def run_gvn_pass(ir_text: str, *, block_scan_limit: Optional[int] = 100) -> tupl
     if pre_cands:
         pre_next_id = max(split_counter, 900000)
         pre_repls: dict[str, str] = {}
+        split_edge_map: dict[tuple[str, str], str] = {}
         while pre_cands:
             kind_p, bl_p, orig_reg, op_pfx, fty_p, inv_op, phi_op, phi_bb, nz_pred, pairs_p, neg_reg, neg_pfx = pre_cands.pop()
             nz_val = next(v for v, pl in pairs_p if pl == nz_pred)
-            p_idx = by_lbl_pre[nz_pred]
+            target_pred = nz_pred
+            if succ_counts_pre.get(nz_pred, 2) > 1:
+                edge_key = (nz_pred, phi_bb)
+                if edge_key in split_edge_map:
+                    target_pred = split_edge_map[edge_key]
+                else:
+                    # SplitCriticalEdge(nz_pred -> phi_bb): insert new split block immediately before phi_bb
+                    split_lbl = str(pre_next_id)
+                    pre_next_id += 1
+                    split_edge_map[edge_key] = split_lbl
+                    target_pred = split_lbl
+                    # Rewrite nz_pred's terminator edge label %phi_bb -> %split_lbl
+                    np_idx = by_lbl_pre[nz_pred]
+                    np_lbl, np_hdr, np_insns = blocks[np_idx]
+                    np_term = re.sub(rf"label %{re.escape(phi_bb)}\b", f"label %{split_lbl}", np_insns[-1])
+                    blocks[np_idx] = (np_lbl, np_hdr, np_insns[:-1] + [np_term])
+                    # Rewrite phi_bb header and all existing PHIs in phi_bb: %nz_pred -> %split_lbl
+                    pb_idx0 = by_lbl_pre[phi_bb]
+                    pb_lbl0, pb_hdr0, pb_insns0 = blocks[pb_idx0]
+                    if pb_hdr0 is not None:
+                        m_preds = re.search(r"(;\s*preds\s*=\s*)(.*)$", pb_hdr0)
+                        if m_preds:
+                            plist = [p.strip() for p in m_preds.group(2).split(",") if p.strip()]
+                            plist = [p for p in plist if p != f"%{nz_pred}"]
+                            plist.insert(0, f"%{split_lbl}")
+                            pb_hdr0 = pb_hdr0[: m_preds.start()] + m_preds.group(1) + ", ".join(plist)
+                        else:
+                            pb_hdr0 = re.sub(rf"%{re.escape(nz_pred)}\b", f"%{split_lbl}", pb_hdr0)
+                    pb_insns0 = [
+                        re.sub(rf",\s*%{re.escape(nz_pred)}\s*\]", f", %{split_lbl} ]", x) if " = phi " in x else x
+                        for x in pb_insns0
+                    ]
+                    blocks[pb_idx0] = (pb_lbl0, pb_hdr0, pb_insns0)
+                    # Insert split block right before phi_bb
+                    split_hdr = f"{split_lbl}:                                               ; preds = %{nz_pred}"
+                    blocks.insert(pb_idx0, (split_lbl, split_hdr, [f"br label %{phi_bb}"]))
+                    by_lbl_pre = {lbl: bi for bi, (lbl, _, _) in enumerate(blocks)}
+                    succ_counts_pre[split_lbl] = 1
+            p_idx = by_lbl_pre[target_pred]
             pl_lbl, pl_hdr, pl_insns = blocks[p_idx]
             if kind_p == "fneg_fadd":
                 new_neg_reg = f"%{pre_next_id}"
@@ -1417,6 +1473,11 @@ def run_gvn_pass(ir_text: str, *, block_scan_limit: Optional[int] = 100) -> tupl
                 new_neg_ins = f"{new_neg_reg} = {neg_pfx}{fty_p} {nz_val}"
                 new_op_ins = f"{new_op_reg} = {op_pfx}{fty_p} {new_neg_reg}, {inv_op}"
                 blocks[p_idx] = (pl_lbl, pl_hdr, pl_insns[:-1] + [new_neg_ins, new_op_ins, pl_insns[-1]])
+            elif kind_p == "add_const":
+                new_op_reg = f"%{pre_next_id}"
+                pre_next_id += 1
+                new_op_ins = f"{new_op_reg} = {op_pfx}{fty_p} {nz_val}, {inv_op}"
+                blocks[p_idx] = (pl_lbl, pl_hdr, pl_insns[:-1] + [new_op_ins, pl_insns[-1]])
             else:
                 new_op_reg = f"%{pre_next_id}"
                 pre_next_id += 1
@@ -1425,10 +1486,19 @@ def run_gvn_pass(ir_text: str, *, block_scan_limit: Optional[int] = 100) -> tupl
             # Insert new PHI right after phi_op in phi_bb
             new_phi_reg = f"%{pre_next_id}"
             pre_next_id += 1
-            new_pairs = [
-                f"[ {new_op_reg}, %{pl} ]" if pl == nz_pred else f"[ {inv_op}, %{pl} ]"
-                for _, pl in pairs_p
-            ]
+            if kind_p == "add_const":
+                imm_v = int(inv_op)
+                new_pairs = [
+                    f"[ {new_op_reg}, %{target_pred} ]"
+                    if pl == nz_pred
+                    else f"[ {((int(v) + imm_v + (1 << 31)) % (1 << 32)) - (1 << 31)}, %{pl} ]"
+                    for v, pl in pairs_p
+                ]
+            else:
+                new_pairs = [
+                    f"[ {new_op_reg}, %{target_pred} ]" if pl == nz_pred else f"[ {inv_op}, %{pl} ]"
+                    for _, pl in pairs_p
+                ]
             new_phi_ins = f"{new_phi_reg} = phi {fty_p} {', '.join(new_pairs)}"
             pb_idx = by_lbl_pre[phi_bb]
             pb_lbl, pb_hdr, pb_insns = blocks[pb_idx]

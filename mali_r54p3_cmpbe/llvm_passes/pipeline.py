@@ -175,6 +175,142 @@ def _run_mali_loop_schedule(ir_text: str) -> tuple[str, bool]:
 
     changed = False
     tmp_id = 0
+
+    def _rebuild_cfg():
+        _bo = [b[0] for b in blocks]
+        _bl = {b[0]: idx for idx, b in enumerate(blocks)}
+        _pr: dict[str, list[str]] = {b[0]: [] for b in blocks}
+        _su: dict[str, list[str]] = {b[0]: [] for b in blocks}
+        for _l, _, _ins in blocks:
+            if not _ins:
+                continue
+            for _t in re.findall(r"label\s+%([a-zA-Z0-9_.]+)", _ins[-1].strip()):
+                if _t in _bl:
+                    if _t not in _su[_l]:
+                        _su[_l].append(_t)
+                    if _l not in _pr[_t]:
+                        _pr[_t].append(_l)
+        return _bo, _bl, _pr, _su
+
+    # Step 1: LLVM LoopSimplifyPass (InsertPreheaderForLoop + RewriteLoopExitBlock)
+    # Run outer-to-inner (ascending header index) so preheaders and dedicated exit blocks
+    # match LLVM's FunctionToLoopPassAdaptor canonicalization.
+    for h_lbl, lbody in loops:
+        blk_order, by_lbl, preds, succs = _rebuild_cfg()
+        # 1a. InsertPreheaderForLoop: if loop has a single outside predecessor P whose
+        #     terminator has >1 successor (critical entry edge), split P -> h_lbl right after P.
+        out_preds = [p for p in preds.get(h_lbl, []) if p not in lbody]
+        if len(out_preds) == 1:
+            p_lbl = out_preds[0]
+            if len(succs.get(p_lbl, [])) > 1:
+                tmp_id += 1
+                ph_lbl = str(900000 + tmp_id)
+                p_idx = by_lbl[p_lbl]
+                # Rewrite P's terminator target %h_lbl -> %ph_lbl
+                p_ins = list(blocks[p_idx][2])
+                p_ins[-1] = re.sub(
+                    rf"label\s+%{re.escape(h_lbl)}(?![a-zA-Z0-9_.])",
+                    f"label %{ph_lbl}",
+                    p_ins[-1],
+                )
+                blocks[p_idx] = (blocks[p_idx][0], blocks[p_idx][1], p_ins)
+                # Insert preheader immediately after P (LLVM SplitCriticalEdge placement)
+                blocks.insert(p_idx + 1, (ph_lbl, f"{ph_lbl}: ; preds = %{p_lbl}", [f"  br label %{h_lbl}"]))
+                # Update h_lbl's ; preds = and PHIs: %p_lbl -> %ph_lbl
+                _, by_lbl, _, _ = _rebuild_cfg()
+                h_idx = by_lbl[h_lbl]
+                h_hdr = blocks[h_idx][1]
+                if h_hdr:
+                    h_hdr = re.sub(rf"%{re.escape(p_lbl)}(?![a-zA-Z0-9_.])", f"%{ph_lbl}", h_hdr)
+                h_ins = []
+                for ins in blocks[h_idx][2]:
+                    if "= phi " in ins:
+                        ins = re.sub(rf",\s*%{re.escape(p_lbl)}(?![a-zA-Z0-9_.])", f", %{ph_lbl}", ins)
+                    h_ins.append(ins)
+                blocks[h_idx] = (h_lbl, h_hdr, h_ins)
+                changed = True
+
+        # 1b. RewriteLoopExitBlock: if an exit block E has both in-loop and out-of-loop preds,
+        #     split the in-loop predecessors into a dedicated exit block immediately before E.
+        blk_order, by_lbl, preds, succs = _rebuild_cfg()
+        non_ded_exits: list[tuple[str, list[str]]] = []
+        seen_e: set[str] = set()
+        for b in blk_order:
+            if b not in lbody:
+                continue
+            for e_lbl in succs.get(b, []):
+                if e_lbl not in lbody and e_lbl not in seen_e:
+                    e_in = [ep for ep in preds.get(e_lbl, []) if ep in lbody]
+                    e_out = [ep for ep in preds.get(e_lbl, []) if ep not in lbody]
+                    if e_in and e_out:
+                        seen_e.add(e_lbl)
+                        non_ded_exits.append((e_lbl, e_in))
+        for e_lbl, e_in in non_ded_exits:
+            blk_order, by_lbl, preds, succs = _rebuild_cfg()
+            tmp_id += 1
+            de_lbl = str(900000 + tmp_id)
+            e_idx = by_lbl[e_lbl]
+            # Rewrite each in-loop pred's terminator: label %e_lbl -> label %de_lbl
+            for ep in e_in:
+                ep_idx = by_lbl[ep]
+                ep_ins = list(blocks[ep_idx][2])
+                ep_ins[-1] = re.sub(
+                    rf"label\s+%{re.escape(e_lbl)}(?![a-zA-Z0-9_.])",
+                    f"label %{de_lbl}",
+                    ep_ins[-1],
+                )
+                blocks[ep_idx] = (blocks[ep_idx][0], blocks[ep_idx][1], ep_ins)
+            # Split PHIs in e_lbl: move in-loop incoming pairs to de_lbl
+            de_ins: list[str] = []
+            new_e_ins: list[str] = []
+            e_in_set = set(e_in)
+            for ins in blocks[e_idx][2]:
+                mp = re.match(r"^(\s*)(%[a-zA-Z0-9_.]+)\s*=\s*phi\s+(\S+)\s+(.+)$", ins)
+                if mp:
+                    indent, dst, pty, rest = mp.groups()
+                    pairs = re.findall(r"\[\s*([^,\]]+?)\s*,\s*%([a-zA-Z0-9_.]+)\s*\]", rest)
+                    in_pairs = [(v.strip(), pb) for v, pb in pairs if pb in e_in_set]
+                    out_pairs = [(v.strip(), pb) for v, pb in pairs if pb not in e_in_set]
+                    if in_pairs:
+                        tmp_id += 1
+                        de_phi = f"%_lcssa_{tmp_id}"
+                        in_str = ", ".join(f"[ {v}, %{pb} ]" for v, pb in in_pairs)
+                        de_ins.append(f"  {de_phi} = phi {pty} {in_str}")
+                        out_str = ", ".join(f"[ {v}, %{pb} ]" for v, pb in out_pairs + [(de_phi, de_lbl)])
+                        new_e_ins.append(f"{indent}{dst} = phi {pty} {out_str}")
+                        continue
+                new_e_ins.append(ins)
+            de_ins.append(f"  br label %{e_lbl}")
+            # Update e_lbl header preds: prepend %de_lbl and drop e_in preds (LLVM SplitBlockPredecessors order)
+            e_hdr = blocks[e_idx][1]
+            if e_hdr:
+                mp_hdr = re.search(r";\s*preds\s*=\s*(.+)$", e_hdr)
+                if mp_hdr:
+                    old_ps = [x.strip().lstrip("%") for x in mp_hdr.group(1).split(",") if x.strip()]
+                    kept_ps = [x for x in old_ps if x not in e_in_set]
+                    new_ps = [de_lbl] + kept_ps
+                    e_hdr = f"{e_lbl}: ; preds = " + ", ".join(f"%{x}" for x in new_ps)
+            blocks[e_idx] = (e_lbl, e_hdr, new_e_ins)
+            de_hdr = f"{de_lbl}: ; preds = " + ", ".join(f"%{x}" for x in e_in)
+            blocks.insert(e_idx, (de_lbl, de_hdr, de_ins))
+            changed = True
+
+    if changed:
+        blk_order, by_lbl, preds, succs = _rebuild_cfg()
+        all_set = set(blk_order)
+        dom = {blk_order[0]: {blk_order[0]}}
+        for lbl in blk_order[1:]:
+            dom[lbl] = set(all_set)
+        dch = True
+        while dch:
+            dch = False
+            for lbl in blk_order[1:]:
+                ps = [p for p in preds[lbl] if p in dom]
+                nd = (set.intersection(*(dom[p] for p in ps)) | {lbl}) if ps else {lbl}
+                if nd != dom[lbl]:
+                    dom[lbl] = nd
+                    dch = True
+
     for _, lbody in loops:
         # Find dedicated single-pred exit blocks (exit not in lbody, sole pred in lbody)
         exit_blks: list[tuple[str, str]] = []
@@ -190,7 +326,7 @@ def _run_mali_loop_schedule(ir_text: str) -> tuple[str, bool]:
         _, _, e_insns = blocks[e_idx]
         already_closed = set()
         for ins in e_insns:
-            mp = re.match(r"^%\d+\s*=\s*phi\s+\S+\s+\[\s*(%\d+),\s*%" + re.escape(exit_pred) + r"\s*\]$", ins.strip())
+            mp = re.match(r"^%[a-zA-Z0-9_.]+\s*=\s*phi\s+\S+\s+\[\s*(%[a-zA-Z0-9_.]+),\s*%" + re.escape(exit_pred) + r"\s*\]$", ins.strip())
             if mp:
                 already_closed.add(mp.group(1))
 

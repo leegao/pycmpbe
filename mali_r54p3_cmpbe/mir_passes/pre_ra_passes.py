@@ -1570,6 +1570,48 @@ def run_valhall_machine_optimize_node(mir_text: str) -> tuple[str, bool]:
                     new_instrs.append(mi)
                 bb.instrs = new_instrs
 
+        # 4. Cancel double bitwise negation `NOT_i32(NOT_i32(%x))` -> `%x` and erase dead NOT_i32s.
+        not_src: dict[int, MachineOperand] = {}
+        for bb in mf.blocks:
+            for mi in bb.instrs:
+                if (
+                    mi.opcode == "NOT_i32"
+                    and mi.defs
+                    and mi.defs[0].vreg is not None
+                    and len(mi.uses) >= 3
+                    and mi.uses[0].kind == "vreg"
+                    and mi.uses[0].vreg is not None
+                    and not mi.uses[0].subreg
+                    and mi.uses[1].kind == "imm" and mi.uses[1].imm == 0
+                    and mi.uses[2].kind == "imm" and mi.uses[2].imm == 0
+                ):
+                    not_src[mi.defs[0].vreg] = mi.uses[0]
+
+        double_not: dict[int, MachineOperand] = {
+            dst_v: not_src[src_op.vreg]
+            for dst_v, src_op in not_src.items()
+            if src_op.vreg in not_src
+        }
+        if double_not:
+            for bb in mf.blocks:
+                for mi in bb.instrs:
+                    for idx, u in enumerate(mi.uses):
+                        if u.kind == "vreg" and u.vreg in double_not and not u.subreg:
+                            rep = double_not[u.vreg].clone()
+                            rep.is_kill = False
+                            mi.uses[idx] = rep
+                            iter_changed = True
+            for _ in range(2):
+                post_uses = _vreg_use_counts(mf)
+                for bb in mf.blocks:
+                    new_instrs = []
+                    for mi in bb.instrs:
+                        if mi.opcode == "NOT_i32" and mi.defs and mi.defs[0].vreg in not_src and post_uses.get(mi.defs[0].vreg, 0) == 0:
+                            iter_changed = True
+                            continue
+                        new_instrs.append(mi)
+                    bb.instrs = new_instrs
+
         if not iter_changed:
             break
         changed = True
@@ -2790,10 +2832,15 @@ def run_valhall_peephole_optimizer(mir_text: str) -> tuple[str, bool]:
             "ICMP_s32": "CSEL_s32",
             "FCMP_f32": "CSEL_f32",
         }
+        _CMP_TO_CSEL_HALF = {
+            "ICMP_u32": "CSEL_HXXHH_u32",
+            "ICMP_s32": "CSEL_HXXHH_s32",
+            "FCMP_f32": "CSEL_HXXHH_f32",
+        }
         for bb in mf.blocks:
             for mi in bb.instrs:
                 if (
-                    mi.opcode in ("CSEL_v2u16", "CSEL_u32", "CSEL_s32")
+                    mi.opcode in ("CSEL_v2u16", "CSEL_HHHHH_v2u16", "CSEL_u32", "CSEL_s32")
                     and len(mi.uses) == 9
                     and mi.uses[0].kind == "vreg"
                     and mi.uses[0].vreg in cmp_defs
@@ -2805,7 +2852,10 @@ def run_valhall_peephole_optimizer(mir_text: str) -> tuple[str, bool]:
                     cmp_v = mi.uses[0].vreg
                     cmp_mi = cmp_defs[cmp_v]
                     new_cc = cmp_mi.uses[4].imm - 0x06F80001
-                    mi.opcode = _CMP_TO_CSEL[cmp_mi.opcode]
+                    if mi.opcode == "CSEL_HHHHH_v2u16":
+                        mi.opcode = _CMP_TO_CSEL_HALF[cmp_mi.opcode]
+                    else:
+                        mi.opcode = _CMP_TO_CSEL[cmp_mi.opcode]
                     mi.uses[0] = cmp_mi.uses[0].clone()
                     mi.uses[1] = cmp_mi.uses[1].clone()
                     mi.uses[2] = cmp_mi.uses[2].clone()
@@ -2875,7 +2925,7 @@ _SMALL_CONST_FOLDABLE_OPS = frozenset({
     "FCMP_f32", "FCMP_AND_f32", "FCMP_OR_f32",
     "ICMP_s32", "ICMP_u32", "ICMP_AND_s32", "ICMP_AND_u32", "ICMP_OR_s32", "ICMP_OR_u32", "ICMP_OR_HHHH_v2u16", "ICMP_AND_HHHH_v2u16",
     "DISCARD_f32", "ATEST_XXHX",
-    "LEA_ATTR", "LEA_ATTR_IMM", "CSEL_f32", "CSEL_u32", "CSEL_s32", "CSEL_v2u16",
+    "LEA_ATTR", "LEA_ATTR_IMM", "CSEL_f32", "CSEL_u32", "CSEL_s32", "CSEL_v2u16", "CSEL_HXXHH_u32", "CSEL_HXXHH_s32", "CSEL_HXXHH_f32",
     "LD_PKA_i8", "LD_PKA_i16", "LD_PKA_i32", "LD_PKA_i64", "LD_PKA_i96", "LD_PKA_i128",
     "IADD_XHX_u32", "ICMP_HHH_v4u8",
 })
@@ -3286,7 +3336,7 @@ def run_valhall_small_constant_propagation(mir_text: str) -> tuple[str, bool]:
                     mi.uses[0] = MachineOperand(kind="imm", imm=0, text="0")
                     changed = True
                 continue
-            if mi.opcode in ("CSEL_f32", "CSEL_u32", "CSEL_s32") and len(mi.uses) == 9:
+            if mi.opcode in ("CSEL_f32", "CSEL_u32", "CSEL_s32", "CSEL_HXXHH_f32", "CSEL_HXXHH_u32", "CSEL_HXXHH_s32") and len(mi.uses) == 9:
                 if mi.opcode == "CSEL_f32":
                     _csel_consts = {
                         0, 0xFFFFFFFF, 0x3F800000, 0x40000000, 0xBF800000,
@@ -3595,11 +3645,16 @@ def run_valhall_global_const_prop(mir_text: str) -> tuple[str, bool]:
     # partner's adjacent 64-bit half-slot (if free) or evicts the first member to a fresh
     # aligned ($ur2k, $ur2k+1) pair (placing second->even, first->odd) and frees the old slot.
     pair_other: dict[int, int] = {}
+    pair_partners: dict[int, list[int]] = {}
     for c_a, c_b in fau_pair_groups:
         if c_a not in pair_other:
             pair_other[c_a] = c_b
         if c_b not in pair_other:
             pair_other[c_b] = c_a
+        if c_b not in pair_partners.setdefault(c_a, []):
+            pair_partners[c_a].append(c_b)
+        if c_a not in pair_partners.setdefault(c_b, []):
+            pair_partners[c_b].append(c_a)
 
     # ValhallGlobalConstProp runs two iterations (`0x1e8a4b0`):
     # Pass 1 promotes only fully-foldable constants (every use replaced, MOV_IMM erased);
@@ -3618,6 +3673,20 @@ def run_valhall_global_const_prop(mir_text: str) -> tuple[str, bool]:
         0 if (item[0] or foldable_uses.get(item[1], 0) >= total_vreg_uses.get(item[1], 0)) else 1,
         -vreg_score.get(item[1], 0),
     ))
+
+    # Record the first foldable use MI id per constant value in program order so we know
+    # whether a constant's first use is paired (allocates aligned pair directly, e.g. d3b3de2c)
+    # or unpaired (allocates single slot first, then pair if adj slot is occupied, e.g. d1295a47).
+    cval_first_use_mi: dict[int, int] = {}
+    for bb in mf.blocks:
+        for mi in bb.instrs:
+            if mi.opcode in ("REG_SEQUENCE", "PHI"):
+                continue
+            for u in mi.uses:
+                if u.kind == "vreg" and u.vreg in imm_defs:
+                    cv = imm_defs[u.vreg]
+                    if cv not in cval_first_use_mi:
+                        cval_first_use_mi[cv] = id(mi)
 
     # Count total foldable uses per constant value to distinguish evictable vs shared constants.
     cval_total_uses: dict[int, int] = {}
@@ -3657,8 +3726,14 @@ def run_valhall_global_const_prop(mir_text: str) -> tuple[str, bool]:
                             # ($ur2k = new const, $ur2k+1 = cloned partner) for the paired MIs only.
                             # If cval itself also has non-paired uses, allocate its own single slot
                             # first so non-paired uses do not steal the aligned pair's even slot.
+                            # In program-order use processing: if cval's first use is unpaired
+                            # (e.g. d1295a47 %1107), it allocates a single slot first and then
+                            # allocates a pair if the adjacent half-slot is occupied; if its first
+                            # use is already paired (e.g. d3b3de2c %1929), it allocates the aligned
+                            # pair directly and subsequent unpaired uses reuse $ur2k.
+                            first_use_paired = cval_first_use_mi.get(cval) in pair_mis
                             cval_has_external_uses = cval_total_uses.get(cval, 0) > len(pair_mis)
-                            if cval_has_external_uses:
+                            if cval_has_external_uses and not first_use_paired:
                                 u_single = _alloc_ur32()
                                 if u_single is None:
                                     continue
@@ -3698,6 +3773,27 @@ def run_valhall_global_const_prop(mir_text: str) -> tuple[str, bool]:
                                         vreg_to_ur[prev_v] = f"$uh{2 * int(u_odd[3:])}"
                                     else:
                                         vreg_to_ur[prev_v] = u_odd
+                    # Handle any additional FAU pair partners of cval that are already allocated
+                    # (e.g. a constant paired with two distinct partners across two CSELs).
+                    for extra_other in pair_partners.get(cval, ()):
+                        if extra_other == other:
+                            continue
+                        if extra_other not in const_to_ur or not const_to_ur[extra_other].startswith("$ur"):
+                            continue
+                        extra_mis = fau_pair_mi_ids.get(frozenset((cval, extra_other)), set())
+                        if not extra_mis:
+                            continue
+                        c_slot = int(const_to_ur[cval][3:]) if const_to_ur.get(cval, "").startswith("$ur") else -1
+                        e_slot = int(const_to_ur[extra_other][3:])
+                        if c_slot >= 0 and (c_slot ^ 1) == e_slot:
+                            continue
+                        extra_pair = _alloc_ur_pair()
+                        if extra_pair is None:
+                            continue
+                        u_ev, u_od = extra_pair
+                        for mid in extra_mis:
+                            pair_clone_ur[(mid, cval)] = u_ev
+                            pair_clone_ur[(mid, extra_other)] = u_od
                 else:
                     ur_str = _alloc_ur32()
                     if ur_str is None:

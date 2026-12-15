@@ -1639,8 +1639,11 @@ class ValhallDAGToDAGISel:
                 # DAGCombiner::visitFMA: fma(a, fsub(C, x), fneg(c)) -> fneg(fma(a, fadd(x, -C), c))
                 # (and symmetric fma(fsub(C, x), b, fneg(c)) -> fneg(fma(fadd(x, -C), b, c)))
                 a2_i = self.fn.inst_by_lhs.get(a2) if (a2.startswith("%") and self.val_bb.get(a2, self.cur_bb_idx) == self.cur_bb_idx) else None
+                # DAGCombiner::visitFMA (0x25eed80) -> TLI.getNegatedExpression(N) (0x26bc640)
+                # requires hasNUsesOfValue(1) on the FMA node itself before hoisting FNEG.
                 if (
-                    a2_i and a2_i.opcode == "fneg"
+                    self.use_counts.get(inst.lhs, 0) == 1
+                    and a2_i and a2_i.opcode == "fneg"
                     and a2 not in self.val_vreg
                     and self.use_counts.get(a2, 0) == 1
                 ):
@@ -2287,11 +2290,12 @@ class ValhallDAGToDAGISel:
             if m:
                 sv = self._lower_val(mbb, m.group(1))
                 v_out = self.mf.new_vreg("gpregs")
+                sv_rc = self.mf.vreg_classes.get(sv, "gp16regs")
                 self._emit(
                     mbb,
                     "F16_TO_F32_XH",
                     [_vreg_op(v_out, "gpregs", is_def=True)],
-                    [_vreg_op(sv, "gp16regs"), _imm_op(0), _imm_op(0)],
+                    [_vreg_op(sv, sv_rc), _imm_op(0), _imm_op(0)],
                 )
                 return v_out
 
@@ -3547,12 +3551,42 @@ class ValhallDAGToDAGISel:
             msel_h = re.match(r"^select\s+i1\s+([^,]+),\s+half\s+([^,]+),\s+half\s+(.+)$", inst.raw_rhs)
             if msel_h:
                 cv = self._lower_val(mbb, msel_h.group(1).strip())
-                tv = self._lower_val(mbb, msel_h.group(2).strip())
-                fv = self._lower_val(mbb, msel_h.group(3).strip())
-                v_out = self.mf.new_vreg("gp16regs")
+                c_rc = self.mf.vreg_classes.get(cv, "gpregs")
+                if c_rc == "gpregs":
+                    c16 = self.mf.new_vreg("gp16loregs")
+                    self._emit(
+                        mbb,
+                        "COPY",
+                        [_vreg_op(c16, "gp16loregs", is_def=True)],
+                        [_vreg_op(cv, "gpregs", subreg="halfreg_0")],
+                    )
+                    cv = c16
+                    c_rc = "gp16loregs"
+
+                def _lower_half_sel_op(tok: str) -> tuple[int, str]:
+                    tok = tok.strip()
+                    if tok.startswith("%"):
+                        v = self._lower_val(mbb, tok)
+                        return v, self.mf.vreg_classes.get(v, "gp16regs")
+                    h16 = _half_to_u16(tok)
+                    splat = h16 | (h16 << 16)
+                    if splat >= 0x80000000:
+                        splat -= 0x100000000
+                    v = self.mf.new_vreg("gp16loregs")
+                    self._emit(
+                        mbb,
+                        "MOV_IMM_HX_v2i16",
+                        [_vreg_op(v, "gp16loregs", is_def=True)],
+                        [_imm_op(splat), _imm_op(0), _imm_op(0)],
+                    )
+                    return v, "gp16loregs"
+
+                tv, t_rc = _lower_half_sel_op(msel_h.group(2))
+                fv, f_rc = _lower_half_sel_op(msel_h.group(3))
+                v_out = self.mf.new_vreg("gp16loregs")
                 self._emit(
-                    mbb, "CSEL_v2u16", [_vreg_op(v_out, "gp16regs", is_def=True)],
-                    [_vreg_op(cv, "gpregs"), _imm_op(0), _imm_op(0), _imm_op(0), _vreg_op(tv, "gp16regs"), _imm_op(0), _vreg_op(fv, "gp16regs"), _imm_op(0), _imm_op(235521)],
+                    mbb, "CSEL_HHHHH_v2u16", [_vreg_op(v_out, "gp16loregs", is_def=True)],
+                    [_vreg_op(cv, c_rc), _imm_op(0), _imm_op(0), _imm_op(0), _vreg_op(fv, f_rc), _imm_op(0), _vreg_op(tv, t_rc), _imm_op(0), _imm_op(94209)],
                 )
                 return v_out
 
@@ -4827,6 +4861,47 @@ class ValhallDAGToDAGISel:
                                         [_vreg_op(ua_v, "gpregs"), _imm_op(0), _vreg_op(ub_v, "gpregs"), _imm_op(0), _imm_op(221185)],
                                     )
                                     br_cc_noninv = 237569
+                            if cond_v is None and ci_br and ci_br.opcode == "and":
+                                m_and_ugt = re.match(r"^and\s+i1\s+(%\d+),\s+(%\d+)$", ci_br.raw_rhs)
+                                if m_and_ugt:
+                                    u1_ll, u2_ll = m_and_ugt.group(1), m_and_ugt.group(2)
+                                    u1_i = self.fn.inst_by_lhs.get(u1_ll)
+                                    u2_i = self.fn.inst_by_lhs.get(u2_ll)
+                                    if (
+                                        u1_i and u2_i
+                                        and u1_i.opcode == "fcmp" and u2_i.opcode == "fcmp"
+                                        and u1_ll in self.sunk_vals and self.val_bb.get(u1_ll) != bb_idx
+                                        and u2_ll in self.sunk_vals and self.val_bb.get(u2_ll) != bb_idx
+                                    ):
+                                        mu1 = re.match(r"^fcmp\s+(?:(?:" + "|".join(_LL_FLAGS) + r")\s+)*ugt\s+float\s+([^,]+),\s+(.+)$", u1_i.raw_rhs)
+                                        mu2 = re.match(r"^fcmp\s+(?:(?:" + "|".join(_LL_FLAGS) + r")\s+)*ugt\s+float\s+([^,]+),\s+(.+)$", u2_i.raw_rhs)
+                                        if mu1 and mu2:
+                                            # Match FCMP_AND_f32 operand order: lower RHS (u2) first, fold LHS (u1) into FCMP_OR_f32.
+                                            a1_s, b1_s = mu2.group(1).strip(), mu2.group(2).strip()
+                                            a2_s, b2_s = mu1.group(1).strip(), mu1.group(2).strip()
+                                            b1_v = self._lower_val(mbb, b1_s) if b1_s.startswith("%") else self._emit_mov_imm32(mbb, _float_to_u32(b1_s), is_fp=True)
+                                            a1_v = self._lower_val(mbb, a1_s) if a1_s.startswith("%") else self._emit_mov_imm32(mbb, _float_to_u32(a1_s), is_fp=True)
+                                            fc1_v = self.mf.new_vreg("gpregs")
+                                            self._emit(
+                                                mbb,
+                                                "FCMP_f32",
+                                                [_vreg_op(fc1_v, "gpregs", is_def=True)],
+                                                [_vreg_op(a1_v, "gpregs"), _imm_op(0), _vreg_op(b1_v, "gpregs"), _imm_op(0), _imm_op(117137410)],
+                                            )
+                                            n1_v = self.mf.new_vreg("gpregs")
+                                            self._emit(mbb, "NOT_i32", [_vreg_op(n1_v, "gpregs", is_def=True)], [_vreg_op(fc1_v, "gpregs"), _imm_op(0), _imm_op(0)])
+                                            n2_v = self.mf.new_vreg("gpregs")
+                                            self._emit(mbb, "NOT_i32", [_vreg_op(n2_v, "gpregs", is_def=True)], [_vreg_op(n1_v, "gpregs"), _imm_op(0), _imm_op(0)])
+                                            a2_v = self._lower_val(mbb, a2_s) if a2_s.startswith("%") else self._emit_mov_imm32(mbb, _float_to_u32(a2_s), is_fp=True)
+                                            b2_v = b1_v if b2_s == b1_s else (self._lower_val(mbb, b2_s) if b2_s.startswith("%") else self._emit_mov_imm32(mbb, _float_to_u32(b2_s), is_fp=True))
+                                            cond_v = self.mf.new_vreg("gpregs")
+                                            self._emit(
+                                                mbb,
+                                                "FCMP_OR_f32",
+                                                [_vreg_op(cond_v, "gpregs", is_def=True)],
+                                                [_vreg_op(a2_v, "gpregs"), _imm_op(0), _vreg_op(b2_v, "gpregs"), _imm_op(0), _vreg_op(n2_v, "gpregs"), _imm_op(0), _imm_op(117137410)],
+                                            )
+                                            br_cc_noninv = 237569
                             if cond_v is None:
                                 cond_v = self._lower_val(mbb, cond_ll)
                             self._flush_bb_exports(mbb, bb_idx)

@@ -288,7 +288,7 @@ def _burr_key(su: _SUnit, units: List[_SUnit], cur_cycle: int = 0) -> Tuple[int,
         -(1 if su.height > cur_cycle else 0),
         -su.height,
         su.depth,
-        -(0 if ((su.instrs[-1].opcode == "COPY" and not (su.instrs[-1].uses and su.instrs[-1].uses[0].subreg)) or su.instrs[-1].opcode in ("REG_SEQUENCE", "IMPLICIT_DEF")) else 1),
+        -_sched_latency(su.instrs[-1]),
         -su.node_queue_id,
     )
 
@@ -481,6 +481,8 @@ def schedule_mbb_bottom_up(
         chosen = units[chosen_idx]
         if chosen.is_virtual:
             chosen.sched_cycle = 0
+            if chosen.height < cycle:
+                chosen.height = cycle
         else:
             chosen.sched_cycle = 0 if (chosen.is_copy_to_reg and not chosen.is_phi_const_c2r) else cycle
             if chosen.height < cycle:
@@ -493,7 +495,7 @@ def schedule_mbb_bottom_up(
                 continue
             seen_p.add(p_idx)
             p = units[p_idx]
-            p_lat = 0 if (p.is_virtual or chosen.is_virtual) else _sched_latency(p.instrs[-1])
+            p_lat = 0 if p.is_virtual else _sched_latency(p.instrs[-1])
             if p.height < chosen.height + p_lat:
                 p.height = chosen.height + p_lat
             p.num_succs_left -= 1
@@ -501,8 +503,7 @@ def schedule_mbb_bottom_up(
                 p.node_queue_id = next_queue_id
                 next_queue_id += 1
                 ready.append(p_idx)
-        if not chosen.is_virtual:
-            cycle += 1
+        cycle += 1
 
     if len(bottom_up_order) < num_real:
         scheduled_set = {su.idx for su in bottom_up_order}
