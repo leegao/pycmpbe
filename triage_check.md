@@ -1,6 +1,6 @@
 # LIR Early-Exit Divergence Triage (`sweep-200`)
 
-**Total:** 100 | **Runnable:** 100 | **LIR Exact:** 1/100 (1.0%) | **Diffs:** 99 | **Errors:** 0 | **Elapsed:** 117.93s
+**Total:** 100 | **Runnable:** 100 | **LIR Exact:** 1/100 (1.0%) | **Diffs:** 99 | **Errors:** 0 | **Elapsed:** 119.34s
 
 ## First-Divergence Clusters
 
@@ -25,12 +25,12 @@
 | 1 | `ValhallBreakLiveRange` (occ=1) | `line-diff(BRANCH %74:gpregs, 0, %bb.14 vs %288:gpregs = nnan nsz FMA_f)` | `d59ce6746a6e08360aa1` |
 | 1 | `ValhallCreateImmSequence` (occ=1) | `op-mismatch(MOV_IMM_i32 vs CSEL_f32)` | `d18fb1bcfbaa324b2d53` |
 | 1 | `ValhallCreateImmSequence` (occ=1) | `op-mismatch(MOV_IMM_i32 vs nnan)` | `ddc4261196fb6a2c5966` |
-| 1 | `ValhallDAGToDAGISel` (occ=1) | `line-diff(Function Live Ins: $h123 in  vs Function Live Ins: $h123 in )` | `db67dc3b33a7b26113be` |
 | 1 | `ValhallDAGToDAGISel` (occ=1) | `line-diff(Function Live Ins: $r57 in % vs Function Live Ins: $r57 in %)` | `d7d2b692f1100b1f5558` |
 | 1 | `ValhallDAGToDAGISel` (occ=1) | `operand-diff(COPY)` | `d78314fe884a13099fd0` |
 | 1 | `ValhallDAGToDAGISel` (occ=1) | `ssa-id-shift(MOV_IMM_i32)` | `d3a8028f6ee6296bb24a` |
 | 1 | `ValhallExpandBlend` (occ=1) | `cfg-block-diff` | `d8dc896d356ab0b979c3` |
 | 1 | `ValhallExpandBlend` (occ=1) | `line-diff(successors: %bb.5(0x80000000 vs successors: %bb.6(0x40000000)` | `dcd9a2202cca3e5381f4` |
+| 1 | `ValhallTexCombine` (occ=1) | `op-mismatch(LD_VAR_SPECIAL_W_XH_f32 vs LD_VAR_SPECIAL_W_f32)` | `db67dc3b33a7b26113be` |
 | 1 | `ValhallUnspiller` (occ=1) | `line-diff(successors: %bb.1(0x40000000 vs successors: %bb.2(0x40000000)` | `da91e6b05b31dbd8ad5d` |
 | 1 | `ValhallUnspiller` (occ=1) | `line-diff(successors: %bb.11(0x5000000 vs successors: %bb.1(0x50000000)` | `d338ddafb18151e6eb6d` |
 | 1 | `ValhallUnspiller` (occ=1) | `line-diff(successors: %bb.12(0x3000000 vs successors: %bb.3(0x30000000)` | `d63d1e5f6d387a9aa65a` |
@@ -58,5 +58,6 @@
 | `ValhallUnspiller` (occ=1) | 74 |
 | `ValhallBreakLiveRange` (occ=1) | 10 |
 | `ValhallExpandBlend` (occ=1) | 9 |
-| `ValhallDAGToDAGISel` (occ=1) | 4 |
+| `ValhallDAGToDAGISel` (occ=1) | 3 |
 | `ValhallCreateImmSequence` (occ=1) | 2 |
+| `ValhallTexCombine` (occ=1) | 1 |
