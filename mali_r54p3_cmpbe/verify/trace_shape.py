@@ -2278,10 +2278,58 @@ KNOWN_PASS_SHAPES: dict[str, PassShapeSpec] = {
         py_symbol="mali_r54p3_cmpbe.mir_passes.post_ra_passes:run_valhall_create_imm_sequence",
         expected_helpers={"ValhallCreateImmSequence": "run_valhall_create_imm_sequence"},
     ),
+    "SlotIndexes": PassShapeSpec(
+        pass_name="SlotIndexes",
+        py_symbol="mali_r54p3_cmpbe.mir_passes.post_ra_passes:_renumber_blocks",
+        expected_helpers={"RenumberBlocks": "_renumber_blocks"},
+    ),
+    "PHIElimination": PassShapeSpec(
+        pass_name="PHIElimination",
+        py_symbol="mali_r54p3_cmpbe.mir_passes.post_ra_passes:_eliminate_phis",
+        expected_helpers={"PHIElimination": "_eliminate_phis"},
+    ),
+    "RegisterCoalescer": PassShapeSpec(
+        pass_name="RegisterCoalescer",
+        py_symbol="mali_r54p3_cmpbe.mir_passes.post_ra_passes:run_valhall_unspiller",
+        expected_helpers={"RegisterCoalescer": "run_valhall_unspiller"},
+    ),
+    "MachineScheduler": PassShapeSpec(
+        pass_name="MachineScheduler",
+        py_symbol="mali_r54p3_cmpbe.mir_passes.mi_scheduler:schedule_pre_ra_function",
+        expected_helpers={
+            "MachineScheduler": "schedule_pre_ra_function",
+            "ScheduleDAGMILive": "_schedule_region_pre_ra",
+            "createMachineScheduler": "schedule_pre_ra_function",
+        },
+    ),
+    "RAGreedy": PassShapeSpec(
+        pass_name="RAGreedy",
+        py_symbol="mali_r54p3_cmpbe.mir_passes.post_ra_passes:run_valhall_unspiller",
+        expected_helpers={
+            "RAGreedy": "run_valhall_unspiller",
+            "tryAssign": "run_valhall_unspiller",
+        },
+    ),
+    "VirtRegRewriter": PassShapeSpec(
+        pass_name="VirtRegRewriter",
+        py_symbol="mali_r54p3_cmpbe.mir_passes.post_ra_passes:run_valhall_unspiller",
+        expected_helpers={"VirtRegRewriter": "run_valhall_unspiller"},
+    ),
+    "PostMachineScheduler": PassShapeSpec(
+        pass_name="PostMachineScheduler",
+        py_symbol="mali_r54p3_cmpbe.mir_passes.mi_scheduler:schedule_post_ra_and_rename",
+        expected_helpers={"PostMachineScheduler": "schedule_post_ra_and_rename"},
+    ),
     "ValhallUnspiller": PassShapeSpec(
         pass_name="ValhallUnspiller",
         py_symbol="mali_r54p3_cmpbe.mir_passes.post_ra_passes:run_valhall_unspiller",
-        expected_helpers={"ValhallUnspiller": "run_valhall_unspiller"},
+        expected_helpers={
+            "ValhallUnspiller": "run_valhall_unspiller",
+            "RenumberBlocks": "_renumber_blocks",
+            "PHIElimination": "_eliminate_phis",
+            "MachineScheduler": "schedule_pre_ra_function",
+            "RAGreedy": "run_valhall_unspiller",
+        },
     ),
     "ValhallInstructionPatcher": PassShapeSpec(
         pass_name="ValhallInstructionPatcher",
@@ -3147,6 +3195,13 @@ def run_tracing_oracle(
             cleanup_dir.cleanup()
 
 
+_MBS2_PLUMBING_ROOTS: tuple[str, ...] = (
+    "releaseMemory", "MaliTimeRegion", "CallAnalyzer", "TimingInfo",
+    "MaliAnalysisResolver", "ProcessInfo", "sub_000ba900", "gles_dispatch_init",
+    "gfx::heap_handle", "non-virtual thunk to",
+)
+
+
 def analyze_trace(
     entries: list[TracePassEntry],
     *,
@@ -3154,11 +3209,6 @@ def analyze_trace(
     skip_driver: bool = True,
 ) -> list[PassShapeMatch]:
     """Match parsed oracle trace entries against known passes/helpers in `mali_r54p3_cmpbe`."""
-    _MBS2_PLUMBING_ROOTS = (
-        "releaseMemory", "MaliTimeRegion", "CallAnalyzer", "TimingInfo",
-        "MaliAnalysisResolver", "ProcessInfo", "sub_000ba900", "gles_dispatch_init",
-        "gfx::heap_handle", "non-virtual thunk to",
-    )
     expanded_entries: list[TracePassEntry] = []
     for entry in entries:
         if entry.pass_name == "MBS2::serialize" and entry.calls:

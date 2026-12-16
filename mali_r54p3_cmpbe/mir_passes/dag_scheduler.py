@@ -416,40 +416,44 @@ def schedule_mbb_bottom_up(
         for p_idx in term_preds:
             units[p_idx].data_succs.append(v_idx)
 
+    # Create virtual CopyToReg SUnits in exported vreg (LLVM IR definition) order so
+    # SelectionDAGBuilder::CopyValueToVirtualRegister export order is preserved even
+    # when extractelement COPYs are materialized lazily.
+    export_candidates: List[Tuple[int, int]] = []
     for idx in range(num_real):
         su = units[idx]
         if su.is_phi_const_c2r and su.data_succs:
             su.is_copy_to_reg = False
-            v_idx = len(units)
-            v_su = _SUnit(
-                idx=v_idx,
-                instrs=[],
-                custom_prio=0,
-                is_copy_to_reg=True,
-                is_virtual=True,
-                data_preds=[idx],
+            ev = min(
+                (d.vreg for mi in su.instrs for d in mi.defs if d.kind == "vreg" and d.vreg is not None),
+                default=10**9,
             )
-            units.append(v_su)
-            su.data_succs.append(v_idx)
+            export_candidates.append((ev, idx))
             continue
         if su.is_copy_to_reg or su.is_phi_const_c2r:
             continue
-        if any(
-            d.kind == "vreg" and d.vreg in exported
+        evs = [
+            d.vreg
             for mi in su.instrs
             for d in mi.defs
-        ):
-            v_idx = len(units)
-            v_su = _SUnit(
-                idx=v_idx,
-                instrs=[],
-                custom_prio=0,
-                is_copy_to_reg=True,
-                is_virtual=True,
-                data_preds=[idx],
-            )
-            units.append(v_su)
-            su.data_succs.append(v_idx)
+            if d.kind == "vreg" and d.vreg in exported
+        ]
+        if evs:
+            export_candidates.append((min(evs), idx))
+    export_candidates.sort(key=lambda kv: (kv[0], kv[1]))
+    for _, idx in export_candidates:
+        su = units[idx]
+        v_idx = len(units)
+        v_su = _SUnit(
+            idx=v_idx,
+            instrs=[],
+            custom_prio=0,
+            is_copy_to_reg=True,
+            is_virtual=True,
+            data_preds=[idx],
+        )
+        units.append(v_su)
+        su.data_succs.append(v_idx)
 
     _compute_sethi_ullman(units, def_to_su)
     _compute_depths_and_heights(units)

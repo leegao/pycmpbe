@@ -24,7 +24,7 @@ from mali_r54p3_cmpbe.mir_passes.mir_ir import (
 )
 
 _VREG_RE = re.compile(r"^%(\d+)")
-_PHYS_RE = re.compile(r"^\$([rdpqh])(\d+)$")
+_PHYS_RE = re.compile(r"^\$([rdpqth])(\d+)$")
 
 # Hard pinned instructions that stay at region start or end.
 _PINNED_START_OPS = frozenset({"VARYING_MODE_UPDATE"})
@@ -56,14 +56,16 @@ def _is_memory_store(opcode: str) -> bool:
 
 
 def _is_dep_store(mi: MachineInstr) -> bool:
-    return "into Dependency" in mi.mem_operands or mi.opcode.startswith(("DISCARD", "ATEST"))
+    return mi.opcode.startswith(("DISCARD", "ATEST"))
 
 
 def _valhall_latency(opcode: str) -> int:
     """Valhall scheduling model latency (cycles) for critical-path height."""
     if opcode == "COPY":
         return 0
-    if opcode.startswith(("LOAD_", "LD_VAR_", "LD_ATTR_", "TEX_", "ATOM")):
+    if opcode.startswith("TEX_"):
+        return 24
+    if opcode.startswith(("LOAD_", "LD_VAR_", "LD_ATTR_", "ATOM")):
         return 16
     if opcode == "BARRIER":
         return 16
@@ -98,6 +100,9 @@ def _phys_halves(name: str) -> set[int]:
     if kind == "q":
         base = idx * 4
         return set(range(base, base + 8))
+    if kind == "t":
+        base = idx * 4
+        return set(range(base, base + 10))
     return set()
 
 
@@ -302,8 +307,14 @@ def _schedule_region_pre_ra(instrs: list[MachineInstr]) -> list[MachineInstr]:
     ready = [i for i in range(n) if indeg[i] == 0]
     scheduled: list[int] = []
 
-    # Track DISCARD/ATEST presence so independent LD_VAR loads sink below ATEST
+    # Track DISCARD/ATEST presence and transitive reachability so independent
+    # LD_VAR loads sink below DISCARD/ATEST while loads feeding DISCARD/ATEST stay hoisted.
     has_discard_or_atest = any(_is_dep_store(mi) for mi in instrs)
+    reaches_dep = [_is_dep_store(mi) for mi in instrs]
+    if has_discard_or_atest:
+        for i in range(n - 1, -1, -1):
+            if not reaches_dep[i] and any(reaches_dep[s] for s in succs[i]):
+                reaches_dep[i] = True
 
     # Precompute vreg defs/uses for register-pressure delta estimation (tryPressure)
     vreg_use_cnt: dict[int, int] = {}
@@ -335,8 +346,7 @@ def _schedule_region_pre_ra(instrs: list[MachineInstr]) -> list[MachineInstr]:
             if _is_dep_store(mi):
                 dep_boost = 2
             elif mi.opcode.startswith("LD_VAR_"):
-                feeds_dep = any(_is_dep_store(instrs[s]) for s in succs[idx])
-                dep_boost = 2 if feeds_dep else -1
+                dep_boost = 0 if reaches_dep[idx] else -1
         # Immediate single-use ALU->ALU consumer locality (pair FRCP -> FMUL to keep live pressure flat)
         chain_bonus = 0
         if scheduled and scheduled[-1] in preds[idx]:
@@ -348,7 +358,8 @@ def _schedule_region_pre_ra(instrs: list[MachineInstr]) -> list[MachineInstr]:
                     chain_bonus = 2
         if scheduled and scheduled[-1] in preds[idx] and mi.opcode == "LOAD_i32" and any(m.opcode.startswith("TEX_SINGLE_NOCONV_") for m in instrs):
             chain_bonus = max(chain_bonus, 2)
-        eff_h = height[idx] + (1 if (_pressure_bonus(idx) >= 2 and not any(instrs[s].opcode == "WMASK" for s in succs[idx])) else 0) + chain_bonus
+        base_h = height[idx] if height[idx] >= 4 else 0
+        eff_h = base_h + (1 if (_pressure_bonus(idx) >= 2 and not any(instrs[s].opcode == "WMASK" for s in succs[idx])) else 0) + chain_bonus
         return (dep_boost, eff_h, -idx)
 
     while ready:
@@ -383,16 +394,19 @@ def schedule_pre_ra_function(mf: MachineFunction) -> bool:
             end -= 1
         if end - start <= 1:
             continue
-        region = bb.instrs[start:end]
-        # Do not reorder across PHI instructions if any remain
-        if any(mi.opcode == "PHI" for mi in region):
-            continue
-        if any(mi.opcode.startswith("TEX_SINGLE_CONV_") for mi in region):
-            continue
-        new_region = _schedule_region_pre_ra(region)
-        if new_region != region:
-            bb.instrs[start:end] = new_region
-            changed = True
+        # Split at scheduling boundaries (ST_CVT_CO_* side-effecting vertex stores)
+        sub_start = start
+        for cur in range(start, end + 1):
+            is_bound = cur == end or bb.instrs[cur].opcode.startswith("ST_CVT_CO_")
+            if is_bound:
+                if cur - sub_start > 1:
+                    region = bb.instrs[sub_start:cur]
+                    if not any(mi.opcode == "PHI" for mi in region):
+                        new_region = _schedule_region_pre_ra(region)
+                        if new_region != region:
+                            bb.instrs[sub_start:cur] = new_region
+                            changed = True
+                sub_start = cur + 1
     return changed
 
 
