@@ -1,16 +1,15 @@
 # LIR Early-Exit Divergence Triage (`sweep-200`)
 
-**Total:** 200 | **Runnable:** 200 | **LIR Exact:** 144/200 (72.0%) | **Diffs:** 56 | **Errors:** 0 | **Elapsed:** 238.38s
+**Total:** 200 | **Runnable:** 200 | **LIR Exact:** 146/200 (73.0%) | **Diffs:** 54 | **Errors:** 0 | **Elapsed:** 230.56s
 
 ## First-Divergence Clusters
 
 | Count | Pass (occ) | Signature | Example Shaders |
 | ---: | :--- | :--- | :--- |
 | 4 | `MaliIC` (occ=1) | `op-mismatch(call vs select)` | `f6cdc7a73ce0060468af`, `f73c4343fe6857dedf98`, `fadd643b69368e837fdd` |
+| 4 | `ValhallDAGToDAGISel` (occ=1) | `operand-diff(nnan)` | `f714c190b7cf0fd456df`, `f920e630065ea0ae690b`, `f97218f0613c5bf2c87c` |
 | 3 | `DummyModulePass` (occ=1) | `operand-diff(call)` | `fb0341fa8811172e231e`, `fb9f5f6722673d4b5dd7`, `ff1610494e52e061b813` |
 | 3 | `MaliIC` (occ=1) | `operand-diff(call)` | `f53858aff860caef1546`, `f80a1e2b59849cd02405`, `ff507e7ad1dfa3ff2c2c` |
-| 3 | `ValhallDAGToDAGISel` (occ=1) | `operand-diff(nnan)` | `f920e630065ea0ae690b`, `f97218f0613c5bf2c87c`, `faa3437c84514f7fe3ff` |
-| 2 | `MaliIC` (occ=1) | `ssa-id-shift(or)` | `db67dc3b33a7b26113be`, `fb27f295d2d9df08896e` |
 | 2 | `MaliUniformAllocation` (occ=1) | `operand-diff(call)` | `f05d0a849bba7f121691`, `fd5995456823a502ef5e` |
 | 2 | `mem2reg` (occ=1) | `ssa-id-shift(op_143.f32)` | `f41f30a7aa8845850e54`, `f4767fb997a4d1c61f98` |
 | 1 | `DummyModulePass` (occ=1) | `operand-diff(extractelement)` | `fb8889fd4154e1233c1b` |
@@ -22,13 +21,13 @@
 | 1 | `MaliIC` (occ=1) | `line-diff(br i1 %10, label %1467, labe vs br i1 %10, label %1462, labe)` | `fb098d8269dc234a51a8` |
 | 1 | `MaliIC` (occ=1) | `line-diff(br i1 %40, label %280, label vs br i1 %40, label %281, label)` | `ffbcf80e532f9453ce66` |
 | 1 | `MaliIC` (occ=1) | `line-diff(br i1 %9, label %1323, label vs br i1 %9, label %1321, label)` | `fa5e9a0ae0e5a744e035` |
-| 1 | `MaliIC` (occ=1) | `line-diff(br i1 %9, label %806, label  vs br i1 %9, label %807, label )` | `f714c190b7cf0fd456df` |
 | 1 | `MaliIC` (occ=1) | `op-mismatch(call vs extractelement)` | `fc036a2c38d778e3128a` |
 | 1 | `MaliIC` (occ=1) | `op-mismatch(sext vs select)` | `f1e83b7ebef9f5f5d5c8` |
 | 1 | `MaliIC` (occ=1) | `op-mismatch(zext vs xor)` | `f4f91fc83436bce691c2` |
 | 1 | `MaliIC` (occ=1) | `operand-diff(select)` | `f2297f03841ebbde856c` |
 | 1 | `MaliIC` (occ=1) | `ssa-id-shift(fadd)` | `f6c7a36c55e68d894dd2` |
 | 1 | `MaliIC` (occ=1) | `ssa-id-shift(fmul)` | `f8abf824f37f1b395eff` |
+| 1 | `MaliIC` (occ=1) | `ssa-id-shift(or)` | `fb27f295d2d9df08896e` |
 | 1 | `MaliIC` (occ=2) | `line-diff(br i1 %72, label %1869, labe vs br i1 %72, label %1868, labe)` | `fe5267cde259832a3091` |
 | 1 | `MaliUniformAllocation` (occ=1) | `line-diff(%393 = lshr i32 %1, 16 vs br i1 %392, label %570, labe)` | `fe2a7c003adaf4b063c6` |
 | 1 | `ValhallDAGToDAGISel` (occ=1) | `line-diff(Function Live Ins: $h120 in  vs Function Live Ins: $h120 in )` | `ff46e536b678025506b7` |
@@ -36,7 +35,6 @@
 | 1 | `ValhallDAGToDAGISel` (occ=1) | `op-mismatch(CSEL_v2u16 vs FCMP_f32)` | `f42c882aa1b12ff1bf84` |
 | 1 | `ValhallDAGToDAGISel` (occ=1) | `op-mismatch(MOV_IMM_HX_v2i16 vs LOAD_i32)` | `f9b4999162b652b8fee6` |
 | 1 | `ValhallDAGToDAGISel` (occ=1) | `op-mismatch(MOV_IMM_i32 vs nnan)` | `f86324366b972c1f81ae` |
-| 1 | `ValhallDAGToDAGISel` (occ=1) | `operand-diff(COPY)` | `d78314fe884a13099fd0` |
 | 1 | `ValhallDAGToDAGISel` (occ=1) | `operand-diff(REG_SEQUENCE)` | `fbb90640378e7237a2d0` |
 | 1 | `ValhallDAGToDAGISel` (occ=1) | `ssa-id-shift(MOV_IMM_i32)` | `d3a8028f6ee6296bb24a` |
 | 1 | `ValhallPropagateInputModifiers` (occ=1) | `operand-diff(nnan)` | `df7bec591ff868f2df06` |
@@ -55,7 +53,7 @@
 
 | Pass (occ) | First-Divergence Count |
 | :--- | ---: |
-| `MaliIC` (occ=1) | 23 |
+| `MaliIC` (occ=1) | 21 |
 | `ValhallDAGToDAGISel` (occ=1) | 11 |
 | `DummyModulePass` (occ=1) | 4 |
 | `MaliUniformAllocation` (occ=1) | 3 |
