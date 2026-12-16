@@ -294,7 +294,7 @@ def _schedule_region_pre_ra(instrs: list[MachineInstr]) -> list[MachineInstr]:
     for i in range(n - 1, -1, -1):
         base_lat = _valhall_latency(instrs[i].opcode)
         if not succs[i]:
-            height[i] = base_lat
+            height[i] = base_lat if instrs[i].opcode.startswith("STORE_") else 0
         else:
             # Multi-use base pointer loads (e.g. LD_PKA feeding 2+ address chains)
             # get +1 priority boost matching GenericScheduler's multi-successor critical path.
@@ -326,6 +326,18 @@ def _schedule_region_pre_ra(instrs: list[MachineInstr]) -> list[MachineInstr]:
             vreg_use_cnt[v] = vreg_use_cnt.get(v, 0) + 1
     rem_uses = dict(vreg_use_cnt)
 
+    # Register class word weights for pressure delta estimation (GenericScheduler::tryPressure)
+    _RC_W = {"gp160regs": 5, "gp128regs": 4, "gp96regs": 3, "gp64regs": 2}
+    vreg_weight: dict[int, int] = {}
+    for mi in instrs:
+        for d in mi.defs:
+            v = _extract_vreg(d.text)
+            if v is not None:
+                vreg_weight[v] = _RC_W.get(d.reg_class, 1)
+
+    def _def_weight(idx: int) -> int:
+        return sum(vreg_weight.get(v, 1) for v in instr_vu[idx][0])
+
     def _pressure_bonus(idx: int) -> int:
         # Reward instructions that strictly reduce live register pressure (+2),
         # or consume a single-use intermediate without increasing pressure (+1,
@@ -339,14 +351,37 @@ def _schedule_region_pre_ra(instrs: list[MachineInstr]) -> list[MachineInstr]:
             return 1
         return 0
 
-    def _priority(idx: int) -> tuple[int, int, int]:
+    # Track issue cycle & ready cycle for LD_PKA latency-stall hiding (GenericScheduler::tryLatency)
+    curr_cycle = 0
+    ready_cycle = [0] * n
+    live_regs = 0
+
+    def _stall_edge_lat(op: str) -> int:
+        if op in ("IMPLICIT_DEF", "REG_SEQUENCE"):
+            return 0
+        if op == "LD_PKA_i32":
+            return 5
+        return 1
+
+    def _priority(idx: int) -> tuple[int, int, int, int]:
         mi = instrs[idx]
         dep_boost = 0
         if has_discard_or_atest:
             if _is_dep_store(mi):
                 dep_boost = 2
+            elif reaches_dep[idx]:
+                dep_boost = 1
             elif mi.opcode.startswith("LD_VAR_"):
-                dep_boost = 0 if reaches_dep[idx] else -1
+                dep_boost = -1
+        # Avoid hoisting a second wide LD_PKA_i128 (+4 regs) while live pressure is already >= 10
+        # and ready ALU consumers can free registers (models GenericScheduler::tryPressure).
+        wide_pen = 0
+        if mi.opcode == "LD_PKA_i128" and live_regs >= 10:
+            wide_pen = -1
+        # Latency stall check: prefer non-stalled ready instructions over stalled FCMP/ALU consumers
+        # waiting on LD_PKA_i32 (models GenericScheduler::tryLatency / getLatencyStallCycles).
+        # Latency stall check for region-leaf consumers (e.g. FCMP feeding BRANCH) waiting on LD_PKA_i32
+        not_stalled = 0 if (not succs[idx] and ready_cycle[idx] > curr_cycle and dep_boost == 0) else 1
         # Immediate single-use ALU->ALU consumer locality (pair FRCP -> FMUL to keep live pressure flat)
         chain_bonus = 0
         if scheduled and scheduled[-1] in preds[idx]:
@@ -358,20 +393,31 @@ def _schedule_region_pre_ra(instrs: list[MachineInstr]) -> list[MachineInstr]:
                     chain_bonus = 2
         if scheduled and scheduled[-1] in preds[idx] and mi.opcode == "LOAD_i32" and any(m.opcode.startswith("TEX_SINGLE_NOCONV_") for m in instrs):
             chain_bonus = max(chain_bonus, 2)
-        base_h = height[idx] if height[idx] >= 4 else 0
+        base_h = height[idx] if (height[idx] >= 16 or (height[idx] >= 4 and not mi.opcode.startswith(("FADD_", "FMUL_", "FMA_")))) else 0
         eff_h = base_h + (1 if (_pressure_bonus(idx) >= 2 and not any(instrs[s].opcode == "WMASK" for s in succs[idx])) else 0) + chain_bonus
-        return (dep_boost, eff_h, -idx)
+        return (dep_boost, wide_pen, not_stalled * 1000 + eff_h, -idx)
 
     while ready:
         ready.sort(key=_priority, reverse=True)
         pick = ready.pop(0)
         scheduled.append(pick)
-        for v in instr_vu[pick][1]:
-            rem_uses[v] = max(0, rem_uses.get(v, 0) - 1)
+        # Update live register estimate
+        vd_p, vu_p = instr_vu[pick]
+        live_regs += sum(vreg_weight.get(v, 1) for v in vd_p)
+        for v in vu_p:
+            new_rem = max(0, rem_uses.get(v, 0) - 1)
+            rem_uses[v] = new_rem
+            if new_rem == 0:
+                live_regs = max(0, live_regs - vreg_weight.get(v, 1))
+        lat_p = _stall_edge_lat(instrs[pick].opcode)
         for s in succs[pick]:
+            if curr_cycle + lat_p > ready_cycle[s]:
+                ready_cycle[s] = curr_cycle + lat_p
             indeg[s] -= 1
             if indeg[s] == 0:
                 ready.append(s)
+        if instrs[pick].opcode not in ("IMPLICIT_DEF", "REG_SEQUENCE"):
+            curr_cycle += 1
 
     if len(scheduled) != n:
         return instrs

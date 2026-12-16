@@ -1057,6 +1057,7 @@ KNOWN_PASS_SHAPES: dict[str, PassShapeSpec] = {
             "MaliOptimizeNodeImpl::OptimizeLdUniform": "run_mali_optimize_node (0x248dbb0)",
             "Mali::setUseMask": "run_mali_optimize_node (0x2415080)",
             "MaliOptimizeNodeImpl::OptimizeLoad": "optimize_node._optimize_load_vector_shrink (0x248e280)",
+            "MaliOptimizeNodeImpl::OptimizeFAddFAdd": "run_mali_optimize_node (OptimizeFAddFAdd 0x248e8a0)",
         },
     ),
     "MaliIC": PassShapeSpec(
@@ -1088,6 +1089,8 @@ KNOWN_PASS_SHAPES: dict[str, PassShapeSpec] = {
             "InstCombinerImpl::visitFNeg": "mali_ic visitFNeg (fneg(fsub)/fneg(fadd)/fneg(fneg)/fneg(fmul))",
             "getOrEnforceKnownAlignment": "mali_ic getOrEnforceKnownAlignment (alloca/gep/bitcast align)",
             "InstCombinerImpl::visitFAdd": "mali_ic visitFAdd",
+            "Mali::MaliInstCombiner::tryReassociateBilinearInterpo...": "mali_ic visitFAdd reassociation check (0x227fc90)",
+            "Mali::MaliInstCombiner::tryReassociate": "mali_ic visitFAdd reassociation check (0x227f7e0)",
             "InstCombinerImpl::visitFSub": "mali_ic visitFSub",
             "InstCombinerImpl::sinkNotIntoOtherHandOfAndOrOr": "mali_ic (h1b0) De Morgan and(not X, cmp) -> or+br swap (0x22a37c0)",
     "simplifyWithOpReplaced": "mali_ic 2-hop foldSelectValueEquivalence (0x2b55b40)",
@@ -1718,6 +1721,8 @@ KNOWN_PASS_SHAPES: dict[str, PassShapeSpec] = {
         oracle_entry_rva="0x1f730a0",
         expected_helpers={
             "WorklistRemover::NodeDeleted": "isel.py (DAGCombiner worklist cleanup 0x25d1a50)",
+            "combineShiftOfShiftedLogic": "isel.py (DAGCombiner shift-of-shifted-logic check 0x261bbd0)",
+            "extractShiftForRotate": "isel.py (DAGCombiner rotate-shift check 0x2618860)",
             "ValhallDAGToDAGISel": "run_valhall_isel",
             "SelectionDAGISel::runOnMachineFunction": "run_valhall_isel (0x25c4cb0)",
             "ValhallDAGToDAGISel::Select": "ValhallISel._lower_inst (0x1f730a0)",
@@ -2296,10 +2301,20 @@ KNOWN_PASS_SHAPES: dict[str, PassShapeSpec] = {
     "MachineScheduler": PassShapeSpec(
         pass_name="MachineScheduler",
         py_symbol="mali_r54p3_cmpbe.mir_passes.mi_scheduler:schedule_pre_ra_function",
+        oracle_entry_rva="0x27d0b20",
         expected_helpers={
-            "MachineScheduler": "schedule_pre_ra_function",
-            "ScheduleDAGMILive": "_schedule_region_pre_ra",
-            "createMachineScheduler": "schedule_pre_ra_function",
+            "MachineScheduler": "schedule_pre_ra_function (0x27d0b20)",
+            "MachineScheduler::runOnMachineFunction": "schedule_pre_ra_function (0x27d0b20)",
+            "ValhallPassConfig::createMachineScheduler": "schedule_pre_ra_function (0x1f59ff0)",
+            "ScheduleDAGMILive": "_schedule_region_pre_ra (0x1f5a5d0)",
+            "createMachineScheduler": "schedule_pre_ra_function (0x27d0d00)",
+            "ValhallClusterDAGMutation::apply": "_schedule_region_pre_ra cluster DAG mutation (0x1f80010)",
+            "ValhallCallConvClusterDAGMutation::apply": "_schedule_region_pre_ra callconv cluster mutation (0x1f81110)",
+            "ValhallVectorLoadOrderDAGMutation::apply": "_schedule_region_pre_ra vector load order mutation (0x1f81420)",
+            "Valhall::ValhallPreRASchedulingStrategy::initialize": "_schedule_region_pre_ra init (0x1f9e1c0)",
+            "Valhall::tryEnableTexScheduler": "_schedule_region_pre_ra tex scheduler gate (0x1f9e4e0)",
+            "Valhall::ValhallPreRASchedulingStrategy::customTryCandidate": "_schedule_region_pre_ra priority heuristic (0x1fa0290)",
+            "Mali::MaliPreRASchedulingStrategy": "_schedule_region_pre_ra checkEarly/init (0x1fa05d0)",
         },
     ),
     "RAGreedy": PassShapeSpec(
@@ -2313,7 +2328,12 @@ KNOWN_PASS_SHAPES: dict[str, PassShapeSpec] = {
     "VirtRegRewriter": PassShapeSpec(
         pass_name="VirtRegRewriter",
         py_symbol="mali_r54p3_cmpbe.mir_passes.post_ra_passes:run_valhall_unspiller",
-        expected_helpers={"VirtRegRewriter": "run_valhall_unspiller"},
+        oracle_entry_rva="0x28992c0",
+        expected_helpers={
+            "VirtRegRewriter": "run_valhall_unspiller (0x28992c0)",
+            "VirtRegRewriter::runOnMachineFunction": "run_valhall_unspiller (0x28992c0)",
+            "LiveIntervals::addKillFlags": "_mark_killed_flags (0x2743190)",
+        },
     ),
     "PostMachineScheduler": PassShapeSpec(
         pass_name="PostMachineScheduler",
@@ -2323,8 +2343,10 @@ KNOWN_PASS_SHAPES: dict[str, PassShapeSpec] = {
     "ValhallUnspiller": PassShapeSpec(
         pass_name="ValhallUnspiller",
         py_symbol="mali_r54p3_cmpbe.mir_passes.post_ra_passes:run_valhall_unspiller",
+        oracle_entry_rva="0x1fc1800",
         expected_helpers={
-            "ValhallUnspiller": "run_valhall_unspiller",
+            "ValhallUnspiller": "run_valhall_unspiller (0x1fc1800)",
+            "ValhallUnspiller::runOnMachineFunction": "run_valhall_unspiller (0x1fc1800)",
             "RenumberBlocks": "_renumber_blocks",
             "PHIElimination": "_eliminate_phis",
             "MachineScheduler": "schedule_pre_ra_function",

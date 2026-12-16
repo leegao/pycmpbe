@@ -434,6 +434,157 @@ def _compute_instr_liveness(
     return live_after, cur
 
 
+
+def _populate_non_entry_liveins(mf: MachineFunction) -> None:
+    """Compute lane-masked physical register liveins for all non-entry MBBs.
+
+    Mirrors LLVM `VirtRegRewriter::addMBBLiveIns` (`0x28992c0`):
+      1. Backward half-register liveness across the MBB CFG.
+      2. Forward reaching-container ownership (mapping each 16-bit half to the
+         defining physical register class `$h`/`$r`/`$d`/`$p`/`$q`/`$t`).
+      3. Emit lane masks (`:0x00000000000000XX`) for multi-word registers and
+         partial `$r` registers, sorted in Valhall MCPhysReg order.
+    """
+    if len(mf.blocks) <= 1:
+        return
+
+    bb_by_id = {bb.mbb_id: bb for bb in mf.blocks}
+    succ_ids: dict[int, list[int]] = {}
+    pred_ids: dict[int, list[int]] = {bb.mbb_id: [] for bb in mf.blocks}
+    for bb in mf.blocks:
+        sids: list[int] = []
+        for s in bb.successors:
+            for m in re.finditer(r"%bb\.(\d+)\(", s):
+                sid = int(m.group(1))
+                if sid not in sids and sid in bb_by_id:
+                    sids.append(sid)
+        succ_ids[bb.mbb_id] = sids
+        for sid in sids:
+            pred_ids[sid].append(bb.mbb_id)
+
+    live_in: dict[int, set[int]] = {bb.mbb_id: set() for bb in mf.blocks}
+    live_out: dict[int, set[int]] = {bb.mbb_id: set() for bb in mf.blocks}
+    changed = True
+    while changed:
+        changed = False
+        for bb in reversed(mf.blocks):
+            lo: set[int] = set()
+            for sid in succ_ids[bb.mbb_id]:
+                lo |= live_in[sid]
+            _, li = _compute_instr_liveness(bb, lo)
+            if lo != live_out[bb.mbb_id] or li != live_in[bb.mbb_id]:
+                live_out[bb.mbb_id] = lo
+                live_in[bb.mbb_id] = li
+                changed = True
+
+    # Forward reaching-container map: half -> defining GP physreg (e.g. "$q2", "$r60", "$h123")
+    entry_owner: dict[int, dict[int, str]] = {bb.mbb_id: {} for bb in mf.blocks}
+    exit_owner: dict[int, dict[int, str]] = {bb.mbb_id: {} for bb in mf.blocks}
+
+    def _reg_width(reg: str) -> int:
+        return len(phys_covered_halves(reg))
+
+    # Seed entry block from function/entry liveins
+    e0: dict[int, str] = {}
+    for li_reg in mf.blocks[0].liveins:
+        base_li = li_reg.split(":")[0].strip()
+        for h in phys_covered_halves(base_li):
+            e0[h] = base_li
+    entry_owner[mf.blocks[0].mbb_id] = e0
+
+    for _ in range(len(mf.blocks) + 2):
+        any_upd = False
+        for bb in mf.blocks:
+            bid = bb.mbb_id
+            if bid != mf.blocks[0].mbb_id:
+                merged: dict[int, str] = {}
+                for pid in pred_ids[bid]:
+                    for h, reg in exit_owner[pid].items():
+                        if h not in merged or _reg_width(reg) > _reg_width(merged[h]):
+                            merged[h] = reg
+                if merged != entry_owner[bid]:
+                    entry_owner[bid] = merged
+                    any_upd = True
+            cur = dict(entry_owner[bid])
+            for mi in bb.instrs:
+                for d in mi.defs:
+                    if d.kind == "physreg":
+                        base_d, _ = _strip_tied_suffix(d.text)
+                        hs = phys_covered_halves(base_d)
+                        if hs:
+                            for h in hs:
+                                cur[h] = base_d
+                for u in mi.uses:
+                    if u.kind == "physreg" and u.is_implicit_def:
+                        base_u, _ = _strip_tied_suffix(u.text)
+                        hs = phys_covered_halves(base_u)
+                        if hs:
+                            for h in hs:
+                                cur[h] = base_u
+            if cur != exit_owner[bid]:
+                exit_owner[bid] = cur
+                any_upd = True
+        if not any_upd:
+            break
+
+    _PREFIX_ORDER = {"d": 0, "h": 1, "p": 2, "q": 3, "r": 4, "s": 5, "t": 6}
+
+    def _sort_key(entry: str) -> tuple[int, int]:
+        base = entry.split(":")[0].strip()
+        parsed = parse_gp_phys(base)
+        if parsed:
+            return (_PREFIX_ORDER.get(parsed[0], 9), parsed[1])
+        return (9, 0)
+
+    for bb in mf.blocks[1:]:
+        bid = bb.mbb_id
+        li_halves = live_in[bid]
+        if not li_halves:
+            continue
+        owners = dict(entry_owner[bid])
+        # If this block directly uses a super-register ($q/$p/$d/$t) whose halves are all live-in,
+        # prefer that super-register container (matches VirtRegRewriter::addMBBLiveIns on PHI/REG_SEQUENCE joins).
+        for mi in bb.instrs:
+            for u in mi.uses:
+                if u.kind == "physreg" and not u.is_implicit_def:
+                    base_u, _ = _strip_tied_suffix(u.text)
+                    pu = parse_gp_phys(base_u)
+                    if pu and pu[0] in ("q", "p", "d", "t"):
+                        uh = phys_covered_halves(base_u)
+                        if uh and (uh <= li_halves):
+                            for h in uh:
+                                if h not in owners or _reg_width(base_u) > _reg_width(owners[h]):
+                                    owners[h] = base_u
+        by_owner: dict[str, set[int]] = {}
+        for h in li_halves:
+            own = owners.get(h)
+            if own is None:
+                # Fallback to 32-bit $r if both halves live, else $h
+                own = f"$r{h // 2}" if ((h ^ 1) in li_halves) else f"$h{h}"
+            by_owner.setdefault(own, set()).add(h)
+        entries: list[str] = []
+        for own, lh in by_owner.items():
+            all_h = sorted(phys_covered_halves(own))
+            if not all_h:
+                continue
+            min_h = all_h[0]
+            mask = 0
+            for h in lh:
+                if h >= min_h:
+                    mask |= 1 << (h - min_h)
+            parsed = parse_gp_phys(own)
+            if parsed and parsed[0] == "h":
+                entries.append(own)
+            elif parsed and parsed[0] == "r":
+                if mask == 0x3:
+                    entries.append(own)
+                else:
+                    entries.append(f"{own}:0x{mask:016X}")
+            else:
+                entries.append(f"{own}:0x{mask:016X}")
+        entries.sort(key=_sort_key)
+        bb.liveins = entries
+
 def _mark_killed_flags(
     mf: MachineFunction,
     *,
@@ -499,7 +650,26 @@ def _mark_killed_flags(
         # Track halves that have been explicitly defined or are live-in to this block
         known_live_halves: set[int] = set(live_in[bb.mbb_id]) if bb.mbb_id != 0 else set()
         for li_reg in bb.liveins:
-            known_live_halves |= phys_covered_halves(li_reg.split(":")[0].strip())
+            parts = li_reg.split(":")
+            base_li = parts[0].strip()
+            li_halves = phys_covered_halves(base_li)
+            known_live_halves |= li_halves
+            if super_reg_kill_barrier and li_halves:
+                p_li = parse_gp_phys(base_li)
+                if p_li and p_li[0] in ("q", "p", "t"):
+                    if len(parts) == 2:
+                        try:
+                            mask_val = int(parts[1].strip(), 16)
+                            min_h = min(li_halves)
+                            masked_h = {min_h + bit for bit in range(len(li_halves)) if (mask_val >> bit) & 1}
+                        except ValueError:
+                            masked_h = set(li_halves)
+                    else:
+                        masked_h = set(li_halves)
+                    if len(masked_h) > 2:
+                        grp = set(masked_h)
+                        for h_i in grp:
+                            active_q_lanes[h_i] = grp
         for idx, mi in enumerate(bb.instrs):
             after = live_after[idx]
             def_halves: set[int] = set()
@@ -634,6 +804,86 @@ def _eliminate_phis(mf: MachineFunction) -> set[int]:
     return phi_vregs
 
 
+
+def _coalesce_phi_source_copies(mf: MachineFunction, phi_vregs: set[int]) -> None:
+    """Coalesce `%phi = COPY %src` when `%src` is defined in the same block with no conflict.
+
+    Models `RegisterCoalescer::joinCopy` (`0x2823270`) merging the first PHI copy
+    `%phi0 = COPY %src` into `%phi0`, rewriting `%src` -> `%phi0` in that block so
+    subsequent copies become `%phi1 = COPY %phi0` and no redundant `$r0 = COPY $r3` remains.
+    """
+    if not phi_vregs:
+        return
+    # Count cross-block uses of each vreg so we only coalesce block-local %src defs
+    vreg_blocks: dict[int, set[int]] = {}
+    for bb in mf.blocks:
+        for mi in bb.instrs:
+            for op in mi.all_operands():
+                if op.kind == "vreg" and op.vreg is not None:
+                    vreg_blocks.setdefault(op.vreg, set()).add(bb.mbb_id)
+
+    for bb in mf.blocks:
+        # Find first COPY `%phi = COPY %src` where %src is defined in `bb` and only used in `bb`
+        def_idx: dict[int, int] = {}
+        for idx, mi in enumerate(bb.instrs):
+            for d in mi.defs:
+                if d.kind == "vreg" and d.vreg is not None and not d.subreg:
+                    def_idx[d.vreg] = idx
+
+        merged_srcs: set[int] = set()
+        merged_phis: set[int] = set()
+        for idx, mi in enumerate(bb.instrs):
+            if (
+                mi.opcode == "COPY"
+                and len(mi.defs) == 1
+                and len(mi.uses) == 1
+                and mi.defs[0].kind == "vreg"
+                and mi.defs[0].vreg in phi_vregs
+                and not mi.defs[0].subreg
+                and mi.uses[0].kind == "vreg"
+                and mi.uses[0].vreg is not None
+                and not mi.uses[0].subreg
+            ):
+                phi_v = mi.defs[0].vreg
+                src_v = mi.uses[0].vreg
+                if src_v in merged_srcs or phi_v in merged_phis or src_v in phi_vregs:
+                    continue
+                if src_v not in def_idx or len(vreg_blocks.get(src_v, set())) != 1:
+                    continue
+                # Ensure phi_v is not referenced anywhere in bb before idx
+                conflict = False
+                for j in range(def_idx[src_v], idx):
+                    for op in bb.instrs[j].all_operands():
+                        if op.kind == "vreg" and op.vreg == phi_v:
+                            conflict = True
+                            break
+                    if conflict:
+                        break
+                if conflict:
+                    continue
+                # Replace all occurrences of src_v with phi_v in bb, and drop this identity COPY
+                for m2 in bb.instrs:
+                    for op in m2.all_operands():
+                        if op.kind == "vreg" and op.vreg == src_v:
+                            op.vreg = phi_v
+                            op.text = re.sub(r"^%" + str(src_v) + r"(?![0-9])", f"%{phi_v}", op.text)
+                merged_srcs.add(src_v)
+                merged_phis.add(phi_v)
+        if merged_srcs:
+            bb.instrs = [
+                mi
+                for mi in bb.instrs
+                if not (
+                    mi.opcode == "COPY"
+                    and len(mi.defs) == 1
+                    and len(mi.uses) == 1
+                    and mi.defs[0].kind == "vreg"
+                    and mi.uses[0].kind == "vreg"
+                    and mi.defs[0].vreg == mi.uses[0].vreg
+                    and mi.defs[0].subreg == mi.uses[0].subreg
+                )
+            ]
+
 def run_valhall_unspiller(mir_text: str) -> tuple[str, bool]:
     """Perform Valhall register coalescing, greedy physical register allocation, and rewriting.
 
@@ -648,6 +898,7 @@ def run_valhall_unspiller(mir_text: str) -> tuple[str, bool]:
     # 0. MachineFunction::RenumberBlocks() + PHIElimination (before RegisterCoalescer/RA)
     _renumber_blocks(mf)
     phi_vregs = _eliminate_phis(mf)
+    _coalesce_phi_source_copies(mf, phi_vregs)
 
     # 1. Remove dead IMPLICIT_DEF / MOV_IMM_i32 / MOV_i32 (if unused)
     use_counts = _count_vreg_uses(mf)
@@ -895,7 +1146,7 @@ def run_valhall_unspiller(mir_text: str) -> tuple[str, bool]:
             if u.kind == "vreg" and u.vreg is not None:
                 vreg_start.setdefault(u.vreg, 0)
                 vreg_end[u.vreg] = max(vreg_end.get(u.vreg, pos), pos)
-                if u.vreg in phi_vregs:
+                if u.vreg in phi_vregs and b_idx_cur not in phi_block_defs.get(u.vreg, {}):
                     phi_block_uses.setdefault(u.vreg, {})[b_idx_cur] = pos
 
     # Extend component lifetimes of coalesced REG_SEQUENCEs to the REG_SEQUENCE's end
@@ -921,8 +1172,30 @@ def run_valhall_unspiller(mir_text: str) -> tuple[str, bool]:
                     lane = _SUBREG_WORD_OFFSET[u.subreg]
                     key = (u.vreg, lane)
                     vreg_lane_end[key] = max(vreg_lane_end.get(key, pos), pos)
+                elif u.subreg == "subreg_0_subreg_1":
+                    for lane in (0, 1):
+                        key = (u.vreg, lane)
+                        vreg_lane_end[key] = max(vreg_lane_end.get(key, pos), pos)
+                elif u.subreg == "subreg_2_subreg_3":
+                    for lane in (2, 3):
+                        key = (u.vreg, lane)
+                        vreg_lane_end[key] = max(vreg_lane_end.get(key, pos), pos)
+                elif u.subreg == "subreg_0_subreg_1_subreg_2":
+                    for lane in (0, 1, 2):
+                        key = (u.vreg, lane)
+                        vreg_lane_end[key] = max(vreg_lane_end.get(key, pos), pos)
                 else:
                     vreg_has_whole_use.add(u.vreg)
+
+    # Propagate subslice_alias (e.g. %d = REG_SEQUENCE %p.subreg_0, sub0, %p.subreg_1, sub1)
+    # end positions into the parent vector's per-lane liveness so lanes 0..1 are not clobbered!
+    for dst_v, (src_v, ssub) in subslice_alias.items():
+        end_pos = vreg_end.get(dst_v, 0)
+        if ssub == "subreg_0_subreg_1":
+            for lane in (0, 1):
+                vreg_lane_end[(src_v, lane)] = max(vreg_lane_end.get((src_v, lane), end_pos), end_pos)
+        else:
+            vreg_has_whole_use.add(src_v)
 
     # Active intervals: list of (start_pos, end_pos, covered_r_regs, vreg)
     allocated_intervals: list[tuple[int, int, set[int], int]] = []
@@ -943,6 +1216,41 @@ def run_valhall_unspiller(mir_text: str) -> tuple[str, bool]:
                 return False
         return True
 
+    # General RegisterCoalescer REG_SEQUENCE coalescing: bind eligible scalar 32-bit
+    # components to their parent vector tuple's lanes so RAGreedy allocates a single
+    # contiguous register tuple covering each component's live range without lane COPYs.
+    rs_coalesce_lanes: dict[int, dict[int, int]] = {}
+    rs_claimed_srcs: set[int] = set()
+    for dst_v, pairs in reg_seqs.items():
+        if dst_v in coalesced_reg_seqs or dst_v in vreg_to_phys or dst_v in subslice_alias:
+            continue
+        if dst_v not in vreg_start:
+            continue
+        w_dst = _RC_WIDTH_WORDS.get(_vreg_rc(mf, dst_v), 1)
+        if w_dst < 2:
+            continue
+        lanes_map: dict[int, int] = {}
+        for src, sub in pairs:
+            if (
+                src.kind == "vreg"
+                and src.vreg is not None
+                and not src.subreg
+                and src.vreg in vreg_start
+                and src.vreg not in implicit_defs
+                and src.vreg not in vreg_to_phys
+                and src.vreg not in vreg_hints
+                and src.vreg not in phi_vregs
+                and src.vreg not in rs_claimed_srcs
+                and sub in _SUBREG_WORD_OFFSET
+                and _RC_WIDTH_WORDS.get(_vreg_rc(mf, src.vreg), 1) == 1
+            ):
+                lane_idx = _SUBREG_WORD_OFFSET[sub]
+                if lane_idx not in lanes_map:
+                    lanes_map[lane_idx] = src.vreg
+                    rs_claimed_srcs.add(src.vreg)
+        if lanes_map:
+            rs_coalesce_lanes[dst_v] = lanes_map
+
     # Components coalesced into a wider REG_SEQUENCE (e.g. $q0) inherit the parent's width
     # so RAGreedy allocates the vector tuple before competing scalar intervals.
     coalesced_parent_width: dict[int, int] = {}
@@ -960,6 +1268,11 @@ def run_valhall_unspiller(mir_text: str) -> tuple[str, bool]:
         w = _RC_WIDTH_WORDS.get(rc, 1)
         pw = coalesced_parent_width.get(v, 0)
         is_16 = 1 if rc in ("gp16regs", "gp16loregs", "gp16hiregs") else 0
+        if v in rs_coalesce_lanes:
+            s_min = min([vreg_start[v]] + [vreg_start[sv] for sv in rs_coalesce_lanes[v].values()])
+            e_max = max([vreg_end[v]] + [vreg_end[sv] for sv in rs_coalesce_lanes[v].values()])
+            span = e_max - s_min
+            return (-w, -pw, is_16, -span, s_min)
         span = vreg_end[v] - vreg_start[v]
         return (-w, -pw, is_16, -span, vreg_start[v])
 
@@ -969,6 +1282,8 @@ def run_valhall_unspiller(mir_text: str) -> tuple[str, bool]:
     )
 
     for v in ordered_vregs:
+        if v in vreg_to_phys:
+            continue
         start = vreg_start[v]
         end = vreg_end[v]
         rc = _vreg_rc(mf, v)
@@ -996,33 +1311,100 @@ def run_valhall_unspiller(mir_text: str) -> tuple[str, bool]:
                 chosen_phys = hp
 
         if chosen_phys is None:
-            reserved_hint_regs: set[int] = set()
+            # Collect live segments for unallocated PHI vregs with physical hints so
+            # we avoid clobbering their hinted registers (respecting per-lane liveness).
+            phi_hint_segs: list[tuple[set[int], list[tuple[int, int]]]] = []
             if v not in vreg_hints and phi_vregs:
                 for ov, hp in vreg_hints.items():
                     if ov not in phi_vregs or ov == v or ov in vreg_to_phys or ov not in vreg_start:
                         continue
-                    ov_overlaps = False
+                    ov_segs: list[tuple[int, int]] = []
                     if ov in phi_block_defs:
                         for b_id_d, dpos in phi_block_defs[ov].items():
                             _, bend = bb_ranges[b_id_d]
-                            if dpos < end and start < bend:
-                                ov_overlaps = True
-                                break
-                        if not ov_overlaps:
-                            for b_id_u, upos in phi_block_uses.get(ov, {}).items():
-                                bstart, _ = bb_ranges[b_id_u]
-                                if bstart < end and start < upos:
-                                    ov_overlaps = True
-                                    break
-                    elif vreg_start[ov] < end and start < vreg_end[ov]:
-                        ov_overlaps = True
-                    if ov_overlaps:
-                        reserved_hint_regs |= phys_covered_r_regs(hp)
+                            ov_segs.append((dpos, bend))
+                        for b_id_u, upos in phi_block_uses.get(ov, {}).items():
+                            bstart, _ = bb_ranges[b_id_u]
+                            ov_segs.append((bstart, upos))
+                    else:
+                        ov_segs.append((vreg_start[ov], vreg_end[ov]))
+                    if ov_segs:
+                        phi_hint_segs.append((phys_covered_r_regs(hp), ov_segs))
+
+            def _conflicts_phi_hint(base_r: int) -> bool:
+                if not phi_hint_segs:
+                    return False
+                if width > 1 and v not in vreg_has_whole_use:
+                    for lane in range(width):
+                        r_lane = base_r + lane
+                        lend = vreg_lane_end.get((v, lane), start)
+                        for hregs, ov_segs in phi_hint_segs:
+                            if r_lane not in hregs:
+                                continue
+                            for os_s, os_e in ov_segs:
+                                if os_s < lend and start < os_e:
+                                    return True
+                    return False
+                cand_r = set(range(base_r, base_r + width))
+                for hregs, ov_segs in phi_hint_segs:
+                    if not (cand_r & hregs):
+                        continue
+                    for ss, ee in v_segs:
+                        for os_s, os_e in ov_segs:
+                            if os_s < ee and ss < os_e:
+                                return True
+                return False
+
+            def _is_free_cand(base_r: int) -> bool:
+                if v in rs_coalesce_lanes:
+                    lmap = rs_coalesce_lanes[v]
+                    for lane in range(width):
+                        if lane in lmap:
+                            sv = lmap[lane]
+                            ls = vreg_start[sv]
+                            le = max(vreg_end[sv], end)
+                        else:
+                            ls, le = start, end
+                        if not _is_free({base_r + lane}, ls, le, exclude_v=v):
+                            return False
+                    return True
+                if width > 1 and v not in vreg_has_whole_use:
+                    for lane in range(width):
+                        lend = vreg_lane_end.get((v, lane), start)
+                        if not _is_free({base_r + lane}, start, lend, exclude_v=v):
+                            return False
+                    return True
+                return _is_free_segs(set(range(base_r, base_r + width)))
+
+            # Valhall gp128regs ($q) allocation order prefers 4-word aligned (even) quads
+            # ($q0, $q2, $q4, ...) before odd quads ($q1, $q3, ...), unless a copy hint from
+            # an already-allocated REG_SEQUENCE source prefers a specific aligned base.
+            if width == 4:
+                cand_bases = list(range(0, 60 - width + 1, 4)) + list(range(2, 60 - width + 1, 4))
+            else:
+                cand_bases = list(range(0, 60 - width + 1, align))
+            if v in reg_seqs and v not in coalesced_reg_seqs:
+                pref_bases: list[int] = []
+                for src_op, sub_name in reg_seqs[v]:
+                    if (
+                        src_op.kind == "vreg"
+                        and src_op.vreg is not None
+                        and not src_op.subreg
+                        and src_op.vreg in vreg_to_phys
+                        and sub_name in _SUBREG_WORD_OFFSET
+                    ):
+                        p_src = parse_gp_phys(vreg_to_phys[src_op.vreg])
+                        if p_src and p_src[0] == "r":
+                            pb = p_src[1] - _SUBREG_WORD_OFFSET[sub_name]
+                            if 0 <= pb <= 60 - width and pb % align == 0 and pb not in pref_bases:
+                                pref_bases.append(pb)
+                if pref_bases:
+                    cand_bases = pref_bases + [b for b in cand_bases if b not in pref_bases]
+
             fallback_phys: Optional[str] = None
-            for base_r in range(0, 60 - width + 1, align):
-                cand = set(range(base_r, base_r + width))
-                if _is_free_segs(cand):
-                    if not (cand & reserved_hint_regs):
+            for base_r in cand_bases:
+                if _is_free_cand(base_r):
+                    if not _conflicts_phi_hint(base_r):
                         chosen_phys = make_gp_phys(rc, base_r)
                         break
                     if fallback_phys is None:
@@ -1041,7 +1423,18 @@ def run_valhall_unspiller(mir_text: str) -> tuple[str, bool]:
                     seen_rs.add(src.vreg)
                     if src.vreg not in vreg_hints:
                         vreg_hints[src.vreg] = phys_subreg(chosen_phys, sub)
-        if width > 1 and v not in vreg_has_whole_use:
+        if v in rs_coalesce_lanes:
+            parsed_c = parse_gp_phys(chosen_phys)
+            base_r_c = (2 * parsed_c[1]) if (parsed_c and parsed_c[0] in ("d", "p", "q", "t")) else 0
+            lmap = rs_coalesce_lanes[v]
+            for lane in range(width):
+                if lane in lmap:
+                    sv = lmap[lane]
+                    vreg_to_phys[sv] = f"$r{base_r_c + lane}"
+                    allocated_intervals.append((vreg_start[sv], max(vreg_end[sv], end), {base_r_c + lane}, sv))
+                else:
+                    allocated_intervals.append((start, end, {base_r_c + lane}, v))
+        elif width > 1 and v not in vreg_has_whole_use:
             parsed_c = parse_gp_phys(chosen_phys)
             base_r_c = (2 * parsed_c[1]) if (parsed_c and parsed_c[0] in ("d", "p", "q", "t")) else 0
             for lane in range(width):
@@ -1150,17 +1543,8 @@ def run_valhall_unspiller(mir_text: str) -> tuple[str, bool]:
         # Sort entry liveins alphabetically as LLVM VirtRegRewriter does (e.g. $h120, $h123)
         mf.blocks[0].liveins = sorted(mf.blocks[0].liveins)
 
-    # Populate liveins on non-entry blocks (e.g., blend-call block)
-    for bb in mf.blocks[1:]:
-        if bb.instrs and bb.instrs[-1].opcode == "PSEUDO_CALL_BLEND_IND_NORET_i32":
-            # Check if $r60 was modified by ATEST in predecessor
-            has_atest = any(
-                mi.opcode.startswith("ATEST") for pbb in mf.blocks if pbb.mbb_id != bb.mbb_id for mi in pbb.instrs
-            )
-            if has_atest:
-                bb.liveins = ["$h123", "$q0:0x00000000000000FF", "$r60:0x0000000000000001"]
-            else:
-                bb.liveins = ["$h120", "$h123", "$q0:0x00000000000000FF"]
+    # Populate liveins on non-entry blocks (VirtRegRewriter::addMBBLiveIns, 0x28992c0)
+    _populate_non_entry_liveins(mf)
 
     # 8. Mark `killed` flags on last-use physical registers
     _mark_killed_flags(mf, mark_implicits=False, super_reg_kill_barrier=True)
