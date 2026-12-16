@@ -118,7 +118,26 @@ def run_mir_pipeline(
         occ = occ_counts.get(pname, 0) + 1
         occ_counts[pname] = occ
         fn = VALHALL_MIR_PASS_REGISTRY.get(pname, _noop_mir_pass)
-        cur, changed = fn(cur)
+        if pname == "ValhallTexCombine" and pass_sequence is not None:
+            has_post_fau = any(
+                p in seq
+                for p in (
+                    "ValhallOptimizeRegSequence",
+                    "ValhallPropagateOutputModifiers",
+                    "ValhallGlobalConstProp",
+                    "ValhallExpandBlend",
+                    "ValhallUnspiller",
+                )
+            )
+            if has_post_fau:
+                is_compute = "ValhallConstCSE" not in seq
+            else:
+                is_compute = "C_EOS" in cur and not any(
+                    m in cur for m in ("BLEND_FRAG", "ATEST", "LD_VAR", "STORE_VAR")
+                )
+            cur, changed = run_valhall_tex_combine(cur, is_compute=is_compute)
+        else:
+            cur, changed = fn(cur)
         snapshots.append(MIRSnapshot(pass_name=pname, occurrence=occ, mir_text=cur, changed=changed))
         if stop_at and stop_at == pname:
             break

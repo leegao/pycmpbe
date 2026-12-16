@@ -708,10 +708,27 @@ def _machine_block_placement(mf: MachineFunction) -> bool:
                     stack.append(v)
         return False
 
+    # Compute dominators to identify true natural-loop backedges (u -> v where v dominates u).
+    all_ids = {b.mbb_id for b in mf.blocks}
+    entry_id = mf.blocks[0].mbb_id
+    mbp_doms: dict[int, set[int]] = {entry_id: {entry_id}}
+    for b in mf.blocks[1:]:
+        mbp_doms[b.mbb_id] = set(all_ids)
+    dom_chg = True
+    while dom_chg:
+        dom_chg = False
+        for b in mf.blocks[1:]:
+            bid = b.mbb_id
+            ps = [pr for pr in preds.get(bid, []) if pr in mbp_doms]
+            nd = (set.intersection(*(mbp_doms[pr] for pr in ps)) | {bid}) if ps else {bid}
+            if nd != mbp_doms[bid]:
+                mbp_doms[bid] = nd
+                dom_chg = True
+
     backedges: set[tuple[int, int]] = set()
     for b in mf.blocks:
         for sid, _ in succs[b.mbb_id]:
-            if _can_reach(sid, b.mbb_id):
+            if sid in mbp_doms.get(b.mbb_id, ()):
                 backedges.add((b.mbb_id, sid))
 
     # Compute forward-DAG block frequencies for LLVM MachineBlockPlacement::hasBetterLayoutPredecessor.
@@ -892,6 +909,400 @@ def _machine_block_placement(mf: MachineFunction) -> bool:
                 )
             )
             changed = True
+    return changed
+
+
+
+def _compute_cfg_and_doms(mf: MachineFunction) -> tuple[dict[int, list[int]], dict[int, list[int]], dict[int, set[int]]]:
+    """Compute (preds, succs, doms) keyed by block index (0..N-1) in mf.blocks."""
+    n = len(mf.blocks)
+    id_to_idx = {bb.mbb_id: i for i, bb in enumerate(mf.blocks)}
+    succs: dict[int, list[int]] = {i: [] for i in range(n)}
+    preds: dict[int, list[int]] = {i: [] for i in range(n)}
+    for i, bb in enumerate(mf.blocks):
+        for s_entry in bb.successors:
+            if isinstance(s_entry, int):
+                s_id = s_entry
+            elif isinstance(s_entry, tuple):
+                s_id = s_entry[0]
+            else:
+                m_s = _re.match(r"^%bb\.(\d+)", str(s_entry).strip())
+                if not m_s:
+                    continue
+                s_id = int(m_s.group(1))
+            si = id_to_idx.get(s_id)
+            if si is not None and si not in succs[i]:
+                succs[i].append(si)
+                preds[si].append(i)
+    if n == 0:
+        return preds, succs, {}
+    all_nodes = set(range(n))
+    doms: dict[int, set[int]] = {0: {0}}
+    for i in range(1, n):
+        doms[i] = set(all_nodes)
+    changed = True
+    while changed:
+        changed = False
+        for i in range(1, n):
+            if not preds[i]:
+                new_d = {i}
+            else:
+                new_d = set.intersection(*(doms[p] for p in preds[i])) | {i}
+            if new_d != doms[i]:
+                doms[i] = new_d
+                changed = True
+    return preds, succs, doms
+
+
+def _instr_cse_key(mi: MachineInstr) -> Optional[tuple]:
+    """Hashable value-numbering key for pure single-def MIR instructions."""
+    if len(mi.defs) != 1 or mi.defs[0].kind != "vreg" or mi.defs[0].vreg is None:
+        return None
+    op = mi.opcode
+    if op in ("PHI", "COPY", "IMPLICIT_DEF", "INLINEASM"):
+        return None
+    # Only pure ALU/CMP/MOV_IMM/REG_SEQUENCE and uniform LD_PKA_* loads
+    is_pure = (
+        op in ("MOV_IMM_i32", "MOV_IMM_HX_v2i16", "REG_SEQUENCE")
+        or op.startswith(("LD_PKA_", "ICMP_", "FCMP_", "IADD_", "ISUB_", "IMUL_", "AND_", "OR_", "XOR_", "LSHIFT_", "RSHIFT_"))
+    )
+    if not is_pure:
+        return None
+    if mi.mem_operands:
+        return None
+    key_uses = []
+    for u in mi.uses:
+        if u.kind == "vreg":
+            key_uses.append(("v", u.vreg, u.subreg))
+        elif u.kind == "imm":
+            key_uses.append(("i", u.imm))
+        elif u.kind == "subreg":
+            key_uses.append(("s", u.subreg))
+        elif u.kind == "physreg":
+            key_uses.append(("p", u.text))
+        else:
+            return None
+    return (op, mi.defs[0].reg_class, tuple(mi.flags), tuple(key_uses))
+
+
+def _early_machine_licm(mf: MachineFunction) -> bool:
+    """Model `MachineLICMBase::runOnMachineFunction` (`0x27a8d90`) before ValhallTruncateImmediates."""
+    if len(mf.blocks) < 2:
+        return False
+    preds, succs, doms = _compute_cfg_and_doms(mf)
+    # Discover natural loops: backedge (latch -> header) where header in doms[latch]
+    loops_by_header: dict[int, set[int]] = {}
+    for latch, s_list in succs.items():
+        for hdr in s_list:
+            if hdr in doms.get(latch, ()):
+                body = {hdr, latch}
+                work = [latch] if latch != hdr else []
+                while work:
+                    cur = work.pop()
+                    for p in preds[cur]:
+                        if p not in body:
+                            body.add(p)
+                            work.append(p)
+                loops_by_header.setdefault(hdr, set()).update(body)
+    if not loops_by_header:
+        return False
+
+    # Compute loop depth per BB
+    loop_depth: dict[int, int] = {i: 0 for i in range(len(mf.blocks))}
+    for body in loops_by_header.values():
+        for b in body:
+            loop_depth[b] += 1
+
+    # Process outermost loops first (largest body first)
+    ordered_loops = sorted(loops_by_header.items(), key=lambda kv: (-len(kv[1]), kv[0]))
+    changed = False
+
+    def _replace_vreg_all(old_v: int, new_v: int) -> None:
+        for b in mf.blocks:
+            for ins in b.instrs:
+                for u in ins.uses:
+                    if u.kind == "vreg" and u.vreg == old_v:
+                        u.vreg = new_v
+
+    def _imm_val_u32(mi: MachineInstr) -> Optional[int]:
+        if mi.opcode == "MOV_IMM_i32" and mi.uses and mi.uses[0].kind == "imm" and mi.uses[0].imm is not None:
+            return mi.uses[0].imm & 0xFFFFFFFF
+        return None
+
+    for hdr, body in ordered_loops:
+        # Find unique preheader outside loop
+        ext_preds = [p for p in preds[hdr] if p not in body]
+        if len(ext_preds) != 1:
+            continue
+        pre_idx = ext_preds[0]
+        if len(succs[pre_idx]) != 1:
+            continue
+        pre_bb = mf.blocks[pre_idx]
+
+        # Build def_bb map and user map
+        def_bb: dict[int, int] = {}
+        users_of: dict[int, list[tuple[int, MachineInstr]]] = {}
+        for bi, b in enumerate(mf.blocks):
+            for ins in b.instrs:
+                for d in ins.defs:
+                    if d.kind == "vreg" and d.vreg is not None:
+                        def_bb[d.vreg] = bi
+                for u in ins.uses:
+                    if u.kind == "vreg" and u.vreg is not None:
+                        users_of.setdefault(u.vreg, []).append((bi, ins))
+
+        # Build dominating CSE table for MayCSE (instructions in blocks dominating pre_idx)
+        dom_exprs: dict[tuple, int] = {}
+        dom_imm_u32: dict[int, int] = {}
+        # Prefer closest dominator BB, and FIRST def within that BB
+        for di in sorted(doms[pre_idx]):
+            bb_seen_k: set[tuple] = set()
+            bb_seen_iv: set[int] = set()
+            for ins in mf.blocks[di].instrs:
+                k = _instr_cse_key(ins)
+                if k is not None and k not in bb_seen_k:
+                    dom_exprs[k] = ins.defs[0].vreg
+                    bb_seen_k.add(k)
+                iv = _imm_val_u32(ins)
+                if iv is not None and ins.defs and ins.defs[0].vreg is not None and iv not in bb_seen_iv:
+                    v_cand = ins.defs[0].vreg
+                    cand_us = users_of.get(v_cand, [])
+                    if di == pre_idx or not (cand_us and all(u_mi.opcode == "PHI" for _, u_mi in cand_us)):
+                        dom_imm_u32[iv] = v_cand
+                        bb_seen_iv.add(iv)
+
+        # Iterate blocks in body in layout order (dominator-compatible for structured loops)
+        insert_pos = len(pre_bb.instrs)
+        while insert_pos > 0 and pre_bb.instrs[insert_pos - 1].opcode in ("BRANCH", "BRANCH_HX", "JUMP_LOCAL", "JUMP"):
+            insert_pos -= 1
+
+        # Fixed-point hoisting within this loop
+        loop_changed = True
+        while loop_changed:
+            loop_changed = False
+            for bi in sorted(body):
+                bb = mf.blocks[bi]
+                new_instrs: list[MachineInstr] = []
+                for ins in bb.instrs:
+                    k = _instr_cse_key(ins)
+                    if k is None:
+                        new_instrs.append(ins)
+                        continue
+                    v_def = ins.defs[0].vreg
+                    # Check all vreg uses are defined outside the loop
+                    invar = True
+                    for u in ins.uses:
+                        if u.kind == "vreg" and u.vreg is not None:
+                            if def_bb.get(u.vreg, -1) in body:
+                                invar = False
+                                break
+                    if not invar:
+                        new_instrs.append(ins)
+                        continue
+
+                    us = users_of.get(v_def, [])
+                    # Never hoist/CSE a MOV_IMM_i32 whose ONLY uses are PHIs
+                    if ins.opcode == "MOV_IMM_i32" and us and all(u_mi.opcode == "PHI" for _, u_mi in us):
+                        new_instrs.append(ins)
+                        continue
+
+                    def _is_invar_or_imm(uv: int) -> bool:
+                        if uv == v_def or def_bb.get(uv, -1) not in body:
+                            return True
+                        d_bi = def_bb.get(uv)
+                        if d_bi is not None:
+                            for d_mi in mf.blocks[d_bi].instrs:
+                                if d_mi.defs and d_mi.defs[0].vreg == uv:
+                                    return d_mi.opcode == "MOV_IMM_i32"
+                        return False
+
+                    # MayCSE against preheader dominators
+                    cse_v = dom_exprs.get(k)
+                    if cse_v is None and ins.opcode == "MOV_IMM_i32":
+                        iv = _imm_val_u32(ins)
+                        if iv is not None:
+                            cse_v = dom_imm_u32.get(iv)
+                    if cse_v is not None and cse_v != v_def:
+                        # Only MayCSE if profitable: non-cheap, or used inside loop (not solely in a non-header branch-only tail with no deeper uses)
+                        is_cheap = (ins.opcode == "MOV_IMM_i32")
+                        in_inner = loop_depth[bi] > loop_depth[hdr]
+                        used_in_inner = any(loop_depth[ubi] > loop_depth[hdr] for ubi, _ in us)
+                        in_header = (bi == hdr)
+                        used_by_invar = False
+                        for ubi, umi in us:
+                            if ubi in body and _instr_cse_key(umi) is not None:
+                                umi_us = users_of.get(umi.defs[0].vreg, [])
+                                if umi_us and all(u2.opcode == "PHI" for _, u2 in umi_us):
+                                    continue
+                                if all(
+                                    (uu.kind != "vreg" or _is_invar_or_imm(uu.vreg))
+                                    for uu in umi.uses
+                                ):
+                                    used_by_invar = True
+                        has_phi_or_only_regseq = any(umi.opcode == "PHI" for _, umi in us) or (bool(us) and all(umi.opcode == "REG_SEQUENCE" for _, umi in us))
+                        iv_cur = _imm_val_u32(ins) if is_cheap else None
+                        may_cse_ok = (not is_cheap) or in_header or in_inner or used_in_inner or used_by_invar
+                        if is_cheap and not may_cse_ok and not has_phi_or_only_regseq:
+                            # Multi-use, CSEL consumer, or non-zero constant (not PHI-only consumer) inside loop
+                            if len(us) >= 2 or any(umi.opcode.startswith("CSEL_") for _, umi in us) or (iv_cur is not None and iv_cur != 0 and not all(
+                                bool(users_of.get(umi.defs[0].vreg, [])) and all(u2.opcode == "PHI" for _, u2 in users_of.get(umi.defs[0].vreg, []))
+                                for _, umi in us if umi.defs and umi.defs[0].vreg is not None
+                            )):
+                                may_cse_ok = True
+                        if may_cse_ok and not (is_cheap and has_phi_or_only_regseq and not in_inner):
+                            _replace_vreg_all(v_def, cse_v)
+                            # Update users_of for cse_v
+                            users_of.setdefault(cse_v, []).extend(us)
+                            users_of[v_def] = []
+                            changed = True
+                            loop_changed = True
+                            continue
+
+                    # IsProfitableToHoist into preheader
+                    is_cheap = (ins.opcode == "MOV_IMM_i32")
+                    in_inner = loop_depth[bi] > loop_depth[hdr]
+                    used_in_inner = any(loop_depth[ubi] > loop_depth[hdr] for ubi, _ in us)
+                    in_header = (bi == hdr)
+                    # Check if all uses are PHIs in same-depth loop blocks (e.g. bb.9 -> bb.10)
+                    phi_only = bool(us) and all(umi.opcode == "PHI" for _, umi in us)
+                    if phi_only and not in_inner:
+                        new_instrs.append(ins)
+                        continue
+                    profitable = False
+                    if ins.opcode == "REG_SEQUENCE":
+                        # Copy-like REG_SEQUENCE: only hoist from inner loops
+                        profitable = in_inner
+                    elif not is_cheap:
+                        # Non-cheap invariant (ICMP, LD_PKA, IADD): hoist if not phi-only
+                        profitable = True
+                    elif not any(umi.opcode == "PHI" for _, umi in us):
+                        # Cheap MOV_IMM_i32: hoist if in inner loop, or feeds another hoistable invariant instruction
+                        feeds_invar = any(
+                            ubi in body
+                            and _instr_cse_key(umi) is not None
+                            and umi.opcode not in ("PHI", "REG_SEQUENCE")
+                            and not (bool(users_of.get(umi.defs[0].vreg, [])) and all(u2.opcode == "PHI" for _, u2 in users_of.get(umi.defs[0].vreg, [])))
+                            and all(
+                                (uu.kind != "vreg" or _is_invar_or_imm(uu.vreg))
+                                for uu in umi.uses
+                            )
+                            for ubi, umi in us
+                        )
+                        if in_inner or used_in_inner or feeds_invar or in_header:
+                            profitable = True
+
+                    if profitable:
+                        # Clear kill flags on hoisted instruction
+                        for u in ins.uses:
+                            u.is_kill = False
+                        pre_bb.instrs.insert(insert_pos, ins)
+                        insert_pos += 1
+                        def_bb[v_def] = pre_idx
+                        dom_exprs[k] = v_def
+                        iv = _imm_val_u32(ins)
+                        if iv is not None:
+                            dom_imm_u32[iv] = v_def
+                        changed = True
+                        loop_changed = True
+                        continue
+
+                    new_instrs.append(ins)
+                bb.instrs = new_instrs
+    return changed
+
+
+def _machine_cse(mf: MachineFunction) -> bool:
+    """Model `MachineCSE::runOnMachineFunction` (`0x27861c0`) after ValhallTruncateImmediates."""
+    if not mf.blocks:
+        return False
+    preds, succs, doms = _compute_cfg_and_doms(mf)
+    # Build immediate dominator tree children for DFS pre-order
+    idom: dict[int, int] = {}
+    children: dict[int, list[int]] = {i: [] for i in range(len(mf.blocks))}
+    for i in range(1, len(mf.blocks)):
+        strict = doms[i] - {i}
+        if not strict:
+            continue
+        # idom is the unique node in strict with the largest dom set
+        d = max(strict, key=lambda x: len(doms[x]))
+        idom[i] = d
+        children[d].append(i)
+
+    # Track which vregs are used outside their def BB
+    def_bb: dict[int, int] = {}
+    users_of: dict[int, list[tuple[int, MachineInstr]]] = {}
+    for bi, b in enumerate(mf.blocks):
+        for ins in b.instrs:
+            for d in ins.defs:
+                if d.kind == "vreg" and d.vreg is not None:
+                    def_bb[d.vreg] = bi
+            for u in ins.uses:
+                if u.kind == "vreg" and u.vreg is not None:
+                    users_of.setdefault(u.vreg, []).append((bi, ins))
+
+    def _replace_vreg_all(old_v: int, new_v: int) -> None:
+        for b in mf.blocks:
+            for ins in b.instrs:
+                for u in ins.uses:
+                    if u.kind == "vreg" and u.vreg == old_v:
+                        u.vreg = new_v
+
+    changed = False
+
+    def _dfs(bi: int, scoped: dict[tuple, tuple[int, int]]) -> None:
+        nonlocal changed
+        bb = mf.blocks[bi]
+        local_added: list[tuple[tuple, Optional[tuple[int, int]]]] = []
+        new_instrs: list[MachineInstr] = []
+        for ins in bb.instrs:
+            k = _instr_cse_key(ins)
+            if k is None or ins.opcode == "REG_SEQUENCE":
+                new_instrs.append(ins)
+                continue
+            v_def = ins.defs[0].vreg
+            us = users_of.get(v_def, [])
+            if k in scoped:
+                cs_v, cs_bb = scoped[k]
+                if cs_v != v_def:
+                    is_cheap = (ins.opcode == "MOV_IMM_i32")
+                    has_phi_use = any(umi.opcode == "PHI" for _, umi in us)
+                    # MachineCSE::isProfitableToCSE (0x27892a0)
+                    profitable = False
+                    if not is_cheap:
+                        profitable = True
+                    elif not has_phi_use:
+                        if cs_bb == bi:
+                            if us and all(umi.opcode == "REG_SEQUENCE" for _, umi in us):
+                                profitable = True
+                        elif bi in succs[cs_bb]:
+                            # CSBB->isSuccessor(BB) (exact check in 0x27892a0!)
+                            profitable = True
+                        else:
+                            cs_users = users_of.get(cs_v, [])
+                            if any(ubi == bi for ubi, _ in cs_users):
+                                profitable = True
+                    if profitable:
+                        _replace_vreg_all(v_def, cs_v)
+                        users_of.setdefault(cs_v, []).extend(us)
+                        users_of[v_def] = []
+                        changed = True
+                        continue
+            # Record in scoped table (skip PHI-only MOV_IMM_i32 so they don't shadow real defs)
+            if not (ins.opcode == "MOV_IMM_i32" and us and all(umi.opcode == "PHI" for _, umi in us)):
+                prev = scoped.get(k)
+                scoped[k] = (v_def, bi)
+                local_added.append((k, prev))
+            new_instrs.append(ins)
+        bb.instrs = new_instrs
+        for ch in children[bi]:
+            _dfs(ch, scoped)
+        for k, prev in reversed(local_added):
+            if prev is None:
+                scoped.pop(k, None)
+            else:
+                scoped[k] = prev
+
+    _dfs(0, {})
     return changed
 
 
@@ -1417,21 +1828,48 @@ def _restore_next_vreg(mir_text: str, mf: MachineFunction) -> None:
         mf.next_vreg = prev
 
 
-def run_valhall_tex_combine(mir_text: str) -> tuple[str, bool]:
-    """`ValhallTexCombine` (`0x1fa39c0`) preceded by unhooked FinalizeISel + MachineBlockPlacement + DMIE + ValhallTruncateImmediates + PeepholeOptimizer + MaliRemoveKillFlag."""
+_GRAPHICS_ONLY_OP_PREFIXES: tuple[str, ...] = (
+    "LD_VAR_",
+    "LD_ATTR_",
+    "LEA_ATTR_",
+    "BLEND_FRAG_TERM",
+    "ST_CVT_",
+    "ATEST_",
+    "ZS_EMIT",
+    "DISCARD",
+    "ST_TILE_",
+)
+
+
+def _infer_is_compute_mf(mf: MachineFunction) -> bool:
+    """Fallback compute-shader detector when pipeline pass_sequence is unavailable."""
+    for bb in mf.blocks:
+        for ins in bb.instrs:
+            if ins.opcode.startswith(_GRAPHICS_ONLY_OP_PREFIXES):
+                return False
+    return True
+
+
+def run_valhall_tex_combine(mir_text: str, *, is_compute: Optional[bool] = None) -> tuple[str, bool]:
+    """`ValhallTexCombine` (`0x1fa39c0`) preceded by unhooked FinalizeISel + MachineBlockPlacement + EarlyMachineLICM + ValhallTruncateImmediates + (compute-only MachineCSE) + PeepholeOptimizer + MaliRemoveKillFlag."""
     mf = parse_mir(mir_text)
     c1 = _dead_machine_instruction_elim(mf)
     c2 = _finalize_isel(mf)
     c3 = _machine_block_placement(mf)
-    c3b = _machine_cse_imm0_regseq(mf)
+    c3a = _early_machine_licm(mf)
     c4 = _valhall_truncate_immediates(mf)
+    # In ValhallPassConfig::addMachinePasses() (`0x01f59980`), MachineCSE (`0x3172e81`)
+    # is added iff isComputeConfig() is true; graphics shaders skip MachineCSE here
+    # and run ValhallConstCSE after ValhallAllocateFAU instead.
+    run_mcse = _infer_is_compute_mf(mf) if is_compute is None else is_compute
+    c3b = (_machine_cse(mf) if run_mcse else False) or _machine_cse_imm0_regseq(mf)
     c4b = _peephole_insert_subreg_rewriter(mf)
     c5 = _mali_remove_kill_flag(mf)
     c5b = _tex_combine_dual(mf)
     c6 = _tex_try_optimize_output(mf)
     out = format_mir(mf)
     _record_next_vreg(out, mf.next_vreg)
-    return out, (c1 or c2 or c3 or c3b or c4 or c4b or c5 or c5b or c6)
+    return out, (c1 or c2 or c3 or c3a or c3b or c4 or c4b or c5 or c5b or c6)
 
 
 _SUB_REGCLASS_MAP: dict[tuple[str, str], Optional[str]] = {
@@ -1927,11 +2365,18 @@ def _machine_sink(mf: MachineFunction) -> bool:
     changed = False
     for _ in range(256):
         iter_changed = False
-        # Build non-PHI use counts per (vreg, bb_id) and PHI incoming edges per vreg
+        # Build non-PHI use counts per (vreg, bb_id), PHI incoming edges, and vreg def map
         non_phi_counts: dict[int, dict[int, int]] = {}
         phi_edges: dict[int, set[tuple[int, int]]] = {}
+        vreg_def_info: dict[int, tuple[int, str]] = {}
+        loop_headers: set[int] = {
+            sid for b_id, ss in succs_map.items() for sid in ss if _dominates(sid, b_id)
+        }
         for bb in mf.blocks:
             for mi in bb.instrs:
+                for dop in mi.defs:
+                    if dop.kind == "vreg" and dop.vreg is not None:
+                        vreg_def_info[dop.vreg] = (bb.mbb_id, mi.opcode)
                 if mi.opcode == "PHI":
                     for i in range(0, len(mi.uses) - 1, 2):
                         u_op, b_op = mi.uses[i], mi.uses[i + 1]
@@ -2033,9 +2478,28 @@ def _machine_sink(mf: MachineFunction) -> bool:
                         continue
                     # Profitability (`MachineSinking::isProfitableToSinkTo`, `0x27ddd30`):
                     # Profitable if s does NOT post-dominate bb, OR sinking out of a loop,
-                    # OR v has no non-PHI use in s (allows sinking further down the dom tree).
+                    # OR v has no non-PHI use in s (allows sinking further down the dom tree),
+                    # OR inside a loop where every operand is either loop-invariant or a
+                    # loop-header PHI (`0x27de098`, e.g. loop induction increment to latch).
                     if _postdominates(s, bb.mbb_id) and bb_ld <= s_ld and s in np_ubs:
-                        continue
+                        use_vregs = _instr_use_vregs(mi)
+                        in_loop_live_range_ok = (
+                            bb_ld > 0
+                            and bool(use_vregs)
+                            and all(
+                                (uv in vreg_def_info)
+                                and (
+                                    loop_depth.get(vreg_def_info[uv][0], 0) < bb_ld
+                                    or (
+                                        vreg_def_info[uv][1] == "PHI"
+                                        and vreg_def_info[uv][0] in loop_headers
+                                    )
+                                )
+                                for uv in use_vregs
+                            )
+                        )
+                        if not in_loop_live_range_ok:
+                            continue
                     target_succ = s
                     break
 
@@ -2068,7 +2532,8 @@ def _machine_sink(mf: MachineFunction) -> bool:
                                 if m_w and int(m_w.group(1)) == crit_dst:
                                     edge_prob = int(m_w.group(2), 16) / float(0x80000000)
                                     break
-                            if edge_prob > 0.4:
+                            prob_limit = 0.5 if bb_ld > 0 else 0.4
+                            if edge_prob > prob_limit:
                                 allow_split = False
                         if (
                             allow_split
@@ -2540,6 +3005,7 @@ def run_valhall_propagate_output_modifiers(mir_text: str) -> tuple[str, bool]:
     _CLAMPABLE_PRODS = (
         "FMUL_f32", "FADD_f32", "FSUB_f32", "FMA_f32",
         "FMIN_f32", "FMAX_f32", "FADD_IMM_f32", "FMUL_RSCALE_f32",
+        "FNEG_f32", "FABS_f32",
     )
     clamp_repl: dict[int, int] = {}
     for bb in mf.blocks:
@@ -2619,7 +3085,7 @@ def run_valhall_propagate_input_modifiers(mir_text: str) -> tuple[str, bool]:
                 and len(mi.defs) == 1
                 and mi.defs[0].kind == "vreg"
                 and mi.defs[0].vreg is not None
-                and uses.get(mi.defs[0].vreg, 0) == 1
+                and uses.get(mi.defs[0].vreg, 0) >= 1
                 and len(mi.uses) >= 1
             ):
                 u16_defs[mi.defs[0].vreg] = mi.uses[0].clone()
@@ -2855,6 +3321,9 @@ def run_valhall_propagate_input_modifiers(mir_text: str) -> tuple[str, bool]:
                     if u.kind == "vreg" and u.vreg in rsh16_hi and not u.subreg:
                         mi.opcode = "IMUL_XHX_u32"
                         mi.uses[0] = rsh16_hi[u.vreg].clone()
+                        if mi.uses[2].kind == "vreg" and mi.uses[2].vreg in u16_defs:
+                            mi.opcode = "IMUL_XHH_u32"
+                            mi.uses[2] = u16_defs[mi.uses[2].vreg].clone()
                         rsh16_folded = True
                         changed = True
         if rsh16_folded:
@@ -2862,7 +3331,10 @@ def run_valhall_propagate_input_modifiers(mir_text: str) -> tuple[str, bool]:
             for bb in mf.blocks:
                 bb.instrs = [
                     mi for mi in bb.instrs
-                    if not (mi.opcode == "RSHIFT_i32" and mi.defs and mi.defs[0].vreg in rsh16_hi and post_uses.get(mi.defs[0].vreg, 0) == 0)
+                    if not (
+                        (mi.opcode == "RSHIFT_i32" and mi.defs and mi.defs[0].vreg in rsh16_hi and post_uses.get(mi.defs[0].vreg, 0) == 0)
+                        or (mi.opcode == "U16_TO_U32_XH" and mi.defs and mi.defs[0].vreg in u16_defs and post_uses.get(mi.defs[0].vreg, 0) == 0)
+                    )
                 ]
 
     # Fold single-use U8_TO_U32_XH + U32_TO_F32 -> U8_TO_F32_XH

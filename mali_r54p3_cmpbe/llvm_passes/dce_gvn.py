@@ -46,6 +46,7 @@ _PURE_CALL_PREFIXES = (
     "@llvm.bifrost.fptoui.",
     "@llvm.bifrost.fround.",
     "@llvm.bifrost.do.not.pilot.",
+    "@llvm.abs.",
     "@llvm.fabs.",
     "@llvm.fma.",
     "@llvm.fmuladd.",

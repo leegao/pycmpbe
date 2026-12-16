@@ -1026,6 +1026,53 @@ class ValhallDAGToDAGISel:
                 return m.group(1)
         return None
 
+    def _resolve_static_alloca_ptr(self, ptr_ll: str) -> Optional[tuple[int, int]]:
+        """If ptr_ll traces through bitcast / constant-offset GEP to a static alloca, return (fi_idx, byte_off)."""
+        cur = ptr_ll
+        off = 0
+        for _ in range(4):
+            if cur in self.static_allocas:
+                return self.static_allocas[cur], off
+            pinst = self.fn.inst_by_lhs.get(cur)
+            if pinst is None:
+                return None
+            if pinst.opcode == "bitcast":
+                mbc = re.match(r"^bitcast\s+.+?\s+(%\d+)\s+to\s+.+$", pinst.raw_rhs)
+                if not mbc:
+                    return None
+                cur = mbc.group(1)
+                continue
+            if pinst.opcode == "getelementptr":
+                m_arr = re.match(
+                    r"^getelementptr\s+(?:inbounds\s+)?\[\d+\s+x\s+i8\],\s+\[\d+\s+x\s+i8\]\*\s+(%\d+),\s+i64\s+0,\s+i64\s+(-?\d+)$",
+                    pinst.raw_rhs,
+                )
+                if m_arr:
+                    cur = m_arr.group(1)
+                    off += int(m_arr.group(2))
+                    continue
+                m_i8 = re.match(
+                    r"^getelementptr\s+(?:inbounds\s+)?i8,\s+i8\*\s+(%\d+),\s+i(?:32|64)\s+(-?\d+)$",
+                    pinst.raw_rhs,
+                )
+                if m_i8:
+                    cur = m_i8.group(1)
+                    off += int(m_i8.group(2))
+                    continue
+            return None
+        return None
+
+    @staticmethod
+    def _extract_mem_alias_md(raw_rhs: str) -> str:
+        parts: list[str] = []
+        m_as = re.search(r"!alias\.scope\s+(!\d+)", raw_rhs)
+        if m_as:
+            parts.append(f", !alias.scope {m_as.group(1)}")
+        m_na = re.search(r"!noalias\s+(!\d+)", raw_rhs)
+        if m_na:
+            parts.append(f", !noalias {m_na.group(1)}")
+        return "".join(parts)
+
     def _lower_gep(self, mbb: MachineBasicBlock, inst: LLInst) -> int:
         """Select `getelementptr` for addrspace(1) and addrspace(3) workgroup-local buffers."""
         # addrspace(3) workgroup local array GEP:
@@ -1060,8 +1107,58 @@ class ValhallDAGToDAGISel:
 
         m_arr = re.match(r"^getelementptr\s+(?:inbounds\s+)?\[\d+\s+x\s+i8\],\s+\[\d+\s+x\s+i8\](?:\s+addrspace\(\d+\))?\*\s+(%\d+),\s+i64\s+0,\s+i64\s+(%\d+|\d+)$", inst.raw_rhs)
         if m_arr:
-            base_v = self._lower_val(mbb, m_arr.group(1))
+            base_ll = m_arr.group(1)
             off_s = m_arr.group(2)
+            if base_ll in self.static_allocas:
+                fi_idx = self.static_allocas[base_ll]
+                fi_key = ("PSEUDO_FI_i64", fi_idx)
+                fi_v = self._bb_sd_cse.get(fi_key)
+                if fi_v is None:
+                    fi_v = self.mf.new_vreg("gp64regs")
+                    self._emit(
+                        mbb,
+                        "PSEUDO_FI_i64",
+                        [_vreg_op(fi_v, "gp64regs", is_def=True)],
+                        [MachineOperand(kind="other", text=f"%stack.{fi_idx}")],
+                    )
+                    self._bb_sd_cse[fi_key] = fi_v
+                off_inst = self.fn.inst_by_lhs.get(off_s)
+                if off_inst and off_inst.opcode == "zext":
+                    mz = re.match(r"^zext\s+i32\s+(%\d+)\s+to\s+i64$", off_inst.raw_rhs)
+                    if mz:
+                        idx32_v = self._lower_val(mbb, mz.group(1))
+                        v_add = self.mf.new_vreg("gp64regs")
+                        self._emit(
+                            mbb,
+                            "IADD_XXR_u64",
+                            [_vreg_op(v_add, "gp64regs", is_def=True)],
+                            [_vreg_op(fi_v, "gp64regs"), _imm_op(0), _vreg_op(idx32_v, "gpregs"), _imm_op(0), _imm_op(0)],
+                        )
+                        v_out = self.mf.new_vreg("gp64regs")
+                        self._emit(
+                            mbb,
+                            "IADD_u64",
+                            [_vreg_op(v_out, "gp64regs", is_def=True)],
+                            [_phys_op("$threadlocalpointer"), _imm_op(0), _vreg_op(v_add, "gp64regs"), _imm_op(0), _imm_op(0)],
+                        )
+                        return v_out
+                off_v = self._lower_val(mbb, off_s)
+                v_add = self.mf.new_vreg("gp64regs")
+                self._emit(
+                    mbb,
+                    "IADD_u64",
+                    [_vreg_op(v_add, "gp64regs", is_def=True)],
+                    [_vreg_op(fi_v, "gp64regs"), _imm_op(0), _vreg_op(off_v, "gp64regs"), _imm_op(0), _imm_op(0)],
+                )
+                v_out = self.mf.new_vreg("gp64regs")
+                self._emit(
+                    mbb,
+                    "IADD_u64",
+                    [_vreg_op(v_out, "gp64regs", is_def=True)],
+                    [_phys_op("$threadlocalpointer"), _imm_op(0), _vreg_op(v_add, "gp64regs"), _imm_op(0), _imm_op(0)],
+                )
+                return v_out
+            base_v = self._lower_val(mbb, base_ll)
             if off_s.isdigit():
                 byte_off = int(off_s)
                 if byte_off == 0:
@@ -2310,7 +2407,7 @@ class ValhallDAGToDAGISel:
                         73941248: ("TEX_GRADIENT_NOCONV_i64_i128", "gp64regs", 45102133239812),
                         73945344: ("TEX_GRADIENT_CONV_i64_i64", "gp64regs", tex_grad_i64_mod),
                         70807808: ("TEX_SINGLE_NOCONV_i128_i128", "gp128regs", 45113040750596),
-                        75133184: ("TEX_SINGLE_CONV_i128_i96", "gp128regs", 23083028779943941),
+                        75133184: ("TEX_SINGLE_CONV_i128_i96", "gp128regs", 45084040585220 if needs_helpers else 23083028779943941),
                         75002112: ("TEX_SINGLE_CONV_i128_i64", "gp128regs", tex_conv_i64_mod),
                         75264256: ("TEX_SINGLE_CONV_i128_i96", "gp128regs", tex_conv_i96_arr_mod),
                         74477824: ("TEX_SINGLE_CONV_i128_i64", "gp128regs", 21243715587 if needs_helpers else 10876782692356),
@@ -2406,7 +2503,9 @@ class ValhallDAGToDAGISel:
                     mem=mem,
                 )
                 return v_out
-            mem = f"({inv_prefix}load (s32) from {ir_ref}{as_str})"
+            al_eff32 = f", align {inst.mem_align}" if (inst.mem_align and inst.mem_align != 4) else ""
+            md_str32 = self._extract_mem_alias_md(inst.raw_rhs)
+            mem = f"({inv_prefix}load (s32) from {ir_ref}{al_eff32}{md_str32}{as_str})"
             v_out = self.mf.new_vreg("gpregs")
             self._emit(
                 mbb,
@@ -3065,6 +3164,40 @@ class ValhallDAGToDAGISel:
                 c1_ll, c2_ll = m1.group(1), m1.group(2)
                 c1_i = self.fn.inst_by_lhs.get(c1_ll)
                 c2_i = self.fn.inst_by_lhs.get(c2_ll)
+                def _is_xbb_gp16(ll_n: str) -> bool:
+                    return (
+                        ll_n in self.exported_vregs
+                        and self.val_bb.get(ll_n, self.cur_bb_idx) != self.cur_bb_idx
+                        and self.mf.vreg_classes.get(self.exported_vregs[ll_n]) in ("gp16regs", "gp16loregs")
+                    )
+
+                if _is_xbb_gp16(c1_ll) != _is_xbb_gp16(c2_ll):
+                    xb_ll, other_ll = (c1_ll, c2_ll) if _is_xbb_gp16(c1_ll) else (c2_ll, c1_ll)
+                    other_v = self._lower_val(mbb, other_ll)
+                    other_rc = self.mf.vreg_classes.get(other_v, "gpregs")
+                    if other_rc == "gpregs":
+                        other_lo = self.mf.new_vreg("gp16loregs")
+                        self._emit(
+                            mbb,
+                            "COPY",
+                            [_vreg_op(other_lo, "gp16loregs", is_def=True)],
+                            [_vreg_op(other_v, "gpregs", subreg="halfreg_0")],
+                        )
+                    else:
+                        other_lo = other_v
+                    xb_v = self._lower_val(mbb, xb_ll)
+                    xb_rc = self.mf.vreg_classes.get(xb_v, "gp16regs")
+                    z16_v = self.mf.new_vreg("gp16regs")
+                    self._emit(mbb, "MOV_IMM_HX_v2i16", [_vreg_op(z16_v, "gp16regs", is_def=True)], [_imm_op(0), _imm_op(0), _imm_op(0)])
+                    v_out = self.mf.new_vreg("gp16loregs")
+                    self._emit(
+                        mbb,
+                        "ICMP_AND_HHHH_v2u16",
+                        [_vreg_op(v_out, "gp16loregs", is_def=True)],
+                        [_vreg_op(xb_v, xb_rc), _imm_op(0), _vreg_op(z16_v, "gp16regs"), _imm_op(0), _vreg_op(other_lo, "gp16loregs"), _imm_op(0), _imm_op(117151746)],
+                    )
+                    return v_out
+
                 fc_pair = None
                 if c1_i and c1_i.opcode == "fcmp" and c1_ll not in self.val_vreg and (self.use_counts.get(c1_ll, 0) == 1 or (c2_i and c2_i.opcode == "fcmp")):
                     fc_pair = (c1_i, c2_ll)
@@ -4184,7 +4317,49 @@ class ValhallDAGToDAGISel:
             self.mf.extra_header_lines.append("Frame Objects:")
             self.mf.extra_header_lines.extend(frame_lines)
 
+    def _eliminate_trivial_phis(self) -> None:
+        """CodeGenPrepare: fold single-entry (LCSSA) PHIs `phi T [ V, %pred ]` -> `V`."""
+        changed = True
+        while changed:
+            changed = False
+            repl: dict[str, str] = {}
+            for bb in self.fn.blocks:
+                new_insts: list[LLInst] = []
+                for inst in bb.insts:
+                    if inst.opcode == "phi" and inst.lhs:
+                        entries = re.findall(r"\[\s*([^,\]]+),\s*%([^\s\]]+)\s*\]", inst.raw_rhs)
+                        # Single unique incoming value (1-pred LCSSA PHI or all-same non-self value)
+                        vals = {v.strip() for v, _ in entries if v.strip() != inst.lhs}
+                        if len(entries) == 1 and len(vals) == 1:
+                            repl[inst.lhs] = next(iter(vals))
+                            self.fn.inst_by_lhs.pop(inst.lhs, None)
+                            changed = True
+                            continue
+                    new_insts.append(inst)
+                bb.insts = new_insts
+            if repl:
+                # Resolve transitive chains (e.g. %434 -> %72 -> %70)
+                for k in list(repl.keys()):
+                    v = repl[k]
+                    seen = {k}
+                    while v in repl and v not in seen:
+                        seen.add(v)
+                        v = repl[v]
+                    repl[k] = v
+                pat = re.compile(r"(?<![a-zA-Z0-9_.])(" + "|".join(re.escape(k) for k in repl) + r")(?![a-zA-Z0-9_.])")
+                for bb in self.fn.blocks:
+                    for inst in bb.insts:
+                        if pat.search(inst.raw_rhs):
+                            inst.raw_rhs = pat.sub(lambda m: repl[m.group(1)], inst.raw_rhs)
+                        if inst.args_str and pat.search(inst.args_str):
+                            inst.args_str = pat.sub(lambda m: repl[m.group(1)], inst.args_str)
+                        if inst.mem_ptr and inst.mem_ptr in repl:
+                            inst.mem_ptr = repl[inst.mem_ptr]
+                        if inst.raw_line and pat.search(inst.raw_line):
+                            inst.raw_line = pat.sub(lambda m: repl[m.group(1)], inst.raw_line)
+
     def _compute_cross_bb_exports(self) -> None:
+        self._eliminate_trivial_phis()
         self._collect_static_allocas()
         if len(self.fn.blocks) <= 1:
             return
@@ -4245,7 +4420,10 @@ class ValhallDAGToDAGISel:
                     u for b_u in self.fn.blocks for u in b_u.insts
                     if re.search(rf"{re.escape(lhs)}\b", u.raw_rhs)
                 ]
-                if all_u and all(u.opcode == "br" for u in all_u):
+                if all_u and all(
+                    u.opcode == "br" or (u.opcode in ("and", "or", "xor") and u.raw_rhs.startswith(f"{u.opcode} i1 "))
+                    for u in all_u
+                ):
                     self._br_only_i1_exports.add(lhs)
         cross_used -= self.sunk_vals
         cross_used -= set(self.static_allocas.keys())
@@ -4296,7 +4474,14 @@ class ValhallDAGToDAGISel:
             mbb.instrs
             and mbb.instrs[-1].defs
             and mbb.instrs[-1].defs[0].vreg == v_res
-            and mbb.instrs[-1].opcode in ("REG_SEQUENCE", "PSEUDO_ATEST_XHX")
+            and (
+                mbb.instrs[-1].opcode in ("REG_SEQUENCE", "PSEUDO_ATEST_XHX")
+                or (
+                    mbb.instrs[-1].opcode in ("ICMP_AND_HHHH_v2u16", "ICMP_OR_HHHH_v2u16")
+                    and mbb.instrs[-1].defs[0].reg_class == "gp16loregs"
+                    and self.mf.vreg_classes[exp_v] == "gp16regs"
+                )
+            )
         ):
             return v_res
         exp_rc = self.mf.vreg_classes[exp_v]
@@ -4311,6 +4496,11 @@ class ValhallDAGToDAGISel:
         )
         if (
             def_mi is not None
+            and not (
+                def_mi.opcode in ("ICMP_AND_HHHH_v2u16", "ICMP_OR_HHHH_v2u16")
+                and def_mi.defs[0].reg_class == "gp16loregs"
+                and exp_rc == "gp16regs"
+            )
             and (
                 def_mi is mbb.instrs[-1]
                 or (
@@ -4933,22 +5123,47 @@ class ValhallDAGToDAGISel:
                         raise ValueError(f"Unsupported store: {inst.raw_rhs}")
                     val_ll = ms.group(2).strip()
                     ptr_ll = inst.mem_ptr or ""
-                    if self._should_schedule_store_val_first(val_ll):
-                        val_v = self._lower_val(mbb, val_ll)
-                        ptr_v = self._lower_val(mbb, ptr_ll)
-                    else:
-                        ptr_v = self._lower_val(mbb, ptr_ll)
-                        val_v = self._lower_val(mbb, val_ll)
+                    _STORE_SPEC = {
+                        "<2 x float>": ("STORE_i64", "gp64regs", "s64", 8),
+                        "<2 x i32>": ("STORE_i64", "gp64regs", "s64", 8),
+                        "i64": ("STORE_i64", "gp64regs", "s64", 8),
+                        "<3 x float>": ("STORE_i96", "gp96regs", "s96", 12),
+                        "<3 x i32>": ("STORE_i96", "gp96regs", "s96", 12),
+                        "<4 x float>": ("STORE_i128", "gp128regs", "s128", 16),
+                        "<4 x i32>": ("STORE_i128", "gp128regs", "s128", 16),
+                    }
+                    st_op, st_rc, st_sz, st_nat_al = _STORE_SPEC.get(inst.mem_type or "", ("STORE_i32", "gpregs", "s32", 4))
                     ir_ref = self._fmt_ir_ref(ptr_ll)
                     as_str = f", addrspace {inst.mem_addrspace}" if inst.mem_addrspace is not None else ""
-                    mem = f"(store (s32) into {ir_ref}{as_str})"
-                    self._emit(
-                        mbb,
-                        "STORE_i32",
-                        [],
-                        [_vreg_op(val_v, "gpregs"), _imm_op(0), _vreg_op(ptr_v, "gp64regs"), _imm_op(0), _imm_op(0), _imm_op(0), _imm_op(0)],
-                        mem=mem,
-                    )
+                    al_str = f", align {inst.mem_align}" if (inst.mem_align and inst.mem_align != st_nat_al) else ""
+                    md_str = self._extract_mem_alias_md(inst.raw_rhs)
+                    fi_info = self._resolve_static_alloca_ptr(ptr_ll)
+                    if fi_info is not None and -32768 <= fi_info[1] <= 32767:
+                        fi_idx, fi_off = fi_info
+                        val_v = self._lower_val(mbb, val_ll)
+                        mem = f"(store ({st_sz}) into {ir_ref}{al_str}{md_str}{as_str})"
+                        self._emit(
+                            mbb,
+                            st_op,
+                            [],
+                            [_vreg_op(val_v, st_rc), _imm_op(0), MachineOperand(kind="other", text=f"%stack.{fi_idx}"), _imm_op(0), _imm_op(fi_off), _imm_op(0), _imm_op(0)],
+                            mem=mem,
+                        )
+                    else:
+                        if self._should_schedule_store_val_first(val_ll):
+                            val_v = self._lower_val(mbb, val_ll)
+                            ptr_v = self._lower_val(mbb, ptr_ll)
+                        else:
+                            ptr_v = self._lower_val(mbb, ptr_ll)
+                            val_v = self._lower_val(mbb, val_ll)
+                        mem = f"(store ({st_sz}) into {ir_ref}{al_str}{md_str}{as_str})"
+                        self._emit(
+                            mbb,
+                            st_op,
+                            [],
+                            [_vreg_op(val_v, st_rc), _imm_op(0), _vreg_op(ptr_v, "gp64regs"), _imm_op(0), _imm_op(0), _imm_op(0), _imm_op(0)],
+                            mem=mem,
+                        )
                 elif inst.opcode == "call" and inst.intrinsic == "llvm.bifrost.barrier":
                     # Schedule independent address calculations for post-barrier load/store before BARRIER
                     # (matching ScheduleDAGRRList on cs_barrier.spv)

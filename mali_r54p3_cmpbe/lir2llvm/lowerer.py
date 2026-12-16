@@ -266,7 +266,7 @@ def annotate_lir_from_spirv(mod: LIRModule, spv_mod: object) -> None:
                             other = [a for a in nd.args if a != cur]
                             if other and other[0] in nmap and nmap[other[0]][1].op != "CONST":
                                 has_dyn = True
-                        if nd.op in ("ST_BUF", "ATOMIC", "op_197", "op_208", "op_209", "op_210"):
+                        if nd.op in ("ST_BUF", "ATOMIC", "op_197", "op_206", "op_207", "op_208", "op_209", "op_210"):
                             has_write = True
                         elif nd.op == "LD_BUF":
                             has_read = True
@@ -2384,10 +2384,11 @@ class Lir2LlvmLowerer:
                         sty = lir_ty_to_llvm(src_i[1].ty) if src_i else "i32"
                         cast_op = "sext" if op == "op_33" else "trunc"
                         lines.append(f"  {r} = {cast_op} {sty} {self._get_val(n.args[0])} to {lty}")
-                elif op == "op_131":  # SMAX(a, b)
+                elif op in ("op_131", "op_132"):  # SMAX(a, b) / SMIN(a, b)
                     t0 = self._alloc()
                     cond_ty = f"<{ty[1]} x i1>" if ty.startswith("v") else "i1"
-                    lines.append(f"  {t0} = icmp sgt {lty} {self._get_val(n.args[0])}, {self._get_val(n.args[1])}")
+                    pred = "sgt" if op == "op_131" else "slt"
+                    lines.append(f"  {t0} = icmp {pred} {lty} {self._get_val(n.args[0])}, {self._get_val(n.args[1])}")
                     r = self._alloc()
                     self.val_map[n.uid] = r
                     lines.append(f"  {r} = select {cond_ty} {t0}, {lty} {self._get_val(n.args[0])}, {lty} {self._get_val(n.args[1])}")
@@ -2676,8 +2677,8 @@ class Lir2LlvmLowerer:
                     m_ty = lir_ty_mangled(ty)
                     self._decl(f"llvm.ctlz.{m_ty}", f"declare {lty} @llvm.ctlz.{m_ty}({lty}, i1 immarg) #1")
                     lines.append(f"  {r} = call {lty} @llvm.ctlz.{m_ty}({lty} {self._get_val(n.args[0])}, i1 false)")
-                elif op in ("op_197", "op_208"):  # ATOMIC_ADD / ATOMIC_XCHG
-                    rmw_op = "add" if op == "op_197" else "xchg"
+                elif op in ("op_197", "op_206", "op_207", "op_208"):  # ATOMIC_ADD / UMAX / UMIN / XCHG
+                    rmw_op = {"op_197": "add", "op_206": "umax", "op_207": "umin", "op_208": "xchg"}[op]
                     ptr_n = self.nmap[n.args[0]][1]
                     if ptr_n.op == "SYMBOL" and ptr_n.ty == "p6.ptr64":
                         r = self._alloc()
