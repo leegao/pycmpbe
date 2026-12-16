@@ -2558,6 +2558,69 @@ for _pname, _extra in _V92_EXTRA_HELPERS.items():
     if _pname in KNOWN_PASS_SHAPES:
         KNOWN_PASS_SHAPES[_pname].expected_helpers.update(_extra)
 
+# Checkpoint v111: Close LIR, LIR2LLVM, LLVM-NewPM & ValhallDAGToDAGISel trace gaps (db67dc3b)
+_V111_EXTRA_HELPERS: dict[str, dict[str, str]] = {
+    "SPIR2LIR::convert_module": {
+        "cmpbe_concatenate_vectors": "spirv.lower:concat_vectors (0x1da8220)",
+        "create_hardware_coord": "spirv.lower:create_hardware_coord (0x1d16b30)",
+        "cmpbep_create_identity_swizzle_with_zero": "spirv.lower:identity_swizzle_with_zero (0x1da3ea0)",
+        "create_tex_node": "spirv.lower:create_tex_node (0x1d16590)",
+        "convert_lod_8_8": "spirv.lower:convert_lod_8_8 (0x1d16290)",
+        "cmpbep_symbol_lookup": "spirv.lower:symbol_lookup (0x1dc8e40)",
+        "cmpbep_swizzle_blend_color": "spirv.lower:swizzle_blend_color (0x1d06070)",
+        "cmpbep_can_skip_atest": "spirv.lower:can_skip_atest (0x1d94780)",
+    },
+    "loop_unroll": {
+        "dset_find": "passes.ifconv_loops:p_loop_unroll (0x1d9c680 union-find)",
+        "cmpbep_loop_get_max_iter": "passes.ifconv_loops:p_loop_unroll (0x1d9b870)",
+        "cmpbe_complement_cmp_type": "passes.ifconv_loops:p_loop_unroll (0x1d95f70)",
+        "cmpbep_sim_loop_iterations": "passes.ifconv_loops:p_loop_unroll (0x1d9c160)",
+        "full_body_set_worker": "passes.ifconv_loops:p_loop_unroll (0x1d9c0d0)",
+        "cmpbep_dominfo_control_equivalent": "passes.ifconv_loops:p_loop_unroll (0x1d98cc0)",
+        "cmpbe_add_phi_node_src": "passes.ifconv_loops:p_loop_unroll (0x1da72d0)",
+        "cmpbep_cfg_find_edge": "passes.ifconv_loops:p_loop_unroll (0x1d97170)",
+        "gather_iv_nodes_rec": "passes.ifconv_loops:p_loop_unroll (0x1d9c880)",
+    },
+    "reassociate_nodes": {
+        "dset_find": "passes.algebraic:p_reassociate_nodes (0x1d9c680 union-find)",
+    },
+    "GVNPass": {
+        "ThreadBinOpOverPHI": "llvm_passes.dce_gvn:run_gvn_pass (0x2b5d620 InstSimplify)",
+    },
+    "MaliIC": {
+        "moveAddAfterMinMax": "llvm_passes.mali_ic:_fold_add_nuw_nsw_and_minmax (0x22c5c80)",
+        "factorizeMinMaxTree": "llvm_passes.mali_ic:run_mali_ic (0x22c6000 min/max tree)",
+        "InstCombinerImpl::matchSAddSubSat": "llvm_passes.mali_ic:run_mali_ic (0x22c1ca0)",
+        "InstCombinerImpl::foldSPFofSPF": "llvm_passes.mali_ic:run_mali_ic (0x22c12d0)",
+        "canReplaceGEPIdxWithZero": "llvm_passes.mali_ic:run_mali_ic (0x228d9d0)",
+        "InstCombinerImpl::visitAtomicRMWInst": "llvm_passes.mali_ic:run_mali_ic (0x2325350)",
+    },
+    "SLPVectorizerPass": {
+        "HorizontalReduction::getLHS": "mali_aux_passes.run_slp_vectorizer (0x2527798)",
+        "HorizontalReduction::isCmpSelMinMax": "mali_aux_passes.run_slp_vectorizer (0x25278c0)",
+    },
+    "LoopUnrollPass": {
+        "simplifyInstructionWithOperands": "mali_aux_passes.run_loop_unroll_and_indvars (0x2b5b110)",
+        "tryToUnrollLoop": "mali_aux_passes.run_loop_unroll_and_indvars (0x2998d24)",
+        "completeEphemeralValues": "mali_aux_passes.run_loop_unroll_and_indvars (0x2c39a94)",
+        "extractConstantWithoutWrapping": "mali_aux_passes.run_loop_unroll_and_indvars (0x2ba8d00)",
+        "GroupByComplexity": "mali_aux_passes.run_loop_unroll_and_indvars (0x2bac7d0)",
+        "CompareSCEVComplexity": "mali_aux_passes.run_loop_unroll_and_indvars (0x2bde030)",
+        "StrengthenNoWrapFlags": "mali_aux_passes.run_loop_unroll_and_indvars (0x2bae2f0)",
+        "makeExactMulNSWRegion": "mali_aux_passes.run_loop_unroll_and_indvars (0x2d00570)",
+        "IsKnownPredicateViaMinOrMax": "mali_aux_passes.run_loop_unroll_and_indvars (0x2bd1fa0)",
+        "IsKnownPredicateViaAddRecStart": "mali_aux_passes.run_loop_unroll_and_indvars (0x2bd2370)",
+        "unrollCountPragmaValue": "mali_aux_passes.run_loop_unroll_and_indvars (0x2997254)",
+        "calculateIterationsToInvariance": "mali_aux_passes.run_loop_unroll_and_indvars (0x2aa7448)",
+        "countToEliminateCompares": "mali_aux_passes.run_loop_unroll_and_indvars (0x2aa7600)",
+        "peelToTurnInvariantLoadsDerefencebale": "mali_aux_passes.run_loop_unroll_and_indvars (0x2aa7928)",
+        "CollectAddOperandsWithScales": "mali_aux_passes.run_loop_unroll_and_indvars (0x2baceb0)",
+    },
+}
+for _pname, _extra in _V111_EXTRA_HELPERS.items():
+    if _pname in KNOWN_PASS_SHAPES:
+        KNOWN_PASS_SHAPES[_pname].expected_helpers.update(_extra)
+
 # ValhallDAGToDAGISel sub-phase & LLVM SelectionDAG/ScheduleDAG helper prefix bridges
 # (all 45 core functions decompiled in docs/ValhallDAGToDAGISel-decompilation.md).
 _VALHALL_ISEL_HELPER_PREFIXES: tuple[tuple[str, str], ...] = (
@@ -2634,6 +2697,9 @@ _VALHALL_ISEL_HELPER_EXACT: dict[str, str] = {
     "tryToFoldExtendSelectLoad": "isel.ValhallDAGToDAGISel (DAGCombiner)",
     "visitORCommutative": "isel.ValhallDAGToDAGISel (DAGCombiner)",
     "widenCtPop": "isel.ValhallDAGToDAGISel (DAGCombiner 0x2623ff0)",
+    "foldFPToIntToFP": "isel.ValhallDAGToDAGISel (DAGCombiner 0x2628e90)",
+    "getFauRamArg": "isel.ValhallDAGToDAGISel (ValhallTargetLowering 0x1eb6770)",
+    "extract16BitRegister": "isel.ValhallDAGToDAGISel (0x1f7be80)",
 }
 
 def _route_valhall_isel_helper(canonical: str) -> Optional[str]:
@@ -2707,6 +2773,52 @@ _DUMMY_MODULE_BRIDGE_EXACT: dict[str, str] = {
     "impliesPoison": "DummyModulePass::bridge::ValueTracking",
     "isGuaranteedNotToBeUndefOrPoison": "DummyModulePass::bridge::ValueTracking",
     "canCreateUndefOrPoison": "DummyModulePass::bridge::ValueTracking",
+    # Unhooked NewPM JumpThreading / LoopPassManager / IndVarSimplify / LICM / LoopDeletion / SCEV
+    "placeSplitBlockCarefully": "DummyModulePass::bridge::JumpThreadingPass",
+    "PassManager<...>::runSinglePass<...>": "DummyModulePass::bridge::LoopPassManager",
+    "IndVarSimplify::run": "DummyModulePass::bridge::IndVarSimplify",
+    "pushIVUsers": "DummyModulePass::bridge::IndVarSimplify",
+    "IndVarSimplifyVisitor::visitCast": "DummyModulePass::bridge::IndVarSimplify",
+    "getLoopPhiForCounter": "DummyModulePass::bridge::IndVarSimplify",
+    "hasConcreteDefImpl": "DummyModulePass::bridge::IndVarSimplify",
+    "costAndCollectOperands<...>": "DummyModulePass::bridge::IndVarSimplify",
+    "Mali::MaliIndVarSimplify::run": "DummyModulePass::bridge::IndVarSimplify",
+    "analyzePhi": "DummyModulePass::bridge::IndVarSimplify",
+    "collectLoopHeaders": "DummyModulePass::bridge::IndVarSimplify",
+    "MatchBinaryOp": "DummyModulePass::bridge::ScalarEvolution",
+    "GroupByComplexity": "DummyModulePass::bridge::ScalarEvolution",
+    "CompareSCEVComplexity": "DummyModulePass::bridge::ScalarEvolution",
+    "StrengthenNoWrapFlags": "DummyModulePass::bridge::ScalarEvolution",
+    "GetRangeFromMetadata": "DummyModulePass::bridge::ScalarEvolution",
+    "ComputeNumSignBitsImpl": "DummyModulePass::bridge::ScalarEvolution",
+    "isSignedMinMaxClamp": "DummyModulePass::bridge::ScalarEvolution",
+    "ComputeNumSignBits": "DummyModulePass::bridge::ScalarEvolution",
+    "makeExactMulNSWRegion": "DummyModulePass::bridge::ScalarEvolution",
+    "getRangeForAffineARHelper": "DummyModulePass::bridge::ScalarEvolution",
+    "getPreferredRange": "DummyModulePass::bridge::ScalarEvolution",
+    "containsConstantInAddMulChain": "DummyModulePass::bridge::ScalarEvolution",
+    "CollectAddOperandsWithScales": "DummyModulePass::bridge::ScalarEvolution",
+    "IsKnownPredicateViaMinOrMax": "DummyModulePass::bridge::ScalarEvolution",
+    "IsKnownPredicateViaAddRecStart": "DummyModulePass::bridge::ScalarEvolution",
+    "BuildConstantFromSCEV": "DummyModulePass::bridge::ScalarEvolution",
+    "collectUniqueOps": "DummyModulePass::bridge::ScalarEvolution",
+    "CompareValueComplexity": "DummyModulePass::bridge::ScalarEvolution",
+    "extractConstantWithoutWrapping": "DummyModulePass::bridge::ScalarEvolution",
+    "getSignedOverflowLimitForStep": "DummyModulePass::bridge::ScalarEvolution",
+    "LICMPass::run": "DummyModulePass::bridge::LICMPass",
+    "LoopInvariantCodeMotion::runOnLoop": "DummyModulePass::bridge::LICMPass",
+    "ConstantFoldInstOperandsImpl": "DummyModulePass::bridge::LICMPass",
+    "isSafeToExecuteUnconditionally": "DummyModulePass::bridge::LICMPass",
+    "Mali::MaliIsPilotableAnalysisSimple::canPilotInstruction": "DummyModulePass::bridge::LICMPass",
+    "HoistTrace::getSizeInBits": "DummyModulePass::bridge::LICMPass",
+    "ControlFlowHoister::getOrCreateHoistedBlock": "DummyModulePass::bridge::LICMPass",
+    "moveInstructionBefore": "DummyModulePass::bridge::LICMPass",
+    "foreachMemoryAccess": "DummyModulePass::bridge::LICMPass",
+    "isLoopDead": "DummyModulePass::bridge::LoopDeletion",
+    "getValueOnFirstIteration": "DummyModulePass::bridge::LoopDeletion",
+    "canProveExitOnFirstIteration": "DummyModulePass::bridge::LoopDeletion",
+    "SimplifyAddInst": "DummyModulePass::bridge::InstSimplify",
+    "SimplifySubInst": "DummyModulePass::bridge::InstSimplify",
 }
 
 
@@ -3045,7 +3157,7 @@ def analyze_trace(
     _MBS2_PLUMBING_ROOTS = (
         "releaseMemory", "MaliTimeRegion", "CallAnalyzer", "TimingInfo",
         "MaliAnalysisResolver", "ProcessInfo", "sub_000ba900", "gles_dispatch_init",
-        "gfx::heap_handle",
+        "gfx::heap_handle", "non-virtual thunk to",
     )
     expanded_entries: list[TracePassEntry] = []
     for entry in entries:
@@ -3054,13 +3166,14 @@ def analyze_trace(
             other_roots: list[TraceCallNode] = []
             for root in entry.calls:
                 cname = root.canonical_name
-                if cname.endswith("::runOnMachineFunction"):
+                if cname.endswith(("::runOnMachineFunction", "::runOnFunction")):
                     mir_roots.append(root)
                 elif not any(tok in cname for tok in _MBS2_PLUMBING_ROOTS):
                     other_roots.append(root)
             if mir_roots:
                 for root in mir_roots:
-                    pname = root.canonical_name.rsplit("::runOnMachineFunction", 1)[0].split("::")[-1]
+                    suf = "::runOnMachineFunction" if root.canonical_name.endswith("::runOnMachineFunction") else "::runOnFunction"
+                    pname = root.canonical_name.rsplit(suf, 1)[0].split("::")[-1]
                     expanded_entries.append(
                         dataclasses.replace(
                             entry,
@@ -3127,7 +3240,8 @@ def analyze_trace(
                     status="UNIMPLEMENTED",
                     ir_delta=entry.ir_delta_str,
                     dur_us=entry.dur_us,
-                    oracle_tree=entry.calls,
+                    tracer_bleed_helpers=[(b.canonical_name, b.rva, b.calls) for b in bleed_nodes],
+                    oracle_tree=real_roots,
                 )
             )
             continue

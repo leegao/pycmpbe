@@ -3198,6 +3198,29 @@ def run_mali_hoist_atest(ir_text: str) -> tuple[str, bool]:
                     break
                 target_lbl = idom_h
                 cur_h = idom_h
+            if target_lbl is None:
+                # Intra-block hoisting (MaliHoistATest 0x244c7f0): when inter-block hoisting
+                # is blocked (e.g. by memory/atomic barriers in `btw`), hoist `atest` up within
+                # its own block past preceding non-barrier instructions that do not define any
+                # of its operands (i.e. right after the last PHI, operand def, or barrier).
+                insert_pos = 0
+                for idx_k in range(li):
+                    ins_k = b_insns[idx_k]
+                    if _PHI_RE.match(ins_k):
+                        insert_pos = idx_k + 1
+                        continue
+                    eq_k = ins_k.find(" = ")
+                    if eq_k != -1 and ins_k[:eq_k].strip() in op_regs:
+                        insert_pos = idx_k + 1
+                        continue
+                    if not _is_pure_intra(ins_k):
+                        insert_pos = idx_k + 1
+                        continue
+                if insert_pos < li:
+                    moved = b_insns.pop(li)
+                    b_insns.insert(insert_pos, moved)
+                    changed = True
+                break
             if target_lbl is not None:
                 moved = b_insns.pop(li)
                 t_idx = by_lbl[target_lbl]
@@ -3419,7 +3442,7 @@ _LCSSA_EXIT_PHI_I32_RE = re.compile(
 )
 _PURE_LICM_OP_RE = re.compile(
     r"^(%\d+)\s*=\s*(?:add|sub|mul|shl|lshr|ashr|and|or|xor|select|fcmp|icmp|bitcast|zext|sext|trunc|"
-    r"call\s+(?:[a-z]+\s+)*[a-z0-9_<> *]+\s+@llvm\.bifrost\.(?:ld\.uniform|isnan)\.)"
+    r"call\s+(?:[a-z]+\s+)*[a-z0-9_<> *()]+\s+@llvm\.bifrost\.(?:ld\.uniform|isnan)\.)"
 )
 _INDVAR_ADD_I32_RE = re.compile(
     r"^(%\d+)\s*=\s*add(?:\s+nuw)?(?:\s+nsw)?\s+i32\s+(%\d+),\s*(\d+)$"
@@ -4092,7 +4115,7 @@ def run_loop_unroll_and_indvars(ir_text: str) -> tuple[str, bool]:
     changed = False
 
     # Identify all natural loops and process inner-to-outer (LLVM LoopPassManager postorder)
-    discovered_loops: list[tuple[str, str, str, str, str, set[str]]] = []
+    discovered_loops: list[tuple[str, str, str, str, str, set[str], bool]] = []
     for h_lbl, _, _ in blocks:
         h_preds = preds.get(h_lbl, [])
         if len(h_preds) != 2:
@@ -4122,11 +4145,15 @@ def run_loop_unroll_and_indvars(ir_text: str) -> tuple[str, bool]:
         cond_r, bt_lbl, bf_lbl = mc_l.group(1), mc_l.group(2), mc_l.group(3)
         if bt_lbl == h_lbl and bf_lbl not in loop_body:
             e_lbl = bf_lbl
+            backedge_on_true = True
+        elif bf_lbl == h_lbl and bt_lbl not in loop_body:
+            e_lbl = bt_lbl
+            backedge_on_true = False
         else:
             continue
         if e_lbl not in by_lbl or preds.get(e_lbl) != [l_lbl]:
             continue
-        discovered_loops.append((h_lbl, l_lbl, p_lbl, e_lbl, cond_r, loop_body))
+        discovered_loops.append((h_lbl, l_lbl, p_lbl, e_lbl, cond_r, loop_body, backedge_on_true))
 
     discovered_loops.sort(key=lambda item: len(item[5]))
 
@@ -4156,7 +4183,7 @@ def run_loop_unroll_and_indvars(ir_text: str) -> tuple[str, bool]:
                 return m_sgt.group(2), int(m_sgt.group(3))
         return None
 
-    for h_lbl, l_lbl, p_lbl, e_lbl, cond_r, loop_body in discovered_loops:
+    for h_lbl, l_lbl, p_lbl, e_lbl, cond_r, loop_body, backedge_on_true in discovered_loops:
         l_idx = by_lbl[l_lbl]
 
         # 1. Preheader-to-exit SinkingPass: sink pure instructions from P used only in E
@@ -4205,7 +4232,10 @@ def run_loop_unroll_and_indvars(ir_text: str) -> tuple[str, bool]:
             ii -= 2 if sunk_here else 1
 
         # 1b. LoopPeel (PeelCount=1) + LICM + LCSSA for invariant-becoming boolean header PHIs
-        peeled = _peel_loop_first_iter(blocks, h_lbl, l_lbl, p_lbl, e_lbl, loop_body, by_lbl, succs, preds)
+        peeled = (
+            _peel_loop_first_iter(blocks, h_lbl, l_lbl, p_lbl, e_lbl, loop_body, by_lbl, succs, preds)
+            if backedge_on_true else None
+        )
         if peeled is not None:
             blocks = peeled
             changed = True
@@ -4218,6 +4248,7 @@ def run_loop_unroll_and_indvars(ir_text: str) -> tuple[str, bool]:
         # and un-hoist single-use icmp leaves (0x295c528).
         h_idx = by_lbl[h_lbl]
         if succs.get(p_lbl) == [h_lbl]:
+            hdr_hoisted_insns: list[str] = []
             licm_changed = True
             while licm_changed:
                 licm_changed = False
@@ -4245,6 +4276,7 @@ def run_loop_unroll_and_indvars(ir_text: str) -> tuple[str, bool]:
                             p_l, p_h, p_ins = blocks[p_idx]
                             blocks[hb_idx] = (hb_l, hb_h, hb_ins[:ii] + hb_ins[ii + 1:])
                             blocks[p_idx] = (p_l, p_h, p_ins[:-1] + [ins, p_ins[-1]])
+                            hdr_hoisted_insns.append(ins)
                             changed = True
                             licm_changed = True
                             break
@@ -4253,7 +4285,7 @@ def run_loop_unroll_and_indvars(ir_text: str) -> tuple[str, bool]:
 
             # Mali HoistTrace register-pressure-bounded LICM for outer loops containing an inner loop
             inner_body_blocks: set[str] = set()
-            for oh, _, _, _, _, obody in discovered_loops:
+            for oh, _, _, _, _, obody, _ in discovered_loops:
                 if oh != h_lbl and obody < loop_body:
                     inner_body_blocks |= obody
             if inner_body_blocks:
@@ -4268,6 +4300,8 @@ def run_loop_unroll_and_indvars(ir_text: str) -> tuple[str, bool]:
                 def _inst_size_bits(ins_s: str) -> int:
                     rhs_s = ins_s[ins_s.find(" = ") + 3:]
                     if rhs_s.startswith(("icmp ", "fcmp ")) or "@llvm.bifrost.isnan." in rhs_s:
+                        return 16
+                    if rhs_s.startswith("trunc ") and rhs_s.endswith(" to i16"):
                         return 16
                     if " i64 " in rhs_s or "addrspace" in rhs_s:
                         return 64
@@ -4325,10 +4359,51 @@ def run_loop_unroll_and_indvars(ir_text: str) -> tuple[str, bool]:
                     if len(keep_ins) != len(lb_ins) - 1:
                         blocks[lb_idx] = (lb_l, lb_h, keep_ins + [lb_ins[-1]])
                 if hoist_trace:
-                    # Header already contributed 48 bits (32+0+16); budget is 96 bits -> 48 bits remaining
-                    # for non-header leaves (1 x 32-bit op stays hoisted; single-use icmps un-hoisted).
-                    rem_budget = 96 - 48
-                    total_nh = sum(e[2] for e in hoist_trace)
+                    # Build a register bit-width map for external operands killed by hoisting
+                    ext_reg_bits: dict[str, int] = {}
+                    for bl_e, _, bins_e in blocks:
+                        if bl_e in loop_body:
+                            continue
+                        for ins_e in bins_e:
+                            eq_e = ins_e.find(" = ")
+                            if eq_e != -1:
+                                ext_reg_bits[ins_e[:eq_e].strip()] = _inst_size_bits(ins_e)
+                    # Collect all registers still referenced inside loop_body (non-hoisted instructions)
+                    loop_body_uses: set[str] = set()
+                    for lb_u in loop_body:
+                        for ins_u2 in blocks[by_lbl[lb_u]][2]:
+                            eq_u2 = ins_u2.find(" = ")
+                            rhs_u2 = ins_u2[eq_u2 + 3:] if eq_u2 != -1 else ins_u2
+                            loop_body_uses.update(re.findall(r"%\d+", rhs_u2))
+                    # Compute exact net live-in register-pressure delta of all hoisted ops (header + non-header):
+                    #   +size(def) for each hoisted def that has a use inside loop_body
+                    #   -size(ext_op) for each external operand used by hoisted ops that has NO remaining use in loop_body
+                    all_hoisted_ins = hdr_hoisted_insns + [e[0] for e in hoist_trace]
+                    hoisted_defs_map: dict[str, int] = {}
+                    hoisted_ext_ops: set[str] = set()
+                    for hins in all_hoisted_ins:
+                        eq_h = hins.find(" = ")
+                        if eq_h != -1:
+                            hdef = hins[:eq_h].strip()
+                            hoisted_defs_map[hdef] = _inst_size_bits(hins)
+                    for hins in all_hoisted_ins:
+                        eq_h = hins.find(" = ")
+                        hrhs = hins[eq_h + 3:] if eq_h != -1 else hins
+                        for r_op in re.findall(r"%\d+", hrhs):
+                            if r_op not in hoisted_defs_map:
+                                hoisted_ext_ops.add(r_op)
+                    live_out_bits = sum(
+                        sz_h for r_h, sz_h in hoisted_defs_map.items() if r_h in loop_body_uses
+                    )
+                    killed_in_bits = sum(
+                        ext_reg_bits.get(r_op, 32) for r_op in hoisted_ext_ops if r_op not in loop_body_uses
+                    )
+                    net_delta_bits = live_out_bits - killed_in_bits
+                    # Budget is 96 bits (3 x 32-bit regs) per Mali HoistTrace (0x295c3a0).
+                    # If the entire hoisted DAG already fits within 96 bits, no un-hoisting is needed
+                    # (except single-use icmp leaves below).
+                    rem_budget = 96
+                    total_nh = net_delta_bits
                     # Build sorted leaf worklist (ascending by delta_bits, size_bits; stable_sort)
                     # Pop from back while total_nh > rem_budget, then un-hoist single-use icmp leaves.
                     # Count total loop-body uses of identical pure RHS expressions for tie-breaking
@@ -4387,6 +4462,9 @@ def run_loop_unroll_and_indvars(ir_text: str) -> tuple[str, bool]:
                             first_non_phi += 1
                         blocks[ob_idx] = (ob_l, ob_h, ob_ins[:first_non_phi] + u_insns + ob_ins[first_non_phi:])
                     changed = True
+
+        if not backedge_on_true:
+            continue
 
         # 2. IndVarSimplify: find canonical {0, +, step} i32 IVs in H
         h_l, h_h, h_ins = blocks[h_idx]
