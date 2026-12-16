@@ -206,8 +206,82 @@ def _count_vreg_uses(mf: MachineFunction) -> dict[int, int]:
     return uses
 
 
+def _ensure_address_taken(ir_block: Optional[str]) -> str:
+    """Format an MBB header annotation with `, address-taken` without duplicating it."""
+    if not ir_block:
+        return "address-taken"
+    if "address-taken" in ir_block:
+        return ir_block
+    return f"{ir_block}, address-taken"
+
+
+def _build_blend_call_instrs(
+    color_op: MachineOperand,
+    cov_op: MachineOperand,
+    z_op: Optional[MachineOperand],
+    desc_op: MachineOperand,
+    is_final: bool,
+) -> list[MachineInstr]:
+    """Construct the blend-shader call sequence for `ValhallExpandBlend::createBlendShaderCall`."""
+    desc_w1 = f"{desc_op.text}w1" if desc_op.kind == "physreg" else "$blenddescriptor0w1"
+    call_instrs: list[MachineInstr] = [
+        MachineInstr(
+            opcode="COPY",
+            defs=[MachineOperand(kind="physreg", text="$q0", is_def=True)],
+            uses=[color_op],
+        ),
+        MachineInstr(
+            opcode="COPY",
+            defs=[MachineOperand(kind="physreg", text="$h120", is_def=True)],
+            uses=[cov_op],
+        ),
+    ]
+    if z_op is not None:
+        call_instrs.append(
+            MachineInstr(
+                opcode="COPY",
+                defs=[MachineOperand(kind="physreg", text="$h123", is_def=True)],
+                uses=[z_op],
+            )
+        )
+    pseudo_uses: list[MachineOperand] = [
+        MachineOperand(kind="physreg", text=desc_w1),
+        MachineOperand(kind="imm", imm=0, text="0"),
+        MachineOperand(kind="imm", imm=0, text="0"),
+    ]
+    for reg in _BLEND_CALL_IMPLICIT_DEFS:
+        pseudo_uses.append(MachineOperand(kind="physreg", text=reg, is_implicit_def=True))
+    for reg in ("$q0", "$h120", "$h123"):
+        pseudo_uses.append(MachineOperand(kind="physreg", text=reg, is_implicit=True))
+    call_opcode = "PSEUDO_CALL_BLEND_IND_NORET_i32" if is_final else "PSEUDO_CALL_BLEND_IND_i32"
+    call_instrs.append(
+        MachineInstr(
+            opcode=call_opcode,
+            defs=[],
+            uses=pseudo_uses,
+        )
+    )
+    return call_instrs
+
+
 def run_valhall_expand_blend(mir_text: str) -> tuple[str, bool]:
-    """Expand fragment `BLEND_FRAG_*` + `C_EOS` into `BLEND_FRAG_TERM_*` + blend-call MBB."""
+    """Expand fragment `BLEND_FRAG_*` (+ optional `C_EOS`) into `BLEND_FRAG_TERM_*` + blend-call MBBs.
+
+    Mirrors `ValhallExpandBlend::runOnMachineFunction` (`0x1e63780`) and
+    `ValhallExpandBlend::splitBasicBlock`:
+      1. Sinks the last `BLEND_FRAG_*` in its MBB right before `C_EOS` if needed.
+      2. For each `BLEND_FRAG_*`, checks whether the next instruction is `C_EOS`
+         (`is_final`):
+         - Final (`is_final=True`): appends `MOD_FLOW_END` (91), targets the
+           newly inserted address-taken `call_bb` (`PSEUDO_CALL_BLEND_IND_NORET_i32`),
+           erases `C_EOS`, and inserts `call_bb` immediately after the current block.
+         - Non-final (`is_final=False`, e.g. multi-MRT): preserves modifiers
+           without `MOD_FLOW_END`, splits the remaining instructions into an
+           address-taken continuation block `cont_bb`, inserts `[call_bb, cont_bb]`
+           immediately after the current block (`call_bb` emits
+           `PSEUDO_CALL_BLEND_IND_i32` and flows 100% into `cont_bb`), and sets
+           current-block successors to `%bb.<cont>(50%), %bb.<call>(50%)`.
+    """
     mf = parse_mir(mir_text)
     changed = False
 
@@ -227,24 +301,53 @@ def run_valhall_expand_blend(mir_text: str) -> tuple[str, bool]:
             new_instrs.append(mi)
         bb.instrs = new_instrs
 
-    # 2. Expand BLEND_FRAG_XXXH_v4f32 + C_EOS
-    next_mbb_id = max((bb.mbb_id for bb in mf.blocks), default=-1) + 1
-    new_blocks: list[MachineBasicBlock] = []
+    # 2. Sink the last BLEND_FRAG_* in the function right before C_EOS in its MBB
+    #    (mirrors lines 211-244 of ValhallExpandBlend::runOnMachineFunction).
+    last_blend_bb: Optional[MachineBasicBlock] = None
+    last_blend_idx: int = -1
     for bb in mf.blocks:
+        for idx, mi in enumerate(bb.instrs):
+            if mi.opcode.startswith("BLEND_FRAG_") and not mi.opcode.startswith("BLEND_FRAG_TERM_"):
+                last_blend_bb = bb
+                last_blend_idx = idx
+    if last_blend_bb is not None and last_blend_bb.instrs:
+        eos_pos = len(last_blend_bb.instrs) - 1 if last_blend_bb.instrs[-1].opcode == "C_EOS" else len(last_blend_bb.instrs)
+        if last_blend_idx != eos_pos - 1:
+            bmi = last_blend_bb.instrs.pop(last_blend_idx)
+            insert_at = len(last_blend_bb.instrs) - 1 if last_blend_bb.instrs and last_blend_bb.instrs[-1].opcode == "C_EOS" else len(last_blend_bb.instrs)
+            last_blend_bb.instrs.insert(insert_at, bmi)
+            changed = True
+
+    # 3. Expand all BLEND_FRAG_* instructions in-place, inserting split blocks
+    #    immediately after their parent MBB (preserving MBB layout order).
+    next_mbb_id = max((bb.mbb_id for bb in mf.blocks), default=-1) + 1
+    bb_by_id: dict[int, MachineBasicBlock] = {bb.mbb_id: bb for bb in mf.blocks}
+    bb_pos = 0
+    while bb_pos < len(mf.blocks):
+        bb = mf.blocks[bb_pos]
         blend_idx: Optional[int] = None
         for idx, mi in enumerate(bb.instrs):
             if mi.opcode.startswith("BLEND_FRAG_") and not mi.opcode.startswith("BLEND_FRAG_TERM_"):
                 blend_idx = idx
                 break
         if blend_idx is None:
+            bb_pos += 1
             continue
 
         blend_mi = bb.instrs[blend_idx]
-        target_id = next_mbb_id
-        next_mbb_id += 1
-        target_label = f"%bb.{target_id}"
+        # Determine whether this blend is immediately followed by C_EOS
+        # (either in the same block or as the first instruction of a sole successor).
+        is_final = False
+        if blend_idx + 1 < len(bb.instrs):
+            is_final = bb.instrs[blend_idx + 1].opcode == "C_EOS"
+        elif len(bb.successors) == 1:
+            succ_m = re.findall(r"%bb\.(\d+)", bb.successors[0])
+            if len(succ_m) == 1:
+                succ_bb = bb_by_id.get(int(succ_m[0]))
+                if succ_bb is not None and succ_bb.instrs and succ_bb.instrs[0].opcode == "C_EOS":
+                    is_final = True
 
-        # Extract operands: color (0), desc (2), cov (6), implicit z (last implicit vreg)
+        # Extract operands: color (0), desc (2), cov (6), implicit z (first implicit vreg)
         color_op = blend_mi.uses[0].clone()
         desc_op = blend_mi.uses[2].clone()
         cov_op = blend_mi.uses[6].clone()
@@ -255,84 +358,111 @@ def run_valhall_expand_blend(mir_text: str) -> tuple[str, bool]:
                 z_op.is_implicit = False
                 break
 
-        # Replace opcode and target operand + packed modifier (add MOD_FLOW_END = 91)
         term_opcode = blend_mi.opcode.replace("BLEND_FRAG_", "BLEND_FRAG_TERM_", 1)
         new_uses = [u.clone() for u in blend_mi.uses]
-        new_uses[4] = MachineOperand(kind="mbb", text=target_label)
-        if len(new_uses) > 8 and new_uses[8].kind == "imm" and new_uses[8].imm is not None:
-            mods = unpack_valhall_mods(new_uses[8].imm)
-            if MOD_FLOW_END not in mods:
-                mods.append(MOD_FLOW_END)
-            new_uses[8].imm = pack_valhall_mods(mods)
-            new_uses[8].text = str(new_uses[8].imm)
+        ir_blk = _ensure_address_taken(bb.ir_block)
 
-        term_mi = MachineInstr(
-            opcode=term_opcode,
-            defs=[],
-            uses=new_uses,
-            flags=list(blend_mi.flags),
-            mem_operands=blend_mi.mem_operands,
-        )
+        if is_final:
+            call_id = next_mbb_id
+            next_mbb_id += 1
+            call_label = f"%bb.{call_id}"
 
-        # Replace blend + trailing C_EOS in bb
-        kept = bb.instrs[:blend_idx] + [term_mi]
-        for tail_mi in bb.instrs[blend_idx + 1 :]:
-            if tail_mi.opcode == "C_EOS":
-                continue
-            kept.append(tail_mi)
-        bb.instrs = kept
-        bb.successors = [f"{target_label}(0x80000000); {target_label}(100.00%)"]
+            new_uses[4] = MachineOperand(kind="mbb", text=call_label)
+            if len(new_uses) > 8 and new_uses[8].kind == "imm" and new_uses[8].imm is not None:
+                mods = unpack_valhall_mods(new_uses[8].imm)
+                if MOD_FLOW_END not in mods:
+                    mods.append(MOD_FLOW_END)
+                new_uses[8].imm = pack_valhall_mods(mods)
+                new_uses[8].text = str(new_uses[8].imm)
 
-        # Create address-taken blend-call block
-        desc_w1 = f"{desc_op.text}w1" if desc_op.kind == "physreg" else "$blenddescriptor0w1"
-        call_instrs: list[MachineInstr] = [
-            MachineInstr(
-                opcode="COPY",
-                defs=[MachineOperand(kind="physreg", text="$q0", is_def=True)],
-                uses=[color_op],
-            ),
-            MachineInstr(
-                opcode="COPY",
-                defs=[MachineOperand(kind="physreg", text="$h120", is_def=True)],
-                uses=[cov_op],
-            ),
-        ]
-        if z_op is not None:
-            call_instrs.append(
-                MachineInstr(
-                    opcode="COPY",
-                    defs=[MachineOperand(kind="physreg", text="$h123", is_def=True)],
-                    uses=[z_op],
-                )
-            )
-        pseudo_uses: list[MachineOperand] = [
-            MachineOperand(kind="physreg", text=desc_w1),
-            MachineOperand(kind="imm", imm=0, text="0"),
-            MachineOperand(kind="imm", imm=0, text="0"),
-        ]
-        for reg in _BLEND_CALL_IMPLICIT_DEFS:
-            pseudo_uses.append(MachineOperand(kind="physreg", text=reg, is_implicit_def=True))
-        for reg in ("$q0", "$h120", "$h123"):
-            pseudo_uses.append(MachineOperand(kind="physreg", text=reg, is_implicit=True))
-        call_instrs.append(
-            MachineInstr(
-                opcode="PSEUDO_CALL_BLEND_IND_NORET_i32",
+            term_mi = MachineInstr(
+                opcode=term_opcode,
                 defs=[],
-                uses=pseudo_uses,
+                uses=new_uses,
+                flags=list(blend_mi.flags),
+                mem_operands=blend_mi.mem_operands,
             )
-        )
+            kept = bb.instrs[:blend_idx] + [term_mi]
+            for tail_mi in bb.instrs[blend_idx + 1 :]:
+                if tail_mi.opcode == "C_EOS":
+                    continue
+                kept.append(tail_mi)
+            bb.instrs = kept
+            bb.successors = [f"{call_label}(0x80000000); {call_label}(100.00%)"]
 
-        ir_blk = f"{bb.ir_block}, address-taken" if bb.ir_block else "address-taken"
-        blend_bb = MachineBasicBlock(
-            mbb_id=target_id,
-            ir_block=ir_blk,
-            predecessors=[f"%bb.{bb.mbb_id}"],
-            instrs=call_instrs,
-        )
-        new_blocks.append(blend_bb)
+            call_bb = MachineBasicBlock(
+                mbb_id=call_id,
+                ir_block=ir_blk,
+                predecessors=[f"%bb.{bb.mbb_id}"],
+                instrs=_build_blend_call_instrs(color_op, cov_op, z_op, desc_op, is_final=True),
+            )
+            mf.blocks.insert(bb_pos + 1, call_bb)
+            bb_by_id[call_id] = call_bb
+            bb_pos += 2
+        else:
+            call_id = next_mbb_id
+            cont_id = next_mbb_id + 1
+            next_mbb_id += 2
+            call_label = f"%bb.{call_id}"
+            cont_label = f"%bb.{cont_id}"
+            orig_label = f"%bb.{bb.mbb_id}"
+
+            new_uses[4] = MachineOperand(kind="mbb", text=cont_label)
+            term_mi = MachineInstr(
+                opcode=term_opcode,
+                defs=[],
+                uses=new_uses,
+                flags=list(blend_mi.flags),
+                mem_operands=blend_mi.mem_operands,
+            )
+            tail_instrs = list(bb.instrs[blend_idx + 1 :])
+            orig_succs = list(bb.successors)
+
+            bb.instrs = bb.instrs[:blend_idx] + [term_mi]
+            bb.successors = [
+                f"{cont_label}(0x40000000), {call_label}(0x40000000); "
+                f"{cont_label}(50.00%), {call_label}(50.00%)"
+            ]
+
+            call_bb = MachineBasicBlock(
+                mbb_id=call_id,
+                ir_block=ir_blk,
+                predecessors=[orig_label],
+                successors=[f"{cont_label}(0x80000000); {cont_label}(100.00%)"],
+                instrs=_build_blend_call_instrs(color_op, cov_op, z_op, desc_op, is_final=False),
+            )
+            cont_bb = MachineBasicBlock(
+                mbb_id=cont_id,
+                ir_block=ir_blk,
+                predecessors=[orig_label, call_label],
+                successors=orig_succs,
+                instrs=tail_instrs,
+            )
+            # Rewire predecessor lists & PHIs in any original successors of `bb`
+            for s_line in orig_succs:
+                for sid_str in set(re.findall(r"%bb\.(\d+)", s_line)):
+                    s_bb = bb_by_id.get(int(sid_str))
+                    if s_bb is None:
+                        continue
+                    s_bb.predecessors = [
+                        cont_label if p == orig_label else p for p in s_bb.predecessors
+                    ]
+                    for smi in s_bb.instrs:
+                        if smi.opcode != "PHI":
+                            break
+                        for uop in smi.uses:
+                            if uop.kind == "mbb" and uop.text == orig_label:
+                                uop.text = cont_label
+
+            mf.blocks.insert(bb_pos + 1, call_bb)
+            mf.blocks.insert(bb_pos + 2, cont_bb)
+            bb_by_id[call_id] = call_bb
+            bb_by_id[cont_id] = cont_bb
+            # Advance to cont_bb so any subsequent BLEND_FRAG_* in tail_instrs is expanded next
+            bb_pos += 2
+
         changed = True
 
-    mf.blocks.extend(new_blocks)
     if not changed:
         return mir_text, False
     return format_mir(mf), True
@@ -623,18 +753,31 @@ def _mark_killed_flags(
         live_after, _ = _compute_instr_liveness(bb, live_out[bb.mbb_id])
         # Track active $q defs whose sub-lanes haven't all been overwritten/killed yet
         active_q_lanes: dict[int, set[int]] = {}
-        # Track halves covered by any $d/$q super-register def/use strictly before and after idx
+        # Track halves covered by any $d super-register use strictly before idx
+        # (invalidated when either lane is killed or redefined so unrelated scalar defs
+        # reusing the same physical register do not falsely suppress `killed`).
         past_super_ops: list[set[int]] = [set() for _ in bb.instrs]
         if super_reg_kill_barrier and bb.instrs:
             acc_p: set[int] = set()
             for _idx in range(len(bb.instrs)):
                 past_super_ops[_idx] = set(acc_p)
+                _after_i = live_after[_idx]
                 for _op in bb.instrs[_idx].uses:
                     if _op.kind == "physreg" and not _op.is_implicit_def:
                         _b, _ = _strip_tied_suffix(_op.text)
                         _p = parse_gp_phys(_b)
                         if _p and _p[0] == "d":
-                            acc_p |= phys_covered_halves(_b)
+                            _dh = phys_covered_halves(_b)
+                            if _dh & _after_i:
+                                acc_p |= _dh
+                            else:
+                                acc_p -= _dh
+                for _d in bb.instrs[_idx].defs:
+                    if _d.kind == "physreg":
+                        _bd, _ = _strip_tied_suffix(_d.text)
+                        _dh = phys_covered_halves(_bd)
+                        if _dh and not (_dh & _after_i):
+                            acc_p -= _dh
         # Track halves covered by any $d/$q super-register use strictly after instruction idx
         future_super_uses: list[set[int]] = [set() for _ in bb.instrs]
         if super_reg_kill_barrier and bb.instrs:
@@ -679,6 +822,7 @@ def _mark_killed_flags(
                     def_halves |= phys_covered_halves(base_d)
             live_through = after - def_halves
             seen_used: set[str] = set()
+            seen_killed_groups: set[int] = set()
             for u in mi.uses:
                 if u.kind != "physreg" or u.is_implicit_def:
                     continue
@@ -692,16 +836,25 @@ def _mark_killed_flags(
                 halves = phys_covered_halves(base)
                 if not halves:
                     continue
+                u_grp = None
                 if super_reg_kill_barrier:
                     parsed_u = parse_gp_phys(base)
-                    if parsed_u and parsed_u[0] == "r":
-                        h0 = 2 * parsed_u[1]
-                        if h0 in active_q_lanes:
-                            # Other lanes of this same $q def that are still unread AND live-through
-                            other_unread = (active_q_lanes[h0] - halves) & live_through
-                            if other_unread:
-                                u.is_kill = False
-                                continue
+                    h_rep = min(halves)
+                    if h_rep in active_q_lanes and (halves <= active_q_lanes[h_rep]):
+                        u_grp = active_q_lanes[h_rep]
+                    if parsed_u and parsed_u[0] == "r" and u_grp is not None:
+                        # Other lanes of this same parent vector vreg that are still unread AND live-through
+                        other_unread = (u_grp - halves) & live_through
+                        if other_unread:
+                            u.is_kill = False
+                            continue
+                # If an earlier operand on the same MI already killed this parent vector vreg
+                # (e.g. ST_CVT_CO_* using killed $d0 and $r2 from the same $p0), do not re-mark killed.
+                grp_already_killed = (
+                    super_reg_kill_barrier
+                    and u_grp is not None
+                    and id(u_grp) in seen_killed_groups
+                )
                 partial_superreg_undef = super_reg_kill_barrier and not (halves <= known_live_halves)
                 sibling_live = False
                 if super_reg_kill_barrier and (halves <= def_halves):
@@ -712,9 +865,17 @@ def _mark_killed_flags(
                         live_super = past_super_ops[idx] & future_super_uses[idx]
                         if (halves <= live_super) and (sib_h & live_super) and (sib_h & live_through):
                             sibling_live = True
-                if (halves & live_through) == set() and (not super_reg_kill_barrier or base not in seen_used) and not partial_superreg_undef and not sibling_live:
+                if (
+                    (halves & live_through) == set()
+                    and (not super_reg_kill_barrier or base not in seen_used)
+                    and not grp_already_killed
+                    and not partial_superreg_undef
+                    and not sibling_live
+                ):
                     u.is_kill = True
                     seen_used.add(base)
+                    if u_grp is not None:
+                        seen_killed_groups.add(id(u_grp))
                 else:
                     u.is_kill = False
 
@@ -725,10 +886,19 @@ def _mark_killed_flags(
                     if u.kind == "physreg" and not u.is_implicit_def:
                         base_u, _ = _strip_tied_suffix(u.text)
                         parsed_u = parse_gp_phys(base_u)
-                        if parsed_u and parsed_u[0] == "r":
+                        u_halves = phys_covered_halves(base_u)
+                        if parsed_u and parsed_u[0] in ("q", "p", "d", "t"):
+                            # A non-killed whole-vector use (e.g. ST_CVT_CO_i128 $q2 built from
+                            # coalesced REG_SEQUENCE scalar defs) binds its remaining live-through
+                            # lanes into a single vreg group so intermediate lane uses don't get killed.
+                            rem_h = u_halves & live_through
+                            if len(rem_h) > 2:
+                                grp = set(rem_h)
+                                for h_i in grp:
+                                    active_q_lanes[h_i] = grp
+                        elif parsed_u and parsed_u[0] == "r":
                             h0 = 2 * parsed_u[1]
                             if h0 in active_q_lanes:
-                                u_halves = phys_covered_halves(base_u)
                                 if (u_halves & live_through) == set():
                                     grp = active_q_lanes[h0]
                                     grp -= u_halves
@@ -1217,9 +1387,10 @@ def run_valhall_unspiller(mir_text: str) -> tuple[str, bool]:
         return True
 
     # General RegisterCoalescer REG_SEQUENCE coalescing: bind eligible scalar 32-bit
-    # components to their parent vector tuple's lanes so RAGreedy allocates a single
-    # contiguous register tuple covering each component's live range without lane COPYs.
+    # components AND aligned 64-bit (`gp64regs`) sub-pairs to their parent vector tuple's
+    # lanes so RAGreedy allocates a single contiguous register tuple without lane COPYs.
     rs_coalesce_lanes: dict[int, dict[int, int]] = {}
+    rs_coalesce_pairs: dict[int, dict[int, int]] = {}  # dst_v -> {base_lane (0 or 2): gp64_vreg}
     rs_claimed_srcs: set[int] = set()
     for dst_v, pairs in reg_seqs.items():
         if dst_v in coalesced_reg_seqs or dst_v in vreg_to_phys or dst_v in subslice_alias:
@@ -1230,6 +1401,30 @@ def run_valhall_unspiller(mir_text: str) -> tuple[str, bool]:
         if w_dst < 2:
             continue
         lanes_map: dict[int, int] = {}
+        pairs_map: dict[int, int] = {}
+        # Check for aligned gp64regs pairs (e.g. %10.subreg_0 -> subreg_0, %10.subreg_1 -> subreg_1)
+        sub_by_dst_lane: dict[int, tuple[int, str]] = {}
+        for src, sub in pairs:
+            if src.kind == "vreg" and src.vreg is not None and sub in _SUBREG_WORD_OFFSET:
+                sub_by_dst_lane[_SUBREG_WORD_OFFSET[sub]] = (src.vreg, src.subreg)
+        for base_l in (0, 2):
+            if base_l + 1 < w_dst and base_l in sub_by_dst_lane and (base_l + 1) in sub_by_dst_lane:
+                sv0, ssub0 = sub_by_dst_lane[base_l]
+                sv1, ssub1 = sub_by_dst_lane[base_l + 1]
+                if (
+                    sv0 == sv1
+                    and ssub0 == "subreg_0"
+                    and ssub1 == "subreg_1"
+                    and sv0 in vreg_start
+                    and sv0 not in implicit_defs
+                    and sv0 not in vreg_to_phys
+                    and sv0 not in vreg_hints
+                    and sv0 not in phi_vregs
+                    and sv0 not in rs_claimed_srcs
+                    and _RC_WIDTH_WORDS.get(_vreg_rc(mf, sv0), 1) == 2
+                ):
+                    pairs_map[base_l] = sv0
+                    rs_claimed_srcs.add(sv0)
         for src, sub in pairs:
             if (
                 src.kind == "vreg"
@@ -1245,11 +1440,13 @@ def run_valhall_unspiller(mir_text: str) -> tuple[str, bool]:
                 and _RC_WIDTH_WORDS.get(_vreg_rc(mf, src.vreg), 1) == 1
             ):
                 lane_idx = _SUBREG_WORD_OFFSET[sub]
-                if lane_idx not in lanes_map:
+                if lane_idx not in lanes_map and (lane_idx & ~1) not in pairs_map:
                     lanes_map[lane_idx] = src.vreg
                     rs_claimed_srcs.add(src.vreg)
-        if lanes_map:
+        if lanes_map or pairs_map:
             rs_coalesce_lanes[dst_v] = lanes_map
+            if pairs_map:
+                rs_coalesce_pairs[dst_v] = pairs_map
 
     # Components coalesced into a wider REG_SEQUENCE (e.g. $q0) inherit the parent's width
     # so RAGreedy allocates the vector tuple before competing scalar intervals.
@@ -1260,24 +1457,66 @@ def run_valhall_unspiller(mir_text: str) -> tuple[str, bool]:
             if src.kind == "vreg" and src.vreg is not None and src.vreg not in implicit_defs:
                 coalesced_parent_width[src.vreg] = max(coalesced_parent_width.get(src.vreg, 1), pw)
 
-    # Allocate in RAGreedy priority order: wider native register classes first ($q > $p > $d > $r > $h),
-    # then scalars coalesced into wider REG_SEQUENCE tuples before uncoalesced scalars,
-    # then longer live intervals first, breaking ties by definition position.
-    def _ra_priority_key(v: int) -> tuple[int, int, int, int, int]:
+    # Allocate in LLVM RAGreedy::enqueueImpl (0x27ff0d0) priority order:
+    #   1. Known physical-register preference (vreg_hints) first (0xC0000000 vs 0x80000000).
+    #   2. Multi-block (global) or long local intervals (span > 2*num_regs) next, ordered by -span.
+    #   3. Short local intervals (single-MBB) ordered by earliest beginIndex (start_pos ascending),
+    #      breaking ties by vreg index (~Reg in 0x27ff0d0).
+    # Note: ValhallRegisterInfo::shouldEnableAllocationPriority (0x1ff4c80) returns false for
+    # normal shaders, so RegisterClass AllocationPriority is NOT shifted into the priority key.
+    _RC_NUM_REGS = {
+        "gpregs": 60, "gploregs": 32, "gphiregs": 28,
+        "gp64regs": 30, "gp96regs": 29, "gp128regs": 28, "gp160regs": 27,
+        "gp16regs": 120, "gp16loregs": 60, "gp16hiregs": 60,
+    }
+
+    def _pos_bb(pos: int) -> int:
+        return flat_instrs[pos][0] if 0 <= pos < len(flat_instrs) else 0
+
+    enable_alloc_prio = not any(
+        mi.opcode.startswith(("BLEND_FRAG", "LD_VAR_", "LD_ATTR_", "LEA_ATTR_", "ST_CVT_CO_"))
+        for bb in mf.blocks
+        for mi in bb.instrs
+    )
+    def _ra_priority_key(v: int) -> tuple[int, int, int, int]:
         rc = _vreg_rc(mf, v)
-        w = _RC_WIDTH_WORDS.get(rc, 1)
-        pw = coalesced_parent_width.get(v, 0)
-        is_16 = 1 if rc in ("gp16regs", "gp16loregs", "gp16hiregs") else 0
         if v in rs_coalesce_lanes:
-            s_min = min([vreg_start[v]] + [vreg_start[sv] for sv in rs_coalesce_lanes[v].values()])
-            e_max = max([vreg_end[v]] + [vreg_end[sv] for sv in rs_coalesce_lanes[v].values()])
-            span = e_max - s_min
-            return (-w, -pw, is_16, -span, s_min)
-        span = vreg_end[v] - vreg_start[v]
-        return (-w, -pw, is_16, -span, vreg_start[v])
+            comp_vs = list(rs_coalesce_lanes[v].values()) + list(rs_coalesce_pairs.get(v, {}).values())
+            s_min = min([vreg_start[v]] + [vreg_start[sv] for sv in comp_vs])
+            e_max = max([vreg_end[v]] + [vreg_end[sv] for sv in comp_vs])
+        else:
+            s_min = vreg_start[v]
+            e_max = vreg_end[v]
+        span = e_max - s_min
+        has_pref = 0 if v in vreg_hints else 1
+        # If a REG_SEQUENCE has an uncoalesced source vreg defined earlier, once that source
+        # is allocated it provides a dynamic copy hint (RAGreedy::requeue with 0xC0000000)
+        # so the REG_SEQUENCE gets its hinted tuple before later unrelated intervals.
+        if has_pref == 1 and v in reg_seqs and v not in coalesced_reg_seqs:
+            for _src_op, _sub_n in reg_seqs[v]:
+                if (
+                    _src_op.kind == "vreg"
+                    and _src_op.vreg is not None
+                    and not _src_op.subreg
+                    and _src_op.vreg in vreg_start
+                    and _src_op.vreg not in rs_coalesce_lanes.get(v, {}).values()
+                    and vreg_start[_src_op.vreg] < s_min
+                ):
+                    s_min = min(s_min, vreg_start[_src_op.vreg] + 1)
+                    span = max(span, e_max - s_min)
+                    break
+        is_single_bb = (_pos_bb(s_min) == _pos_bb(e_max)) and (v not in phi_vregs)
+        is_global_or_long = (not is_single_bb) or (span > 24)
+        if is_global_or_long:
+            return (has_pref, 0, 0, -span, v)
+        # ValhallRegisterInfo::shouldEnableAllocationPriority (0x1ff4c80):
+        # returns false for standard vertex/fragment shaders and true for compute
+        # shaders (ORing RC->AllocationPriority << 24 into local-interval priority).
+        w = _RC_WIDTH_WORDS.get(_vreg_rc(mf, v), 1) if enable_alloc_prio else 0
+        return (has_pref, 1, -w, s_min, v)
 
     ordered_vregs = sorted(
-        [v for v in vreg_start if v not in vreg_to_phys and v not in implicit_defs and v not in subslice_alias],
+        [v for v in vreg_start if v not in vreg_to_phys and v not in implicit_defs and v not in subslice_alias and v not in rs_claimed_srcs],
         key=_ra_priority_key,
     )
 
@@ -1358,9 +1597,14 @@ def run_valhall_unspiller(mir_text: str) -> tuple[str, bool]:
             def _is_free_cand(base_r: int) -> bool:
                 if v in rs_coalesce_lanes:
                     lmap = rs_coalesce_lanes[v]
+                    pmap = rs_coalesce_pairs.get(v, {})
                     for lane in range(width):
                         if lane in lmap:
                             sv = lmap[lane]
+                            ls = vreg_start[sv]
+                            le = max(vreg_end[sv], end)
+                        elif (lane & ~1) in pmap:
+                            sv = pmap[lane & ~1]
                             ls = vreg_start[sv]
                             le = max(vreg_end[sv], end)
                         else:
@@ -1427,10 +1671,16 @@ def run_valhall_unspiller(mir_text: str) -> tuple[str, bool]:
             parsed_c = parse_gp_phys(chosen_phys)
             base_r_c = (2 * parsed_c[1]) if (parsed_c and parsed_c[0] in ("d", "p", "q", "t")) else 0
             lmap = rs_coalesce_lanes[v]
+            pmap = rs_coalesce_pairs.get(v, {})
+            for base_l, sv in pmap.items():
+                vreg_to_phys[sv] = f"$d{(base_r_c + base_l) // 2}"
             for lane in range(width):
                 if lane in lmap:
                     sv = lmap[lane]
                     vreg_to_phys[sv] = f"$r{base_r_c + lane}"
+                    allocated_intervals.append((vreg_start[sv], max(vreg_end[sv], end), {base_r_c + lane}, sv))
+                elif (lane & ~1) in pmap:
+                    sv = pmap[lane & ~1]
                     allocated_intervals.append((vreg_start[sv], max(vreg_end[sv], end), {base_r_c + lane}, sv))
                 else:
                     allocated_intervals.append((start, end, {base_r_c + lane}, v))

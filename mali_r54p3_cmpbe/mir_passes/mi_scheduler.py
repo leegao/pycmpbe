@@ -65,7 +65,7 @@ def _valhall_latency(opcode: str) -> int:
         return 0
     if opcode.startswith("TEX_"):
         return 24
-    if opcode.startswith(("LOAD_", "LD_VAR_", "LD_ATTR_", "ATOM")):
+    if opcode.startswith(("LOAD_", "LD_VAR_", "ATOM")):
         return 16
     if opcode == "BARRIER":
         return 16
@@ -299,7 +299,8 @@ def _schedule_region_pre_ra(instrs: list[MachineInstr]) -> list[MachineInstr]:
             # Multi-use base pointer loads (e.g. LD_PKA feeding 2+ address chains)
             # get +1 priority boost matching GenericScheduler's multi-successor critical path.
             has_tex_nc = any(m.opcode.startswith("TEX_SINGLE_NOCONV_") for m in instrs)
-            fanout_boost = 1 if (instrs[i].opcode == "LD_PKA_i64" and len(succs[i]) >= 2 and not has_tex_nc) else 0
+            has_mem_st = any(m.opcode.startswith("STORE_") for m in instrs)
+            fanout_boost = 1 if (instrs[i].opcode == "LD_PKA_i64" and len(succs[i]) >= 2 and has_mem_st and not has_tex_nc) else 0
             height[i] = max(height[j] + edge_lat for j, edge_lat in succs[i].items()) + fanout_boost
 
     # Top-down list scheduling
@@ -307,14 +308,20 @@ def _schedule_region_pre_ra(instrs: list[MachineInstr]) -> list[MachineInstr]:
     ready = [i for i in range(n) if indeg[i] == 0]
     scheduled: list[int] = []
 
-    # Track DISCARD/ATEST presence and transitive reachability so independent
-    # LD_VAR loads sink below DISCARD/ATEST while loads feeding DISCARD/ATEST stay hoisted.
+    # Track DISCARD/ATEST presence and earliest reachable DISCARD/ATEST index
+    # (mirrors Mali::DiscardPathTrackerBase::compareTrackedPaths at 0x2425040):
+    # nodes reaching an earlier DISCARD/ATEST strictly outrank nodes reaching a later
+    # DISCARD/ATEST, which in turn outrank non-discard nodes (while independent LD_VAR sinks).
     has_discard_or_atest = any(_is_dep_store(mi) for mi in instrs)
-    reaches_dep = [_is_dep_store(mi) for mi in instrs]
+    earliest_dep: list[Optional[int]] = [None] * n
     if has_discard_or_atest:
         for i in range(n - 1, -1, -1):
-            if not reaches_dep[i] and any(reaches_dep[s] for s in succs[i]):
-                reaches_dep[i] = True
+            best_d: Optional[int] = i if _is_dep_store(instrs[i]) else None
+            for s in succs[i]:
+                sd = earliest_dep[s]
+                if sd is not None and (best_d is None or sd < best_d):
+                    best_d = sd
+            earliest_dep[i] = best_d
 
     # Precompute vreg defs/uses for register-pressure delta estimation (tryPressure)
     vreg_use_cnt: dict[int, int] = {}
@@ -344,8 +351,10 @@ def _schedule_region_pre_ra(instrs: list[MachineInstr]) -> list[MachineInstr]:
         # e.g., FMUL immediately following FRCP in GenericScheduler::tryPressure).
         vd, vu = instr_vu[idx]
         kills = sum(1 for v in vu if rem_uses.get(v, 0) == 1)
+        kills_w = sum(vreg_weight.get(v, 1) for v in vu if rem_uses.get(v, 0) == 1)
+        defs_w = sum(vreg_weight.get(v, 1) for v in vd)
         relief = kills - len(vd)
-        if relief >= 1:
+        if relief >= 1 and kills_w > defs_w:
             return 2
         if relief == 0 and kills >= 1:
             return 1
@@ -363,14 +372,15 @@ def _schedule_region_pre_ra(instrs: list[MachineInstr]) -> list[MachineInstr]:
             return 5
         return 1
 
-    def _priority(idx: int) -> tuple[int, int, int, int]:
+    def _priority(idx: int) -> tuple[int, int, int, int, int, int]:
         mi = instrs[idx]
         dep_boost = 0
+        dep_rank = 0
         if has_discard_or_atest:
-            if _is_dep_store(mi):
-                dep_boost = 2
-            elif reaches_dep[idx]:
-                dep_boost = 1
+            ed = earliest_dep[idx]
+            if ed is not None:
+                dep_boost = 2 if _is_dep_store(mi) else 1
+                dep_rank = -ed
             elif mi.opcode.startswith("LD_VAR_"):
                 dep_boost = -1
         # Avoid hoisting a second wide LD_PKA_i128 (+4 regs) while live pressure is already >= 10
@@ -386,7 +396,7 @@ def _schedule_region_pre_ra(instrs: list[MachineInstr]) -> list[MachineInstr]:
         chain_bonus = 0
         if scheduled and scheduled[-1] in preds[idx]:
             prev_op = instrs[scheduled[-1]].opcode
-            if prev_op.startswith('F') and _valhall_latency(prev_op) == 1 and _valhall_latency(mi.opcode) == 1 and not _is_uniform_load(mi.opcode):
+            if prev_op.startswith(("FRCP_", "FRSQ_", "FLOG", "FEXP", "FMUL_")) and _valhall_latency(prev_op) == 1 and _valhall_latency(mi.opcode) == 1 and not _is_uniform_load(mi.opcode):
                 vd_c, vu_c = instr_vu[idx]
                 kills_c = sum(1 for v in vu_c if rem_uses.get(v, 0) == 1)
                 if kills_c >= len(vd_c) and kills_c >= 1:
@@ -395,7 +405,9 @@ def _schedule_region_pre_ra(instrs: list[MachineInstr]) -> list[MachineInstr]:
             chain_bonus = max(chain_bonus, 2)
         base_h = height[idx] if (height[idx] >= 16 or (height[idx] >= 4 and not mi.opcode.startswith(("FADD_", "FMUL_", "FMA_")))) else 0
         eff_h = base_h + (1 if (_pressure_bonus(idx) >= 2 and not any(instrs[s].opcode == "WMASK" for s in succs[idx])) else 0) + chain_bonus
-        return (dep_boost, wide_pen, not_stalled * 1000 + eff_h, -idx)
+        # Order by earliest reachable DISCARD index first (compareTrackedPaths, 0x2425040),
+        # then dep_boost (DISCARD itself > feeder > normal > independent LD_VAR).
+        return (1 if dep_boost > 0 else dep_boost, dep_rank, dep_boost, wide_pen, not_stalled * 1000 + eff_h, -idx)
 
     while ready:
         ready.sort(key=_priority, reverse=True)
@@ -416,7 +428,13 @@ def _schedule_region_pre_ra(instrs: list[MachineInstr]) -> list[MachineInstr]:
             indeg[s] -= 1
             if indeg[s] == 0:
                 ready.append(s)
-        if instrs[pick].opcode not in ("IMPLICIT_DEF", "REG_SEQUENCE"):
+        pick_mi = instrs[pick]
+        is_livein_copy = (
+            pick_mi.opcode == "COPY"
+            and len(pick_mi.uses) == 1
+            and pick_mi.uses[0].kind == "physreg"
+        )
+        if pick_mi.opcode not in ("IMPLICIT_DEF", "REG_SEQUENCE") and not is_livein_copy:
             curr_cycle += 1
 
     if len(scheduled) != n:

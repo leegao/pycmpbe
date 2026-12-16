@@ -2271,7 +2271,13 @@ KNOWN_PASS_SHAPES: dict[str, PassShapeSpec] = {
     "ValhallExpandBlend": PassShapeSpec(
         pass_name="ValhallExpandBlend",
         py_symbol="mali_r54p3_cmpbe.mir_passes.post_ra_passes:run_valhall_expand_blend",
-        expected_helpers={"ValhallExpandBlend": "run_valhall_expand_blend"},
+        oracle_entry_rva="0x1e63780",
+        expected_helpers={
+            "ValhallExpandBlend": "run_valhall_expand_blend (0x1e63780)",
+            "ValhallExpandBlend::runOnMachineFunction": "run_valhall_expand_blend (0x1e63780)",
+            "ValhallExpandBlend::splitBasicBlock": "run_valhall_expand_blend multi-MRT block split",
+            "createBlendShaderCall": "_build_blend_call_instrs",
+        },
     ),
     "ValhallBreakLiveRange": PassShapeSpec(
         pass_name="ValhallBreakLiveRange",
@@ -2296,7 +2302,14 @@ KNOWN_PASS_SHAPES: dict[str, PassShapeSpec] = {
     "RegisterCoalescer": PassShapeSpec(
         pass_name="RegisterCoalescer",
         py_symbol="mali_r54p3_cmpbe.mir_passes.post_ra_passes:run_valhall_unspiller",
-        expected_helpers={"RegisterCoalescer": "run_valhall_unspiller"},
+        oracle_entry_rva="0x281dbc0",
+        expected_helpers={
+            "RegisterCoalescer": "run_valhall_unspiller (0x281dbc0)",
+            "RegisterCoalescer::runOnMachineFunction": "run_valhall_unspiller (0x281dbc0)",
+            "RegisterCoalescer::joinCopy": "run_valhall_unspiller copy/subreg pair coalescing (0x2823270)",
+            "RegisterCoalescer::copyCoalesceWorkList": "run_valhall_unspiller coalescing worklist (0x2821f30)",
+            "RegisterCoalescer::updateRegDefsUses": "run_valhall_unspiller rs_coalesce_lanes/rs_coalesce_pairs (0x2829400)",
+        },
     ),
     "MachineScheduler": PassShapeSpec(
         pass_name="MachineScheduler",
@@ -2305,6 +2318,7 @@ KNOWN_PASS_SHAPES: dict[str, PassShapeSpec] = {
         expected_helpers={
             "MachineScheduler": "schedule_pre_ra_function (0x27d0b20)",
             "MachineScheduler::runOnMachineFunction": "schedule_pre_ra_function (0x27d0b20)",
+            "MachineSchedulerBase::scheduleRegions": "schedule_pre_ra_function (0x27d0ea0)",
             "ValhallPassConfig::createMachineScheduler": "schedule_pre_ra_function (0x1f59ff0)",
             "ScheduleDAGMILive": "_schedule_region_pre_ra (0x1f5a5d0)",
             "createMachineScheduler": "schedule_pre_ra_function (0x27d0d00)",
@@ -2315,13 +2329,22 @@ KNOWN_PASS_SHAPES: dict[str, PassShapeSpec] = {
             "Valhall::tryEnableTexScheduler": "_schedule_region_pre_ra tex scheduler gate (0x1f9e4e0)",
             "Valhall::ValhallPreRASchedulingStrategy::customTryCandidate": "_schedule_region_pre_ra priority heuristic (0x1fa0290)",
             "Mali::MaliPreRASchedulingStrategy": "_schedule_region_pre_ra checkEarly/init (0x1fa05d0)",
+            "DiscardPathTrackerBase::compareTrackedPaths": "_schedule_region_pre_ra earliest-DISCARD ranking (0x2425040)",
         },
     ),
     "RAGreedy": PassShapeSpec(
         pass_name="RAGreedy",
         py_symbol="mali_r54p3_cmpbe.mir_passes.post_ra_passes:run_valhall_unspiller",
+        oracle_entry_rva="0x2808940",
         expected_helpers={
-            "RAGreedy": "run_valhall_unspiller",
+            "RAGreedy": "run_valhall_unspiller (0x2808940)",
+            "RAGreedy::runOnMachineFunction": "run_valhall_unspiller (0x2808940)",
+            "RAGreedy::enqueueImpl": "_ra_priority_key (0x27ff0d0)",
+            "RAGreedy::enqueue": "_ra_priority_key (0x27fec20)",
+            "RAGreedy::dequeue": "run_valhall_unspiller priority queue (0x27ff3c0)",
+            "RAGreedy::selectOrSplit": "run_valhall_unspiller register selection (0x2806a80)",
+            "RAGreedy::selectOrSplitImpl": "run_valhall_unspiller register selection (0x2804d00)",
+            "ValhallRegisterInfo::shouldEnableAllocationPriority": "_ra_priority_key (0x1ff4c80)",
             "tryAssign": "run_valhall_unspiller",
         },
     ),
