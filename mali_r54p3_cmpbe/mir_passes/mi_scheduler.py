@@ -403,7 +403,7 @@ def _schedule_region_pre_ra(instrs: list[MachineInstr]) -> list[MachineInstr]:
                     chain_bonus = 2
         if scheduled and scheduled[-1] in preds[idx] and mi.opcode == "LOAD_i32" and any(m.opcode.startswith("TEX_SINGLE_NOCONV_") for m in instrs):
             chain_bonus = max(chain_bonus, 2)
-        base_h = height[idx] if (height[idx] >= 16 or (height[idx] >= 4 and not mi.opcode.startswith(("FADD_", "FMUL_", "FMA_")))) else 0
+        base_h = height[idx] if (height[idx] >= 16 or (height[idx] >= 4 and not mi.opcode.startswith(("FADD_", "FMUL_", "FMA_")) and not (has_discard_or_atest and mi.opcode.startswith("LD_PKA_")))) else 0
         eff_h = base_h + (1 if (_pressure_bonus(idx) >= 2 and not any(instrs[s].opcode == "WMASK" for s in succs[idx])) else 0) + chain_bonus
         # Order by earliest reachable DISCARD index first (compareTrackedPaths, 0x2425040),
         # then dep_boost (DISCARD itself > feeder > normal > independent LD_VAR).

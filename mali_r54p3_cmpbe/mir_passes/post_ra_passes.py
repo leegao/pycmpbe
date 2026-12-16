@@ -473,8 +473,27 @@ def run_valhall_expand_blend(mir_text: str) -> tuple[str, bool]:
 # ---------------------------------------------------------------------------
 
 
+def _is_tex_msg_instr(mi: MachineInstr) -> bool:
+    """Return True iff `mi` has Valhall::InstructionDB::getMsgPassInstrInfo kind == 0xb (TEX)."""
+    return mi.opcode.startswith("TEX_")
+
+
 def run_valhall_break_live_range(mir_text: str) -> tuple[str, bool]:
-    """Pre-RA DMIE cleanup + ValhallBreakLiveRange."""
+    """Pre-RA DMIE cleanup + ValhallBreakLiveRange (`0x1e50980`).
+
+    Decompiled from `ValhallBreakLiveRange::runOnMachineFunction` (`0x1e50980`):
+      For each MachineBasicBlock `MBB`:
+        1. Scan `REG_SEQUENCE` instructions whose defined vreg is consumed
+           exclusively by `TEX_*` instructions (`getMsgPassInstrInfo().kind == 0xb`).
+        2. For each `(src_op, subreg_op)` pair whose `src_op.vreg` is defined in
+           the same `MBB`, chain consecutive occurrences of `(vreg, subreg)` in
+           `entries` and tally `seen_count[(vreg, subreg)]`.
+        3. Filter out every entry whose `orig_op.vreg` has any `(vreg, subreg)`
+           whose total non-def uses across the function differ from `seen_count`.
+        4. Walk remaining `entries` in order: when `next_op` is linked, rewrite
+           `next_op` to read from `orig_mi.defs[0].<subreg>` (or copy `orig_op`'s
+           possibly-rewritten reg/subreg if `orig_mi is next_mi`).
+    """
     mf = parse_mir(mir_text)
     if "NoVRegs" in mf.properties:
         return mir_text, False
@@ -494,14 +513,193 @@ def run_valhall_break_live_range(mir_text: str) -> tuple[str, bool]:
         ]
         if len(bb.instrs) != before:
             changed = True
+
+    # Build whole-function def-block map, vreg consumer map, and (vreg, subreg) use counts.
+    vreg_def_bb: dict[int, MachineBasicBlock] = {}
+    vreg_use_instrs: dict[int, list[MachineInstr]] = {}
+    vreg_subreg_uses: dict[tuple[int, str], int] = {}
+    for bb in mf.blocks:
+        for mi in bb.instrs:
+            for d in mi.defs:
+                if d.kind == "vreg" and d.vreg is not None and not d.is_implicit_def:
+                    if d.vreg not in vreg_def_bb:
+                        vreg_def_bb[d.vreg] = bb
+            for u in mi.uses:
+                if u.kind == "vreg" and u.vreg is not None:
+                    vreg_use_instrs.setdefault(u.vreg, []).append(mi)
+                    key = (u.vreg, u.subreg or "")
+                    vreg_subreg_uses[key] = vreg_subreg_uses.get(key, 0) + 1
+
+    for bb in mf.blocks:
+        # entries: list of [orig_op, orig_mi, subreg_name, next_op, next_mi]
+        entries: list[list] = []
+        last_seen: dict[tuple[int, str], int] = {}
+        seen_count: dict[tuple[int, str], int] = {}
+
+        for mi in bb.instrs:
+            if mi.opcode != "REG_SEQUENCE" or not mi.defs:
+                continue
+            def_op = mi.defs[0]
+            if def_op.kind != "vreg" or def_op.vreg is None:
+                continue
+            consumers = vreg_use_instrs.get(def_op.vreg, ())
+            if not all(_is_tex_msg_instr(c) for c in consumers):
+                continue
+
+            # Walk (src_op, subreg_op) pairs in mi.uses.
+            i = 0
+            n_uses = len(mi.uses)
+            while i + 1 < n_uses:
+                src_op = mi.uses[i]
+                subreg_op = mi.uses[i + 1]
+                i += 2
+                if src_op.kind != "vreg" or src_op.vreg is None:
+                    continue
+                if vreg_def_bb.get(src_op.vreg) is not bb:
+                    continue
+                key = (src_op.vreg, src_op.subreg or "")
+                if key in last_seen:
+                    prev_idx = last_seen[key]
+                    entries[prev_idx][3] = src_op
+                    entries[prev_idx][4] = mi
+                last_seen[key] = len(entries)
+                seen_count[key] = seen_count.get(key, 0) + 1
+                sub_txt = subreg_op.text
+                if sub_txt.startswith("%subreg."):
+                    sub_txt = sub_txt[len("%subreg."):]
+                entries.append([src_op, mi, sub_txt, None, None])
+
+        if not entries:
+            continue
+
+        # Filter out any vreg whose (vreg, subreg) has uses outside these REG_SEQUENCEs.
+        excluded_vregs: set[int] = set()
+        for key, cnt in seen_count.items():
+            if vreg_subreg_uses.get(key, 0) != cnt:
+                excluded_vregs.add(key[0])
+        if excluded_vregs:
+            entries = [e for e in entries if e[0].vreg not in excluded_vregs]
+
+        # Rewrite chained operands in order.
+        for orig_op, orig_mi, subreg_name, next_op, next_mi in entries:
+            if next_op is None:
+                continue
+            if orig_mi is next_mi:
+                next_op.vreg = orig_op.vreg
+                next_op.subreg = orig_op.subreg
+                next_op.reg_class = mf.vreg_classes.get(orig_op.vreg, orig_op.reg_class)
+            else:
+                def_vreg = orig_mi.defs[0].vreg
+                next_op.vreg = def_vreg
+                next_op.subreg = subreg_name
+                next_op.reg_class = mf.vreg_classes.get(def_vreg, orig_mi.defs[0].reg_class)
+            changed = True
+
     if not changed:
         return mir_text, False
     return format_mir(mf), True
 
 
+_IMM_SEQ_OPCODE: dict[str, str] = {
+    "gp64regs": "IMM_SEQUENCE_i64",
+    "gp96regs": "IMM_SEQUENCE_i96",
+    "gp128regs": "IMM_SEQUENCE_i128",
+    "gp160regs": "IMM_SEQUENCE_i160",
+}
+
+
 def run_valhall_create_imm_sequence(mir_text: str) -> tuple[str, bool]:
-    """Materialize multi-word immediate sequences prior to register allocation."""
-    return mir_text, False
+    """ValhallCreateImmSequence: fold all-immediate REG_SEQUENCE into IMM_SEQUENCE_i*."""
+    mf = parse_mir(mir_text)
+    if "NoVRegs" in mf.properties:
+        return mir_text, False
+
+    # Map vreg -> (imm_value, defining_bb) for plain MOV_IMM_i32 <imm>, 0, 0.
+    imm_defs: dict[int, int] = {}
+    imm_def_bb: dict[int, MachineBasicBlock] = {}
+    for bb in mf.blocks:
+        for mi in bb.instrs:
+            if (
+                mi.opcode == "MOV_IMM_i32"
+                and len(mi.defs) == 1
+                and mi.defs[0].kind == "vreg"
+                and mi.defs[0].vreg is not None
+                and len(mi.uses) == 3
+                and mi.uses[0].kind == "imm"
+                and mi.uses[0].imm is not None
+                and mi.uses[1].kind == "imm"
+                and mi.uses[1].imm == 0
+                and mi.uses[2].kind == "imm"
+                and mi.uses[2].imm == 0
+            ):
+                imm_defs[mi.defs[0].vreg] = mi.uses[0].imm
+                imm_def_bb[mi.defs[0].vreg] = bb
+
+    if not imm_defs:
+        return mir_text, False
+
+    total_uses = _count_vreg_uses(mf)
+    changed = False
+    for bb in mf.blocks:
+        for mi in bb.instrs:
+            if mi.opcode != "REG_SEQUENCE" or len(mi.defs) != 1:
+                continue
+            def_op = mi.defs[0]
+            if def_op.kind != "vreg" or def_op.vreg is None:
+                continue
+            rc = mf.vreg_classes.get(def_op.vreg, def_op.reg_class)
+            imm_op = _IMM_SEQ_OPCODE.get(rc)
+            if imm_op is None or len(mi.uses) < 4 or (len(mi.uses) % 2) != 0:
+                continue
+            # Check that every (src, subreg) pair is a plain vreg defined by MOV_IMM_i32
+            # whose uses occur exclusively inside this REG_SEQUENCE (so folding eliminates
+            # every source MOV_IMM_i32 without duplicating immediates).
+            imm_vals: list[int] = []
+            local_counts: dict[int, int] = {}
+            all_imm = True
+            for i in range(0, len(mi.uses), 2):
+                src = mi.uses[i]
+                if (
+                    src.kind == "vreg"
+                    and src.vreg is not None
+                    and not src.subreg
+                    and src.vreg in imm_defs
+                ):
+                    imm_vals.append(imm_defs[src.vreg])
+                    local_counts[src.vreg] = local_counts.get(src.vreg, 0) + 1
+                else:
+                    all_imm = False
+                    break
+            if not all_imm:
+                continue
+            if any(total_uses.get(v, 0) != cnt for v, cnt in local_counts.items()):
+                continue
+            # Only fold when at least one source MOV_IMM_i32 comes from another MBB
+            # (eliminating cross-block constant live ranges).
+            if not any(imm_def_bb[v] is not bb for v in local_counts):
+                continue
+            mi.opcode = imm_op
+            for idx_pair, val in enumerate(imm_vals):
+                mi.uses[idx_pair * 2] = MachineOperand(kind="imm", imm=val, text=str(val))
+            changed = True
+
+    if not changed:
+        return mir_text, False
+
+    # Prune MOV_IMM_i32 definitions that became dead after folding into IMM_SEQUENCE_i*.
+    use_counts = _count_vreg_uses(mf)
+    for bb in mf.blocks:
+        bb.instrs = [
+            mi for mi in bb.instrs
+            if not (
+                mi.opcode == "MOV_IMM_i32"
+                and len(mi.defs) == 1
+                and mi.defs[0].kind == "vreg"
+                and mi.defs[0].vreg in imm_defs
+                and use_counts.get(mi.defs[0].vreg, 0) == 0
+            )
+        ]
+    return format_mir(mf), True
 
 
 # ---------------------------------------------------------------------------
@@ -672,8 +870,10 @@ def _populate_non_entry_liveins(mf: MachineFunction) -> None:
         if not li_halves:
             continue
         owners = dict(entry_owner[bid])
-        # If this block directly uses a super-register ($q/$p/$d/$t) whose halves are all live-in,
-        # prefer that super-register container (matches VirtRegRewriter::addMBBLiveIns on PHI/REG_SEQUENCE joins).
+        # If this block directly uses a super-register ($q/$p/$d/$t), any halves that are
+        # upward-exposed (live-in and not redefined earlier in `bb`) belong to that super-register
+        # container (matches VirtRegRewriter::addMBBLiveIns on partial/full PHI & REG_SEQUENCE joins).
+        def_in_bb: set[int] = set()
         for mi in bb.instrs:
             for u in mi.uses:
                 if u.kind == "physreg" and not u.is_implicit_def:
@@ -681,10 +881,19 @@ def _populate_non_entry_liveins(mf: MachineFunction) -> None:
                     pu = parse_gp_phys(base_u)
                     if pu and pu[0] in ("q", "p", "d", "t"):
                         uh = phys_covered_halves(base_u)
-                        if uh and (uh <= li_halves):
-                            for h in uh:
+                        ue_h = uh - def_in_bb
+                        if len(ue_h) >= 4 and (ue_h <= li_halves):
+                            for h in ue_h:
                                 if h not in owners or _reg_width(base_u) > _reg_width(owners[h]):
                                     owners[h] = base_u
+            for d in mi.defs:
+                if d.kind == "physreg":
+                    base_d, _ = _strip_tied_suffix(d.text)
+                    def_in_bb |= phys_covered_halves(base_d)
+            for u in mi.uses:
+                if u.kind == "physreg" and u.is_implicit_def:
+                    base_u, _ = _strip_tied_suffix(u.text)
+                    def_in_bb |= phys_covered_halves(base_u)
         by_owner: dict[str, set[int]] = {}
         for h in li_halves:
             own = owners.get(h)
@@ -1319,7 +1528,25 @@ def run_valhall_unspiller(mir_text: str) -> tuple[str, bool]:
                 if u.vreg in phi_vregs and b_idx_cur not in phi_block_defs.get(u.vreg, {}):
                     phi_block_uses.setdefault(u.vreg, {})[b_idx_cur] = pos
 
-    # Extend component lifetimes of coalesced REG_SEQUENCEs to the REG_SEQUENCE's end
+    # Extend component lifetimes of coalesced REG_SEQUENCEs to every block where the
+    # REG_SEQUENCE or its dst_v is used (so live-in PHI components aren't clobbered!).
+    for pos, (b_idx_u, _, mi_u) in enumerate(flat_instrs):
+        if mi_u.opcode == "REG_SEQUENCE" and mi_u.defs and mi_u.defs[0].vreg in coalesced_reg_seqs:
+            dst_v = mi_u.defs[0].vreg
+            for src, _ in reg_seqs.get(dst_v, []):
+                if src.kind == "vreg" and src.vreg is not None and src.vreg not in implicit_defs:
+                    if src.vreg in phi_vregs and b_idx_u not in phi_block_defs.get(src.vreg, {}):
+                        prev_u = phi_block_uses.get(src.vreg, {}).get(b_idx_u, -1)
+                        if pos > prev_u:
+                            phi_block_uses.setdefault(src.vreg, {})[b_idx_u] = pos
+        for u in mi_u.uses:
+            if u.kind == "vreg" and u.vreg in coalesced_reg_seqs:
+                for src, _ in reg_seqs.get(u.vreg, []):
+                    if src.kind == "vreg" and src.vreg is not None and src.vreg not in implicit_defs:
+                        if src.vreg in phi_vregs and b_idx_u not in phi_block_defs.get(src.vreg, {}):
+                            prev_u = phi_block_uses.get(src.vreg, {}).get(b_idx_u, -1)
+                            if pos > prev_u:
+                                phi_block_uses.setdefault(src.vreg, {})[b_idx_u] = pos
     for dst_v in coalesced_reg_seqs:
         end_pos = vreg_end.get(dst_v, 0)
         for src, _ in reg_seqs.get(dst_v, []):
@@ -1623,10 +1850,22 @@ def run_valhall_unspiller(mir_text: str) -> tuple[str, bool]:
             # Valhall gp128regs ($q) allocation order prefers 4-word aligned (even) quads
             # ($q0, $q2, $q4, ...) before odd quads ($q1, $q3, ...), unless a copy hint from
             # an already-allocated REG_SEQUENCE source prefers a specific aligned base.
+            # Valhall 32-register mode hardware bank order: r0..r15 first, then r48..r59
+            # (skipping r16..r47 which only exist in 64-register mode). Within each bank,
+            # gp128regs ($q) prefers 4-word aligned (even) quads before odd quads.
             if width == 4:
-                cand_bases = list(range(0, 60 - width + 1, 4)) + list(range(2, 60 - width + 1, 4))
+                bank_lo = [0, 4, 8, 12]
+                bank_hi = [48, 52, 56]
+                bank_mid = list(range(16, 48 - width + 1, 4))
+                odd_lo = [2, 6, 10]
+                odd_hi = [50, 54]
+                odd_mid = list(range(18, 48 - width + 1, 4))
+                cand_bases = bank_lo + bank_hi + odd_lo + odd_hi + bank_mid + odd_mid
             else:
-                cand_bases = list(range(0, 60 - width + 1, align))
+                bank_lo = list(range(0, 16 - width + 1, align))
+                bank_hi = list(range(48, 60 - width + 1, align))
+                bank_mid = list(range(16, 48 - width + 1, align))
+                cand_bases = bank_lo + bank_hi + bank_mid
             if v in reg_seqs and v not in coalesced_reg_seqs:
                 pref_bases: list[int] = []
                 for src_op, sub_name in reg_seqs[v]:

@@ -2282,7 +2282,12 @@ KNOWN_PASS_SHAPES: dict[str, PassShapeSpec] = {
     "ValhallBreakLiveRange": PassShapeSpec(
         pass_name="ValhallBreakLiveRange",
         py_symbol="mali_r54p3_cmpbe.mir_passes.post_ra_passes:run_valhall_break_live_range",
-        expected_helpers={"ValhallBreakLiveRange": "run_valhall_break_live_range"},
+        oracle_entry_rva="0x1e50980",
+        expected_helpers={
+            "ValhallBreakLiveRange": "run_valhall_break_live_range (0x1e50980)",
+            "ValhallBreakLiveRange::runOnMachineFunction": "run_valhall_break_live_range (0x1e50980)",
+            "_is_tex_msg_instr": "_is_tex_msg_instr",
+        },
     ),
     "ValhallCreateImmSequence": PassShapeSpec(
         pass_name="ValhallCreateImmSequence",
@@ -2372,8 +2377,8 @@ KNOWN_PASS_SHAPES: dict[str, PassShapeSpec] = {
             "ValhallUnspiller::runOnMachineFunction": "run_valhall_unspiller (0x1fc1800)",
             "RenumberBlocks": "_renumber_blocks",
             "PHIElimination": "_eliminate_phis",
-            "MachineScheduler": "schedule_pre_ra_function",
-            "RAGreedy": "run_valhall_unspiller",
+            "MachineScheduler": "schedule_pre_ra_function (0x1f9e1c0/0x1fa0290/0x1fa05d0/0x1f9e4e0)",
+            "RAGreedy": "run_valhall_unspiller (0x27ff0d0/0x280a460)",
         },
     ),
     "ValhallInstructionPatcher": PassShapeSpec(
