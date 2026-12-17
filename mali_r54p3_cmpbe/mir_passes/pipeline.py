@@ -1,7 +1,10 @@
 """Layer 6: Mali r54p3 Valhall MIR pass pipeline (ValhallDAGToDAGISel -> ValhallStaticInstrCount)."""
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass
+
+_VREG_ID_RE = re.compile(r"%(\d+)(?:\.[a-z0-9_]+)?:")
 from typing import Callable, Optional
 
 from mali_r54p3_cmpbe.mir_passes.isel import run_valhall_dag_to_dag_isel
@@ -217,6 +220,7 @@ def run_mir_pipeline(
     cur = mir_text
     snapshots: list[MIRSnapshot] = []
     occ_counts: dict[str, int] = {}
+    vreg_hwm = -1
 
     stop_name: Optional[str] = None
     stop_occ: Optional[int] = None
@@ -266,8 +270,14 @@ def run_mir_pipeline(
             cur, changed = run_valhall_small_constant_propagation(cur, bundled=True)
         elif pname == "ValhallFinalize" and not has_post_sched:
             cur, changed = run_valhall_finalize(cur, bundled=True)
+        elif pname == "PHIElimination":
+            cur, changed = run_phi_elimination(cur, min_next_vreg=vreg_hwm + 1)
         else:
             cur, changed = fn(cur)
+        for m_v in _VREG_ID_RE.finditer(cur):
+            vid = int(m_v.group(1))
+            if vid > vreg_hwm:
+                vreg_hwm = vid
         snapshots.append(MIRSnapshot(pass_name=pname, occurrence=occ, mir_text=cur, changed=changed))
         if stop_name == pname and (stop_occ is None or stop_occ == occ):
             break

@@ -60,7 +60,7 @@ class TestV92ISelAndPreRA(unittest.TestCase):
             entries = ts.run_tracing_oracle(spv)
             matches = ts.analyze_trace(entries)
             bad = [
-                (m.layer, m.pass_name, m.status, len(m.unmapped_helpers))
+                (m.layer, m.pass_name, m.status, len(m.unmodeled_helpers))
                 for m in matches
                 if (m.layer in ("LIR", "LIR2LLVM", "LLVM-NewPM") or m.pass_name == "ValhallDAGToDAGISel")
                 and m.status.lower() in ("partial", "unimplemented")

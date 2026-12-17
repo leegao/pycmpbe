@@ -1103,6 +1103,9 @@ def _early_machine_licm(mf: MachineFunction) -> bool:
                         u.is_kill = False
                     elif u.kind == "vreg" and u.vreg == new_v:
                         u.is_kill = False
+                        u.is_kill = False
+                    elif u.kind == "vreg" and u.vreg == new_v:
+                        u.is_kill = False
 
     def _imm_val_u32(mi: MachineInstr) -> Optional[int]:
         if mi.opcode == "MOV_IMM_i32" and mi.uses and mi.uses[0].kind == "imm" and mi.uses[0].imm is not None:

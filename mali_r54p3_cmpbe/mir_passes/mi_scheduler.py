@@ -27,7 +27,7 @@ _VREG_RE = re.compile(r"^%(\d+)")
 _PHYS_RE = re.compile(r"^\$([rdpqth])(\d+)$")
 
 # Hard pinned instructions that stay at region start or end.
-_PINNED_START_OPS = frozenset({"VARYING_MODE_UPDATE"})
+_PINNED_START_OPS: frozenset[str] = frozenset()
 _PINNED_END_PREFIXES = (
     "C_EOS",
     "BRANCH",
@@ -407,6 +407,7 @@ def _schedule_region_pre_ra(instrs: list[MachineInstr], *, has_blend_term: bool 
     last_sp_uses: dict[str, list[int]] = {}
 
     last_barrier: Optional[int] = None
+    last_varying_mode: Optional[int] = None
     last_dep_store: Optional[int] = None
     mem_loads_since_barrier: list[int] = []
     mem_stores_since_barrier: list[int] = []
@@ -450,6 +451,14 @@ def _schedule_region_pre_ra(instrs: list[MachineInstr], *, has_blend_term: bool 
                 add_edge(last_sp_def[sp], i, 1)
             for u_idx in last_sp_uses.get(sp, ()):
                 add_edge(u_idx, i, 0)
+
+        # VARYING_MODE_UPDATE orders only before LD_VAR_* loads (not live-in COPYs)
+        if mi.opcode == "VARYING_MODE_UPDATE":
+            if last_varying_mode is not None:
+                add_edge(last_varying_mode, i, 1)
+            last_varying_mode = i
+        elif mi.opcode.startswith("LD_VAR_") and last_varying_mode is not None:
+            add_edge(last_varying_mode, i, 1)
 
         # Memory & side-effect ordering
         if mi.opcode == "BARRIER":
@@ -784,7 +793,12 @@ def _schedule_region_pre_ra(instrs: list[MachineInstr], *, has_blend_term: bool 
         # Order by earliest reachable DISCARD index first (compareTrackedPaths, 0x2425040),
         # then dep_boost (DISCARD itself > feeder > normal > independent LD_VAR).
         tex_boost = (1 if feeds_tex[idx] else 0) if has_tex_sched else 0
-        return (1 if dep_boost > 0 else dep_boost, dep_rank, dep_boost, tex_boost, not_stalled * 1000 + eff_h, -idx)
+        is_livein_copy_p = (
+            1
+            if (mi.opcode == "COPY" and len(mi.defs) == 1 and not mi.defs[0].subreg and len(mi.uses) == 1 and mi.uses[0].kind == "physreg")
+            else 0
+        )
+        return (is_livein_copy_p, 1 if dep_boost > 0 else dep_boost, dep_rank, dep_boost, tex_boost, not_stalled * 1000 + eff_h, -idx)
 
     has_ready_tex_fma = False
     has_stalled_nonroot_alu = False

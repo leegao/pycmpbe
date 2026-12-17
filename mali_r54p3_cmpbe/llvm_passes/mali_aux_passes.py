@@ -4561,18 +4561,27 @@ def run_loop_unroll_and_indvars(ir_text: str, *, mode: str = "all", loop_index: 
                         if mep and mep.group(2) == s_inc and mep.group(3) == l_lbl:
                             exit_phi_r = mep.group(1)
                             r0, r1, r2, r3 = _fresh_reg(), _fresh_reg(), _fresh_reg(), _fresh_reg()
-                            scev_ins = [
+                            prehdr_scev_ins = [
                                 f"{r0} = add i32 {g_bound}, -{step}",
                                 f"{r1} = lshr i32 {r0}, {shift_k}",
                                 f"{r2} = shl nuw i32 {r1}, {shift_k}",
-                                f"{r3} = add i32 {r2}, {step}",
                             ]
+                            exit_add_ins = f"{r3} = add i32 {r2}, {step}"
                             scev_expanded_blocks.add(p_lbl)
-                            scev_expanded_insns.update(scev_ins)
+                            scev_expanded_insns.update(prehdr_scev_ins)
+                            scev_expanded_insns.add(exit_add_ins)
                             sp_idx = by_lbl[p_lbl]
                             sp_l, sp_h, sp_ins = blocks[sp_idx]
-                            blocks[sp_idx] = (sp_l, sp_h, sp_ins[:-1] + scev_ins + [sp_ins[-1]])
-                            blocks[e_idx] = (e_l, e_h, e_ins[:ei] + e_ins[ei + 1:])
+                            if mode == "indvars":
+                                blocks[sp_idx] = (sp_l, sp_h, sp_ins[:-1] + prehdr_scev_ins + [sp_ins[-1]])
+                                rem_e = e_ins[:ei] + e_ins[ei + 1:]
+                                ins_pos = 0
+                                while ins_pos < len(rem_e) and " = phi " in rem_e[ins_pos]:
+                                    ins_pos += 1
+                                blocks[e_idx] = (e_l, e_h, rem_e[:ins_pos] + [exit_add_ins] + rem_e[ins_pos:])
+                            else:
+                                blocks[sp_idx] = (sp_l, sp_h, sp_ins[:-1] + prehdr_scev_ins + [exit_add_ins, sp_ins[-1]])
+                                blocks[e_idx] = (e_l, e_h, e_ins[:ei] + e_ins[ei + 1:])
                             _replace_reg_all(exit_phi_r, r3)
                             changed = True
                             break
