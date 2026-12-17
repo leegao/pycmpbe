@@ -1001,6 +1001,7 @@ def _mark_killed_flags(
                             acc |= phys_covered_halves(_b)
         # Track halves that have been explicitly defined or are live-in to this block
         known_live_halves: set[int] = set(live_in[bb.mbb_id]) if bb.mbb_id != 0 else set()
+        live_in_super_out_halves: set[int] = set()
         for li_reg in bb.liveins:
             parts = li_reg.split(":")
             base_li = parts[0].strip()
@@ -1022,6 +1023,8 @@ def _mark_killed_flags(
                         grp = set(masked_h)
                         for h_i in grp:
                             active_q_lanes[h_i] = grp
+                            if h_i in live_out[bb.mbb_id]:
+                                live_in_super_out_halves.add(h_i)
         for idx, mi in enumerate(bb.instrs):
             after = live_after[idx]
             def_halves: set[int] = set()
@@ -1108,7 +1111,7 @@ def _mark_killed_flags(
                         elif parsed_u and parsed_u[0] == "r":
                             h0 = 2 * parsed_u[1]
                             if h0 in active_q_lanes:
-                                if (u_halves & live_through) == set():
+                                if (u_halves & live_through) == set() and not (u_halves <= (def_halves & live_in_super_out_halves)):
                                     grp = active_q_lanes[h0]
                                     grp -= u_halves
                 for d in mi.defs:
@@ -1120,7 +1123,7 @@ def _mark_killed_flags(
                                 active_q_lanes[h] = grp
                         elif def_halves:
                             for h in def_halves:
-                                if h in active_q_lanes:
+                                if h in active_q_lanes and h not in live_in_super_out_halves:
                                     active_q_lanes[h].discard(h)
                                     del active_q_lanes[h]
 
@@ -1263,6 +1266,154 @@ def _coalesce_phi_source_copies(mf: MachineFunction, phi_vregs: set[int]) -> Non
                 )
             ]
 
+
+
+def _coalesce_phi_subreg_copies(mf: MachineFunction, phi_vregs: set[int]) -> None:
+    """Coalesce a scalar PHI vreg into a wider vector's subregister lane when interference-free.
+
+    Models `RegisterCoalescer::joinCopy` (`0x2823270`) subreg-to-reg coalescing:
+    when a PHI `%phi` has an incoming copy `%phi = COPY %vec.subreg_K` in one predecessor
+    and all other defs of `%phi` occur at or after the last use of `%vec.subreg_K` (and
+    `%vec` is never used as a whole register after those defs), rewrite `%phi` -> `%vec.subreg_K`
+    across the function and eliminate the incoming edge copy.
+    """
+    if not phi_vregs:
+        return
+
+    # Map each vreg to its reg_class from the function
+    vreg_rc_map: dict[int, str] = dict(mf.vreg_classes)
+    for bb in mf.blocks:
+        for mi in bb.instrs:
+            for op in mi.all_operands():
+                if op.kind == "vreg" and op.vreg is not None and op.reg_class:
+                    vreg_rc_map.setdefault(op.vreg, op.reg_class)
+
+    # Identify vectors with any whole-register use (cannot safely redefine a single lane)
+    whole_used_vregs: set[int] = set()
+    for bb in mf.blocks:
+        for mi in bb.instrs:
+            for u in mi.uses:
+                if u.kind == "vreg" and u.vreg is not None and not u.subreg:
+                    whole_used_vregs.add(u.vreg)
+
+    # Build predecessor/reachability map by block index
+    bb_idx_by_id = {bb.mbb_id: idx for idx, bb in enumerate(mf.blocks)}
+    succ_idxs: dict[int, list[int]] = {}
+    for idx, bb in enumerate(mf.blocks):
+        s_list: list[int] = []
+        for s in bb.successors:
+            m = re.search(r"%bb\.(\d+)", s)
+            if m:
+                sid = int(m.group(1))
+                if sid in bb_idx_by_id:
+                    s_list.append(bb_idx_by_id[sid])
+        succ_idxs[idx] = s_list
+
+    def _reachable_from(start_idx: int) -> set[int]:
+        vis: set[int] = set()
+        stack = list(succ_idxs.get(start_idx, ()))
+        while stack:
+            cur = stack.pop()
+            if cur not in vis:
+                vis.add(cur)
+                stack.extend(succ_idxs.get(cur, ()))
+        return vis
+
+    # Find candidate (phi_v -> (vec_v, subreg)) from incoming `%phi = COPY %vec.subreg_K`
+    candidates: dict[int, tuple[int, str, int, int, MachineInstr]] = {}
+    claimed_lanes: set[tuple[int, str]] = set()
+    to_remove_ids: set[int] = set()
+    for b_idx, bb in enumerate(mf.blocks):
+        for i_idx, mi in enumerate(bb.instrs):
+            if (
+                mi.opcode == "COPY"
+                and len(mi.defs) == 1
+                and len(mi.uses) == 1
+                and mi.defs[0].kind == "vreg"
+                and mi.defs[0].vreg in phi_vregs
+                and not mi.defs[0].subreg
+                and mi.uses[0].kind == "vreg"
+                and mi.uses[0].vreg is not None
+                and mi.uses[0].subreg in _SUBREG_WORD_OFFSET
+            ):
+                phi_v = mi.defs[0].vreg
+                vec_v = mi.uses[0].vreg
+                sub = mi.uses[0].subreg
+                if vec_v in whole_used_vregs or vec_v in phi_vregs:
+                    continue
+                if phi_v in candidates:
+                    # Conflicting subreg copy for same PHI
+                    candidates[phi_v] = (-1, "", -1, -1, mi)
+                else:
+                    candidates[phi_v] = (vec_v, sub, b_idx, i_idx, mi)
+
+    for phi_v, (vec_v, sub, copy_bb_idx, copy_i_idx, copy_mi) in candidates.items():
+        if vec_v < 0 or (vec_v, sub) in claimed_lanes:
+            continue
+        vec_rc = vreg_rc_map.get(vec_v, "")
+        if _RC_WIDTH_WORDS.get(vec_rc, 1) < 2:
+            continue
+
+        # Check all other defs of phi_v for interference with (vec_v, sub)
+        conflict = False
+        for b_idx, bb in enumerate(mf.blocks):
+            for i_idx, mi in enumerate(bb.instrs):
+                if b_idx == copy_bb_idx and i_idx == copy_i_idx:
+                    continue
+                is_phi_def = any(d.kind == "vreg" and d.vreg == phi_v for d in mi.defs)
+                if not is_phi_def:
+                    continue
+                # Check if (vec_v, sub) is used strictly AFTER i_idx in bb
+                for j in range(i_idx + 1, len(bb.instrs)):
+                    for u in bb.instrs[j].uses:
+                        if u.kind == "vreg" and u.vreg == vec_v and (u.subreg == sub or not u.subreg):
+                            conflict = True
+                            break
+                    if conflict:
+                        break
+                if conflict:
+                    break
+                # Check if (vec_v, sub) is used in any block reachable from b_idx
+                # (other than through the copy itself)
+                for r_idx in _reachable_from(b_idx):
+                    for k_idx, rmi in enumerate(mf.blocks[r_idx].instrs):
+                        if r_idx == copy_bb_idx and k_idx == copy_i_idx:
+                            continue
+                        for u in rmi.uses:
+                            if u.kind == "vreg" and u.vreg == vec_v and (u.subreg == sub or not u.subreg):
+                                conflict = True
+                                break
+                        if conflict:
+                            break
+                    if conflict:
+                        break
+                if conflict:
+                    break
+            if conflict:
+                break
+        if conflict:
+            continue
+
+        # Coalesce phi_v into vec_v.subreg across the entire function
+        claimed_lanes.add((vec_v, sub))
+        to_remove_ids.add(id(copy_mi))
+        new_text = f"%{vec_v}.{sub}:{vec_rc}" if vec_rc else f"%{vec_v}.{sub}"
+        for bb in mf.blocks:
+            for mi in bb.instrs:
+                if id(mi) in to_remove_ids:
+                    continue
+                for op in mi.all_operands():
+                    if op.kind == "vreg" and op.vreg == phi_v and not op.subreg:
+                        op.vreg = vec_v
+                        op.subreg = sub
+                        op.reg_class = vec_rc
+                        op.text = new_text
+        phi_vregs.discard(phi_v)
+    if to_remove_ids:
+        for bb in mf.blocks:
+            bb.instrs = [mi for mi in bb.instrs if id(mi) not in to_remove_ids]
+
+
 def run_valhall_unspiller(mir_text: str) -> tuple[str, bool]:
     """Perform Valhall register coalescing, greedy physical register allocation, and rewriting.
 
@@ -1278,6 +1429,7 @@ def run_valhall_unspiller(mir_text: str) -> tuple[str, bool]:
     _renumber_blocks(mf)
     phi_vregs = _eliminate_phis(mf)
     _coalesce_phi_source_copies(mf, phi_vregs)
+    _coalesce_phi_subreg_copies(mf, phi_vregs)
 
     # 1. Remove dead IMPLICIT_DEF / MOV_IMM_i32 / MOV_i32 (if unused)
     use_counts = _count_vreg_uses(mf)
@@ -1381,17 +1533,19 @@ def run_valhall_unspiller(mir_text: str) -> tuple[str, bool]:
             continue
         if dst_v in vreg_hints:
             hint_phys = vreg_hints[dst_v]
-            if all(src.kind == "vreg" and not src.subreg and src.vreg is not None for src, _ in pairs):
+            if all(src.kind == "vreg" and src.vreg is not None for src, _ in pairs):
                 vreg_to_phys[dst_v] = hint_phys
                 seen_src_vregs: set[int] = set()
-                has_dup = False
+                has_dup_or_sub = False
                 for src, sub in pairs:
-                    if src.vreg in seen_src_vregs:
-                        has_dup = True
+                    if src.subreg:
+                        has_dup_or_sub = True
+                    elif src.vreg in seen_src_vregs:
+                        has_dup_or_sub = True
                     else:
                         seen_src_vregs.add(src.vreg)
                         vreg_hints[src.vreg] = phys_subreg(hint_phys, sub)
-                if not has_dup:
+                if not has_dup_or_sub:
                     coalesced_reg_seqs.add(dst_v)
 
     # Propagate physical register hints backward through vreg-to-vreg COPYs (e.g. PHI copies)

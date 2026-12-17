@@ -163,7 +163,7 @@ def _mem_addrspace(mi: MachineInstr) -> Optional[int]:
     return int(m.group(1)) if m else None
 
 
-def _schedule_region_pre_ra(instrs: list[MachineInstr]) -> list[MachineInstr]:
+def _schedule_region_pre_ra(instrs: list[MachineInstr], *, has_blend_term: bool = False) -> list[MachineInstr]:
     """Schedule a single non-terminator MBB region using critical-path list scheduling."""
     n = len(instrs)
     if n <= 1:
@@ -289,6 +289,12 @@ def _schedule_region_pre_ra(instrs: list[MachineInstr]) -> list[MachineInstr]:
             last_sp_def[sp] = i
             last_sp_uses[sp] = []
 
+    # Compute DAG depth (longest edge path from any root; models SUnit::ComputeDepth in 0x1fa0290)
+    depth = [0] * n
+    for i in range(n):
+        if preds[i]:
+            depth[i] = max(depth[p] + 1 for p in preds[i])
+
     # Compute critical-path height (longest latency path to any exit node)
     height = [0] * n
     for i in range(n - 1, -1, -1):
@@ -313,6 +319,7 @@ def _schedule_region_pre_ra(instrs: list[MachineInstr]) -> list[MachineInstr]:
     # nodes reaching an earlier DISCARD/ATEST strictly outrank nodes reaching a later
     # DISCARD/ATEST, which in turn outrank non-discard nodes (while independent LD_VAR sinks).
     has_discard_or_atest = any(_is_dep_store(mi) for mi in instrs)
+    has_mem_store = any(mi.opcode.startswith("STORE_") for mi in instrs)
     earliest_dep: list[Optional[int]] = [None] * n
     if has_discard_or_atest:
         for i in range(n - 1, -1, -1):
@@ -370,6 +377,8 @@ def _schedule_region_pre_ra(instrs: list[MachineInstr]) -> list[MachineInstr]:
             return 0
         if op == "LD_PKA_i32":
             return 5
+        if op.startswith("TEX_"):
+            return 24
         return 1
 
     def _priority(idx: int) -> tuple[int, int, int, int, int, int]:
@@ -403,8 +412,17 @@ def _schedule_region_pre_ra(instrs: list[MachineInstr]) -> list[MachineInstr]:
                     chain_bonus = 2
         if scheduled and scheduled[-1] in preds[idx] and mi.opcode == "LOAD_i32" and any(m.opcode.startswith("TEX_SINGLE_NOCONV_") for m in instrs):
             chain_bonus = max(chain_bonus, 2)
-        base_h = height[idx] if (height[idx] >= 16 or (height[idx] >= 4 and not mi.opcode.startswith(("FADD_", "FMUL_", "FMA_")) and not (has_discard_or_atest and mi.opcode.startswith("LD_PKA_")))) else 0
-        eff_h = base_h + (1 if (_pressure_bonus(idx) >= 2 and not any(instrs[s].opcode == "WMASK" for s in succs[idx])) else 0) + chain_bonus
+        if has_discard_or_atest or has_mem_store:
+            base_h = height[idx] if (height[idx] >= 16 or (height[idx] >= 4 and not mi.opcode.startswith(("FADD_", "FMUL_", "FMA_")) and not (has_discard_or_atest and mi.opcode.startswith("LD_PKA_")))) else 0
+        elif has_blend_term:
+            # ValhallPreRASchedulingStrategy::customTryCandidate (0x1fa0290, lines 144-162):
+            # Under low register pressure, non-stalled deeper consumers (depth >= 2) beat
+            # pressure-increasing root loads (LD_VAR_IMM_* / LD_PKA_* with depth <= 1).
+            base_h = 1 if (depth[idx] >= 2 and height[idx] >= 16 and ready_cycle[idx] <= curr_cycle) else 0
+        else:
+            base_h = 0
+        p_bonus = 1 if (_pressure_bonus(idx) >= 2 and not any(instrs[s].opcode == "WMASK" for s in succs[idx])) else 0
+        eff_h = base_h + p_bonus + chain_bonus
         # Order by earliest reachable DISCARD index first (compareTrackedPaths, 0x2425040),
         # then dep_boost (DISCARD itself > feeder > normal > independent LD_VAR).
         return (1 if dep_boost > 0 else dep_boost, dep_rank, dep_boost, wide_pen, not_stalled * 1000 + eff_h, -idx)
@@ -466,7 +484,8 @@ def schedule_pre_ra_function(mf: MachineFunction) -> bool:
                 if cur - sub_start > 1:
                     region = bb.instrs[sub_start:cur]
                     if not any(mi.opcode == "PHI" for mi in region):
-                        new_region = _schedule_region_pre_ra(region)
+                        has_blend = any(m.opcode.startswith('BLEND_FRAG_TERM') for m in bb.instrs[end:])
+                        new_region = _schedule_region_pre_ra(region, has_blend_term=has_blend)
                         if new_region != region:
                             bb.instrs[sub_start:cur] = new_region
                             changed = True
