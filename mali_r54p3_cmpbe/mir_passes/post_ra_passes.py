@@ -1195,7 +1195,7 @@ def _coalesce_phi_source_copies(mf: MachineFunction, phi_vregs: set[int]) -> Non
     subsequent copies become `%phi1 = COPY %phi0` and no redundant `$r0 = COPY $r3` remains.
     """
     if not phi_vregs:
-        return
+        return set()
     # Count cross-block uses of each vreg so we only coalesce block-local %src defs
     vreg_blocks: dict[int, set[int]] = {}
     for bb in mf.blocks:
@@ -1268,7 +1268,7 @@ def _coalesce_phi_source_copies(mf: MachineFunction, phi_vregs: set[int]) -> Non
 
 
 
-def _coalesce_phi_subreg_copies(mf: MachineFunction, phi_vregs: set[int]) -> None:
+def _coalesce_phi_subreg_copies(mf: MachineFunction, phi_vregs: set[int]) -> set[tuple[int, int]]:
     """Coalesce a scalar PHI vreg into a wider vector's subregister lane when interference-free.
 
     Models `RegisterCoalescer::joinCopy` (`0x2823270`) subreg-to-reg coalescing:
@@ -1409,9 +1409,15 @@ def _coalesce_phi_subreg_copies(mf: MachineFunction, phi_vregs: set[int]) -> Non
                         op.reg_class = vec_rc
                         op.text = new_text
         phi_vregs.discard(phi_v)
+        phi_vregs.add(vec_v)
     if to_remove_ids:
         for bb in mf.blocks:
             bb.instrs = [mi for mi in bb.instrs if id(mi) not in to_remove_ids]
+    return {
+        (v, _SUBREG_WORD_OFFSET[s])
+        for v, s in claimed_lanes
+        if s in _SUBREG_WORD_OFFSET
+    }
 
 
 def run_valhall_unspiller(mir_text: str) -> tuple[str, bool]:
@@ -1429,7 +1435,21 @@ def run_valhall_unspiller(mir_text: str) -> tuple[str, bool]:
     _renumber_blocks(mf)
     phi_vregs = _eliminate_phis(mf)
     _coalesce_phi_source_copies(mf, phi_vregs)
-    _coalesce_phi_subreg_copies(mf, phi_vregs)
+    # Count incoming PHI copies per predecessor block (PHIElimination inserts one COPY
+    # per PHI in each successor block before LiveIntervals builds SlotIndexes).
+    _pred_phi_copies: dict[int, int] = {}
+    for _bi, _bb in enumerate(mf.blocks):
+        for _mi in _bb.instrs:
+            if _mi.opcode != "PHI":
+                break
+            for _ui in range(1, len(_mi.uses), 2):
+                _bu = _mi.uses[_ui]
+                if _bu.kind == "mbb":
+                    _m_bb = re.search(r"bb\.(\d+)", _bu.text)
+                    if _m_bb:
+                        _pbi = int(_m_bb.group(1))
+                        _pred_phi_copies[_pbi] = _pred_phi_copies.get(_pbi, 0) + 1
+    phi_coalesced_lanes = _coalesce_phi_subreg_copies(mf, phi_vregs)
 
     # 1. Remove dead IMPLICIT_DEF / MOV_IMM_i32 / MOV_i32 (if unused)
     use_counts = _count_vreg_uses(mf)
@@ -1526,8 +1546,9 @@ def run_valhall_unspiller(mir_text: str) -> tuple[str, bool]:
         elif dst_v in vreg_to_phys and src_v not in vreg_to_phys:
             vreg_to_phys[src_v] = vreg_to_phys[dst_v]
 
-    # Propagate REG_SEQUENCE hints from `$q0 = COPY %reg_seq` into component vregs
-    # (only when all component vregs are scalar defs without subregs, like probe_01_frag_fadd)
+    # Propagate REG_SEQUENCE hints from `$q0 = COPY %reg_seq` into component vregs,
+    # including contiguous aligned sub-vector slices (e.g. `%98.subreg_0..2 -> $p0`,
+    # `%v.subreg_0..1 -> $d0`/`$d1`) as coalesced by RegisterCoalescer::joinCopy.
     for dst_v, pairs in reg_seqs.items():
         if dst_v in coalesced_reg_seqs:
             continue
@@ -1537,7 +1558,37 @@ def run_valhall_unspiller(mir_text: str) -> tuple[str, bool]:
                 vreg_to_phys[dst_v] = hint_phys
                 seen_src_vregs: set[int] = set()
                 has_dup_or_sub = False
+                # Detect contiguous aligned sub-vector slices covering lanes [base..base+w-1]
+                lane_entries: dict[int, tuple[int, str]] = {}
                 for src, sub in pairs:
+                    if sub in _SUBREG_WORD_OFFSET:
+                        lane_entries[_SUBREG_WORD_OFFSET[sub]] = (src.vreg, src.subreg)
+                hint_regs = sorted(phys_covered_r_regs(hint_phys))
+                hint_base_r = hint_regs[0] if hint_regs else None
+                subvec_claimed_lanes: set[int] = set()
+                if hint_base_r is not None:
+                    for base_l in sorted(lane_entries):
+                        if base_l in subvec_claimed_lanes:
+                            continue
+                        sv, ssub = lane_entries[base_l]
+                        if ssub != "subreg_0":
+                            continue
+                        w_sv = _RC_WIDTH_WORDS.get(_vreg_rc(mf, sv), 1)
+                        if w_sv < 2 or (hint_base_r + base_l) % 2 != 0:
+                            continue
+                        if all(
+                            (base_l + k) in lane_entries
+                            and lane_entries[base_l + k] == (sv, f"subreg_{k}")
+                            for k in range(w_sv)
+                        ):
+                            vreg_hints[sv] = make_gp_phys(_vreg_rc(mf, sv), hint_base_r + base_l)
+                            seen_src_vregs.add(sv)
+                            for k in range(w_sv):
+                                subvec_claimed_lanes.add(base_l + k)
+                for src, sub in pairs:
+                    dl = _SUBREG_WORD_OFFSET.get(sub, -1)
+                    if dl in subvec_claimed_lanes:
+                        continue
                     if src.subreg:
                         has_dup_or_sub = True
                     elif src.vreg in seen_src_vregs:
@@ -1661,6 +1712,7 @@ def run_valhall_unspiller(mir_text: str) -> tuple[str, bool]:
     vreg_start: dict[int, int] = {}
     vreg_end: dict[int, int] = {}
     phi_block_defs: dict[int, dict[int, int]] = {}
+    phi_lane_block_defs: dict[tuple[int, int], dict[int, int]] = {}
     phi_block_uses: dict[int, dict[int, int]] = {}
     for pos, (_, _, mi) in enumerate(flat_instrs):
         if mi.opcode == "IMPLICIT_DEF":
@@ -1674,7 +1726,14 @@ def run_valhall_unspiller(mir_text: str) -> tuple[str, bool]:
                 vreg_start.setdefault(d.vreg, pos)
                 vreg_end[d.vreg] = max(vreg_end.get(d.vreg, pos), pos)
                 if d.vreg in phi_vregs:
-                    phi_block_defs.setdefault(d.vreg, {})[b_idx_cur] = pos
+                    phi_block_defs.setdefault(d.vreg, {}).setdefault(b_idx_cur, pos)
+                    if d.subreg in _SUBREG_WORD_OFFSET:
+                        _dl = _SUBREG_WORD_OFFSET[d.subreg]
+                        phi_lane_block_defs.setdefault((d.vreg, _dl), {}).setdefault(b_idx_cur, pos)
+                    else:
+                        _dw = _RC_WIDTH_WORDS.get(_vreg_rc(mf, d.vreg), 1)
+                        for _dl in range(_dw):
+                            phi_lane_block_defs.setdefault((d.vreg, _dl), {}).setdefault(b_idx_cur, pos)
         for u in mi.uses:
             if u.kind == "vreg" and u.vreg is not None:
                 vreg_start.setdefault(u.vreg, 0)
@@ -1712,6 +1771,15 @@ def run_valhall_unspiller(mir_text: str) -> tuple[str, bool]:
     # (e.g. $q0 lanes $r3..$r0 reused in-place by FADD_f32 in probe_01_frag_fadd).
     vreg_lane_end: dict[tuple[int, int], int] = {}
     vreg_has_whole_use: set[int] = set()
+    for dst_v in coalesced_reg_seqs:
+        end_pos = vreg_end.get(dst_v, 0)
+        for src, _ in reg_seqs.get(dst_v, []):
+            if src.kind == "vreg" and src.vreg is not None and src.vreg not in implicit_defs:
+                if src.subreg in _SUBREG_WORD_OFFSET:
+                    lane = _SUBREG_WORD_OFFSET[src.subreg]
+                    vreg_lane_end[(src.vreg, lane)] = max(vreg_lane_end.get((src.vreg, lane), end_pos), end_pos)
+                elif not src.subreg:
+                    vreg_has_whole_use.add(src.vreg)
     for pos, (_, _, mi) in enumerate(flat_instrs):
         if mi.opcode == "IMPLICIT_DEF":
             continue
@@ -1845,11 +1913,40 @@ def run_valhall_unspiller(mir_text: str) -> tuple[str, bool]:
     #      breaking ties by vreg index (~Reg in 0x27ff0d0).
     # Note: ValhallRegisterInfo::shouldEnableAllocationPriority (0x1ff4c80) returns false for
     # normal shaders, so RegisterClass AllocationPriority is NOT shifted into the priority key.
-    _RC_NUM_REGS = {
-        "gpregs": 60, "gploregs": 32, "gphiregs": 28,
-        "gp64regs": 30, "gp96regs": 29, "gp128regs": 28, "gp160regs": 27,
-        "gp16regs": 120, "gp16loregs": 60, "gp16hiregs": 60,
+    # ValhallRegisterInfo::getNumRegsToCoverRegFile (0x1ff2680):
+    # Returns MC->RegsSize (via vtable[0x1f8] @ 0x1ff2670), except for gp128regs
+    # (0x3003fb8, RegsSize=31) where it returns (31 >> 1) + 1 = 16.
+    # RAGreedy::enqueueImpl (0x27ff0d0, line 146) promotes a single-MBB interval to
+    # global/long priority (0xA0000000) iff (SlotIndex_span > 2 * getNumRegsToCoverRegFile(RC)).
+    _NUM_REGS_TO_COVER = {
+        "gpregs": 64, "gploregs": 32, "gphiregs": 28,
+        "gp64regs": 32, "gp96regs": 31, "gp128regs": 16, "gp160regs": 30,
+        "gp16regs": 128, "gp16loregs": 64, "gp16hiregs": 64,
     }
+    # Approximate LLVM SlotIndex progression across flat_instrs: TwoAddressInstructionPass
+    # expands each N-lane REG_SEQUENCE into N COPYs before RegisterCoalescer erases them,
+    # leaving N SlotIndex steps in place for LiveInterval::getSize().
+    slot_pos: list[int] = []
+    mbb_slot_pos: list[int] = []
+    _cur_slot = 0
+    _cur_mbb_slot = 0
+    _prev_bi = -1
+    for _bi, _, _mi in flat_instrs:
+        if _bi != _prev_bi:
+            if _prev_bi >= 0:
+                _cur_mbb_slot += _pred_phi_copies.get(mf.blocks[_prev_bi].mbb_id, 0) + 2
+            _prev_bi = _bi
+        slot_pos.append(_cur_slot)
+        mbb_slot_pos.append(_cur_mbb_slot)
+        if _mi.opcode == "REG_SEQUENCE" and _mi.defs and _mi.defs[0].vreg is not None:
+            _n_lanes = max(1, len(reg_seqs.get(_mi.defs[0].vreg, [])))
+            _cur_slot += _n_lanes
+            _cur_mbb_slot += 1
+        else:
+            _cur_slot += 1
+            _cur_mbb_slot += 1
+    slot_pos.append(_cur_slot)
+    mbb_slot_pos.append(_cur_mbb_slot)
 
     def _pos_bb(pos: int) -> int:
         return flat_instrs[pos][0] if 0 <= pos < len(flat_instrs) else 0
@@ -1887,9 +1984,16 @@ def run_valhall_unspiller(mir_text: str) -> tuple[str, bool]:
                     span = max(span, e_max - s_min)
                     break
         is_single_bb = (_pos_bb(s_min) == _pos_bb(e_max)) and (v not in phi_vregs)
-        is_global_or_long = (not is_single_bb) or (span > 24)
+        long_thresh = 2 * _NUM_REGS_TO_COVER.get(rc, 64)
+        slot_span = slot_pos[min(e_max, len(slot_pos) - 1)] - slot_pos[min(s_min, len(slot_pos) - 1)]
+        is_global_or_long = (not is_single_bb) or (slot_span > long_thresh)
         if is_global_or_long:
-            return (has_pref, 0, 0, -span, v)
+            g_span = (
+                mbb_slot_pos[min(e_max, len(mbb_slot_pos) - 1)] - mbb_slot_pos[min(s_min, len(mbb_slot_pos) - 1)]
+                if not is_single_bb
+                else span
+            )
+            return (has_pref, 0, 0, -g_span, v)
         # ValhallRegisterInfo::shouldEnableAllocationPriority (0x1ff4c80):
         # returns false for standard vertex/fragment shaders and true for compute
         # shaders (ORing RC->AllocationPriority << 24 into local-interval priority).
@@ -2077,20 +2181,36 @@ def run_valhall_unspiller(mir_text: str) -> tuple[str, bool]:
                     allocated_intervals.append((vreg_start[sv], max(vreg_end[sv], end), {base_r_c + lane}, sv))
                 else:
                     allocated_intervals.append((start, end, {base_r_c + lane}, v))
+        elif v in phi_vregs and v in phi_block_defs:
+            if width > 1:
+                parsed_c = parse_gp_phys(chosen_phys)
+                base_r_c = (2 * parsed_c[1]) if (parsed_c and parsed_c[0] in ("d", "p", "q", "t")) else 0
+                for lane in range(width):
+                    if (v, lane) in phi_coalesced_lanes or v in vreg_has_whole_use:
+                        lane_defs = phi_lane_block_defs.get((v, lane), phi_block_defs[v])
+                        for b_id_d, dpos in lane_defs.items():
+                            _, bend = bb_ranges[b_id_d]
+                            allocated_intervals.append((dpos, bend, {base_r_c + lane}, v))
+                        for b_id_u, upos in phi_block_uses.get(v, {}).items():
+                            bstart, _ = bb_ranges[b_id_u]
+                            allocated_intervals.append((bstart, upos, {base_r_c + lane}, v))
+                    else:
+                        lend = vreg_lane_end.get((v, lane), start)
+                        allocated_intervals.append((start, lend, {base_r_c + lane}, v))
+            else:
+                regs_v = phys_covered_r_regs(chosen_phys)
+                for b_id_d, dpos in phi_block_defs[v].items():
+                    _, bend = bb_ranges[b_id_d]
+                    allocated_intervals.append((dpos, bend, regs_v, v))
+                for b_id_u, upos in phi_block_uses.get(v, {}).items():
+                    bstart, _ = bb_ranges[b_id_u]
+                    allocated_intervals.append((bstart, upos, regs_v, v))
         elif width > 1 and v not in vreg_has_whole_use:
             parsed_c = parse_gp_phys(chosen_phys)
             base_r_c = (2 * parsed_c[1]) if (parsed_c and parsed_c[0] in ("d", "p", "q", "t")) else 0
             for lane in range(width):
                 lend = vreg_lane_end.get((v, lane), start)
                 allocated_intervals.append((start, lend, {base_r_c + lane}, v))
-        elif v in phi_vregs and v in phi_block_defs:
-            regs_v = phys_covered_r_regs(chosen_phys)
-            for b_id_d, dpos in phi_block_defs[v].items():
-                _, bend = bb_ranges[b_id_d]
-                allocated_intervals.append((dpos, bend, regs_v, v))
-            for b_id_u, upos in phi_block_uses.get(v, {}).items():
-                bstart, _ = bb_ranges[b_id_u]
-                allocated_intervals.append((bstart, upos, regs_v, v))
         else:
             allocated_intervals.append((start, end, phys_covered_r_regs(chosen_phys), v))
 
