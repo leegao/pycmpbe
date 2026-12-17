@@ -20,6 +20,7 @@ from mali_r54p3_cmpbe.mir_passes.mi_scheduler import (
     schedule_pre_ra_function,
 )
 from mali_r54p3_cmpbe.mir_passes.mir_ir import (
+    FrameObject,
     MachineBasicBlock,
     MachineFunction,
     MachineInstr,
@@ -1566,7 +1567,13 @@ def run_valhall_unspiller(mir_text: str) -> tuple[str, bool]:
                     if sub == "subreg_0" and kind == "r" and idx % 2 == 0:
                         vreg_to_phys[dst_v] = f"$d{idx // 2}"
                         coalesced_reg_seqs.add(dst_v)
+                    elif sub == "subreg_1" and kind == "r" and idx % 2 == 1:
+                        vreg_to_phys[dst_v] = f"$d{idx // 2}"
+                        coalesced_reg_seqs.add(dst_v)
                     elif sub == "halfreg_0" and kind == "h" and idx % 2 == 0:
+                        vreg_to_phys[dst_v] = f"$r{idx // 2}"
+                        coalesced_reg_seqs.add(dst_v)
+                    elif sub == "halfreg_1" and kind == "h" and idx % 2 == 1:
                         vreg_to_phys[dst_v] = f"$r{idx // 2}"
                         coalesced_reg_seqs.add(dst_v)
 
@@ -1968,6 +1975,41 @@ def run_valhall_unspiller(mir_text: str) -> tuple[str, bool]:
                 return False
         return True
 
+    # Coalesce INSERT_SUBREG-style REG_SEQUENCEs where a vector vreg `%dst` copies all but one
+    # lane from a same-width `%base` vreg (`%dst = REG_SEQUENCE %base.subreg_0..k-1, %val, subreg_k`)
+    # and `%base` is dead at `%dst` (RegisterCoalescer::joinCopy in-place subreg overwrite).
+    inplace_overwrite: dict[int, int] = {}
+    for dst_v, pairs in reg_seqs.items():
+        if dst_v in coalesced_reg_seqs or dst_v in vreg_to_phys or dst_v in subslice_alias or dst_v not in vreg_start:
+            continue
+        dst_rc = _vreg_rc(mf, dst_v)
+        dst_w = _RC_WIDTH_WORDS.get(dst_rc, 1)
+        if dst_w < 2 or len(pairs) != dst_w:
+            continue
+        base_counts: dict[int, int] = {}
+        for src, sub in pairs:
+            if (
+                src.kind == "vreg"
+                and src.vreg is not None
+                and src.subreg == sub
+                and _vreg_rc(mf, src.vreg) == dst_rc
+            ):
+                base_counts[src.vreg] = base_counts.get(src.vreg, 0) + 1
+        if len(base_counts) == 1:
+            base_v, cnt = next(iter(base_counts.items()))
+            if cnt == dst_w - 1 and base_v in vreg_end and vreg_end[base_v] <= vreg_start[dst_v]:
+                root_v = base_v
+                while root_v in inplace_overwrite:
+                    root_v = inplace_overwrite[root_v]
+                if root_v != dst_v and root_v in vreg_start and root_v not in implicit_defs and root_v not in subslice_alias:
+                    inplace_overwrite[dst_v] = root_v
+                    # Extend root_v's live interval to cover dst_v's lifetime so root_v is allocated
+                    # across any call clobbers or interference between dst_v's def and last use.
+                    vreg_end[root_v] = max(vreg_end[root_v], vreg_end[dst_v])
+                    vreg_has_whole_use.add(root_v)
+                    if dst_v in vreg_hints and root_v not in vreg_hints:
+                        vreg_hints[root_v] = vreg_hints[dst_v]
+
     # General RegisterCoalescer REG_SEQUENCE coalescing: bind eligible scalar 32-bit
     # components AND aligned 64-bit (`gp64regs`) sub-pairs to their parent vector tuple's
     # lanes so RAGreedy allocates a single contiguous register tuple without lane COPYs.
@@ -1975,7 +2017,7 @@ def run_valhall_unspiller(mir_text: str) -> tuple[str, bool]:
     rs_coalesce_pairs: dict[int, dict[int, int]] = {}  # dst_v -> {base_lane (0 or 2): gp64_vreg}
     rs_claimed_srcs: set[int] = set()
     for dst_v, pairs in reg_seqs.items():
-        if dst_v in coalesced_reg_seqs or dst_v in vreg_to_phys or dst_v in subslice_alias:
+        if dst_v in coalesced_reg_seqs or dst_v in vreg_to_phys or dst_v in subslice_alias or dst_v in inplace_overwrite:
             continue
         if dst_v not in vreg_start:
             continue
@@ -2140,9 +2182,11 @@ def run_valhall_unspiller(mir_text: str) -> tuple[str, bool]:
         return (has_pref, 1, -w, s_min, v)
 
     ordered_vregs = sorted(
-        [v for v in vreg_start if v not in vreg_to_phys and v not in implicit_defs and v not in subslice_alias and v not in rs_claimed_srcs],
+        [v for v in vreg_start if v not in vreg_to_phys and v not in implicit_defs and v not in subslice_alias and v not in rs_claimed_srcs and v not in inplace_overwrite],
         key=_ra_priority_key,
     )
+    spilled_vregs: dict[int, tuple[int, str, int, int]] = {}  # vreg -> (fi_idx, rc, width, size_bytes)
+
 
     for v in ordered_vregs:
         if v in vreg_to_phys:
@@ -2312,6 +2356,14 @@ def run_valhall_unspiller(mir_text: str) -> tuple[str, bool]:
                 chosen_phys = fallback_phys
 
         if chosen_phys is None:
+            # Register file exhausted: spill vreg to a stack FrameObject (InlineSpiller)
+            fi_idx = len(mf.frame_objects)
+            size_bytes = 2 if rc == "gp16regs" else 4 * width
+            mf.frame_objects.append(
+                FrameObject(index=fi_idx, size=size_bytes, align=size_bytes, location="[SP]")
+            )
+            spilled_vregs[v] = (fi_idx, rc, width, size_bytes)
+            # Reserve a scratch physical register for rewrite (lowest bank reg)
             chosen_phys = make_gp_phys(rc, 0)
 
         vreg_to_phys[v] = chosen_phys
@@ -2378,6 +2430,12 @@ def run_valhall_unspiller(mir_text: str) -> tuple[str, bool]:
     for dst_v, (src_v, ssub) in subslice_alias.items():
         if src_v in vreg_to_phys:
             vreg_to_phys[dst_v] = phys_subreg(vreg_to_phys[src_v], ssub)
+    for dst_v, base_v in inplace_overwrite.items():
+        root_v = base_v
+        while root_v in inplace_overwrite:
+            root_v = inplace_overwrite[root_v]
+        if root_v in vreg_to_phys:
+            vreg_to_phys[dst_v] = vreg_to_phys[root_v]
 
     # 6. Rewrite instructions from vregs to physical registers
     for bb in mf.blocks:
@@ -2448,6 +2506,29 @@ def run_valhall_unspiller(mir_text: str) -> tuple[str, bool]:
             ):
                 continue
 
+            if spilled_vregs:
+                _spill_load_ops = {2: "LOAD_i16", 4: "LOAD_i32", 8: "LOAD_i64", 12: "LOAD_i96", 16: "LOAD_i128"}
+                _seen_reloads: set[int] = set()
+                for u in mi.uses:
+                    if u.kind == "vreg" and u.vreg is not None and u.vreg in spilled_vregs and u.vreg not in _seen_reloads:
+                        _seen_reloads.add(u.vreg)
+                        _fi, _rc, _w, _sz = spilled_vregs[u.vreg]
+                        _p = vreg_to_phys[u.vreg]
+                        _lop = _spill_load_ops.get(_sz, "LOAD_i32")
+                        rewritten.append(
+                            MachineInstr(
+                                opcode=_lop,
+                                defs=[MachineOperand(kind="physreg", text=_p, is_def=True, is_renamable=is_gp_phys(_p))],
+                                uses=[
+                                    MachineOperand(kind="other", text=f"%stack.{_fi}"),
+                                    MachineOperand(kind="imm", text="0"),
+                                    MachineOperand(kind="imm", text="0"),
+                                    MachineOperand(kind="imm", text="0"),
+                                    MachineOperand(kind="imm", text="0"),
+                                ],
+                                mem_operands=f"(load (s{_sz * 8}) from %stack.{_fi})",
+                            )
+                        )
             rewritten.append(
                 MachineInstr(
                     opcode=mi.opcode,
@@ -2457,6 +2538,31 @@ def run_valhall_unspiller(mir_text: str) -> tuple[str, bool]:
                     mem_operands=mi.mem_operands,
                 )
             )
+            if spilled_vregs:
+                _spill_store_ops = {2: "STORE_i16", 4: "STORE_i32", 8: "STORE_i64", 12: "STORE_i96", 16: "STORE_i128"}
+                _seen_stores: set[int] = set()
+                for d in mi.defs:
+                    if d.kind == "vreg" and d.vreg is not None and d.vreg in spilled_vregs and d.vreg not in _seen_stores:
+                        _seen_stores.add(d.vreg)
+                        _fi, _rc, _w, _sz = spilled_vregs[d.vreg]
+                        _p = vreg_to_phys[d.vreg]
+                        _sop = _spill_store_ops.get(_sz, "STORE_i32")
+                        rewritten.append(
+                            MachineInstr(
+                                opcode=_sop,
+                                defs=[],
+                                uses=[
+                                    MachineOperand(kind="physreg", text=_p, is_kill=True, is_renamable=is_gp_phys(_p)),
+                                    MachineOperand(kind="imm", text="0"),
+                                    MachineOperand(kind="other", text=f"%stack.{_fi}"),
+                                    MachineOperand(kind="imm", text="0"),
+                                    MachineOperand(kind="imm", text="0"),
+                                    MachineOperand(kind="imm", text="0"),
+                                    MachineOperand(kind="imm", text="0"),
+                                ],
+                                mem_operands=f"(store (s{_sz * 8}) into %stack.{_fi})",
+                            )
+                        )
         bb.instrs = rewritten
 
     # 7. Update function header, live-ins, and block liveins

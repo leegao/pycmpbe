@@ -158,9 +158,225 @@ def _instr_phys_defs_uses(mi: MachineInstr) -> tuple[set[int], set[int], set[str
     return gp_defs, gp_uses, sp_defs, sp_uses
 
 
+# Exact `valhall-presched-*` cl::opt defaults extracted from libGLES_mali.so ctor 0x24d2804:
+VALHALL_PRESCHED_LOW_RP_FACTOR = 0.4        # 0x31697c0 (0x3ecccccd)
+VALHALL_PRESCHED_VARYING_RP_FACTOR = 0.8    # 0x3169890 (0x3f4ccccd)
+VALHALL_PRESCHED_TEX_ROOT_FACTOR = 11       # 0x3169960 (0xb)
+VALHALL_PRESCHED_TEX_REGION_SIZE_LIMIT = 400  # 0x3169a30 (0x190)
+VALHALL_PRESCHED_TEX_REG_LIMIT = 128        # 0x3169b00 (0x80 half-regs = 64 32-bit regs)
+VALHALL_PRESCHED_TEX_RP_FACTOR = 3.0        # 0x3169ca0 (0x40400000)
+VALHALL_PRESCHED_TEXSINGLE_LATENCY = 5      # 0x3169d70 (5)
+VALHALL_PRESCHED_LOAD_LATENCY = 5           # 0x3169e40 (5)
+VALHALL_GP_PSET_LIMIT = 128                 # 64 32-bit GP regs = 128 16-bit half-regs
+VALHALL_PRESCHED_LOW_RP_LIMIT = VALHALL_PRESCHED_LOW_RP_FACTOR * VALHALL_GP_PSET_LIMIT  # 51.2 half-regs
+
+_TBAA_RE = re.compile(r"!tbaa\s+!(\d+)")
+_RC_HALFREG_WEIGHT = {
+    "gp16regs": 1, "gp16loregs": 1, "gp16hiregs": 1,
+    "gp32regs": 2, "gpregs": 2, "gploregs": 2, "gphiregs": 2,
+    "gp64regs": 4, "gp96regs": 6, "gp128regs": 8, "gp160regs": 10,
+}
+
+
 def _mem_addrspace(mi: MachineInstr) -> Optional[int]:
     m = re.search(r"addrspace\s+(\d+)", mi.mem_operands)
     return int(m.group(1)) if m else None
+
+
+def _mem_ops_may_alias(mi_a: MachineInstr, mi_b: MachineInstr) -> bool:
+    """Model ValhallInstrInfo::areMemAccessesDisjoint (0x1efe010) + Mali::NoAlias (0x240cfb0).
+
+    Returns False when two memory ops are provably disjoint via `invariant load`,
+    distinct `!tbaa !N` tags, or distinct address spaces.
+    """
+    ma, mb = mi_a.mem_operands, mi_b.mem_operands
+    if "invariant load" in ma or "invariant load" in mb:
+        return False
+    ta = _TBAA_RE.search(ma)
+    tb = _TBAA_RE.search(mb)
+    if ta and tb and ta.group(1) != tb.group(1):
+        return False
+    aa = _mem_addrspace(mi_a)
+    ab = _mem_addrspace(mi_b)
+    if aa is not None and ab is not None and aa != ab:
+        return False
+    return True
+
+
+def _region_max_rp_halfregs(
+    instrs: list[MachineInstr],
+    instr_vu: list[tuple[set[int], set[int]]],
+    vreg_h: dict[int, int],
+) -> int:
+    """Estimate region MaxSetPressure in 16-bit GP half-registers."""
+    use_cnt: dict[int, int] = {}
+    for _, vu in instr_vu:
+        for v in vu:
+            use_cnt[v] = use_cnt.get(v, 0) + 1
+    seen_defs: set[int] = set()
+    live: set[int] = set()
+    for vd, vu in instr_vu:
+        for v in vu:
+            if v not in seen_defs:
+                live.add(v)
+        seen_defs.update(vd)
+    cur = sum(vreg_h.get(v, 2) for v in live)
+    mx = cur
+    rem = dict(use_cnt)
+    for vd, vu in instr_vu:
+        for v in vd:
+            if v not in live:
+                live.add(v)
+                cur += vreg_h.get(v, 2)
+        if cur > mx:
+            mx = cur
+        for v in vu:
+            rem[v] = rem.get(v, 0) - 1
+            if rem[v] == 0 and v in live:
+                live.remove(v)
+                cur -= vreg_h.get(v, 2)
+    return mx
+
+
+def compute_tex_sched_rank(
+    instrs: list[MachineInstr],
+    succs: list[dict[int, int]],
+    preds: list[set[int]],
+    height: list[int],
+    depth: list[int],
+    vreg_h: dict[int, int],
+    *,
+    has_blend_term: bool = False,
+    max_rp_halfregs: int = 0,
+    force_enable: bool = False,
+) -> Optional[list[int]]:
+    """Exact model of ValhallPreRASchedulingStrategy::tryEnableTexScheduler (0x1f9e4e0).
+
+    Populates per-SU integer ranks:
+      - `1..N`: backward data-dependency cones of sorted TexRoots (smaller wins)
+      - `N+1..2N`: forward data-dependency cones of sorted TexRoots (smaller wins)
+      - `0`: neutral (ties with `1..2N`)
+      - `0xFFFFFFFF`: deferred/sink non-leaf ExitRoots (loses to `0` and `1..2N`)
+    Returns None when the scheduler gate or activation criteria are not met.
+    """
+    n = len(instrs)
+    if not force_enable and max_rp_halfregs < VALHALL_PRESCHED_TEX_REG_LIMIT and n < VALHALL_PRESCHED_TEX_REGION_SIZE_LIMIT:
+        return None
+
+    # 1. Collect ExitRoots (0x1f9e4e0 lines 166-216)
+    exit_roots: list[int] = []
+    if has_blend_term:
+        exit_roots = [i for i in range(n) if not succs[i]]
+    else:
+        for i, mi in enumerate(instrs):
+            if not succs[i] or mi.opcode.startswith(("STORE_", "ST_")):
+                exit_roots.append(i)
+    if not exit_roots:
+        return None
+
+    # 2. Backward DFS for leaf TexRoots (getMsgPassInstrInfo in {0xb=TEX, 0xd=LD_VAR/LOAD})
+    def _is_tex_or_ld(op: str) -> bool:
+        return op.startswith(("TEX_", "LD_VAR_", "LOAD_", "LD_ATTR_"))
+
+    visited: set[int] = set()
+    stack = list(exit_roots)
+    cand_roots: list[int] = []
+    while stack:
+        u = stack.pop()
+        if u in visited:
+            continue
+        visited.add(u)
+        if _is_tex_or_ld(instrs[u].opcode):
+            cand_roots.append(u)
+            continue
+        for p in preds[u]:
+            if p not in visited:
+                stack.append(p)
+    if not cand_roots:
+        return None
+
+    # Filter out any root whose forward data successors reach another TEX/LOAD op
+    tex_roots: list[int] = []
+    for r in cand_roots:
+        fvis: set[int] = set()
+        fstack = list(succs[r].keys())
+        reaches_other = False
+        while fstack:
+            v = fstack.pop()
+            if v in fvis:
+                continue
+            fvis.add(v)
+            if _is_tex_or_ld(instrs[v].opcode):
+                reaches_other = True
+                break
+            fstack.extend(succs[v].keys())
+        if not reaches_other:
+            tex_roots.append(r)
+    if not tex_roots:
+        return None
+
+    # 3. Activation check (0x1f9e4e0 lines 769-772, 1179-1191)
+    if not force_enable:
+        def_h = 0
+        use_h = 0
+        for r in tex_roots:
+            vd, vu = _instr_vreg_defs_uses(instrs[r])
+            def_h += sum(vreg_h.get(v, 2) for v in vd)
+            use_h += sum(vreg_h.get(v, 2) for v in vu)
+        if len(tex_roots) < VALHALL_PRESCHED_TEX_ROOT_FACTOR * len(exit_roots) and not (
+            def_h > VALHALL_PRESCHED_TEX_RP_FACTOR * use_h
+        ):
+            return None
+
+    # 4. Sort TexRoots by (Height, -Depth, -NodeNum) (0x01fa0c70)
+    tex_roots.sort(key=lambda u: (height[u], -depth[u], -u))
+    num_roots = len(tex_roots)
+
+    # 5. Populate TexSchedRank via DFSMarkTexPath (0x01fa0b00)
+    rank = [0] * n
+    for idx_1, r in enumerate(tex_roots, start=1):
+        st = list(preds[r])
+        while st:
+            u = st.pop()
+            if rank[u] == 0:
+                rank[u] = idx_1
+                st.extend(preds[u])
+        st = list(succs[r].keys())
+        while st:
+            u = st.pop()
+            if rank[u] == 0:
+                rank[u] = idx_1 + num_roots
+                st.extend(succs[u].keys())
+        rank[r] = idx_1
+    for er in exit_roots:
+        if succs[er]:
+            rank[er] = 0xFFFFFFFF
+    return rank
+
+
+def compare_tex_sched_rank(rank_cand: int, rank_try: int) -> int:
+    """Pairwise TexSchedRank comparison from customTryCandidate (0x1fa0290 lines 102-127).
+
+    Returns:
+      +1 if TryCand beats Cand
+      -1 if Cand beats TryCand
+       0 if tie (fall through to next heuristic)
+    """
+    if rank_cand != 0:
+        if rank_try == 0:
+            return 1 if rank_cand == 0xFFFFFFFF else 0
+        if rank_cand == 0xFFFFFFFF:
+            return 0 if rank_try == 0xFFFFFFFF else 1
+        if rank_try == 0xFFFFFFFF:
+            return -1
+        if rank_try < rank_cand:
+            return 1
+        if rank_cand < rank_try:
+            return -1
+        return 0
+    if rank_try == 0xFFFFFFFF:
+        return -1
+    return 0
 
 
 def _schedule_region_pre_ra(instrs: list[MachineInstr], *, has_blend_term: bool = False, has_phi_prefix: bool = False) -> list[MachineInstr]:
@@ -262,7 +478,8 @@ def _schedule_region_pre_ra(instrs: list[MachineInstr], *, has_blend_term: bool 
                 if last_barrier is not None:
                     add_edge(last_barrier, i, 1)
                 for st_idx in stores_by_as.get(aspace, ()):
-                    add_edge(st_idx, i, 1)
+                    if _mem_ops_may_alias(instrs[st_idx], mi):
+                        add_edge(st_idx, i, 1)
                 mem_loads_since_barrier.append(i)
                 loads_by_as.setdefault(aspace, []).append(i)
 
@@ -270,9 +487,11 @@ def _schedule_region_pre_ra(instrs: list[MachineInstr], *, has_blend_term: bool 
                 if last_barrier is not None:
                     add_edge(last_barrier, i, 1)
                 for ld_idx in loads_by_as.get(aspace, ()):
-                    add_edge(ld_idx, i, 0)
+                    if _mem_ops_may_alias(instrs[ld_idx], mi):
+                        add_edge(ld_idx, i, 0)
                 for st_idx in stores_by_as.get(aspace, ()):
-                    add_edge(st_idx, i, 1)
+                    if _mem_ops_may_alias(instrs[st_idx], mi):
+                        add_edge(st_idx, i, 1)
                 mem_stores_since_barrier.append(i)
                 stores_by_as.setdefault(aspace, []).append(i)
 
@@ -323,10 +542,39 @@ def _schedule_region_pre_ra(instrs: list[MachineInstr], *, has_blend_term: bool 
     # nodes reaching an earlier DISCARD/ATEST strictly outrank nodes reaching a later
     # DISCARD/ATEST, which in turn outrank non-discard nodes (while independent LD_VAR sinks).
     has_discard_or_atest = any(_is_dep_store(mi) for mi in instrs)
-    # Valhall tryEnableTexScheduler (0x1f9e4e0): for regions exceeding
-    # valhall-presched-tex-region-size-limit (~50 SUs) that contain TEX ops,
-    # prioritize TEX instructions and their transitive feeders ahead of non-TEX nodes.
-    has_tex_sched = (n >= 50 or (has_discard_or_atest and n >= 40)) and any(mi.opcode.startswith("TEX_") for mi in instrs)
+    # Precompute vreg defs/uses and half-register weights for exact MaxRP and TexSchedRank.
+    _early_vreg_h: dict[int, int] = {}
+    _early_instr_vu: list[tuple[set[int], set[int]]] = []
+    for mi in instrs:
+        for d in mi.defs:
+            dv = _extract_vreg(d.text)
+            if dv is not None:
+                _early_vreg_h[dv] = _RC_HALFREG_WEIGHT.get(d.reg_class, 2)
+        _early_instr_vu.append(_instr_vreg_defs_uses(mi))
+    max_rp_halfregs = _region_max_rp_halfregs(instrs, _early_instr_vu, _early_vreg_h)
+
+    # Exact ValhallPreRASchedulingStrategy::tryEnableTexScheduler (0x1f9e4e0):
+    tex_sched_rank = compute_tex_sched_rank(
+        instrs,
+        succs,
+        preds,
+        height,
+        depth,
+        _early_vreg_h,
+        has_blend_term=has_blend_term,
+        max_rp_halfregs=max_rp_halfregs,
+    )
+    # Under low register pressure (MaxRP <= 0.4 * 128 = 51.2 half-regs, 0x1fa0290 lines 129-165),
+    # TEX chains in medium regions outrank depth-0 root loads; above 51.2 half-regs and below
+    # 128 half-regs / 400 SUs, neither tryEnableTexScheduler nor low-pressure depth fires.
+    has_tex_sched = (
+        tex_sched_rank is not None
+        or (
+            max_rp_halfregs <= VALHALL_PRESCHED_LOW_RP_LIMIT
+            and (n >= 50 or (has_discard_or_atest and n >= 40))
+            and any(mi.opcode.startswith("TEX_") for mi in instrs)
+        )
+    )
     feeds_tex: list[bool] = [False] * n
     tex_defs: set[int] = set()
     if has_tex_sched:
@@ -467,7 +715,7 @@ def _schedule_region_pre_ra(instrs: list[MachineInstr], *, has_blend_term: bool 
             and not has_any_ready_deep
         ):
             chain_bonus = max(chain_bonus, 1)
-        if (has_discard_or_atest and not has_tex_sched) or (has_mem_store and not has_discard_or_atest):
+        if (has_discard_or_atest and not has_tex_sched and max_rp_halfregs <= VALHALL_PRESCHED_LOW_RP_LIMIT) or (has_mem_store and not has_discard_or_atest):
             base_h = height[idx] if (height[idx] >= 16 or (height[idx] >= 4 and not mi.opcode.startswith(("FADD_", "FMUL_", "FMA_")) and not (has_discard_or_atest and mi.opcode.startswith("LD_PKA_")))) else 0
         elif has_blend_term:
             # ValhallPreRASchedulingStrategy::customTryCandidate (0x1fa0290, lines 144-162):
@@ -580,8 +828,33 @@ def _schedule_region_pre_ra(instrs: list[MachineInstr], *, has_blend_term: bool 
             and all(instrs[s].opcode == "REG_SEQUENCE" for s in succs[r])
             for r in ready
         )
-        ready.sort(key=_priority, reverse=True)
-        pick = ready.pop(0)
+        if tex_sched_rank is not None and len(ready) > 1:
+            # Pairwise selection mirroring ValhallPreRASchedulingStrategy::customTryCandidate
+            # (0x1fa0290 lines 102-127): DiscardPathTracker -> TexSchedRank -> GenericScheduler.
+            ready_ord = sorted(ready)
+            cand = ready_ord[0]
+            cand_prio = _priority(cand)
+            for try_idx in ready_ord[1:]:
+                try_prio = _priority(try_idx)
+                # 1. DiscardPathTracker (first 3 tuple elements)
+                if try_prio[:3] != cand_prio[:3]:
+                    if try_prio[:3] > cand_prio[:3]:
+                        cand, cand_prio = try_idx, try_prio
+                    continue
+                # 2. Exact TexSchedRank pairwise comparator
+                rcmp = compare_tex_sched_rank(tex_sched_rank[cand], tex_sched_rank[try_idx])
+                if rcmp != 0:
+                    if rcmp > 0:
+                        cand, cand_prio = try_idx, try_prio
+                    continue
+                # 3. GenericScheduler tie-break
+                if try_prio[4:] > cand_prio[4:]:
+                    cand, cand_prio = try_idx, try_prio
+            pick = cand
+            ready.remove(pick)
+        else:
+            ready.sort(key=_priority, reverse=True)
+            pick = ready.pop(0)
         scheduled.append(pick)
         if _is_dep_store(instrs[pick]):
             pending_dep_count = max(0, pending_dep_count - 1)
