@@ -2324,6 +2324,9 @@ KNOWN_PASS_SHAPES: dict[str, PassShapeSpec] = {
             "MachineScheduler": "schedule_pre_ra_function (0x27d0b20)",
             "MachineScheduler::runOnMachineFunction": "schedule_pre_ra_function (0x27d0b20)",
             "MachineSchedulerBase::scheduleRegions": "schedule_pre_ra_function (0x27d0ea0)",
+            "MachineScheduler::createMachineScheduler": "schedule_pre_ra_function (0x27d0d00)",
+            "Valhall::ValhallPreRASchedulingStrategy::finishSchedule": "_schedule_region_pre_ra finish (0x1fa0170)",
+            "Valhall::ValhallPreRASchedulingStrategy::~ValhallPreRASchedulingStrategy": "_schedule_region_pre_ra dtor (0x1fa0ad0)",
             "ValhallPassConfig::createMachineScheduler": "schedule_pre_ra_function (0x1f59ff0)",
             "ScheduleDAGMILive": "_schedule_region_pre_ra (0x1f5a5d0)",
             "createMachineScheduler": "schedule_pre_ra_function (0x27d0d00)",
@@ -2373,7 +2376,13 @@ KNOWN_PASS_SHAPES: dict[str, PassShapeSpec] = {
     "PostMachineScheduler": PassShapeSpec(
         pass_name="PostMachineScheduler",
         py_symbol="mali_r54p3_cmpbe.mir_passes.mi_scheduler:schedule_post_ra_and_rename",
-        expected_helpers={"PostMachineScheduler": "schedule_post_ra_and_rename"},
+        expected_helpers={
+            "PostMachineScheduler": "schedule_post_ra_and_rename (0x27d1690)",
+            "PostMachineScheduler::runOnMachineFunction": "schedule_post_ra_and_rename (0x27d1690)",
+            "ValhallPassConfig::createPostMachineScheduler": "schedule_post_ra_and_rename (0x1f5a4b0)",
+            "Valhall::createValhallPostMachineScheduler": "schedule_post_ra_and_rename (0x1f84c80)",
+            "MachineSchedulerBase::scheduleRegions": "schedule_post_ra_and_rename (0x27d0ea0)",
+        },
     ),
     "ValhallUnspiller": PassShapeSpec(
         pass_name="ValhallUnspiller",
@@ -2382,6 +2391,10 @@ KNOWN_PASS_SHAPES: dict[str, PassShapeSpec] = {
         expected_helpers={
             "ValhallUnspiller": "run_valhall_unspiller (0x1fc1800)",
             "ValhallUnspiller::runOnMachineFunction": "run_valhall_unspiller (0x1fc1800)",
+            "ValhallUnspiller::getRegisterUsage": "run_valhall_unspiller reg-usage scan (0x1fc4c30)",
+            "ValhallUnspiller::adjustToMatchingRegMode": "run_valhall_unspiller reg-mode convert (0x1fc4f10)",
+            "ValhallUnspiller::getPhysRegClass": "run_valhall_unspiller phys-rc lookup (0x1febaa0)",
+            "ValhallUnspiller::tryAllocateReg": "run_valhall_unspiller reg alloc (0x1ff48d0)",
             "RenumberBlocks": "_renumber_blocks",
             "PHIElimination": "_eliminate_phis",
             "MachineScheduler": "schedule_pre_ra_function (0x1f9e1c0/0x1fa0290/0x1fa05d0/0x1f9e4e0)",

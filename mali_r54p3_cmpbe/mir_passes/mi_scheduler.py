@@ -250,6 +250,10 @@ def _schedule_region_pre_ra(instrs: list[MachineInstr], *, has_blend_term: bool 
             aspace = _mem_addrspace(mi)
 
             if is_dep:
+                if last_barrier is not None:
+                    add_edge(last_barrier, i, 1)
+                for st_idx in mem_stores_since_barrier:
+                    add_edge(st_idx, i, 1)
                 if last_dep_store is not None:
                     add_edge(last_dep_store, i, 1)
                 last_dep_store = i
@@ -336,6 +340,8 @@ def _schedule_region_pre_ra(instrs: list[MachineInstr], *, has_blend_term: bool 
             elif any(feeds_tex[s] for s in succs[i]):
                 feeds_tex[i] = True
     has_mem_store = any(mi.opcode.startswith("STORE_") for mi in instrs)
+    has_tex_single = any(mi.opcode.startswith("TEX_SINGLE_") for mi in instrs)
+    pending_dep_count = sum(1 for mi in instrs if _is_dep_store(mi))
     earliest_dep: list[Optional[int]] = [None] * n
     if has_discard_or_atest:
         for i in range(n - 1, -1, -1):
@@ -384,10 +390,20 @@ def _schedule_region_pre_ra(instrs: list[MachineInstr], *, has_blend_term: bool 
         return 0
 
     # Track issue cycle & ready cycle for LD_PKA latency-stall hiding (GenericScheduler::tryLatency)
+    # Initialize live_regs from region live-in vregs (used before defined in this region),
+    # mirroring ScheduleDAGMILive::initRegPressure so non-entry blocks don't falsely trip
+    # low-pressure heuristics in ValhallPreRASchedulingStrategy::customTryCandidate (0x1fa0290).
+    region_defs: set[int] = set()
+    region_live_ins: set[int] = set()
+    for vd_i, vu_i in instr_vu:
+        for v in vu_i:
+            if v not in region_defs:
+                region_live_ins.add(v)
+        region_defs.update(vd_i)
     curr_cycle = 0
     ready_cycle = [0] * n
-    live_regs = 0
-    peak_live_regs = 0
+    live_regs = sum(vreg_weight.get(v, 1) for v in region_live_ins)
+    peak_live_regs = live_regs
 
     def _stall_edge_lat(op: str) -> int:
         if op in ("IMPLICIT_DEF", "REG_SEQUENCE"):
@@ -409,7 +425,7 @@ def _schedule_region_pre_ra(instrs: list[MachineInstr], *, has_blend_term: bool 
             if ed is not None:
                 dep_boost = 2 if _is_dep_store(mi) else 1
                 dep_rank = -ed
-            elif mi.opcode.startswith("LD_VAR_"):
+            elif has_pending_dep and mi.opcode.startswith("LD_VAR_"):
                 dep_boost = -1
         # Latency stall check: prefer non-stalled ready instructions over stalled FCMP/ALU consumers
         # waiting on LD_PKA_i32 (models GenericScheduler::tryLatency / getLatencyStallCycles).
@@ -460,12 +476,13 @@ def _schedule_region_pre_ra(instrs: list[MachineInstr], *, has_blend_term: bool 
             base_h = 1 if (live_regs < 7 and depth[idx] >= 2 and height[idx] >= 16 and ready_cycle[idx] <= curr_cycle) else 0
             # In a post-PHI blend merge block, after Top picks the first root (NodeOrder),
             # bidirectional Bot places higher-height roots (e.g. height >= 4) above lower-height roots.
-            if has_phi_prefix and scheduled and height[idx] >= 3 and depth[idx] == 0:
+            if has_blend_term and has_phi_prefix and scheduled and height[idx] >= 3 and depth[idx] == 0:
                 base_h = max(base_h, height[idx])
             # Below-peak GenericScheduler::tryLatency: when the frontmost ALU consumer is stalled
             # on LD_PKA_i32, a non-stalled pressure-reducing TEX op fills the stall slot.
             if (
-                not has_tex_sched
+                has_blend_term
+                and not has_tex_sched
                 and not has_discard_or_atest
                 and live_regs < peak_live_regs
                 and mi.opcode.startswith("TEX_")
@@ -477,7 +494,8 @@ def _schedule_region_pre_ra(instrs: list[MachineInstr], *, has_blend_term: bool 
             # Defer height==1 REG_SEQUENCE-feeding leaves behind non-stalled height>=2 chains
             # when live pressure is below peak, so they fill downstream FMA stalls.
             if (
-                not has_tex_sched
+                has_blend_term
+                and not has_tex_sched
                 and not has_discard_or_atest
                 and live_regs < peak_live_regs
                 and height[idx] == 1
@@ -524,7 +542,9 @@ def _schedule_region_pre_ra(instrs: list[MachineInstr], *, has_blend_term: bool 
     has_ready_unblocked_deep = False
     has_any_ready_deep = False
     has_ready_rs_leaf = False
+    has_pending_dep = pending_dep_count > 0
     while ready:
+        has_pending_dep = pending_dep_count > 0
         has_ready_tex_fma = has_tex_sched and any(
             instrs[r].opcode.startswith("FMA_") and (instr_vu[r][1] & tex_defs)
             for r in ready
@@ -563,6 +583,8 @@ def _schedule_region_pre_ra(instrs: list[MachineInstr], *, has_blend_term: bool 
         ready.sort(key=_priority, reverse=True)
         pick = ready.pop(0)
         scheduled.append(pick)
+        if _is_dep_store(instrs[pick]):
+            pending_dep_count = max(0, pending_dep_count - 1)
         # Update live register estimate
         vd_p, vu_p = instr_vu[pick]
         live_regs += sum(vreg_weight.get(v, 1) for v in vd_p)

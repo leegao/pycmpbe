@@ -1,6 +1,6 @@
 # LIR Early-Exit Divergence Triage (`sweep-200`)
 
-**Total:** 100 | **Runnable:** 100 | **LIR Exact:** 11/100 (11.0%) | **Diffs:** 89 | **Errors:** 0 | **Elapsed:** 126.60s
+**Total:** 100 | **Runnable:** 100 | **LIR Exact:** 11/100 (11.0%) | **Diffs:** 89 | **Errors:** 0 | **Elapsed:** 119.76s
 
 ## First-Divergence Clusters
 
@@ -22,20 +22,20 @@
 | 1 | `ValhallDAGToDAGISel` (occ=1) | `ssa-id-shift(MOV_IMM_i32)` | `d3a8028f6ee6296bb24a` |
 | 1 | `ValhallUnspiller` (occ=1) | `line-diff(Function Live Ins: $h123, $h vs fi#1: size=2, align=2, at lo)` | `d78314fe884a13099fd0` |
 | 1 | `ValhallUnspiller` (occ=1) | `line-diff(VARYING_MODE_UPDATE implicit vs renamable $h127 = COPY $h123)` | `dcd9a2202cca3e5381f4` |
-| 1 | `ValhallUnspiller` (occ=1) | `line-diff(liveins: $h120, $h123, $p1:0 vs liveins: $p1:0x0000000000000)` | `ddc4261196fb6a2c5966` |
 | 1 | `ValhallUnspiller` (occ=1) | `op-mismatch(COPY vs RSHIFT_AND_i32)` | `d3b66d87e23643b24c3c` |
 | 1 | `ValhallUnspiller` (occ=1) | `op-mismatch(LD_VAR_IMM_W_XHXX_v3f32 vs CSEL_f32)` | `de6a8f1558a3b353b2ab` |
+| 1 | `ValhallUnspiller` (occ=1) | `op-mismatch(LD_VAR_IMM_W_XHXX_v3f32 vs LD_PKA_i32)` | `ddc4261196fb6a2c5966` |
 | 1 | `ValhallUnspiller` (occ=1) | `op-mismatch(LD_VAR_IMM_W_XHXX_v4f32 vs CSEL_f32)` | `d1c1ab8d7e2ee8e377dc` |
 | 1 | `ValhallUnspiller` (occ=1) | `op-mismatch(MOV_IMM_i32 vs COPY)` | `d8db1eae13fd6c8e8ada` |
 | 1 | `ValhallUnspiller` (occ=1) | `op-mismatch(MOV_IMM_i32 vs LD_PKA_i32)` | `d9793c43f9f3f91b989c` |
 | 1 | `ValhallUnspiller` (occ=1) | `op-mismatch(TEX_SINGLE_CONV_i128_i64 vs TEX_GRADIENT_CONV_i32_i64)` | `d9c159dcc0376cc6000d` |
 | 1 | `ValhallUnspiller` (occ=1) | `op-mismatch(TEX_SINGLE_CONV_i32_i64 vs TEX_GRADIENT_CONV_i32_i64)` | `db64c9f056444d4a3ba9` |
-| 1 | `ValhallUnspiller` (occ=1) | `operand-diff(CSEL_f32)` | `d78867edb6ef1a1bf31d` |
 | 1 | `ValhallUnspiller` (occ=1) | `operand-diff(LD_PKA_i128)` | `d68b9d3cba91e9dd6497` |
 | 1 | `ValhallUnspiller` (occ=1) | `operand-diff(LD_VAR_SPECIAL_W_f32)` | `d338ddafb18151e6eb6d` |
 | 1 | `ValhallUnspiller` (occ=1) | `operand-diff(LEA_ATTR_IMM)` | `d9ad37f4c4ea41c025bd` |
 | 1 | `ValhallUnspiller` (occ=1) | `operand-diff(S32_TO_F32)` | `da01e63c13edcd6eec3e` |
 | 1 | `ValhallUnspiller` (occ=1) | `operand-diff(S8_TO_S32_XH)` | `d2ed37df78b624549dd8` |
+| 1 | `ValhallUnspiller` (occ=1) | `operand-diff(TEX_SINGLE_CONV_i128_i64)` | `d78867edb6ef1a1bf31d` |
 | 1 | `ValhallUnspiller` (occ=1) | `operand-diff(nnan)` | `d18fb1bcfbaa324b2d53` |
 
 ## Per-Pass First-Divergence Totals
