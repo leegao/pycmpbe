@@ -1745,8 +1745,66 @@ def run_valhall_unspiller(mir_text: str) -> tuple[str, bool]:
             subslice_alias[dst_v] = (s0.vreg, "subreg_0_subreg_1")
             coalesced_reg_seqs.add(dst_v)
 
-    # 3b. Pre-RA MachineScheduler (Valhall critical-path list scheduling)
+    # 3b. Snapshot initial LLVM SlotIndexes before MachineScheduler (16 units/MI;
+    # REG_SEQUENCE expands to N COPYs in TwoAddressInstructionPass before SlotIndexes).
+    pre_sched_slot: dict[int, int] = {}
+    _pre_slot = 0
+    for bb in mf.blocks:
+        for mi in bb.instrs:
+            pre_sched_slot[id(mi)] = _pre_slot
+            if mi.opcode == "REG_SEQUENCE" and mi.defs and mi.defs[0].vreg is not None:
+                _pre_slot += 16 * max(1, len(reg_seqs.get(mi.defs[0].vreg, [])))
+            else:
+                _pre_slot += 16
+
+    # Pre-RA MachineScheduler (Valhall critical-path list scheduling)
     schedule_pre_ra_function(mf)
+
+    # Model LLVM SlotIndexes::moveMachineInstr: unmoved instructions (LIS of original
+    # SlotIndexes per MBB) retain their original SlotIndex (preserving gaps from moved-out
+    # instructions), while moved instructions receive interpolated SlotIndexes between neighbors.
+    post_sched_slot: dict[int, float] = {}
+    for bb in mf.blocks:
+        seq = [(i, pre_sched_slot[id(mi)]) for i, mi in enumerate(bb.instrs) if id(mi) in pre_sched_slot]
+        if not seq:
+            continue
+        # Longest Increasing Subsequence (LIS) of original SlotIndexes
+        m_len = len(seq)
+        dp = [1] * m_len
+        prev_idx = [-1] * m_len
+        for i in range(m_len):
+            for j in range(i):
+                if seq[j][1] < seq[i][1] and dp[j] + 1 > dp[i]:
+                    dp[i] = dp[j] + 1
+                    prev_idx[i] = j
+        best_i = max(range(m_len), key=lambda k: dp[k])
+        in_lis: set[int] = set()
+        cur_k = best_i
+        while cur_k != -1:
+            in_lis.add(seq[cur_k][0])
+            cur_k = prev_idx[cur_k]
+        # Assign exact SlotIndex to LIS anchors, linearly interpolate moved runs between anchors
+        anchors = sorted(in_lis)
+        for a in anchors:
+            post_sched_slot[id(bb.instrs[a])] = float(pre_sched_slot[id(bb.instrs[a])])
+        # Fill non-LIS positions
+        for idx, mi in enumerate(bb.instrs):
+            if idx in in_lis:
+                continue
+            # Find nearest preceding and following anchor in bb
+            left_a = max((a for a in anchors if a < idx), default=None)
+            right_a = min((a for a in anchors if a > idx), default=None)
+            if left_a is not None and right_a is not None:
+                lv = float(pre_sched_slot[id(bb.instrs[left_a])])
+                rv = float(pre_sched_slot[id(bb.instrs[right_a])])
+                frac = (idx - left_a) / (right_a - left_a)
+                post_sched_slot[id(mi)] = lv + frac * (rv - lv)
+            elif left_a is not None:
+                post_sched_slot[id(mi)] = float(pre_sched_slot[id(bb.instrs[left_a])]) + 16.0 * (idx - left_a)
+            elif right_a is not None:
+                post_sched_slot[id(mi)] = float(pre_sched_slot[id(bb.instrs[right_a])]) - 16.0 * (right_a - idx)
+            else:
+                post_sched_slot[id(mi)] = float(pre_sched_slot.get(id(mi), 0))
 
     # 4. Build flattened instruction sequence (with positions) for live-interval analysis
     flat_instrs: list[tuple[int, int, MachineInstr]] = []
@@ -2059,6 +2117,11 @@ def run_valhall_unspiller(mir_text: str) -> tuple[str, bool]:
         is_single_bb = (_pos_bb(s_min) == _pos_bb(e_max)) and (v not in phi_vregs)
         long_thresh = 2 * _NUM_REGS_TO_COVER.get(rc, 64)
         slot_span = slot_pos[min(e_max, len(slot_pos) - 1)] - slot_pos[min(s_min, len(slot_pos) - 1)]
+        if is_single_bb and 0 <= s_min < len(flat_instrs) and 0 <= e_max < len(flat_instrs):
+            _ps = post_sched_slot.get(id(flat_instrs[s_min][2]))
+            _pe = post_sched_slot.get(id(flat_instrs[e_max][2]))
+            if _ps is not None and _pe is not None and _pe > _ps:
+                slot_span = int((_pe - _ps) // 16)
         is_global_or_long = (not is_single_bb) or (slot_span > long_thresh)
         if is_global_or_long:
             g_span = (

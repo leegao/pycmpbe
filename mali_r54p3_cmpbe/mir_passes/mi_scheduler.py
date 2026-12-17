@@ -52,7 +52,7 @@ def _is_uniform_load(opcode: str) -> bool:
 
 
 def _is_memory_store(opcode: str) -> bool:
-    return opcode.startswith(("STORE_", "ST_", "ATOM"))
+    return opcode.startswith(("STORE_", "ATOM")) or (opcode.startswith("ST_") and not opcode.startswith("ST_CVT_CO_"))
 
 
 def _is_dep_store(mi: MachineInstr) -> bool:
@@ -395,7 +395,9 @@ def _schedule_region_pre_ra(instrs: list[MachineInstr], *, has_blend_term: bool 
         if op == "LD_PKA_i32":
             return 5
         if op.startswith("TEX_"):
-            return 24
+            return 24 if has_tex_sched else 12
+        if op.startswith("FMA_") and has_blend_term and not has_tex_sched and not has_discard_or_atest:
+            return 4
         return 1
 
     def _priority(idx: int) -> tuple[int, int, int, int, int, int]:
@@ -411,8 +413,21 @@ def _schedule_region_pre_ra(instrs: list[MachineInstr], *, has_blend_term: bool 
                 dep_boost = -1
         # Latency stall check: prefer non-stalled ready instructions over stalled FCMP/ALU consumers
         # waiting on LD_PKA_i32 (models GenericScheduler::tryLatency / getLatencyStallCycles).
-        # Latency stall check for region-leaf consumers (e.g. FCMP feeding BRANCH) waiting on LD_PKA_i32
-        not_stalled = 0 if (not has_tex_sched and not succs[idx] and ready_cycle[idx] > curr_cycle and dep_boost == 0) else 1
+        # Latency stall check for region-leaf consumers (e.g. FCMP feeding BRANCH) waiting on LD_PKA_i32,
+        # or stalled ALU consumers when a deferred height==1 REG_SEQUENCE leaf can fill the FMA stall.
+        is_stalled_leaf = (not has_tex_sched and not succs[idx] and ready_cycle[idx] > curr_cycle and dep_boost == 0)
+        is_stalled_for_rs_leaf = (
+            not has_tex_sched
+            and has_blend_term
+            and not has_discard_or_atest
+            and live_regs < peak_live_regs
+            and ready_cycle[idx] > curr_cycle
+            and height[idx] >= 2
+            and not mi.opcode.startswith(("LD_", "TEX_"))
+            and has_ready_rs_leaf
+            and not has_ready_unblocked_deep
+        )
+        not_stalled = 0 if (is_stalled_leaf or is_stalled_for_rs_leaf) else 1
         # Immediate single-use ALU->ALU consumer locality (pair FRCP -> FMUL to keep live pressure flat)
         chain_bonus = 0
         if scheduled and scheduled[-1] in preds[idx]:
@@ -424,6 +439,18 @@ def _schedule_region_pre_ra(instrs: list[MachineInstr], *, has_blend_term: bool 
                     chain_bonus = 2
         if scheduled and scheduled[-1] in preds[idx] and mi.opcode == "LOAD_i32" and any(m.opcode.startswith("TEX_SINGLE_NOCONV_") for m in instrs):
             chain_bonus = max(chain_bonus, 2)
+        if (
+            not has_tex_sched
+            and has_blend_term
+            and not has_discard_or_atest
+            and scheduled
+            and height[idx] == 1
+            and succs[idx]
+            and all(instrs[s].opcode == "REG_SEQUENCE" for s in succs[idx])
+            and succs[scheduled[-1]] == succs[idx]
+            and not has_any_ready_deep
+        ):
+            chain_bonus = max(chain_bonus, 1)
         if (has_discard_or_atest and not has_tex_sched) or has_mem_store:
             base_h = height[idx] if (height[idx] >= 16 or (height[idx] >= 4 and not mi.opcode.startswith(("FADD_", "FMUL_", "FMA_")) and not (has_discard_or_atest and mi.opcode.startswith("LD_PKA_")))) else 0
         elif has_blend_term:
@@ -435,6 +462,31 @@ def _schedule_region_pre_ra(instrs: list[MachineInstr], *, has_blend_term: bool 
             # bidirectional Bot places higher-height roots (e.g. height >= 4) above lower-height roots.
             if has_phi_prefix and scheduled and height[idx] >= 3 and depth[idx] == 0:
                 base_h = max(base_h, height[idx])
+            # Below-peak GenericScheduler::tryLatency: when the frontmost ALU consumer is stalled
+            # on LD_PKA_i32, a non-stalled pressure-reducing TEX op fills the stall slot.
+            if (
+                not has_tex_sched
+                and not has_discard_or_atest
+                and live_regs < peak_live_regs
+                and mi.opcode.startswith("TEX_")
+                and ready_cycle[idx] <= curr_cycle
+                and sum(vreg_weight.get(v, 1) for v in instr_vu[idx][1] if rem_uses.get(v, 0) == 1) > _def_weight(idx)
+                and has_stalled_nonroot_alu
+            ):
+                base_h = max(base_h, 2)
+            # Defer height==1 REG_SEQUENCE-feeding leaves behind non-stalled height>=2 chains
+            # when live pressure is below peak, so they fill downstream FMA stalls.
+            if (
+                not has_tex_sched
+                and not has_discard_or_atest
+                and live_regs < peak_live_regs
+                and height[idx] == 1
+                and mi.opcode.startswith("FMUL_")
+                and succs[idx]
+                and all(instrs[s].opcode == "REG_SEQUENCE" for s in succs[idx])
+                and has_ready_unblocked_deep
+            ):
+                base_h -= 1
         else:
             base_h = 0
         if (
@@ -468,9 +520,44 @@ def _schedule_region_pre_ra(instrs: list[MachineInstr], *, has_blend_term: bool 
         return (1 if dep_boost > 0 else dep_boost, dep_rank, dep_boost, tex_boost, not_stalled * 1000 + eff_h, -idx)
 
     has_ready_tex_fma = False
+    has_stalled_nonroot_alu = False
+    has_ready_unblocked_deep = False
+    has_any_ready_deep = False
+    has_ready_rs_leaf = False
     while ready:
         has_ready_tex_fma = has_tex_sched and any(
             instrs[r].opcode.startswith("FMA_") and (instr_vu[r][1] & tex_defs)
+            for r in ready
+        )
+        _is_blend_non_tex = (not has_tex_sched and has_blend_term and not has_discard_or_atest)
+        _front_r = min(ready)
+        _front_net_relief = (
+            sum(vreg_weight.get(v, 1) for v in instr_vu[_front_r][1] if rem_uses.get(v, 0) == 1)
+            - _def_weight(_front_r)
+        )
+        has_stalled_nonroot_alu = (
+            _is_blend_non_tex
+            and ready_cycle[_front_r] > curr_cycle + 1
+            and depth[_front_r] >= 1
+            and not instrs[_front_r].opcode.startswith(("LD_", "TEX_"))
+            and _front_net_relief <= 1
+        )
+        has_any_ready_deep = _is_blend_non_tex and any(
+            height[r] >= 2
+            and not (succs[r] and all(instrs[s].opcode == "REG_SEQUENCE" for s in succs[r]))
+            for r in ready
+        )
+        has_ready_unblocked_deep = _is_blend_non_tex and any(
+            ready_cycle[r] <= curr_cycle
+            and height[r] >= 2
+            and not (succs[r] and all(instrs[s].opcode == "REG_SEQUENCE" for s in succs[r]))
+            for r in ready
+        )
+        has_ready_rs_leaf = _is_blend_non_tex and any(
+            ready_cycle[r] <= curr_cycle
+            and height[r] == 1
+            and succs[r]
+            and all(instrs[s].opcode == "REG_SEQUENCE" for s in succs[r])
             for r in ready
         )
         ready.sort(key=_priority, reverse=True)
@@ -529,7 +616,7 @@ def schedule_pre_ra_function(mf: MachineFunction) -> bool:
         # Split at scheduling boundaries (ST_CVT_CO_* side-effecting vertex stores)
         sub_start = start
         for cur in range(start, end + 1):
-            is_bound = cur == end or bb.instrs[cur].opcode.startswith("ST_CVT_CO_")
+            is_bound = cur == end
             if is_bound:
                 if cur - sub_start > 1:
                     region = bb.instrs[sub_start:cur]
