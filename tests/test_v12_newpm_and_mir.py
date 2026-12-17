@@ -119,7 +119,8 @@ class TestV12NewPMAndMIR(unittest.TestCase):
         self.assertFalse(dumps[1].changed)
 
         out_mir, snaps = run_mir_pipeline(dumps[0].body, stop_at="ValhallTexCombine")
-        self.assertEqual(len(snaps), 2)
+        self.assertGreaterEqual(len(snaps), 2)
+        self.assertEqual(snaps[-1].pass_name, "ValhallTexCombine")
         self.assertEqual(snaps[0].pass_name, "ValhallDAGToDAGISel")
         self.assertIn("ValhallFinalize", DEFAULT_VALHALL_MIR_PASS_ORDER)
 

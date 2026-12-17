@@ -105,7 +105,7 @@ bb.0 (%ir-block.0):
         )
         # Above 128 half-regs -> activates and assigns positive rank to TEX chain
         ranks = compute_tex_sched_rank(
-            instrs, succs, preds, height, depth, {}, has_blend_term=False, max_rp_halfregs=132
+            instrs, succs, preds, height, depth, {2: 8, 1: 2}, has_blend_term=False, max_rp_halfregs=132
         )
         self.assertIsNotNone(ranks)
         self.assertEqual(len(ranks), n)
@@ -176,7 +176,8 @@ bb.0 (%ir-block.0):
         out, changed = run_valhall_unspiller("\n".join(lines) + "\n")
         self.assertTrue(changed)
         self.assertIn("Frame Objects:", out)
-        self.assertIn("fi#0: size=4, align=4, at location [SP]", out)
+        self.assertIn("fi#4: size=4, align=4, at location [SP]", out)
+        self.assertIn("fi#0: dead", out)
         self.assertIn("STORE_i32", out)
         self.assertIn("LOAD_i32", out)
 

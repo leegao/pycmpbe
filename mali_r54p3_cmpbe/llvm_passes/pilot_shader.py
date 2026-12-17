@@ -157,8 +157,8 @@ def _promote_uniform_fau_candidates(lines: list[str]) -> tuple[list[str], bool, 
     return _renumber_function_lines(work), True, needed_decls
 
 
-def run_mali_pilot_shader(ir_text: str) -> tuple[str, bool]:
-    """Run MaliPilotShader: integer range nuw/nsw refinement + uniform FAU promotion."""
+def run_mali_range_optimize(ir_text: str) -> tuple[str, bool]:
+    """Run MaliRangeOptimize (`0x249c240`): integer range nuw/nsw refinement."""
     m = re.search(r"(define void @__start\(\)[^{]*\{\n)(.*?)(\n\})", ir_text, re.S)
     if not m:
         return ir_text, False
@@ -256,6 +256,28 @@ def run_mali_pilot_shader(ir_text: str) -> tuple[str, bool]:
                 continue
 
         out_lines.append(l)
+
+    if not changed:
+        return ir_text, False
+    return ir_text[: m.start()] + prefix + "\n".join(out_lines) + suffix + ir_text[m.end() :], True
+
+
+def run_mali_pilot_shader(ir_text: str, *, bundled: bool = True) -> tuple[str, bool]:
+    """Run MaliPilotShader (`0x2498a90`): uniform FAU promotion.
+
+    When `bundled=True` (default for standalone callers), runs `run_mali_range_optimize`
+    first; `run_newpm_pipeline` passes `bundled=False` when `MaliRangeOptimize` is
+    already scheduled as its own hooked pass.
+    """
+    changed = False
+    if bundled:
+        ir_text, ch_ro = run_mali_range_optimize(ir_text)
+        changed = changed or ch_ro
+    m = re.search(r"(define void @__start\(\)[^{]*\{\n)(.*?)(\n\})", ir_text, re.S)
+    if not m:
+        return ir_text, changed
+    prefix, body, suffix = m.group(1), m.group(2), m.group(3)
+    out_lines = [l.rstrip() for l in body.splitlines() if l.strip()]
 
     # Stage 2: Promote eligible ld.uniform.fau extracts to allocate.fau calls
     out_lines, fau_changed, needed_decls = _promote_uniform_fau_candidates(out_lines)

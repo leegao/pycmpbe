@@ -161,6 +161,7 @@ def _instr_phys_defs_uses(mi: MachineInstr) -> tuple[set[int], set[int], set[str
 # Exact `valhall-presched-*` cl::opt defaults extracted from libGLES_mali.so ctor 0x24d2804:
 VALHALL_PRESCHED_LOW_RP_FACTOR = 0.4        # 0x31697c0 (0x3ecccccd)
 VALHALL_PRESCHED_VARYING_RP_FACTOR = 0.8    # 0x3169890 (0x3f4ccccd)
+VALHALL_PRESCHED_VARYING_LOW_RP_FACTOR = VALHALL_PRESCHED_VARYING_RP_FACTOR
 VALHALL_PRESCHED_TEX_ROOT_FACTOR = 11       # 0x3169960 (0xb)
 VALHALL_PRESCHED_TEX_REGION_SIZE_LIMIT = 400  # 0x3169a30 (0x190)
 VALHALL_PRESCHED_TEX_REG_LIMIT = 128        # 0x3169b00 (0x80 half-regs = 64 32-bit regs)
@@ -899,7 +900,15 @@ def schedule_pre_ra_function(mf: MachineFunction) -> bool:
         # (C_EOS, BRANCH, JUMP_LOCAL, BLEND_FRAG_TERM, PSEUDO_CALL_*)
         start = 0
         has_phi_prefix = False
-        while start < len(bb.instrs) and (bb.instrs[start].opcode in _PINNED_START_OPS or bb.instrs[start].opcode == "PHI"):
+        while start < len(bb.instrs) and (
+            bb.instrs[start].opcode in _PINNED_START_OPS
+            or bb.instrs[start].opcode == "PHI"
+            or (
+                bb.instrs[start].opcode == "COPY"
+                and len(bb.instrs[start].uses) == 1
+                and bb.instrs[start].uses[0].kind == "physreg"
+            )
+        ):
             if bb.instrs[start].opcode == "PHI":
                 has_phi_prefix = True
             start += 1

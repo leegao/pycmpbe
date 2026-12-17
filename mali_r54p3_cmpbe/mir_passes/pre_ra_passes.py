@@ -97,41 +97,8 @@ def _finalize_isel(mf: MachineFunction) -> bool:
     """
     changed = False
     uses_map = _vreg_use_counts(mf)
+    sincos_lanes: dict[int, tuple[int, int]] = {}
 
-    # Track REG_SEQUENCE %imp, halfreg_0, %hi, halfreg_1 for LD_VAR folding
-    imp_vregs = {
-        mi.defs[0].vreg
-        for bb in mf.blocks
-        for mi in bb.instrs
-        if mi.opcode == "IMPLICIT_DEF" and mi.defs and mi.defs[0].vreg is not None
-    }
-    hi_regseq: dict[int, MachineOperand] = {}
-    for bb in mf.blocks:
-        for mi in bb.instrs:
-            if (
-                mi.opcode == "REG_SEQUENCE"
-                and len(mi.defs) == 1
-                and mi.defs[0].vreg is not None
-                and len(mi.uses) == 4
-                and mi.uses[0].vreg in imp_vregs
-                and mi.uses[1].text == "%subreg.halfreg_0"
-                and mi.uses[3].text == "%subreg.halfreg_1"
-            ):
-                hi_regseq[mi.defs[0].vreg] = mi.uses[2].clone()
-
-    hi_regseq_copies: set[int] = set()
-    if hi_regseq:
-        for bb in mf.blocks:
-            for mi in bb.instrs:
-                if (
-                    mi.opcode == "COPY"
-                    and len(mi.defs) == 1 and mi.defs[0].vreg is not None
-                    and len(mi.uses) == 1 and mi.uses[0].kind == "vreg"
-                    and not mi.uses[0].subreg
-                    and mi.uses[0].vreg in hi_regseq
-                ):
-                    hi_regseq[mi.defs[0].vreg] = hi_regseq[mi.uses[0].vreg]
-                    hi_regseq_copies.add(mi.defs[0].vreg)
 
     for bb in mf.blocks:
         new_instrs: list[MachineInstr] = []
@@ -152,36 +119,30 @@ def _finalize_isel(mf: MachineFunction) -> bool:
                     if prev.opcode == "MOV_IMM_i32" and prev.defs and prev.defs[0].vreg is not None and prev.uses and prev.uses[0].kind == "imm"
                 }
                 dst = mi.defs[0]
-                if lo in existing_imm:
-                    v_lo = existing_imm[lo]
-                else:
-                    v_lo = mf.new_vreg("gpregs")
-                    new_instrs.append(
-                        MachineInstr(
-                            opcode="MOV_IMM_i32",
-                            defs=[MachineOperand(kind="vreg", vreg=v_lo, reg_class="gpregs", is_def=True)],
-                            uses=[
-                                MachineOperand(kind="imm", imm=lo, text=str(lo)),
-                                MachineOperand(kind="imm", imm=0, text="0"),
-                                MachineOperand(kind="imm", imm=0, text="0"),
-                            ],
-                        )
+                v_lo = mf.new_vreg("gpregs")
+                new_instrs.append(
+                    MachineInstr(
+                        opcode="MOV_IMM_i32",
+                        defs=[MachineOperand(kind="vreg", vreg=v_lo, reg_class="gpregs", is_def=True)],
+                        uses=[
+                            MachineOperand(kind="imm", imm=lo, text=str(lo)),
+                            MachineOperand(kind="imm", imm=0, text="0"),
+                            MachineOperand(kind="imm", imm=0, text="0"),
+                        ],
                     )
-                if hi in existing_imm:
-                    v_hi = existing_imm[hi]
-                else:
-                    v_hi = mf.new_vreg("gpregs")
-                    new_instrs.append(
-                        MachineInstr(
-                            opcode="MOV_IMM_i32",
-                            defs=[MachineOperand(kind="vreg", vreg=v_hi, reg_class="gpregs", is_def=True)],
-                            uses=[
-                                MachineOperand(kind="imm", imm=hi, text=str(hi)),
-                                MachineOperand(kind="imm", imm=0, text="0"),
-                                MachineOperand(kind="imm", imm=0, text="0"),
-                            ],
-                        )
+                )
+                v_hi = mf.new_vreg("gpregs")
+                new_instrs.append(
+                    MachineInstr(
+                        opcode="MOV_IMM_i32",
+                        defs=[MachineOperand(kind="vreg", vreg=v_hi, reg_class="gpregs", is_def=True)],
+                        uses=[
+                            MachineOperand(kind="imm", imm=hi, text=str(hi)),
+                            MachineOperand(kind="imm", imm=0, text="0"),
+                            MachineOperand(kind="imm", imm=0, text="0"),
+                        ],
                     )
+                )
                 new_instrs.append(
                     MachineInstr(
                         opcode="REG_SEQUENCE",
@@ -331,10 +292,12 @@ def _finalize_isel(mf: MachineFunction) -> bool:
                 changed = True
             elif mi.opcode == "PSEUDO_FRECIP_FAST_f32" and len(mi.defs) == 1 and len(mi.uses) >= 1:
                 mi.opcode = "FRCP_f32"
+                mi.uses[0].is_kill = False
                 changed = True
                 new_instrs.append(mi)
             elif mi.opcode == "PSEUDO_FRSQRT_FAST_f32" and len(mi.defs) == 1 and len(mi.uses) >= 1:
                 mi.opcode = "FRSQ_f32"
+                mi.uses[0].is_kill = False
                 changed = True
                 new_instrs.append(mi)
             elif mi.opcode == "PSEUDO_FSQRT_FAST_f32" and len(mi.defs) == 1 and len(mi.uses) >= 1:
@@ -514,32 +477,96 @@ def _finalize_isel(mf: MachineFunction) -> bool:
                     MachineInstr("FMUL_f32", [vd(v_t1)], [vr(v_r2), im0(), vr(v_ct), imv(236545), im0()], flags=fl),
                     MachineInstr("FMA_f32", [vd(v_t2)], [vr(v_r), im0(), vr(v_st), imv(236545), vr(v_t1), im0(), imv(69633)], flags=fl),
                     MachineInstr("FADD_f32", [vd(v_cos)], [vr(v_t2), im0(), vr(v_ct), im0(), im0()], flags=fl),
-                    MachineInstr("IMPLICIT_DEF", [MachineOperand("vreg", vreg=(v_undef := mf.new_vreg("gp64regs")), reg_class="gp64regs", is_def=True)], []),
-                    MachineInstr("INSERT_SUBREG", [MachineOperand("vreg", vreg=(v_ins0 := mf.new_vreg("gp64regs")), reg_class="gp64regs", is_def=True)], [MachineOperand("vreg", vreg=v_undef, reg_class="gp64regs"), vr(v_sin), MachineOperand("subreg", text="%subreg.subreg_0")]),
-                    MachineInstr("INSERT_SUBREG", [mi.defs[0].clone()], [MachineOperand("vreg", vreg=v_ins0, reg_class="gp64regs"), vr(v_cos), MachineOperand("subreg", text="%subreg.subreg_1")]),
+                    MachineInstr("IMPLICIT_DEF", [MachineOperand("vreg", vreg=(v_undef := mf.new_vreg("gp64regs")), reg_class="gp64regs", is_def=True)], [], flags=fl),
+                    MachineInstr("INSERT_SUBREG", [MachineOperand("vreg", vreg=(v_ins0 := mf.new_vreg("gp64regs")), reg_class="gp64regs", is_def=True)], [MachineOperand("raw", text=f"%{v_undef}:gp64regs(tied-def 0)"), vr(v_sin), MachineOperand("subreg", text="%subreg.subreg_0")], flags=fl),
+                    MachineInstr("INSERT_SUBREG", [mi.defs[0].clone()], [MachineOperand("raw", text=f"%{v_ins0}:gp64regs(tied-def 0)"), vr(v_cos), MachineOperand("subreg", text="%subreg.subreg_1")], flags=fl),
                 ])
+                if mi.defs[0].vreg is not None:
+                    sincos_lanes[mi.defs[0].vreg] = (v_sin, v_cos)
                 changed = True
-            elif mi.opcode in ("LD_VAR_IMM_W_v4f32", "LD_VAR_IMM_W_v3f32", "LD_VAR_IMM_W_v2f32", "LD_VAR_IMM_W_f32") and mi.uses and mi.uses[0].vreg in hi_regseq:
+            else:
+                new_instrs.append(mi)
+        bb.instrs = new_instrs
+    if sincos_lanes:
+        for bb in mf.blocks:
+            for mi in bb.instrs:
+                if (
+                    mi.opcode == "COPY"
+                    and len(mi.defs) == 1
+                    and len(mi.uses) == 1
+                    and mi.uses[0].kind == "vreg"
+                    and mi.uses[0].vreg in sincos_lanes
+                    and mi.uses[0].subreg in ("subreg_0", "subreg_1")
+                ):
+                    v_sin, v_cos = sincos_lanes[mi.uses[0].vreg]
+                    tgt = v_sin if mi.uses[0].subreg == "subreg_0" else v_cos
+                    mi.uses[0] = MachineOperand("vreg", vreg=tgt, reg_class="gpregs")
+    return changed
+
+
+def _fold_ld_var_imm_w_xhxx(mf: MachineFunction) -> bool:
+    """Fold `REG_SEQUENCE %imp, halfreg_0, %hi, halfreg_1` into `LD_VAR_IMM_W_XHXX_*` / `LD_VAR_SPECIAL_W_XH_f32`.
+
+    In ARM Mali r54p3, this swizzle fold executes inside `ValhallTexCombine` (not `FinalizeISel`).
+    """
+    imp_vregs = {
+        mi.defs[0].vreg
+        for bb in mf.blocks
+        for mi in bb.instrs
+        if mi.opcode == "IMPLICIT_DEF" and mi.defs and mi.defs[0].vreg is not None
+    }
+    hi_regseq: dict[int, MachineOperand] = {}
+    for bb in mf.blocks:
+        for mi in bb.instrs:
+            if (
+                mi.opcode == "REG_SEQUENCE"
+                and len(mi.defs) == 1
+                and mi.defs[0].vreg is not None
+                and len(mi.uses) == 4
+                and mi.uses[0].vreg in imp_vregs
+                and mi.uses[1].text == "%subreg.halfreg_0"
+                and mi.uses[3].text == "%subreg.halfreg_1"
+            ):
+                hi_regseq[mi.defs[0].vreg] = mi.uses[2].clone()
+    if not hi_regseq:
+        return False
+    hi_regseq_copies: set[int] = set()
+    for bb in mf.blocks:
+        for mi in bb.instrs:
+            if (
+                mi.opcode == "COPY"
+                and len(mi.defs) == 1 and mi.defs[0].vreg is not None
+                and len(mi.uses) == 1 and mi.uses[0].kind == "vreg"
+                and not mi.uses[0].subreg
+                and mi.uses[0].vreg in hi_regseq
+            ):
+                hi_regseq[mi.defs[0].vreg] = hi_regseq[mi.uses[0].vreg]
+                hi_regseq_copies.add(mi.defs[0].vreg)
+    changed = False
+    for bb in mf.blocks:
+        for mi in bb.instrs:
+            if (
+                mi.opcode in ("LD_VAR_IMM_W_v4f32", "LD_VAR_IMM_W_v3f32", "LD_VAR_IMM_W_v2f32", "LD_VAR_IMM_W_f32")
+                and mi.uses
+                and mi.uses[0].vreg in hi_regseq
+            ):
                 mi.opcode = mi.opcode.replace("LD_VAR_IMM_W_", "LD_VAR_IMM_W_XHXX_")
                 hi_op = hi_regseq[mi.uses[0].vreg].clone()
                 hi_op.is_kill = False
                 mi.uses[0] = hi_op
                 changed = True
-                new_instrs.append(mi)
-            elif mi.opcode == "LD_VAR_SPECIAL_W_f32" and mi.uses and mi.uses[0].vreg in hi_regseq and mi.uses[0].vreg not in hi_regseq_copies:
+            elif (
+                mi.opcode == "LD_VAR_SPECIAL_W_f32"
+                and mi.uses
+                and mi.uses[0].vreg in hi_regseq
+                and mi.uses[0].vreg not in hi_regseq_copies
+            ):
                 mi.opcode = "LD_VAR_SPECIAL_W_XH_f32"
                 hi_op = hi_regseq[mi.uses[0].vreg].clone()
                 hi_op.is_kill = False
                 mi.uses[0] = hi_op
                 changed = True
-                new_instrs.append(mi)
-            else:
-                new_instrs.append(mi)
-        bb.instrs = new_instrs
-
-    # Note: In LLVM, PeepholeOptimizer removes the now-dead REG_SEQUENCE (%2) after
-    # folding LD_VAR_IMM_W_XHXX_v4f32, while leaving its IMPLICIT_DEF (%3) until later DMIE.
-    if hi_regseq:
+    if changed:
         post_uses = _vreg_use_counts(mf)
         for bb in mf.blocks:
             bb.instrs = [
@@ -1073,6 +1100,9 @@ def _early_machine_licm(mf: MachineFunction) -> bool:
                 for u in ins.uses:
                     if u.kind == "vreg" and u.vreg == old_v:
                         u.vreg = new_v
+                        u.is_kill = False
+                    elif u.kind == "vreg" and u.vreg == new_v:
+                        u.is_kill = False
 
     def _imm_val_u32(mi: MachineInstr) -> Optional[int]:
         if mi.opcode == "MOV_IMM_i32" and mi.uses and mi.uses[0].kind == "imm" and mi.uses[0].imm is not None:
@@ -1466,11 +1496,15 @@ def _machine_cse_imm0_regseq(mf: MachineFunction) -> bool:
                 else:
                     replace[v_id] = first_zero
         if replace:
+            targets = set(replace.values())
             for mi in bb.instrs:
                 for u in mi.uses:
                     if u.kind == "vreg" and u.vreg in replace:
                         u.vreg = replace[u.vreg]
+                        u.is_kill = False
                         changed = True
+                    elif u.kind == "vreg" and u.vreg in targets:
+                        u.is_kill = False
             bb.instrs = [
                 mi for mi in bb.instrs
                 if not (mi.opcode == "MOV_IMM_i32" and mi.defs and mi.defs[0].vreg in replace)
@@ -1876,16 +1910,21 @@ def _peephole_insert_subreg_rewriter(mf: MachineFunction) -> bool:
                 and mi.defs
                 and mi.defs[0].vreg is not None
                 and len(mi.uses) == 3
-                and mi.uses[0].kind == "vreg"
                 and mi.uses[1].kind == "vreg"
                 and mi.uses[2].kind == "subreg"
                 and mi.uses[2].text.startswith("%subreg.")
             ):
-                ins_map[mi.defs[0].vreg] = (
-                    mi.uses[0].vreg,
-                    mi.uses[2].text[len("%subreg."):],
-                    mi.uses[1],
-                )
+                u0_vreg = mi.uses[0].vreg if mi.uses[0].kind == "vreg" else None
+                if u0_vreg is None and mi.uses[0].kind == "raw":
+                    m_u0 = _RAW_VREG_RE.match(mi.uses[0].text)
+                    if m_u0:
+                        u0_vreg = int(m_u0.group(1))
+                if u0_vreg is not None:
+                    ins_map[mi.defs[0].vreg] = (
+                        u0_vreg,
+                        mi.uses[2].text[len("%subreg."):],
+                        mi.uses[1],
+                    )
     if not ins_map:
         return False
 
@@ -1919,8 +1958,8 @@ def _peephole_insert_subreg_rewriter(mf: MachineFunction) -> bool:
                     mi.uses[0] = rep
                     changed = True
 
-    if touched:
-        # Iteratively erase dead INSERT_SUBREG / IMPLICIT_DEF fed by touched chains (DMIE).
+    if touched or ins_map:
+        # Iteratively erase dead INSERT_SUBREG / IMPLICIT_DEF chains (DMIE).
         for _ in range(4):
             post_uses = _vreg_use_counts(mf)
             erased = False
@@ -1934,6 +1973,7 @@ def _peephole_insert_subreg_rewriter(mf: MachineFunction) -> bool:
                         and post_uses.get(mi.defs[0].vreg, 0) == 0
                     ):
                         erased = True
+                        changed = True
                         continue
                     kept.append(mi)
                 bb.instrs = kept
@@ -1980,26 +2020,119 @@ def _infer_is_compute_mf(mf: MachineFunction) -> bool:
     return True
 
 
-def run_valhall_tex_combine(mir_text: str, *, is_compute: Optional[bool] = None) -> tuple[str, bool]:
-    """`ValhallTexCombine` (`0x1fa39c0`) preceded by unhooked FinalizeISel + MachineBlockPlacement + EarlyMachineLICM + ValhallTruncateImmediates + (compute-only MachineCSE) + PeepholeOptimizer + MaliRemoveKillFlag."""
+def run_finalize_isel(mir_text: str) -> tuple[str, bool]:
+    """`FinalizeISel` (`0x26c7580`): expand Valhall ISel pseudos (`PSEUDO_MOV_i64`, `PSEUDO_BLEND_*`, etc.)."""
     mf = parse_mir(mir_text)
-    c1 = _dead_machine_instruction_elim(mf)
-    c2 = _finalize_isel(mf)
-    c3 = _machine_block_placement(mf)
-    c3a = _early_machine_licm(mf)
-    c4 = _valhall_truncate_immediates(mf)
-    # In ValhallPassConfig::addMachinePasses() (`0x01f59980`), MachineCSE (`0x3172e81`)
-    # is added iff isComputeConfig() is true; graphics shaders skip MachineCSE here
-    # and run ValhallConstCSE after ValhallAllocateFAU instead.
-    run_mcse = _infer_is_compute_mf(mf) if is_compute is None else is_compute
-    c3b = (_machine_cse(mf) if run_mcse else False) or _machine_cse_imm0_regseq(mf)
-    c4b = _peephole_insert_subreg_rewriter(mf)
-    c5 = _mali_remove_kill_flag(mf)
+    _restore_next_vreg(mir_text, mf)
+    changed = _finalize_isel(mf)
+    out = format_mir(mf) if changed else mir_text
+    _record_next_vreg(out, mf.next_vreg)
+    return out, changed
+
+
+def run_machine_block_placement(mir_text: str) -> tuple[str, bool]:
+    """`MachineBlockPlacement` (`0x2708ee0`): early pre-RA block layout."""
+    mf = parse_mir(mir_text)
+    _restore_next_vreg(mir_text, mf)
+    changed = _machine_block_placement(mf)
+    out = format_mir(mf) if changed else mir_text
+    _record_next_vreg(out, mf.next_vreg)
+    return out, changed
+
+
+def run_dead_machine_instruction_elim(mir_text: str) -> tuple[str, bool]:
+    """`DeadMachineInstructionElim` (`0x26b7a40`): remove side-effect-free dead virtual-register defs."""
+    mf = parse_mir(mir_text)
+    _restore_next_vreg(mir_text, mf)
+    changed = _dead_machine_instruction_elim(mf)
+    out = format_mir(mf) if changed else mir_text
+    _record_next_vreg(out, mf.next_vreg)
+    return out, changed
+
+
+def run_machine_licm_base(mir_text: str) -> tuple[str, bool]:
+    """`MachineLICMBase` (`0x272a610`): early pre-RA loop-invariant code motion."""
+    mf = parse_mir(mir_text)
+    _restore_next_vreg(mir_text, mf)
+    changed = _early_machine_licm(mf)
+    out = format_mir(mf) if changed else mir_text
+    _record_next_vreg(out, mf.next_vreg)
+    return out, changed
+
+
+def run_valhall_truncate_immediates(mir_text: str) -> tuple[str, bool]:
+    """`ValhallTruncateImmediates` (`0x1fc0840`): narrow 16-bit immediate constants."""
+    mf = parse_mir(mir_text)
+    _restore_next_vreg(mir_text, mf)
+    changed = _valhall_truncate_immediates(mf)
+    out = format_mir(mf) if changed else mir_text
+    _record_next_vreg(out, mf.next_vreg)
+    return out, changed
+
+
+def run_machine_cse(mir_text: str) -> tuple[str, bool]:
+    """`MachineCSE` (`0x2713a90`): compute-config machine common subexpression elimination."""
+    mf = parse_mir(mir_text)
+    _restore_next_vreg(mir_text, mf)
+    c1 = _machine_cse(mf)
+    c2 = _machine_cse_imm0_regseq(mf)
+    changed = c1 or c2
+    out = format_mir(mf) if changed else mir_text
+    _record_next_vreg(out, mf.next_vreg)
+    return out, changed
+
+
+def run_peephole_optimizer(mir_text: str) -> tuple[str, bool]:
+    """`PeepholeOptimizer` (`0x28061c0`): INSERT_SUBREG / REG_SEQUENCE peephole rewrites."""
+    mf = parse_mir(mir_text)
+    _restore_next_vreg(mir_text, mf)
+    c1 = _machine_cse_imm0_regseq(mf)
+    c2 = _peephole_insert_subreg_rewriter(mf)
+    changed = c1 or c2
+    out = format_mir(mf) if changed else mir_text
+    _record_next_vreg(out, mf.next_vreg)
+    return out, changed
+
+
+def run_mali_remove_kill_flag(mir_text: str) -> tuple[str, bool]:
+    """`MaliRemoveKillFlag` (`0x24260e0`): clear pre-RA `killed` operand flags."""
+    mf = parse_mir(mir_text)
+    _restore_next_vreg(mir_text, mf)
+    changed = _mali_remove_kill_flag(mf)
+    out = format_mir(mf) if changed else mir_text
+    _record_next_vreg(out, mf.next_vreg)
+    return out, changed
+
+
+def run_valhall_tex_combine(
+    mir_text: str, *, is_compute: Optional[bool] = None, bundled: bool = True
+) -> tuple[str, bool]:
+    """`ValhallTexCombine` (`0x1fa39c0`): dual-pass texture combine and output optimization.
+
+    When `bundled=True` (legacy direct callers), runs the preceding unhooked pre-RA passes
+    inline; when `bundled=False` (1:1 unbundled pipeline), runs only `ValhallTexCombine`.
+    """
+    mf = parse_mir(mir_text)
+    _restore_next_vreg(mir_text, mf)
+    c_pre = False
+    if bundled:
+        c1 = _dead_machine_instruction_elim(mf)
+        c2 = _finalize_isel(mf)
+        c3 = _machine_block_placement(mf)
+        c3a = _early_machine_licm(mf)
+        c4 = _valhall_truncate_immediates(mf)
+        run_mcse = _infer_is_compute_mf(mf) if is_compute is None else is_compute
+        c3b = (_machine_cse(mf) if run_mcse else False) or _machine_cse_imm0_regseq(mf)
+        c4b = _peephole_insert_subreg_rewriter(mf)
+        c5 = _mali_remove_kill_flag(mf)
+        c_pre = c1 or c2 or c3 or c3a or c3b or c4 or c4b or c5
+    c5a = _fold_ld_var_imm_w_xhxx(mf)
     c5b = _tex_combine_dual(mf)
     c6 = _tex_try_optimize_output(mf)
-    out = format_mir(mf)
+    changed = c_pre or c5a or c5b or c6
+    out = format_mir(mf) if changed else mir_text
     _record_next_vreg(out, mf.next_vreg)
-    return out, (c1 or c2 or c3 or c3a or c3b or c4 or c4b or c5 or c5b or c6)
+    return out, changed
 
 
 _SUB_REGCLASS_MAP: dict[tuple[str, str], Optional[str]] = {
@@ -2717,11 +2850,21 @@ def _machine_sink(mf: MachineFunction) -> bool:
     return changed
 
 
-def run_valhall_allocate_fau(mir_text: str) -> tuple[str, bool]:
-    """`ValhallAllocateFAU` (`0x1e485d0`) preceded by unhooked `MachineSink`: assign `$urN` slots to `ALLOCATE_FAU_i32`."""
+def run_machine_sinking(mir_text: str) -> tuple[str, bool]:
+    """`MachineSinking` (`0x27e07b0`): sink pure instructions into single-use dominated blocks."""
     mf = parse_mir(mir_text)
     _restore_next_vreg(mir_text, mf)
-    sunk = _machine_sink(mf)
+    changed = _machine_sink(mf)
+    out = format_mir(mf) if changed else mir_text
+    _record_next_vreg(out, mf.next_vreg)
+    return out, changed
+
+
+def run_valhall_allocate_fau(mir_text: str, *, bundled: bool = True) -> tuple[str, bool]:
+    """`ValhallAllocateFAU` (`0x1e485d0`): assign `$urN` slots to `ALLOCATE_FAU_i32`."""
+    mf = parse_mir(mir_text)
+    _restore_next_vreg(mir_text, mf)
+    sunk = _machine_sink(mf) if bundled else False
     fau_defs: dict[int, tuple[int, int, int, MachineInstr]] = {}
     for bb in mf.blocks:
         for mi in bb.instrs:
@@ -3655,9 +3798,9 @@ _SMALL_CONST_FOLDABLE_OPS = frozenset({
 })
 
 
-def _mali_pre_regalloc(mf: MachineFunction) -> bool:
-    """Lift of unhooked `MaliPreRegAlloc` (`0x2425020`) + `DeadMachineInstructionElim` before SmallConstProp."""
-    changed = _dead_machine_instruction_elim(mf)
+def _mali_pre_regalloc_only(mf: MachineFunction) -> bool:
+    """`MaliPreRegAlloc` (`0x2425020`): sink single-use entry-block REG_SEQUENCE into dominated target."""
+    changed = False
     if len(mf.blocks) > 1:
         b0 = mf.blocks[0]
         def_in_b0 = {mi.defs[0].vreg: mi for mi in b0.instrs if mi.defs and mi.defs[0].vreg is not None}
@@ -3694,9 +3837,40 @@ def _mali_pre_regalloc(mf: MachineFunction) -> bool:
                             changed = True
         if sunk_vregs:
             b0.instrs = [mi for mi in b0.instrs if not (mi.defs and mi.defs[0].vreg in sunk_vregs)]
-    if _valhall_update_mode(mf):
-        changed = True
     return changed
+
+
+def _mali_pre_regalloc(mf: MachineFunction) -> bool:
+    """Legacy bundled `MaliPreRegAlloc` + `ValhallUpdateMode` + `DeadMachineInstructionElim`."""
+    c1 = _dead_machine_instruction_elim(mf)
+    c2 = _mali_pre_regalloc_only(mf)
+    c3 = _valhall_update_mode(mf)
+    return c1 or c2 or c3
+
+
+def run_mali_pre_regalloc(mir_text: str) -> tuple[str, bool]:
+    """`MaliPreRegAlloc` (`0x2425020`) standalone pass entrypoint."""
+    mf = parse_mir(mir_text)
+    _restore_next_vreg(mir_text, mf)
+    changed = _mali_pre_regalloc_only(mf)
+    out = format_mir(mf) if changed else mir_text
+    _record_next_vreg(out, mf.next_vreg)
+    return out, changed
+
+
+def run_valhall_update_mode(mir_text: str) -> tuple[str, bool]:
+    """`ValhallUpdateMode` (`0x1fc6310`) standalone pass entrypoint."""
+    mf = parse_mir(mir_text)
+    _restore_next_vreg(mir_text, mf)
+    changed = _valhall_update_mode(mf)
+    out = format_mir(mf) if changed else mir_text
+    _record_next_vreg(out, mf.next_vreg)
+    return out, changed
+
+
+def run_valhall_process_implicit_defs(mir_text: str) -> tuple[str, bool]:
+    """`ValhallProcessImplicitDefs` (`0x1f396f0`) standalone pass entrypoint."""
+    return mir_text, False
 
 
 _VARYING_HIGH_PRESSURE_BITS = 0.8 * 32.0 * 32.0  # valhall-varying-high-pressure-factor (0.8f) * 32 regs * 32 bits
@@ -3971,10 +4145,11 @@ def _valhall_update_mode(mf: MachineFunction) -> bool:
                 break
     return changed
 
-def run_valhall_small_constant_propagation(mir_text: str) -> tuple[str, bool]:
+def run_valhall_small_constant_propagation(mir_text: str, *, bundled: bool = True) -> tuple[str, bool]:
     """`ValhallSmallConstantPropagation` (`0x1f42230`): fold Valhall inline constants into ALU operands."""
     mf = parse_mir(mir_text)
-    changed = _mali_pre_regalloc(mf)
+    _restore_next_vreg(mir_text, mf)
+    changed = _mali_pre_regalloc(mf) if bundled else False
 
     const32: dict[int, int] = {}
     const64: dict[int, int] = {}

@@ -267,7 +267,7 @@ def run_mali_increase_alignment(ir_text: str) -> tuple[str, bool]:
         blocks[b_idx] = (lbl, hdr, new_insns)
 
     if not changed:
-        return ir_text, fbb_changed
+        return ir_text, False
     return _rebuild_ir(ir_text, m, blocks, renumber=False), True
 
 
@@ -3384,12 +3384,19 @@ def run_mali_hoist_atest(ir_text: str) -> tuple[str, bool]:
     return _rebuild_ir(ir_text, m, blocks, renumber=True), True
 
 
-def run_mali_uniform_allocation(ir_text: str) -> tuple[str, bool]:
+def run_mali_find_best_block(ir_text: str) -> tuple[str, bool]:
+    """Mali::MaliFindBestBlock::run (slot_rva=0x02f73750): hoist/sink across CFG blocks."""
+    return _run_mali_find_best_block_pre_ua(ir_text)
+
+
+def run_mali_uniform_allocation(ir_text: str, *, bundled: bool = True) -> tuple[str, bool]:
     """MaliUniformAllocation (slot_rva=0x02f737d0): bind resolved uniform buffer handles
     (`@llvm.bifrost.get.buffer.of(metadata !M, i32 1)`) in `@llvm.bifrost.ld.uniform.*`
     calls to constant buffer slot `i32 0`.
     """
-    ir_text, fbb_changed = _run_mali_find_best_block_pre_ua(ir_text)
+    fbb_changed = False
+    if bundled:
+        ir_text, fbb_changed = _run_mali_find_best_block_pre_ua(ir_text)
     m = re.search(r"(define void @__start\(\)[^{]*\{\n)(.*?)(\n\})", ir_text, re.S)
     if not m:
         return ir_text, False
@@ -4047,7 +4054,7 @@ def _peel_loop_first_iter(
     return final_blks
 
 
-def run_loop_unroll_and_indvars(ir_text: str) -> tuple[str, bool]:
+def run_loop_unroll_and_indvars(ir_text: str, *, mode: str = "all", loop_index: Optional[int] = None) -> tuple[str, bool]:
     """LLVM LoopPassManager IndVarSimplify + preheader-to-exit SinkingPass before LoopUnrollPass.
 
     Implements:
@@ -4183,12 +4190,21 @@ def run_loop_unroll_and_indvars(ir_text: str) -> tuple[str, bool]:
                 return m_sgt.group(2), int(m_sgt.group(3))
         return None
 
-    for h_lbl, l_lbl, p_lbl, e_lbl, cond_r, loop_body, backedge_on_true in discovered_loops:
+    _iter_loops = (
+        [discovered_loops[loop_index]]
+        if (loop_index is not None and 0 <= loop_index < len(discovered_loops))
+        else ([] if loop_index is not None else discovered_loops)
+    )
+    _do_sink = mode in ("all", "sink")
+    _do_peel = mode in ("all", "unroll")
+    _do_licm = mode in ("all", "licm")
+    _do_indvars = mode in ("all", "indvars")
+    for h_lbl, l_lbl, p_lbl, e_lbl, cond_r, loop_body, backedge_on_true in _iter_loops:
         l_idx = by_lbl[l_lbl]
 
-        # 1. Preheader-to-exit SinkingPass: sink pure instructions from P used only in E
         p_idx = by_lbl[p_lbl]
         e_idx = by_lbl[e_lbl]
+        # 1. Preheader-to-exit SinkingPass: sink pure instructions from P used only in E
         # Upstream LLVM Sink.cpp single reverse pass (steps back over predecessor when sunk)
         loop_has_mem_write = any(
             _is_memory_side_effect(lins)
@@ -4196,7 +4212,7 @@ def run_loop_unroll_and_indvars(ir_text: str) -> tuple[str, bool]:
             for lins in blocks[by_lbl[lb]][2]
         )
         p_l, p_h, p_ins = blocks[p_idx]
-        ii = len(p_ins) - 2
+        ii = (len(p_ins) - 2) if _do_sink else -1
         while ii >= 0:
             p_l, p_h, p_ins = blocks[p_idx]
             e_l, e_h, e_ins = blocks[e_idx]
@@ -4234,7 +4250,7 @@ def run_loop_unroll_and_indvars(ir_text: str) -> tuple[str, bool]:
         # 1b. LoopPeel (PeelCount=1) + LICM + LCSSA for invariant-becoming boolean header PHIs
         peeled = (
             _peel_loop_first_iter(blocks, h_lbl, l_lbl, p_lbl, e_lbl, loop_body, by_lbl, succs, preds)
-            if backedge_on_true else None
+            if (_do_peel and backedge_on_true) else None
         )
         if peeled is not None:
             blocks = peeled
@@ -4247,7 +4263,7 @@ def run_loop_unroll_and_indvars(ir_text: str) -> tuple[str, bool]:
         # to orig_bb->getFirstInsertionPt() (after PHIs) until total_bits <= 96 (3 x 32-bit regs),
         # and un-hoist single-use icmp leaves (0x295c528).
         h_idx = by_lbl[h_lbl]
-        if succs.get(p_lbl) == [h_lbl]:
+        if _do_licm and succs.get(p_lbl) == [h_lbl]:
             hdr_hoisted_insns: list[str] = []
             licm_changed = True
             while licm_changed:
@@ -4463,7 +4479,7 @@ def run_loop_unroll_and_indvars(ir_text: str) -> tuple[str, bool]:
                         blocks[ob_idx] = (ob_l, ob_h, ob_ins[:first_non_phi] + u_insns + ob_ins[first_non_phi:])
                     changed = True
 
-        if not backedge_on_true:
+        if not _do_indvars or not backedge_on_true:
             continue
 
         # 2. IndVarSimplify: find canonical {0, +, step} i32 IVs in H

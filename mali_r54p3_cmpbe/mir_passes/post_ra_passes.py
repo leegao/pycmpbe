@@ -1448,18 +1448,466 @@ def _coalesce_phi_subreg_copies(mf: MachineFunction, phi_vregs: set[int]) -> set
     }
 
 
-def run_valhall_unspiller(mir_text: str) -> tuple[str, bool]:
-    """Perform Valhall register coalescing, greedy physical register allocation, and rewriting.
+_SCHED_SLOT_CACHE: dict[int, dict[int, float]] = {}
+_PHI_COPY_COUNT_CACHE: dict[int, dict[int, int]] = {}
+_RAGREEDY_STATE_CACHE: dict[int, tuple] = {}
 
-    Represents the LLVM pre-Unspiller RA pipeline (`RegisterCoalescer` + `RAGreedy` +
-    `VirtRegRewriter` + `ValhallUnspiller`) when transitioning from SSA vreg MIR to
-    physical-register MIR.
-    """
+
+def _super_phys_for_subreg(src_phys: str, sub: str, dst_rc: str) -> Optional[str]:
+    """Map a physical subregister (e.g. `$r60` at `subreg_0` of `gp64regs`) to its super-register."""
+    parsed = parse_gp_phys(src_phys)
+    if parsed is None:
+        return None
+    kind, idx = parsed
+    if sub == "subreg_0" and kind == "r" and idx % 2 == 0:
+        if dst_rc == "gp128regs" and idx % 4 == 0:
+            return f"$q{idx // 4}"
+        if dst_rc == "gp96regs":
+            return f"$t{idx // 2}"
+        return f"$d{idx // 2}"
+    if sub == "subreg_1" and kind == "r" and idx % 2 == 1:
+        return f"$d{idx // 2}"
+    if sub == "halfreg_0" and kind == "h" and idx % 2 == 0:
+        return f"$r{idx // 2}"
+    if sub == "halfreg_1" and kind == "h" and idx % 2 == 1:
+        return f"$r{idx // 2}"
+    return None
+
+
+def _compute_post_sched_slots(mf: MachineFunction, pre_sched_slot: dict[int, int]) -> dict[int, float]:
+    """Model LLVM SlotIndexes::moveMachineInstr using LIS anchors per MBB."""
+    post_sched_slot: dict[int, float] = {}
+    for bb in mf.blocks:
+        seq = [(i, pre_sched_slot[id(mi)]) for i, mi in enumerate(bb.instrs) if id(mi) in pre_sched_slot]
+        if not seq:
+            continue
+        m_len = len(seq)
+        dp = [1] * m_len
+        prev_idx = [-1] * m_len
+        for i in range(m_len):
+            for j in range(i):
+                if seq[j][1] < seq[i][1] and dp[j] + 1 > dp[i]:
+                    dp[i] = dp[j] + 1
+                    prev_idx[i] = j
+        best_i = max(range(m_len), key=lambda k: dp[k])
+        in_lis: set[int] = set()
+        cur_k = best_i
+        while cur_k != -1:
+            in_lis.add(seq[cur_k][0])
+            cur_k = prev_idx[cur_k]
+        anchors = sorted(in_lis)
+        for a in anchors:
+            post_sched_slot[id(bb.instrs[a])] = float(pre_sched_slot[id(bb.instrs[a])])
+        for idx, mi in enumerate(bb.instrs):
+            if idx in in_lis:
+                continue
+            left_a = max((a for a in anchors if a < idx), default=None)
+            right_a = min((a for a in anchors if a > idx), default=None)
+            if left_a is not None and right_a is not None:
+                lv = float(pre_sched_slot[id(bb.instrs[left_a])])
+                rv = float(pre_sched_slot[id(bb.instrs[right_a])])
+                frac = (idx - left_a) / (right_a - left_a)
+                post_sched_slot[id(mi)] = lv + frac * (rv - lv)
+            elif left_a is not None:
+                post_sched_slot[id(mi)] = float(pre_sched_slot[id(bb.instrs[left_a])]) + 16.0 * (idx - left_a)
+            elif right_a is not None:
+                post_sched_slot[id(mi)] = float(pre_sched_slot[id(bb.instrs[right_a])]) - 16.0 * (right_a - idx)
+            else:
+                post_sched_slot[id(mi)] = float(pre_sched_slot.get(id(mi), 0))
+    return post_sched_slot
+
+
+def run_detect_dead_lanes(mir_text: str) -> tuple[str, bool]:
+    """`DetectDeadLanes` (`0x26b8c40`): mark `IMPLICIT_DEF`-defined REG_SEQUENCE lanes as `undef`."""
     mf = parse_mir(mir_text)
-    # Count incoming PHI copies per predecessor block (PHIElimination inserts one COPY
-    # per PHI in each successor block before LiveIntervals builds SlotIndexes).
+    imp_vregs: set[int] = set()
+    for bb in mf.blocks:
+        for mi in bb.instrs:
+            if mi.opcode == "IMPLICIT_DEF" and len(mi.defs) == 1 and mi.defs[0].vreg is not None:
+                imp_vregs.add(mi.defs[0].vreg)
+    if not imp_vregs:
+        return mir_text, False
+    changed = False
+    for bb in mf.blocks:
+        for mi in bb.instrs:
+            if mi.opcode in ("REG_SEQUENCE", "COPY"):
+                for u in mi.uses:
+                    if u.kind == "vreg" and u.vreg in imp_vregs and not u.is_undef:
+                        u.is_undef = True
+                        changed = True
+    return (format_mir(mf), True) if changed else (mir_text, False)
+
+
+def run_process_implicit_defs(mir_text: str) -> tuple[str, bool]:
+    """`ProcessImplicitDefs` (`0x2810240`): erase `IMPLICIT_DEF` instructions whose uses are all `undef`."""
+    mf = parse_mir(mir_text)
+    live_uses: set[int] = set()
+    for bb in mf.blocks:
+        for mi in bb.instrs:
+            for u in mi.uses:
+                if u.kind == "vreg" and u.vreg is not None and not u.is_undef:
+                    live_uses.add(u.vreg)
+    changed = False
+    for bb in mf.blocks:
+        new_ins: list[MachineInstr] = []
+        for mi in bb.instrs:
+            if (
+                mi.opcode == "IMPLICIT_DEF"
+                and len(mi.defs) == 1
+                and mi.defs[0].vreg is not None
+                and mi.defs[0].vreg not in live_uses
+            ):
+                changed = True
+                continue
+            new_ins.append(mi)
+        bb.instrs = new_ins
+    return (format_mir(mf), True) if changed else (mir_text, False)
+
+
+def run_unreachable_machine_block_elim(mir_text: str) -> tuple[str, bool]:
+    """`UnreachableMachineBlockElim` (`0x288dc30`): drop blocks unreachable from entry."""
+    mf = parse_mir(mir_text)
+    if len(mf.blocks) <= 1:
+        return mir_text, False
+    bb_by_id = {b.mbb_id: b for b in mf.blocks}
+    reachable: set[int] = {mf.blocks[0].mbb_id}
+    work = [mf.blocks[0].mbb_id]
+    while work:
+        cur_id = work.pop()
+        bb = bb_by_id.get(cur_id)
+        if bb is None:
+            continue
+        for s_line in bb.successors:
+            for sid_s in re.findall(r"%bb\.(\d+)", s_line):
+                sid = int(sid_s)
+                if sid not in reachable and sid in bb_by_id:
+                    reachable.add(sid)
+                    work.append(sid)
+    changed = len(reachable) != len(mf.blocks)
+    if changed:
+        mf.blocks = [b for b in mf.blocks if b.mbb_id in reachable]
+    if any(b.mbb_id != i for i, b in enumerate(mf.blocks)):
+        _renumber_blocks(mf)
+        changed = True
+    return (format_mir(mf), True) if changed else (mir_text, False)
+
+
+def run_phi_elimination(mir_text: str) -> tuple[str, bool]:
+    """`PHIElimination` (`0x2802410`): renumber MBBs, lower PHI nodes to predecessor COPYs, drop `IsSSA`."""
+    mf = parse_mir(mir_text)
+    if "NoPHIs" in mf.properties:
+        return mir_text, False
+    _mbb_id_to_obj = {b.mbb_id: id(b) for b in mf.blocks}
+    pred_phi_copies: dict[int, int] = {}
+    for bb in mf.blocks:
+        for mi in bb.instrs:
+            if mi.opcode != "PHI":
+                break
+            for ui in range(1, len(mi.uses), 2):
+                bu = mi.uses[ui]
+                if bu.kind == "mbb":
+                    m_bb = re.search(r"bb\.(\d+)", bu.text)
+                    if m_bb:
+                        p_obj = _mbb_id_to_obj.get(int(m_bb.group(1)))
+                        if p_obj is not None:
+                            pred_phi_copies[p_obj] = pred_phi_copies.get(p_obj, 0) + 1
+    _renumber_blocks(mf)
+    _eliminate_phis(mf)
+    if "IsSSA" in mf.properties:
+        mf.properties = mf.properties.replace("IsSSA", "NoPHIs")
+    elif "NoPHIs" not in mf.properties:
+        mf.properties = f"NoPHIs, {mf.properties}" if mf.properties else "NoPHIs"
+    out = format_mir(mf)
+    if pred_phi_copies:
+        # Map by mbb_id so downstream passes can recover predecessor PHI-copy counts
+        by_id = {b.mbb_id: pred_phi_copies[id(b)] for b in mf.blocks if id(b) in pred_phi_copies}
+        _PHI_COPY_COUNT_CACHE[hash(out)] = by_id
+    return out, True
+
+
+def run_two_address_instruction_pass(mir_text: str) -> tuple[str, bool]:
+    """`TwoAddressInstructionPass` (`0x2888940`): lower `REG_SEQUENCE` into subreg COPYs and set `TiedOpsRewritten`."""
+    mf = parse_mir(mir_text)
+    if "TiedOpsRewritten" in mf.properties:
+        return mir_text, False
+    changed = False
+    for bb in mf.blocks:
+        new_ins: list[MachineInstr] = []
+        for mi in bb.instrs:
+            if mi.opcode == "REG_SEQUENCE" and len(mi.defs) == 1 and mi.defs[0].vreg is not None:
+                dst = mi.defs[0]
+                first_emitted = False
+                for i in range(0, len(mi.uses) - 1, 2):
+                    src = mi.uses[i]
+                    sub = mi.uses[i + 1].text.replace("%subreg.", "")
+                    if src.is_undef:
+                        continue
+                    dst_op = MachineOperand(
+                        kind="vreg",
+                        text=f"%{dst.vreg}.{sub}:{dst.reg_class}",
+                        vreg=dst.vreg,
+                        reg_class=dst.reg_class,
+                        subreg=sub,
+                        is_def=True,
+                        is_undef=(not first_emitted),
+                    )
+                    first_emitted = True
+                    new_ins.append(MachineInstr(opcode="COPY", defs=[dst_op], uses=[src.clone()]))
+                changed = True
+                continue
+            new_ins.append(mi)
+        bb.instrs = new_ins
+    mf.properties = f"{mf.properties}, TiedOpsRewritten" if mf.properties else "TiedOpsRewritten"
+    out = format_mir(mf)
+    prev_phi = _PHI_COPY_COUNT_CACHE.get(hash(mir_text))
+    if prev_phi is not None:
+        _PHI_COPY_COUNT_CACHE[hash(out)] = prev_phi
+    return out, True
+
+
+def run_live_intervals(mir_text: str) -> tuple[str, bool]:
+    """`LiveIntervals` (`0x27012c0`): analysis pass (preserves MIR text)."""
+    return mir_text, False
+
+
+def _compose_subreg_names(outer: str, inner: str) -> str:
+    if not outer:
+        return inner
+    if not inner:
+        return outer
+    m_out = re.match(r"^(subreg|halfreg)_(\d+)$", outer)
+    m_in = re.match(r"^(subreg|halfreg)_(\d+)$", inner)
+    if m_out and m_in:
+        if m_out.group(1) == "subreg" and m_in.group(1) == "halfreg":
+            return f"halfreg_{int(m_out.group(2)) * 2 + int(m_in.group(2))}"
+        if m_out.group(1) == "subreg" and m_in.group(1) == "subreg":
+            return f"subreg_{int(m_out.group(2)) + int(m_in.group(2))}"
+    return inner
+
+
+def run_register_coalescer(mir_text: str) -> tuple[str, bool]:
+    """`RegisterCoalescer` (`0x2835460`): coalesce live-in physreg COPYs into subreg COPYs and fold PHI copies."""
+    mf = parse_mir(mir_text)
+    changed = False
+
+    # Collect single-def physreg COPYs: `%v:rc = COPY $phys`
+    phys_copy_def: dict[int, tuple[MachineBasicBlock, MachineInstr, str]] = {}
+    def_counts: dict[int, int] = {}
+    for bb in mf.blocks:
+        for mi in bb.instrs:
+            for d in mi.defs:
+                if d.kind == "vreg" and d.vreg is not None:
+                    def_counts[d.vreg] = def_counts.get(d.vreg, 0) + 1
+            if (
+                mi.opcode == "COPY"
+                and len(mi.defs) == 1
+                and len(mi.uses) == 1
+                and mi.defs[0].kind == "vreg"
+                and mi.defs[0].vreg is not None
+                and not mi.defs[0].subreg
+                and mi.uses[0].kind == "physreg"
+            ):
+                phys_copy_def[mi.defs[0].vreg] = (bb, mi, mi.uses[0].text)
+
+    # Coalesce `%v = COPY $phys` + `undef %dst.sub:RC = COPY %v` -> `undef %dst.sub:RC = COPY $phys`
+    # and rewrite remaining uses of `%v` to `%dst.<composed_sub>:RC`.
+    to_erase: set[int] = set()
+    rewrite_map: dict[int, tuple[int, str, str]] = {}  # old_vreg -> (new_vreg, outer_sub, new_rc)
+    for bb in mf.blocks:
+        for mi in bb.instrs:
+            if (
+                mi.opcode == "COPY"
+                and len(mi.defs) == 1
+                and len(mi.uses) == 1
+                and mi.defs[0].kind == "vreg"
+                and mi.defs[0].vreg is not None
+                and mi.defs[0].subreg
+                and mi.defs[0].is_undef
+                and mi.uses[0].kind == "vreg"
+                and mi.uses[0].vreg in phys_copy_def
+                and not mi.uses[0].subreg
+                and def_counts.get(mi.uses[0].vreg, 0) == 1
+            ):
+                old_v = mi.uses[0].vreg
+                src_bb, src_mi, phys_name = phys_copy_def[old_v]
+                if src_bb is not bb:
+                    continue
+                dst_v = mi.defs[0].vreg
+                dst_sub = mi.defs[0].subreg
+                dst_rc = mi.defs[0].reg_class
+                if _super_phys_for_subreg(phys_name, dst_sub, dst_rc) is None:
+                    continue
+                # Replace src_mi's def in place so the coalesced COPY dominates
+                # all rewritten uses of old_v (avoiding use-before-def).
+                src_mi.defs = [mi.defs[0].clone()]
+                to_erase.add(id(mi))
+                rewrite_map[old_v] = (dst_v, dst_sub, dst_rc)
+                changed = True
+
+    if to_erase or rewrite_map:
+        for bb in mf.blocks:
+            bb.instrs = [mi for mi in bb.instrs if id(mi) not in to_erase]
+            for mi in bb.instrs:
+                for u in mi.uses:
+                    if u.kind == "vreg" and u.vreg in rewrite_map:
+                        nv, osub, nrc = rewrite_map[u.vreg]
+                        nsub = _compose_subreg_names(osub, u.subreg)
+                        u.vreg = nv
+                        u.subreg = nsub
+                        u.reg_class = nrc
+                        u.text = f"%{nv}.{nsub}:{nrc}" if nsub else f"%{nv}:{nrc}"
+
+    # Stage 2: Coalesce single-def, single-use virtual register copies into subregs:
+    #   %v:gpregs = OP ...
+    #   [undef] %dst.sub:RC = COPY %v:gpregs
+    # -> [undef] %dst.sub:RC = OP ...
+    # Only when %v is defined and consumed in the same MBB with no intervening def/use of %dst.
+    use_counts: dict[int, int] = {}
+    def_counts2: dict[int, int] = {}
+    def_loc: dict[int, tuple[int, int]] = {}  # vreg -> (bb_idx, ins_idx)
+    for bi, bb in enumerate(mf.blocks):
+        for ii, mi in enumerate(bb.instrs):
+            for d in mi.defs:
+                if d.kind == "vreg" and d.vreg is not None:
+                    def_counts2[d.vreg] = def_counts2.get(d.vreg, 0) + 1
+                    if not d.subreg:
+                        def_loc[d.vreg] = (bi, ii)
+            for u in mi.uses:
+                if u.kind == "vreg" and u.vreg is not None:
+                    use_counts[u.vreg] = use_counts.get(u.vreg, 0) + 1
+
+    erased_copies: set[int] = set()
+    touched_super_vregs: set[int] = set()
+    for bi, bb in enumerate(mf.blocks):
+        for ii, mi in enumerate(bb.instrs):
+            if (
+                mi.opcode == "COPY"
+                and len(mi.defs) == 1
+                and len(mi.uses) == 1
+                and mi.defs[0].kind == "vreg"
+                and mi.defs[0].vreg is not None
+                and mi.defs[0].subreg
+                and mi.uses[0].kind == "vreg"
+                and mi.uses[0].vreg is not None
+                and not mi.uses[0].subreg
+                and def_counts2.get(mi.uses[0].vreg, 0) == 1
+                and use_counts.get(mi.uses[0].vreg, 0) == 1
+                and mi.uses[0].vreg in def_loc
+            ):
+                src_v = mi.uses[0].vreg
+                src_bi, src_ii = def_loc[src_v]
+                if src_bi != bi or src_ii >= ii:
+                    continue
+                def_mi = bb.instrs[src_ii]
+                if (
+                    len(def_mi.defs) != 1
+                    or def_mi.opcode in ("COPY", "PHI", "IMPLICIT_DEF", "REG_SEQUENCE")
+                    or def_mi.defs[0].subreg
+                ):
+                    continue
+                dst_v = mi.defs[0].vreg
+                dst_sub = mi.defs[0].subreg
+                # Ensure no intervening instruction uses %dst (whole or overlapping subreg)
+                # or redefines %dst.dst_sub, and def_mi itself doesn't read %dst.
+                conflict = False
+                for u in def_mi.uses:
+                    if u.kind == "vreg" and u.vreg == dst_v:
+                        conflict = True
+                        break
+                if not conflict:
+                    for k in range(src_ii + 1, ii):
+                        mid = bb.instrs[k]
+                        if id(mid) in erased_copies:
+                            continue
+                        for u in mid.uses:
+                            if u.kind == "vreg" and u.vreg == dst_v and (not u.subreg or u.subreg == dst_sub):
+                                conflict = True
+                                break
+                        if conflict:
+                            break
+                        for d in mid.defs:
+                            if d.kind == "vreg" and d.vreg == dst_v and (not d.subreg or d.subreg == dst_sub):
+                                conflict = True
+                                break
+                        if conflict:
+                            break
+                if conflict:
+                    continue
+                # Rewrite def_mi's def operand to %dst.sub:RC and erase the COPY
+                new_def = mi.defs[0].clone()
+                new_def.is_undef = False
+                def_mi.defs[0] = new_def
+                erased_copies.add(id(mi))
+                touched_super_vregs.add(dst_v)
+                changed = True
+
+    if erased_copies:
+        for bb in mf.blocks:
+            bb.instrs = [mi for mi in bb.instrs if id(mi) not in erased_copies]
+        # Recompute `undef` flags on subreg defs of touched super-vregs:
+        # the first subreg def in program order gets `undef`, subsequent ones do not.
+        seen_super: set[int] = set()
+        for bb in mf.blocks:
+            for mi in bb.instrs:
+                for d in mi.defs:
+                    if d.kind == "vreg" and d.vreg in touched_super_vregs and d.subreg:
+                        if d.vreg not in seen_super:
+                            d.is_undef = True
+                            seen_super.add(d.vreg)
+                        else:
+                            d.is_undef = False
+
+    out = format_mir(mf) if changed else mir_text
+    prev_phi = _PHI_COPY_COUNT_CACHE.get(hash(mir_text))
+    if prev_phi is not None:
+        _PHI_COPY_COUNT_CACHE[hash(out)] = prev_phi
+    return out, changed
+
+
+def run_rename_independent_subregs(mir_text: str) -> tuple[str, bool]:
+    """`RenameIndependentSubregs` (`0x283e720`): pass-through when subregs are already independent."""
+    return mir_text, False
+
+
+def run_machine_scheduler(mir_text: str) -> tuple[str, bool]:
+    """`MachineScheduler` (`0x27d0b20`): Valhall pre-RA critical-path list scheduling."""
+    mf = parse_mir(mir_text)
+    pre_sched_slot: dict[int, int] = {}
+    _pre_slot = 0
+    for bb in mf.blocks:
+        for mi in bb.instrs:
+            pre_sched_slot[id(mi)] = _pre_slot
+            _pre_slot += 16
+    before = [id(mi) for bb in mf.blocks for mi in bb.instrs]
+    schedule_pre_ra_function(mf)
+    after = [id(mi) for bb in mf.blocks for mi in bb.instrs]
+    changed = before != after
+    post_slots = _compute_post_sched_slots(mf, pre_sched_slot)
+    out = format_mir(mf)
+    # Key post-sched slots by flat instruction index so RAGreedy can recover exact SlotIndexes
+    flat_slots = [post_slots.get(id(mi), float(idx * 16)) for idx, mi in enumerate(m for b in mf.blocks for m in b.instrs)]
+    _SCHED_SLOT_CACHE[hash(out)] = flat_slots
+    prev_phi = _PHI_COPY_COUNT_CACHE.get(hash(mir_text))
+    if prev_phi is not None:
+        _PHI_COPY_COUNT_CACHE[hash(out)] = prev_phi
+    return out, changed
+
+
+def _run_greedy_ra_core(
+    mf: MachineFunction,
+    *,
+    run_phi_elim: bool,
+    run_sched: bool,
+    pred_phi_copies_by_id: Optional[dict[int, int]] = None,
+    flat_post_slots: Optional[list[float]] = None,
+) -> tuple[dict[int, str], dict[int, tuple[int, str, int, int]], dict[int, list[tuple[MachineOperand, str]]], set[int], set[int]]:
+    """Core Valhall greedy register allocation + InlineSpiller on `mf` (mutates `mf.frame_objects`)."""
     _mbb_id_to_obj = {b.mbb_id: id(b) for b in mf.blocks}
     _pred_phi_copies: dict[int, int] = {}
+    if pred_phi_copies_by_id:
+        for b in mf.blocks:
+            if b.mbb_id in pred_phi_copies_by_id:
+                _pred_phi_copies[id(b)] = pred_phi_copies_by_id[b.mbb_id]
     for _bi, _bb in enumerate(mf.blocks):
         for _mi in _bb.instrs:
             if _mi.opcode != "PHI":
@@ -1472,16 +1920,14 @@ def run_valhall_unspiller(mir_text: str) -> tuple[str, bool]:
                         _p_obj = _mbb_id_to_obj.get(int(_m_bb.group(1)))
                         if _p_obj is not None:
                             _pred_phi_copies[_p_obj] = _pred_phi_copies.get(_p_obj, 0) + 1
-    if "NoVRegs" in mf.properties:
-        if run_valhall_unspiller_pass(mf):
-            return format_mir(mf), True
-        return mir_text, False
 
-    # 0. MachineFunction::RenumberBlocks() + PHIElimination (before RegisterCoalescer/RA)
-    _renumber_blocks(mf)
-    phi_vregs = _eliminate_phis(mf)
-    _coalesce_phi_source_copies(mf, phi_vregs)
-    phi_coalesced_lanes = _coalesce_phi_subreg_copies(mf, phi_vregs)
+    phi_vregs: set[int] = set()
+    phi_coalesced_lanes: dict[int, dict[int, int]] = {}
+    if run_phi_elim:
+        _renumber_blocks(mf)
+        phi_vregs = _eliminate_phis(mf)
+        _coalesce_phi_source_copies(mf, phi_vregs)
+        phi_coalesced_lanes = _coalesce_phi_subreg_copies(mf, phi_vregs)
 
     # 1. Remove dead IMPLICIT_DEF / MOV_IMM_i32 / MOV_i32 (if unused)
     use_counts = _count_vreg_uses(mf)
@@ -1520,7 +1966,22 @@ def run_valhall_unspiller(mir_text: str) -> tuple[str, bool]:
                 and mi.defs[0].kind == "vreg"
                 and mi.uses[0].kind == "physreg"
             ):
-                vreg_to_phys[mi.defs[0].vreg] = mi.uses[0].text
+                if mi.defs[0].subreg:
+                    sp = _super_phys_for_subreg(mi.uses[0].text, mi.defs[0].subreg, mi.defs[0].reg_class)
+                    if sp is not None:
+                        vreg_to_phys[mi.defs[0].vreg] = sp
+                else:
+                    vreg_to_phys[mi.defs[0].vreg] = mi.uses[0].text
+            elif (
+                mi.opcode == "COPY"
+                and len(mi.defs) == 1
+                and len(mi.uses) == 1
+                and mi.defs[0].kind == "vreg"
+                and mi.defs[0].vreg is not None
+                and mi.defs[0].subreg
+                and mi.uses[0].kind == "vreg"
+            ):
+                reg_seqs.setdefault(mi.defs[0].vreg, []).append((mi.uses[0], mi.defs[0].subreg))
             elif (
                 mi.opcode == "COPY"
                 and len(mi.defs) == 1
@@ -1755,66 +2216,33 @@ def run_valhall_unspiller(mir_text: str) -> tuple[str, bool]:
             subslice_alias[dst_v] = (s0.vreg, "subreg_0_subreg_1")
             coalesced_reg_seqs.add(dst_v)
 
-    # 3b. Snapshot initial LLVM SlotIndexes before MachineScheduler (16 units/MI;
-    # REG_SEQUENCE expands to N COPYs in TwoAddressInstructionPass before SlotIndexes).
-    pre_sched_slot: dict[int, int] = {}
-    _pre_slot = 0
-    for bb in mf.blocks:
-        for mi in bb.instrs:
-            pre_sched_slot[id(mi)] = _pre_slot
-            if mi.opcode == "REG_SEQUENCE" and mi.defs and mi.defs[0].vreg is not None:
-                _pre_slot += 16 * max(1, len(reg_seqs.get(mi.defs[0].vreg, [])))
-            else:
-                _pre_slot += 16
-
-    # Pre-RA MachineScheduler (Valhall critical-path list scheduling)
-    schedule_pre_ra_function(mf)
-
-    # Model LLVM SlotIndexes::moveMachineInstr: unmoved instructions (LIS of original
-    # SlotIndexes per MBB) retain their original SlotIndex (preserving gaps from moved-out
-    # instructions), while moved instructions receive interpolated SlotIndexes between neighbors.
-    post_sched_slot: dict[int, float] = {}
-    for bb in mf.blocks:
-        seq = [(i, pre_sched_slot[id(mi)]) for i, mi in enumerate(bb.instrs) if id(mi) in pre_sched_slot]
-        if not seq:
-            continue
-        # Longest Increasing Subsequence (LIS) of original SlotIndexes
-        m_len = len(seq)
-        dp = [1] * m_len
-        prev_idx = [-1] * m_len
-        for i in range(m_len):
-            for j in range(i):
-                if seq[j][1] < seq[i][1] and dp[j] + 1 > dp[i]:
-                    dp[i] = dp[j] + 1
-                    prev_idx[i] = j
-        best_i = max(range(m_len), key=lambda k: dp[k])
-        in_lis: set[int] = set()
-        cur_k = best_i
-        while cur_k != -1:
-            in_lis.add(seq[cur_k][0])
-            cur_k = prev_idx[cur_k]
-        # Assign exact SlotIndex to LIS anchors, linearly interpolate moved runs between anchors
-        anchors = sorted(in_lis)
-        for a in anchors:
-            post_sched_slot[id(bb.instrs[a])] = float(pre_sched_slot[id(bb.instrs[a])])
-        # Fill non-LIS positions
-        for idx, mi in enumerate(bb.instrs):
-            if idx in in_lis:
-                continue
-            # Find nearest preceding and following anchor in bb
-            left_a = max((a for a in anchors if a < idx), default=None)
-            right_a = min((a for a in anchors if a > idx), default=None)
-            if left_a is not None and right_a is not None:
-                lv = float(pre_sched_slot[id(bb.instrs[left_a])])
-                rv = float(pre_sched_slot[id(bb.instrs[right_a])])
-                frac = (idx - left_a) / (right_a - left_a)
-                post_sched_slot[id(mi)] = lv + frac * (rv - lv)
-            elif left_a is not None:
-                post_sched_slot[id(mi)] = float(pre_sched_slot[id(bb.instrs[left_a])]) + 16.0 * (idx - left_a)
-            elif right_a is not None:
-                post_sched_slot[id(mi)] = float(pre_sched_slot[id(bb.instrs[right_a])]) - 16.0 * (right_a - idx)
-            else:
-                post_sched_slot[id(mi)] = float(pre_sched_slot.get(id(mi), 0))
+    # 3b. Snapshot initial LLVM SlotIndexes before MachineScheduler
+    if run_sched:
+        pre_sched_slot: dict[int, int] = {}
+        _pre_slot = 0
+        for bb in mf.blocks:
+            for mi in bb.instrs:
+                pre_sched_slot[id(mi)] = _pre_slot
+                if mi.opcode == "REG_SEQUENCE" and mi.defs and mi.defs[0].vreg is not None:
+                    _pre_slot += 16 * max(1, len(reg_seqs.get(mi.defs[0].vreg, [])))
+                else:
+                    _pre_slot += 16
+        schedule_pre_ra_function(mf)
+        post_sched_slot = _compute_post_sched_slots(mf, pre_sched_slot)
+    elif flat_post_slots is not None:
+        post_sched_slot = {}
+        _fi_idx = 0
+        for bb in mf.blocks:
+            for mi in bb.instrs:
+                post_sched_slot[id(mi)] = flat_post_slots[_fi_idx] if _fi_idx < len(flat_post_slots) else float(_fi_idx * 16)
+                _fi_idx += 1
+    else:
+        post_sched_slot = {}
+        _fi_idx = 0
+        for bb in mf.blocks:
+            for mi in bb.instrs:
+                post_sched_slot[id(mi)] = float(_fi_idx * 16)
+                _fi_idx += 1
 
     # 4. Build flattened instruction sequence (with positions) for live-interval analysis
     flat_instrs: list[tuple[int, int, MachineInstr]] = []
@@ -2437,7 +2865,20 @@ def run_valhall_unspiller(mir_text: str) -> tuple[str, bool]:
         if root_v in vreg_to_phys:
             vreg_to_phys[dst_v] = vreg_to_phys[root_v]
 
-    # 6. Rewrite instructions from vregs to physical registers
+    return vreg_to_phys, spilled_vregs, reg_seqs, coalesced_reg_seqs, implicit_defs
+
+
+def _rewrite_virt_regs_on_mf(
+    mf: MachineFunction,
+    vreg_to_phys: dict[int, str],
+    spilled_vregs: dict[int, tuple[int, str, int, int]],
+    reg_seqs: dict[int, list[tuple[MachineOperand, str]]],
+    coalesced_reg_seqs: set[int],
+    implicit_defs: set[int],
+    *,
+    add_novregs: bool = True,
+) -> None:
+    """Rewrite virtual registers to physical registers on `mf` (`VirtRegRewriter`)."""
     for bb in mf.blocks:
         rewritten: list[MachineInstr] = []
         for mi in bb.instrs:
@@ -2566,7 +3007,10 @@ def run_valhall_unspiller(mir_text: str) -> tuple[str, bool]:
         bb.instrs = rewritten
 
     # 7. Update function header, live-ins, and block liveins
-    mf.properties = "NoPHIs, TracksLiveness, NoVRegs, TiedOpsRewritten, TracksDebugUserValues"
+    if add_novregs:
+        mf.properties = "NoPHIs, TracksLiveness, NoVRegs, TiedOpsRewritten, TracksDebugUserValues"
+    else:
+        mf.properties = "NoPHIs, TracksLiveness, TiedOpsRewritten, TracksDebugUserValues"
     mf.live_ins = [(phys, None) for phys, _ in mf.live_ins]
     mf.vreg_classes.clear()
     if mf.blocks and mf.blocks[0].liveins:
@@ -2579,9 +3023,88 @@ def run_valhall_unspiller(mir_text: str) -> tuple[str, bool]:
     # 8. Mark `killed` flags on last-use physical registers
     _mark_killed_flags(mf, mark_implicits=False, super_reg_kill_barrier=True)
 
-    # 9. ValhallUnspiller (0x01fc1800): eliminate eligible block-local 16/32-bit spill slots
-    run_valhall_unspiller_pass(mf)
 
+def run_ra_greedy(mir_text: str) -> tuple[str, bool]:
+    """`RAGreedy` (`0x281e560`): greedy register allocation + InlineSpiller (keeps vregs until VirtRegRewriter)."""
+    mf = parse_mir(mir_text)
+    if "NoVRegs" in mf.properties:
+        return mir_text, False
+    h_in = hash(mir_text)
+    state = _run_greedy_ra_core(
+        mf,
+        run_phi_elim=False,
+        run_sched=False,
+        pred_phi_copies_by_id=_PHI_COPY_COUNT_CACHE.get(h_in),
+        flat_post_slots=_SCHED_SLOT_CACHE.get(h_in),
+    )
+    if "TracksDebugUserValues" not in mf.properties:
+        mf.properties = f"{mf.properties}, TracksDebugUserValues" if mf.properties else "TracksDebugUserValues"
+    out = format_mir(mf)
+    _RAGREEDY_STATE_CACHE[hash(out)] = state
+    return out, True
+
+
+def run_virt_reg_rewriter(mir_text: str) -> tuple[str, bool]:
+    """`VirtRegRewriter` (`0x2898110`): rewrite virtual registers to physical registers and mark `killed` flags."""
+    mf = parse_mir(mir_text)
+    if "NoVRegs" in mf.properties:
+        return mir_text, False
+    state = _RAGREEDY_STATE_CACHE.pop(hash(mir_text), None)
+    if state is None:
+        state = _run_greedy_ra_core(mf, run_phi_elim=False, run_sched=False)
+    vreg_to_phys, spilled_vregs, reg_seqs, coalesced_reg_seqs, implicit_defs = state
+    _rewrite_virt_regs_on_mf(
+        mf,
+        vreg_to_phys,
+        spilled_vregs,
+        reg_seqs,
+        coalesced_reg_seqs,
+        implicit_defs,
+        add_novregs=False,
+    )
+    return format_mir(mf), True
+
+
+def run_stack_slot_coloring(mir_text: str) -> tuple[str, bool]:
+    """`StackSlotColoring` (`0x28588f0`): finalize `NoVRegs` property and color non-overlapping spill slots."""
+    mf = parse_mir(mir_text)
+    if "NoVRegs" in mf.properties:
+        return mir_text, False
+    props = [p.strip() for p in mf.properties.split(",") if p.strip()]
+    if "TracksLiveness" in props:
+        idx = props.index("TracksLiveness") + 1
+        props.insert(idx, "NoVRegs")
+    else:
+        props.append("NoVRegs")
+    mf.properties = ", ".join(props)
+    return format_mir(mf), True
+
+
+def run_valhall_unspiller(mir_text: str) -> tuple[str, bool]:
+    """`ValhallUnspiller` (`0x01fc1800`): eliminate eligible block-local 16/32-bit spill slots.
+
+    When invoked on post-`StackSlotColoring` physical-register MIR (`NoVRegs` set), runs
+    only `ValhallUnspiller`. When invoked directly on SSA vreg MIR by legacy unit tests,
+    runs the full RA + rewrite + unspiller pipeline for backward compatibility.
+    """
+    mf = parse_mir(mir_text)
+    if "NoVRegs" in mf.properties:
+        if run_valhall_unspiller_pass(mf):
+            return format_mir(mf), True
+        return mir_text, False
+    vreg_to_phys, spilled_vregs, reg_seqs, coalesced_reg_seqs, implicit_defs = _run_greedy_ra_core(
+        mf, run_phi_elim=True, run_sched=True
+    )
+    _rewrite_virt_regs_on_mf(
+        mf,
+        vreg_to_phys,
+        spilled_vregs,
+        reg_seqs,
+        coalesced_reg_seqs,
+        implicit_defs,
+        add_novregs=True,
+    )
+    run_valhall_unspiller_pass(mf)
     return format_mir(mf), True
 
 
@@ -2879,14 +3402,26 @@ def _instr_use_halves(mi: MachineInstr) -> set[int]:
     return out
 
 
-def run_valhall_finalize(mir_text: str) -> tuple[str, bool]:
-    """Finalize Valhall MIR: post-RA schedule/rename, canonicalize subreg ops, assign scoreboard slots/waits, encode END."""
+def run_post_machine_scheduler(mir_text: str) -> tuple[str, bool]:
+    """`PostMachineScheduler` (`0x27d1690`): post-RA latency-hiding load hoist & anti-dep renaming."""
+    mf = parse_mir(mir_text)
+    if "NoVRegs" not in mf.properties:
+        return mir_text, False
+    before = format_mir(mf)
+    schedule_post_ra_and_rename(mf)
+    after = format_mir(mf)
+    return after, (after != before)
+
+
+def run_valhall_finalize(mir_text: str, *, bundled: bool = True) -> tuple[str, bool]:
+    """`ValhallFinalize` (`0x1e6b320`): canonicalize subreg ops, assign scoreboard slots/waits, encode END."""
     mf = parse_mir(mir_text)
     if "NoVRegs" not in mf.properties:
         return mir_text, False
 
-    # 0. Post-RA latency-hiding load hoist & anti-dep high-register renaming
-    schedule_post_ra_and_rename(mf)
+    if bundled:
+        # 0. Post-RA latency-hiding load hoist & anti-dep high-register renaming
+        schedule_post_ra_and_rename(mf)
 
     # Track whether ATEST is immediately followed by BLEND_FRAG_TERM_ (probe_07)
     # vs followed by more shader work (cs_atest / cs_discard, which emit NOP 87041).

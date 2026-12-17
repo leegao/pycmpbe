@@ -4,13 +4,13 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Callable, Optional
 
-from mali_r54p3_cmpbe.llvm_passes.dce_gvn import run_dce_pass, run_adce_pass, run_gvn_pass
+from mali_r54p3_cmpbe.llvm_passes.dce_gvn import run_dce_pass, run_adce_pass, run_gvn_pass, run_mali_pre
 from mali_r54p3_cmpbe.llvm_passes.index_alloc import run_mali_index_allocation
 from mali_r54p3_cmpbe.llvm_passes.invariant_contract import run_mali_invariant_contract
 from mali_r54p3_cmpbe.llvm_passes.lsv import run_mali_load_store_vectorizer
 from mali_r54p3_cmpbe.llvm_passes.mali_ic import run_mali_ic
 from mali_r54p3_cmpbe.llvm_passes.optimize_node import run_mali_optimize_node
-from mali_r54p3_cmpbe.llvm_passes.pilot_shader import run_mali_pilot_shader
+from mali_r54p3_cmpbe.llvm_passes.pilot_shader import run_mali_pilot_shader, run_mali_range_optimize
 from mali_r54p3_cmpbe.llvm_passes.scalarizer import run_mali_scalarizer
 from mali_r54p3_cmpbe.llvm_passes.simplifycfg import run_mali_simplifycfg
 from mali_r54p3_cmpbe.llvm_passes.mali_aux_passes import (
@@ -20,6 +20,7 @@ from mali_r54p3_cmpbe.llvm_passes.mali_aux_passes import (
     run_jump_threading,
     run_loop_unroll_and_indvars,
     run_mali_alpha_info,
+    run_mali_find_best_block,
     run_mali_find_best_block_fragment,
     run_mali_increase_alignment,
     run_mali_optimize_barrier,
@@ -387,74 +388,127 @@ def _noop_pass(ir_text: str) -> tuple[str, bool]:
     return ir_text, False
 
 
+def _run_simplifycfg_pass(ir_text: str) -> tuple[str, bool]:
+    """LLVM SimplifyCFGPass (`0x2928990`): simplify CFG without Mali-specific hoisting."""
+    return run_mali_simplifycfg(ir_text, allow_hoist=False)
+
+
+def _run_indvar_simplify_pass(ir_text: str) -> tuple[str, bool]:
+    """LLVM IndVarSimplifyPass (`0x29b0...`): IV canonicalization + LFTR + preheader-to-exit sink."""
+    ir_out, ch1 = run_loop_unroll_and_indvars(ir_text)
+    ir_out, ch2 = run_mali_indvar_simplify(ir_out)
+    return ir_out, (ch1 or ch2)
+
+
 # Canonical r54p3 NewPM pass order after DummyModulePass Entry
 DEFAULT_NEWPM_PASS_ORDER: tuple[str, ...] = (
+    "MaliExpandLibCallsEarly",
+    "MaliMemDeps",
     "mali-simplifycfg",
     "MaliScalarizer",
     "DCEPass",
+    "MaliPRE",
     "GVNPass",
+    "MaliInvariantContract",
+    "MaliRemoveFastMathFlags",
     "MaliTexGatherOptimize",
     "MaliOptimizeNode",
     "MaliIC",
     "mali-simplifycfg",
+    "SeparateConstOffsetFromGEPPass",
     "GVNPass",
     "mali-loop-schedule",
+    "IndVarSimplifyPass",
+    "LICMPass",
+    "LoopDeletionPass",
     "LoopUnrollPass",
+    "MaliTripcountTracking",
+    "SimplifyCFGPass",
     "MaliIC",
     "EarlyCSEPass",
+    "MaliRangeOptimize",
     "MaliPilotShader",
     "MaliIDVSVariants",
     "MaliDeadVectorElementRemoval",
+    "SROAPass",
     "mali-simplifycfg",
     "ADCEPass",
     "MaliIndexAllocation",
     "mali-sink-eos-intrinsics",
     "mali-expand-lib-calls",
     "mali-simplifycfg",
+    "MaliFindBestBlock",
+    "DSEPass",
     "MaliUniformAllocation",
     "MaliLoadStoreVectorizer",
+    "MaliIncreaseAlignment",
     "MaliIC",
+    "SROAPass",
+    "JumpThreadingPass",
+    "MaliOptimizeBarrier",
     "MaliOptimizeNode",
     "mali-latesimplifycfg",
+    "ValhallSIMDConv",
     "DCEPass",
     "MaliSplitSelects",
     "SLPVectorizerPass",
 )
 
+def _run_mali_find_best_block_fragment(ir_text: str) -> tuple[str, bool]:
+    """Run MaliFindBestBlockFragment: pre-UA best-block placement + atest/pure-arith hoisting."""
+    ir1, ch1 = run_mali_find_best_block(ir_text)
+    ir2, ch2 = run_mali_hoist_atest(ir1)
+    return ir2, (ch1 or ch2)
+
+
 NEWPM_PASS_REGISTRY: dict[str, NewPMPassFn] = {
+    "MaliExpandLibCallsEarly": _noop_pass,
+    "MaliMemDeps": _noop_pass,
     "mali-simplifycfg": run_mali_simplifycfg,
     "mali-latesimplifycfg": run_mali_simplifycfg,
     "MaliScalarizer": run_mali_scalarizer,
     "DCEPass": run_dce_pass,
     "ADCEPass": run_adce_pass,
+    "MaliPRE": run_mali_pre,
     "GVNPass": run_gvn_pass,
     "EarlyCSEPass": lambda ir: run_gvn_pass(ir, block_scan_limit=None),
-    # Upstream runs MaliInvariantContract right before MaliTexGatherOptimize
-    # without a separate oracle dump hook, so its IR changes surface here.
-    "MaliTexGatherOptimize": run_mali_invariant_contract,
+    "MaliInvariantContract": run_mali_invariant_contract,
+    "MaliRemoveFastMathFlags": _noop_pass,
+    "MaliTexGatherOptimize": _noop_pass,
     "MaliOptimizeNode": run_mali_optimize_node,
     "MaliIC": run_mali_ic,
+    "SeparateConstOffsetFromGEPPass": _noop_pass,
+    "MaliOptimizeDiscard": _noop_pass,
     "mali-loop-schedule": _run_mali_loop_schedule,
-    "LoopUnrollPass": run_loop_unroll_and_indvars,
+    "IndVarSimplifyPass": _run_indvar_simplify_pass,
+    "LICMPass": lambda ir: run_loop_unroll_and_indvars(ir, mode="licm"),
+    "LoopDeletionPass": _noop_pass,
+    "LoopUnrollPass": lambda ir: run_loop_unroll_and_indvars(ir, mode="unroll"),
+    "MaliTripcountTracking": _noop_pass,
+    "SimplifyCFGPass": _run_simplifycfg_pass,
+    "MaliRangeOptimize": run_mali_range_optimize,
     "MaliPilotShader": run_mali_pilot_shader,
     "MaliIDVSVariants": _noop_pass,
     "MaliDeadVectorElementRemoval": _noop_pass,
+    "SROAPass": _noop_pass,
     "MaliIndexAllocation": run_mali_index_allocation,
     "mali-sink-eos-intrinsics": _run_mali_sink_eos_intrinsics,
     "mali-expand-lib-calls": _noop_pass,
+    "MaliFindBestBlock": run_mali_find_best_block,
+    "MaliFindBestBlockFragment": _run_mali_find_best_block_fragment,
+    "DSEPass": run_eliminate_dead_stores,
     "MaliUniformAllocation": run_mali_uniform_allocation,
     "MaliLoadStoreVectorizer": run_mali_load_store_vectorizer,
+    "MaliIncreaseAlignment": run_mali_increase_alignment,
+    "JumpThreadingPass": run_jump_threading,
+    "MaliOptimizeBarrier": run_mali_optimize_barrier,
+    "ValhallSIMDConv": run_valhall_simd_conv,
     "MaliSplitSelects": _noop_pass,
     "SLPVectorizerPass": _noop_pass,
-    "MaliIncreaseAlignment": run_mali_increase_alignment,
-    "DSEPass": run_eliminate_dead_stores,
-    "JumpThreadingPass": run_jump_threading,
+    "SinkingPass": lambda ir: run_loop_unroll_and_indvars(ir, mode="sink"),
     "MaliPerFragment": run_mali_per_fragment,
     "ValhallPromotePrecision": run_valhall_promote_precision,
-    "MaliFindBestBlockFragment": run_mali_find_best_block_fragment,
-    "ValhallSIMDConv": run_valhall_simd_conv,
     "MaliAlphaInfo": run_mali_alpha_info,
-    "MaliOptimizeBarrier": run_mali_optimize_barrier,
 }
 
 
@@ -491,28 +545,56 @@ def run_newpm_pipeline(
         else:
             stop_name = stop_at
 
+    has_jt = "JumpThreadingPass" in seq
+    has_dse = "DSEPass" in seq
+    has_scfg = "SimplifyCFGPass" in seq
+    has_indvars = "IndVarSimplifyPass" in seq
+    has_licm = "LICMPass" in seq
+    has_inv_contract = "MaliInvariantContract" in seq
+    has_range_opt = "MaliRangeOptimize" in seq
+    has_fbb = ("MaliFindBestBlock" in seq) or ("MaliFindBestBlockFragment" in seq)
+    has_mali_pre = "MaliPRE" in seq
+
     for pname in seq:
         occ = occ_counts.get(pname, 0) + 1
         occ_counts[pname] = occ
-        if pname == "MaliOptimizeNode" and occ_counts.get("MaliLoadStoreVectorizer", 0) >= 1:
+        if pname == "MaliOptimizeNode" and occ_counts.get("MaliLoadStoreVectorizer", 0) >= 1 and not has_jt:
             cur_ir, _jt_ch = run_jump_threading(cur_ir)
-        elif pname == "MaliOptimizeNode" and occ == 2:
+        elif pname == "MaliOptimizeNode" and occ == 2 and not has_scfg and not has_indvars:
             cur_ir, _jt_ch = run_mali_simplifycfg(cur_ir, allow_speculate=False)
             cur_ir, _iv_ch = run_mali_indvar_simplify(cur_ir)
             _jt_ch = _jt_ch or _iv_ch
-        elif pname == "GVNPass" and occ == 2:
+        elif pname == "GVNPass" and occ == 2 and not has_dse:
             cur_ir, _jt_ch = run_eliminate_dead_stores(cur_ir)
-        elif pname == "MaliIC" and occ == 2:
+        elif pname == "MaliIC" and occ == 2 and not has_scfg:
             cur_ir, _jt_ch = run_mali_simplifycfg(cur_ir)
-        elif pname == "MaliPilotShader" and occ == 1 and occ_counts.get("LoopUnrollPass", 0) >= 1 and occ_counts.get("MaliIC", 0) < 2:
+        elif pname == "MaliPilotShader" and occ == 1 and occ_counts.get("LoopUnrollPass", 0) >= 1 and occ_counts.get("MaliIC", 0) < 2 and not has_scfg:
             cur_ir, _jt_ch = run_mali_simplifycfg(cur_ir, allow_hoist=False)
-        elif pname == "MaliUniformAllocation":
+        elif pname == "MaliUniformAllocation" and not has_fbb:
             cur_ir, _jt_ch = run_mali_hoist_atest(cur_ir)
         else:
             _jt_ch = False
         fn = NEWPM_PASS_REGISTRY.get(pname, _noop_pass)
         if pname == "MaliIC":
             cur_ir, changed = run_mali_ic(cur_ir, after_pilot=occ_counts.get("MaliPilotShader", 0) >= 1)
+        elif pname == "MaliTexGatherOptimize" and not has_inv_contract:
+            cur_ir, changed = run_mali_invariant_contract(cur_ir)
+        elif pname == "IndVarSimplifyPass" and has_licm:
+            cur_ir, changed = run_loop_unroll_and_indvars(cur_ir, mode="indvars", loop_index=occ - 1)
+        elif pname == "LICMPass":
+            cur_ir, changed = run_loop_unroll_and_indvars(cur_ir, mode="licm", loop_index=occ - 1)
+        elif pname == "LoopUnrollPass" and not has_indvars:
+            cur_ir, changed = run_loop_unroll_and_indvars(cur_ir)
+        elif pname == "LoopUnrollPass" and has_indvars:
+            cur_ir, ch_u = run_loop_unroll_and_indvars(cur_ir, mode="unroll")
+            cur_ir, ch_m = run_mali_indvar_simplify(cur_ir)
+            changed = ch_u or ch_m
+        elif pname == "MaliPilotShader" and has_range_opt:
+            cur_ir, changed = run_mali_pilot_shader(cur_ir, bundled=False)
+        elif pname == "MaliUniformAllocation" and has_fbb:
+            cur_ir, changed = run_mali_uniform_allocation(cur_ir, bundled=False)
+        elif pname == "GVNPass" and has_mali_pre:
+            cur_ir, changed = run_gvn_pass(cur_ir, run_pre=False)
         else:
             cur_ir, changed = fn(cur_ir)
         changed = changed or _jt_ch

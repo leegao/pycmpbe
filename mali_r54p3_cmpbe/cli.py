@@ -19,7 +19,7 @@ from mali_r54p3_cmpbe.config import CompilerConfig
 from mali_r54p3_cmpbe.ir import LIRModule
 from mali_r54p3_cmpbe.lir2llvm import Lir2LlvmLowerer, annotate_lir_from_spirv, normalize_llvm_body
 from mali_r54p3_cmpbe.llvm_passes.pipeline import NEWPM_PASS_REGISTRY, run_newpm_pipeline
-from mali_r54p3_cmpbe.mir_passes.pipeline import run_mir_pipeline
+from mali_r54p3_cmpbe.mir_passes.pipeline import VALHALL_MIR_PASS_REGISTRY, run_mir_pipeline
 from mali_r54p3_cmpbe.registry import PASS_REGISTRY
 from mali_r54p3_cmpbe.schedules import PassSnapshot, run_full_lir_pipeline
 from mali_r54p3_cmpbe.spirv.parser import SpirvModule, parse_spirv_file
@@ -116,6 +116,9 @@ ORACLE_PASS_CATALOG: dict[str, list[tuple[str, str]]] = {
         ("mali-sink-eos-intrinsics", "0x02f736d0"),
         ("mali-expand-lib-calls", "0x02f73710"),
         ("MaliUniformAllocation", "0x02f737d0"),
+        ("MaliExpandLibCallsEarly", "0x02f72f90"),
+        ("MaliMemDeps", "0x02f72fd0"),
+        ("MaliOptimizeBarrier", "0x02f73890"),
     ],
     "NewPM(Function)": [
         ("MaliTexGatherOptimize", "0x02f73290"),
@@ -131,6 +134,21 @@ ORACLE_PASS_CATALOG: dict[str, list[tuple[str, str]]] = {
         ("ValhallTexLowering", "0x02f741b0"),
         ("MaliSplitSelects", "0x02f73950"),
         ("ValhallPreISel", "0x02f74330"),
+        ("MaliRemoveFastMathFlags", "0x02f73250"),
+        ("MaliRangeOptimize", "0x02f73550"),
+        ("MaliIncreaseAlignment", "0x02f73850"),
+        ("ValhallSIMDConv", "0x02f73910"),
+        ("MaliInvariantContract", "0x02f73210"),
+        ("MaliFindBestBlock", "0x02f73790"),
+        ("MaliFindBestBlockFragment", "0x02f73750"),
+        ("JumpThreadingPass", "0x02f7b6c0"),
+        ("SinkingPass", "0x02f78c38"),
+        ("SimplifyCFGPass", "0x02f7b000"),
+        ("MaliPRE", "0x02f731d0"),
+        ("SeparateConstOffsetFromGEPPass", "0x02f78bf8"),
+        ("MaliTripcountTracking", "0x02f734d0"),
+        ("SROAPass", "0x02f7af80"),
+        ("DSEPass", "0x02f7b940"),
         ("DCEPass", "0x02f77cb8"),
         ("GVNPass", "0x02f7b8c0"),
         ("SLPVectorizerPass", "0x02f7c480"),
@@ -138,87 +156,95 @@ ORACLE_PASS_CATALOG: dict[str, list[tuple[str, str]]] = {
         ("EarlyCSEPass", "0x02f7afc0"),
         ("ADCEPass", "0x02f7b540"),
     ],
+    "NewPM(Loop)": [
+        ("IndVarSimplifyPass", "0x02f7b2c0"),
+        ("LICMPass", "0x02f7b180"),
+        ("LoopDeletionPass", "0x02f7b300"),
+    ],
     "Valhall-MIR": [
         ("ValhallDAGToDAGISel", "0x02f74660"),
+        ("FinalizeISel", "0x02f8a8c0"),
+        ("ValhallPilotOffset", "0x02f71a88"),
+        ("ValhallQuadDivergentTex", "0x02f71f18"),
+        ("MachineBlockPlacement", "0x02f8b958"),
+        ("TailDuplicateBase", "0x02f8e250"),
+        ("TailDuplicateBase", "0x02f8e318"),
+        ("OptimizePHIs", "0x02f8cf28"),
+        ("StackColoring", "0x02f8e0c0"),
+        ("LocalStackSlotPass", "0x02f8b658"),
+        ("DeadMachineInstructionElim", "0x02f8a5a0"),
+        ("MaliVRegLiveOverLoops", "0x02f8cd98"),
+        ("MachineLICMBase", "0x02f8be88"),
+        ("ValhallTruncateImmediates", "0x02f75080"),
+        ("MachineCSE", "0x02f8bad8"),
+        ("PeepholeOptimizer", "0x02f8d0b8"),
+        ("MaliRemoveKillFlag", "0x02f86a40"),
         ("ValhallTexCombine", "0x02f74f10"),
         ("ValhallMachineOptimizeNode", "0x02f71830"),
+        ("MachineSinking", "0x02f8cc08"),
         ("ValhallAllocateFAU", "0x02f6f8a8"),
         ("ValhallConstCSE", "0x02f6fce0"),
         ("ValhallOptimizeRegSequence", "0x02f718f8"),
         ("ValhallPropagateOutputModifiers", "0x02f703e8"),
         ("ValhallPropagateInputModifiers", "0x02f70320"),
         ("ValhallPeepholeOptimizer", "0x02f719c0"),
+        ("MaliPreRegAlloc", "0x02f87088"),
         ("ValhallSmallConstantPropagation", "0x02f72300"),
+        ("ValhallProcessImplicitDefs", "0x02f71e50"),
         ("ValhallGlobalConstProp", "0x02f70258"),
         ("ValhallExpandBlend", "0x02f6ff38"),
+        ("ValhallUpdateMode", "0x02f75210"),
         ("ValhallBreakLiveRange", "0x02f6fb50"),
         ("ValhallCreateImmSequence", "0x02f6fe70"),
+        ("DetectDeadLanes", "0x02f8a668"),
+        ("ProcessImplicitDefs", "0x02f8d318"),
+        ("UnreachableMachineBlockElim", "0x02f90080"),
+        ("PHIElimination", "0x02f8cff0"),
+        ("TwoAddressInstructionPass", "0x02f8ff10"),
+        ("LiveIntervals", "0x02f8b2a8"),
+        ("RegisterCoalescer", "0x02f8d9e8"),
+        ("RenameIndependentSubregs", "0x02f8dbd8"),
+        ("MachineScheduler", "0x02f8c698"),
+        ("MachineScheduler", "0x02f8c7a0"),
+        ("RAGreedy", "0x02f8d730"),
+        ("VirtRegRewriter", "0x02f90210"),
+        ("StackSlotColoring", "0x02f8e188"),
         ("ValhallUnspiller", "0x02f75148"),
         ("ValhallSIMDStateSaveRestore", "0x02f71fe0"),
+        ("PostRAMachineSinking", "0x02f8ccd0"),
         ("ValhallPostRALICM", "0x02f71b50"),
+        ("ShrinkWrap", "0x02f8de20"),
+        ("PEI", "0x02f8d4b0"),
+        ("ValhallSpillVectorizer", "0x02f723c8"),
+        ("TailDuplicateBase", "0x02f8e250"),
+        ("TailDuplicateBase", "0x02f8e318"),
+        ("MachineCopyPropagation", "0x02f8bba0"),
+        ("ExpandPostRA", "0x02f8a7f8"),
         ("ValhallInstructionPatcher", "0x02f71460"),
         ("ValhallPostRAOptimizeNode", "0x02f71c18"),
+        ("BranchFolderPass", "0x02f8a228"),
+        ("ValhallSingleBackEdge", "0x02f72170"),
         ("ValhallConvergence", "0x02f6fda8"),
+        ("ValhallLegalizeEmptyBlocks", "0x02f71768"),
+        ("ValhallPreAntiDepSched", "0x02f71ce0"),
+        ("PostMachineScheduler", "0x02f8c8a0"),
+        ("MaliFIElimination", "0x02f8d3e0"),
         ("ValhallExpandViewportTransform", "0x02f70000"),
+        ("ValhallFixedWaits", "0x02f752d8"),
+        ("ValhallClauseDepAnalysis", "0x02f6fc18"),
         ("ValhallFinalize", "0x02f700c8"),
+        ("ValhallStaticInstrCount", "0x02f72558"),
     ],
 }
 
 IMPLEMENTED_LIR_PASSES: set[str] = set(PASS_REGISTRY.keys())
 IMPLEMENTED_LIR2LLVM_PASSES: set[str] = {"DummyModulePass", "lir2llvm"}
-IMPLEMENTED_NEWPM_PASSES: set[str] = {
-    "mali-simplifycfg",
-    "mali-latesimplifycfg",
-    "MaliScalarizer",
-    "DCEPass",
-    "ADCEPass",
-    "GVNPass",
-    "EarlyCSEPass",
-    "MaliTexGatherOptimize",
-    "MaliOptimizeNode",
-    "MaliIC",
-    "MaliOptimizeDiscard",
-    "SLPVectorizerPass",
-    "mali-loop-schedule",
-    "LoopUnrollPass",
-    "MaliPilotShader",
-    "MaliIDVSVariants",
-    "MaliDeadVectorElementRemoval",
-    "MaliIndexAllocation",
-    "mali-sink-eos-intrinsics",
-    "mali-expand-lib-calls",
-    "MaliUniformAllocation",
-    "MaliLoadStoreVectorizer",
-    "MaliSplitSelects",
-}
+IMPLEMENTED_NEWPM_PASSES: set[str] = set(NEWPM_PASS_REGISTRY.keys())
 ALL_MIR_PASSES: set[str] = {name for name, _ in ORACLE_PASS_CATALOG["Valhall-MIR"]}
-IMPLEMENTED_MIR_PASSES: set[str] = {
-    "ValhallDAGToDAGISel",
-    "ValhallTexCombine",
-    "ValhallMachineOptimizeNode",
-    "ValhallAllocateFAU",
-    "ValhallConstCSE",
-    "ValhallOptimizeRegSequence",
-    "ValhallPropagateOutputModifiers",
-    "ValhallPropagateInputModifiers",
-    "ValhallPeepholeOptimizer",
-    "ValhallSmallConstantPropagation",
-    "ValhallGlobalConstProp",
-    "ValhallExpandBlend",
-    "ValhallBreakLiveRange",
-    "ValhallCreateImmSequence",
-    "ValhallUnspiller",
-    "ValhallSIMDStateSaveRestore",
-    "ValhallPostRALICM",
-    "ValhallInstructionPatcher",
-    "ValhallPostRAOptimizeNode",
-    "ValhallConvergence",
-    "ValhallExpandViewportTransform",
-    "ValhallFinalize",
-}
+IMPLEMENTED_MIR_PASSES: set[str] = set(VALHALL_MIR_PASS_REGISTRY.keys())
 UNIMPLEMENTED_PASS_STAGE: dict[str, str] = {
     name: stage
-    for stage in ("NewPM(Module)", "NewPM(Function)", "Valhall-MIR")
+    for stage in ("NewPM(Module)", "NewPM(Function)", "NewPM(Loop)", "Valhall-MIR")
     for name, _ in ORACLE_PASS_CATALOG[stage]
     if name not in IMPLEMENTED_NEWPM_PASSES and name not in IMPLEMENTED_MIR_PASSES
 }
@@ -365,7 +391,7 @@ def format_list_passes() -> str:
         lines.append("")
         lines.append(f"[{section}]")
         for name, rva in entries:
-            status = "" if (name in IMPLEMENTED_LIR_PASSES or name in IMPLEMENTED_LIR2LLVM_PASSES) else " [unimplemented]"
+            status = "" if (name in IMPLEMENTED_LIR_PASSES or name in IMPLEMENTED_LIR2LLVM_PASSES or name in IMPLEMENTED_NEWPM_PASSES or name in IMPLEMENTED_MIR_PASSES) else " [unimplemented]"
             lines.append(f"  {name} (slot_rva={rva}){status}")
     return "\n".join(lines) + "\n"
 
@@ -851,7 +877,7 @@ def compare_waterfall(
         if _occ_s.isdigit():
             start_occ = int(_occ_s)
 
-    if start_base == "DummyModulePass":
+    if start_base in ("DummyModulePass", "newpm"):
         report = WaterfallReport(shader=os.path.basename(spirv_path), stage=resolved_stage)
         if ores.llvm_ir is not None and want_newpm and ores.newpm_dumps:
             newpm_seq = [d.pass_name for d in ores.newpm_dumps]
