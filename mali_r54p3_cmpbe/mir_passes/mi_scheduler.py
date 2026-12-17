@@ -467,7 +467,7 @@ def _schedule_region_pre_ra(instrs: list[MachineInstr], *, has_blend_term: bool 
             and not has_any_ready_deep
         ):
             chain_bonus = max(chain_bonus, 1)
-        if (has_discard_or_atest and not has_tex_sched) or has_mem_store:
+        if (has_discard_or_atest and not has_tex_sched) or (has_mem_store and not has_discard_or_atest):
             base_h = height[idx] if (height[idx] >= 16 or (height[idx] >= 4 and not mi.opcode.startswith(("FADD_", "FMUL_", "FMA_")) and not (has_discard_or_atest and mi.opcode.startswith("LD_PKA_")))) else 0
         elif has_blend_term:
             # ValhallPreRASchedulingStrategy::customTryCandidate (0x1fa0290, lines 144-162):

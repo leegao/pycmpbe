@@ -27,6 +27,7 @@ from mali_r54p3_cmpbe.mir_passes.mir_ir import (
     format_mir,
     parse_mir,
 )
+from mali_r54p3_cmpbe.mir_passes.valhall_unspiller import run_valhall_unspiller_pass
 
 # ---------------------------------------------------------------------------
 # Valhall 9-bit packed MIR modifier codec
@@ -1471,6 +1472,8 @@ def run_valhall_unspiller(mir_text: str) -> tuple[str, bool]:
                         if _p_obj is not None:
                             _pred_phi_copies[_p_obj] = _pred_phi_copies.get(_p_obj, 0) + 1
     if "NoVRegs" in mf.properties:
+        if run_valhall_unspiller_pass(mf):
+            return format_mir(mf), True
         return mir_text, False
 
     # 0. MachineFunction::RenumberBlocks() + PHIElimination (before RegisterCoalescer/RA)
@@ -1711,7 +1714,7 @@ def run_valhall_unspiller(mir_text: str) -> tuple[str, bool]:
     for dst_v in tex_noconv_coords:
         if dst_v in reg_seqs and dst_v not in coalesced_reg_seqs and len(reg_seqs[dst_v]) == 2:
             (s0, sub0), (s1, sub1) = reg_seqs[dst_v]
-            if sub0 == "subreg_0" and sub1 == "subreg_1" and s0.vreg is not None and s1.vreg is not None:
+            if sub0 == "subreg_0" and sub1 == "subreg_1" and s0.vreg is not None and s1.vreg is not None and s0.vreg != s1.vreg and not s0.subreg and not s1.subreg:
                 vreg_to_phys[dst_v] = "$d1"
                 vreg_hints[s0.vreg] = "$r2"
                 vreg_hints[s1.vreg] = "$r3"
@@ -2469,6 +2472,9 @@ def run_valhall_unspiller(mir_text: str) -> tuple[str, bool]:
 
     # 8. Mark `killed` flags on last-use physical registers
     _mark_killed_flags(mf, mark_implicits=False, super_reg_kill_barrier=True)
+
+    # 9. ValhallUnspiller (0x01fc1800): eliminate eligible block-local 16/32-bit spill slots
+    run_valhall_unspiller_pass(mf)
 
     return format_mir(mf), True
 

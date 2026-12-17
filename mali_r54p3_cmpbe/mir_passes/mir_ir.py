@@ -151,12 +151,33 @@ class MachineBasicBlock:
 
 
 @dataclass
+class FrameObject:
+    """Stack frame object (`fi#k`) in a Valhall MachineFunction."""
+
+    index: int
+    size: int  # -1 represents a dead stack object (`fi#k: dead`)
+    align: int = 4
+    location: str = "[SP]"
+    is_spill_slot: bool = True
+
+    @property
+    def is_dead(self) -> bool:
+        return self.size < 0
+
+    def format(self) -> str:
+        if self.is_dead:
+            return f"  fi#{self.index}: dead"
+        return f"  fi#{self.index}: size={self.size}, align={self.align}, at location {self.location}"
+
+
+@dataclass
 class MachineFunction:
     """Valhall MachineFunction in LLVM MIR format."""
 
     name: str = "__start"
     properties: str = "IsSSA, TracksLiveness"
     live_ins: list[tuple[str, Optional[int]]] = field(default_factory=list)  # [("$r60", 0), ...]
+    frame_objects: list[FrameObject] = field(default_factory=list)
     extra_header_lines: list[str] = field(default_factory=list)
     blocks: list[MachineBasicBlock] = field(default_factory=list)
     vreg_classes: dict[int, str] = field(default_factory=dict)
@@ -178,6 +199,10 @@ class MachineFunction:
 
     def format(self) -> str:
         lines: list[str] = [f"# Machine code for function {self.name}: {self.properties}"]
+        if self.frame_objects:
+            lines.append("Frame Objects:")
+            for fo in self.frame_objects:
+                lines.append(fo.format())
         for extra in self.extra_header_lines:
             lines.append(extra)
         if self.live_ins:
@@ -194,6 +219,8 @@ class MachineFunction:
 
 
 _FUNC_HDR_RE = re.compile(r"^# Machine code for function ([^:]+):\s*(.*)$")
+_FI_LIVE_RE = re.compile(r"^fi#(\d+):\s*size=(\d+),\s*align=(\d+),\s*at location\s+(.+)$")
+_FI_DEAD_RE = re.compile(r"^fi#(\d+):\s*dead$")
 _BB_HDR_RE = re.compile(r"^bb\.(\d+)(?:\s+\(([^)]+)\))?(?:\s+(.*))?:$")
 _VREG_OP_RE = re.compile(r"^%(\d+)(?:\.([A-Za-z0-9_]+))?(?::([A-Za-z0-9_]+))?$")
 _INT_RE = re.compile(r"^-?\d+$")
@@ -337,6 +364,26 @@ def parse_mir(mir_text: str) -> MachineFunction:
             mf.blocks.append(cur_bb)
             continue
         if cur_bb is None:
+            stripped_hdr = line.strip()
+            if stripped_hdr == "Frame Objects:":
+                continue
+            m_fi = _FI_LIVE_RE.match(stripped_hdr)
+            if m_fi:
+                mf.frame_objects.append(
+                    FrameObject(
+                        index=int(m_fi.group(1)),
+                        size=int(m_fi.group(2)),
+                        align=int(m_fi.group(3)),
+                        location=m_fi.group(4).strip(),
+                    )
+                )
+                continue
+            m_fid = _FI_DEAD_RE.match(stripped_hdr)
+            if m_fid:
+                mf.frame_objects.append(
+                    FrameObject(index=int(m_fid.group(1)), size=-1)
+                )
+                continue
             mf.extra_header_lines.append(line)
             continue
         stripped = line.strip()
