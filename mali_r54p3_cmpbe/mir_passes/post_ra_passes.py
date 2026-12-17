@@ -864,15 +864,14 @@ def _populate_non_entry_liveins(mf: MachineFunction) -> None:
             return (_PREFIX_ORDER.get(parsed[0], 9), parsed[1])
         return (9, 0)
 
+    # First compute per-block super-register owners from direct upward-exposed uses,
+    # then propagate backward through live-through blocks (e.g. MRT blend-call blocks).
+    block_owners: dict[int, dict[int, str]] = {}
+    block_defs: dict[int, set[int]] = {}
     for bb in mf.blocks[1:]:
         bid = bb.mbb_id
         li_halves = live_in[bid]
-        if not li_halves:
-            continue
         owners = dict(entry_owner[bid])
-        # If this block directly uses a super-register ($q/$p/$d/$t), any halves that are
-        # upward-exposed (live-in and not redefined earlier in `bb`) belong to that super-register
-        # container (matches VirtRegRewriter::addMBBLiveIns on partial/full PHI & REG_SEQUENCE joins).
         def_in_bb: set[int] = set()
         for mi in bb.instrs:
             for u in mi.uses:
@@ -894,6 +893,33 @@ def _populate_non_entry_liveins(mf: MachineFunction) -> None:
                 if u.kind == "physreg" and u.is_implicit_def:
                     base_u, _ = _strip_tied_suffix(u.text)
                     def_in_bb |= phys_covered_halves(base_u)
+        block_owners[bid] = owners
+        block_defs[bid] = def_in_bb
+
+    changed_own = True
+    while changed_own:
+        changed_own = False
+        for bb in reversed(mf.blocks[1:]):
+            bid = bb.mbb_id
+            li_halves = live_in[bid]
+            owners = block_owners[bid]
+            def_in_bb = block_defs[bid]
+            for sid in succ_ids.get(bid, []):
+                s_owners = block_owners.get(sid)
+                if not s_owners:
+                    continue
+                for h, s_own in s_owners.items():
+                    if h in li_halves and h not in def_in_bb:
+                        if h not in owners or _reg_width(s_own) > _reg_width(owners[h]):
+                            owners[h] = s_own
+                            changed_own = True
+
+    for bb in mf.blocks[1:]:
+        bid = bb.mbb_id
+        li_halves = live_in[bid]
+        if not li_halves:
+            continue
+        owners = block_owners[bid]
         by_owner: dict[str, set[int]] = {}
         for h in li_halves:
             own = owners.get(h)
@@ -1428,15 +1454,9 @@ def run_valhall_unspiller(mir_text: str) -> tuple[str, bool]:
     physical-register MIR.
     """
     mf = parse_mir(mir_text)
-    if "NoVRegs" in mf.properties:
-        return mir_text, False
-
-    # 0. MachineFunction::RenumberBlocks() + PHIElimination (before RegisterCoalescer/RA)
-    _renumber_blocks(mf)
-    phi_vregs = _eliminate_phis(mf)
-    _coalesce_phi_source_copies(mf, phi_vregs)
     # Count incoming PHI copies per predecessor block (PHIElimination inserts one COPY
     # per PHI in each successor block before LiveIntervals builds SlotIndexes).
+    _mbb_id_to_obj = {b.mbb_id: id(b) for b in mf.blocks}
     _pred_phi_copies: dict[int, int] = {}
     for _bi, _bb in enumerate(mf.blocks):
         for _mi in _bb.instrs:
@@ -1447,8 +1467,16 @@ def run_valhall_unspiller(mir_text: str) -> tuple[str, bool]:
                 if _bu.kind == "mbb":
                     _m_bb = re.search(r"bb\.(\d+)", _bu.text)
                     if _m_bb:
-                        _pbi = int(_m_bb.group(1))
-                        _pred_phi_copies[_pbi] = _pred_phi_copies.get(_pbi, 0) + 1
+                        _p_obj = _mbb_id_to_obj.get(int(_m_bb.group(1)))
+                        if _p_obj is not None:
+                            _pred_phi_copies[_p_obj] = _pred_phi_copies.get(_p_obj, 0) + 1
+    if "NoVRegs" in mf.properties:
+        return mir_text, False
+
+    # 0. MachineFunction::RenumberBlocks() + PHIElimination (before RegisterCoalescer/RA)
+    _renumber_blocks(mf)
+    phi_vregs = _eliminate_phis(mf)
+    _coalesce_phi_source_copies(mf, phi_vregs)
     phi_coalesced_lanes = _coalesce_phi_subreg_copies(mf, phi_vregs)
 
     # 1. Remove dead IMPLICIT_DEF / MOV_IMM_i32 / MOV_i32 (if unused)
@@ -1549,11 +1577,37 @@ def run_valhall_unspiller(mir_text: str) -> tuple[str, bool]:
     # Propagate REG_SEQUENCE hints from `$q0 = COPY %reg_seq` into component vregs,
     # including contiguous aligned sub-vector slices (e.g. `%98.subreg_0..2 -> $p0`,
     # `%v.subreg_0..1 -> $d0`/`$d1`) as coalesced by RegisterCoalescer::joinCopy.
+    # Track blocks containing call clobbers (e.g. non-final PSEUDO_CALL_BLEND_IND_i32)
+    # so REG_SEQUENCE vregs live across a call are not pre-coalesced to caller-saved hints.
+    _call_clobbers_by_bb: dict[int, set[int]] = {}
+    _vreg_def_bb: dict[int, int] = {}
+    _vreg_max_use_bb: dict[int, int] = {}
+    for _bi, _bb in enumerate(mf.blocks):
+        for _mi in _bb.instrs:
+            if _mi.opcode.startswith("PSEUDO_CALL_"):
+                _cb: set[int] = set()
+                for _u in _mi.uses:
+                    if _u.kind == "physreg" and _u.is_implicit_def:
+                        _cb |= phys_covered_r_regs(_u.text)
+                if _cb:
+                    _call_clobbers_by_bb.setdefault(_bi, set()).update(_cb)
+            for _d in _mi.defs:
+                if _d.kind == "vreg" and _d.vreg is not None:
+                    _vreg_def_bb.setdefault(_d.vreg, _bi)
+            for _u in _mi.uses:
+                if _u.kind == "vreg" and _u.vreg is not None:
+                    _vreg_max_use_bb[_u.vreg] = max(_vreg_max_use_bb.get(_u.vreg, _bi), _bi)
+
     for dst_v, pairs in reg_seqs.items():
         if dst_v in coalesced_reg_seqs:
             continue
         if dst_v in vreg_hints:
             hint_phys = vreg_hints[dst_v]
+            _hregs = phys_covered_r_regs(hint_phys)
+            _db = _vreg_def_bb.get(dst_v, 0)
+            _ub = _vreg_max_use_bb.get(dst_v, _db)
+            if any(_db < _cb_i < _ub and (_cb_regs & _hregs) for _cb_i, _cb_regs in _call_clobbers_by_bb.items()):
+                continue
             if all(src.kind == "vreg" and src.vreg is not None for src, _ in pairs):
                 vreg_to_phys[dst_v] = hint_phys
                 seen_src_vregs: set[int] = set()
@@ -1771,6 +1825,8 @@ def run_valhall_unspiller(mir_text: str) -> tuple[str, bool]:
     # (e.g. $q0 lanes $r3..$r0 reused in-place by FADD_f32 in probe_01_frag_fadd).
     vreg_lane_end: dict[tuple[int, int], int] = {}
     vreg_has_whole_use: set[int] = set()
+    vreg_uses_half0: set[int] = set()
+    vreg_uses_non_half0: set[int] = set()
     for dst_v in coalesced_reg_seqs:
         end_pos = vreg_end.get(dst_v, 0)
         for src, _ in reg_seqs.get(dst_v, []):
@@ -1787,6 +1843,10 @@ def run_valhall_unspiller(mir_text: str) -> tuple[str, bool]:
             continue
         for u in mi.uses:
             if u.kind == "vreg" and u.vreg is not None:
+                if u.subreg == "halfreg_0":
+                    vreg_uses_half0.add(u.vreg)
+                else:
+                    vreg_uses_non_half0.add(u.vreg)
                 if u.subreg in _SUBREG_WORD_OFFSET:
                     lane = _SUBREG_WORD_OFFSET[u.subreg]
                     key = (u.vreg, lane)
@@ -1817,7 +1877,9 @@ def run_valhall_unspiller(mir_text: str) -> tuple[str, bool]:
             vreg_has_whole_use.add(src_v)
 
     # Active intervals: list of (start_pos, end_pos, covered_r_regs, vreg)
+    vreg_only_half0: set[int] = vreg_uses_half0 - vreg_uses_non_half0
     allocated_intervals: list[tuple[int, int, set[int], int]] = []
+    allocated_odd_halves: list[tuple[int, int, int, int]] = []
 
     # Seed with fixed physical registers (skip coalesced REG_SEQUENCE dst_v; its component lanes track usage)
     for v, phys in vreg_to_phys.items():
@@ -1825,6 +1887,16 @@ def run_valhall_unspiller(mir_text: str) -> tuple[str, bool]:
             continue
         if v in vreg_start:
             allocated_intervals.append((vreg_start[v], vreg_end[v], phys_covered_r_regs(phys), v))
+    # Seed with call-clobbered physical registers (e.g. PSEUDO_CALL_BLEND_IND_i32 implicit-def $r0..$r15)
+    # so live ranges crossing a non-terminal blend/function call are allocated to callee-saved registers ($r48+).
+    for pos, (b_idx, i_idx, mi) in enumerate(flat_instrs):
+        if mi.opcode.startswith("PSEUDO_CALL_"):
+            clobbered: set[int] = set()
+            for u in mi.uses:
+                if u.kind == "physreg" and u.is_implicit_def:
+                    clobbered |= phys_covered_r_regs(u.text)
+            if clobbered:
+                allocated_intervals.append((pos, pos + 1, clobbered, -2))
 
     def _is_free(r_set: set[int], start: int, end: int, exclude_v: int = -1) -> bool:
         for s, e, regs, ov in allocated_intervals:
@@ -1934,14 +2006,15 @@ def run_valhall_unspiller(mir_text: str) -> tuple[str, bool]:
     for _bi, _, _mi in flat_instrs:
         if _bi != _prev_bi:
             if _prev_bi >= 0:
-                _cur_mbb_slot += _pred_phi_copies.get(mf.blocks[_prev_bi].mbb_id, 0) + 2
+                _cur_mbb_slot += _pred_phi_copies.get(id(mf.blocks[_prev_bi]), 0) + 2
             _prev_bi = _bi
         slot_pos.append(_cur_slot)
         mbb_slot_pos.append(_cur_mbb_slot)
         if _mi.opcode == "REG_SEQUENCE" and _mi.defs and _mi.defs[0].vreg is not None:
             _n_lanes = max(1, len(reg_seqs.get(_mi.defs[0].vreg, [])))
             _cur_slot += _n_lanes
-            _cur_mbb_slot += 1
+            if _mi.defs[0].vreg not in rs_coalesce_lanes and _mi.defs[0].vreg not in coalesced_reg_seqs:
+                _cur_mbb_slot += 1
         else:
             _cur_slot += 1
             _cur_mbb_slot += 1
@@ -2142,6 +2215,19 @@ def run_valhall_unspiller(mir_text: str) -> tuple[str, bool]:
                 if pref_bases:
                     cand_bases = pref_bases + [b for b in cand_bases if b not in pref_bases]
 
+            def _is_odd_half_free(base_r: int) -> bool:
+                odd_h = 2 * base_r + 1
+                for hs, he, hh, hv in allocated_odd_halves:
+                    if hv != v and hh == odd_h and hs < end and start < he:
+                        return False
+                for s_i, e_i, r_i, v_i in allocated_intervals:
+                    if v_i == v or base_r not in r_i:
+                        continue
+                    if s_i < end and start < e_i:
+                        if v_i not in vreg_only_half0 or s_i >= start:
+                            return False
+                return True
+
             fallback_phys: Optional[str] = None
             for base_r in cand_bases:
                 if _is_free_cand(base_r):
@@ -2150,6 +2236,12 @@ def run_valhall_unspiller(mir_text: str) -> tuple[str, bool]:
                         break
                     if fallback_phys is None:
                         fallback_phys = make_gp_phys(rc, base_r)
+                elif rc == "gp16regs" and _is_odd_half_free(base_r):
+                    if not _conflicts_phi_hint(base_r):
+                        chosen_phys = make_gp_phys(rc, base_r, half_idx=2 * base_r + 1)
+                        break
+                    if fallback_phys is None:
+                        fallback_phys = make_gp_phys(rc, base_r, half_idx=2 * base_r + 1)
             if chosen_phys is None:
                 chosen_phys = fallback_phys
 
@@ -2157,6 +2249,9 @@ def run_valhall_unspiller(mir_text: str) -> tuple[str, bool]:
             chosen_phys = make_gp_phys(rc, 0)
 
         vreg_to_phys[v] = chosen_phys
+        _p_odd = parse_gp_phys(chosen_phys)
+        if _p_odd and _p_odd[0] == "h" and (_p_odd[1] & 1) == 1:
+            allocated_odd_halves.append((start, end, _p_odd[1], v))
         if v in reg_seqs and v not in coalesced_reg_seqs:
             seen_rs: set[int] = set()
             for src, sub in reg_seqs[v]:

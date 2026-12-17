@@ -163,7 +163,7 @@ def _mem_addrspace(mi: MachineInstr) -> Optional[int]:
     return int(m.group(1)) if m else None
 
 
-def _schedule_region_pre_ra(instrs: list[MachineInstr], *, has_blend_term: bool = False) -> list[MachineInstr]:
+def _schedule_region_pre_ra(instrs: list[MachineInstr], *, has_blend_term: bool = False, has_phi_prefix: bool = False) -> list[MachineInstr]:
     """Schedule a single non-terminator MBB region using critical-path list scheduling."""
     n = len(instrs)
     if n <= 1:
@@ -319,6 +319,22 @@ def _schedule_region_pre_ra(instrs: list[MachineInstr], *, has_blend_term: bool 
     # nodes reaching an earlier DISCARD/ATEST strictly outrank nodes reaching a later
     # DISCARD/ATEST, which in turn outrank non-discard nodes (while independent LD_VAR sinks).
     has_discard_or_atest = any(_is_dep_store(mi) for mi in instrs)
+    # Valhall tryEnableTexScheduler (0x1f9e4e0): for regions exceeding
+    # valhall-presched-tex-region-size-limit (~50 SUs) that contain TEX ops,
+    # prioritize TEX instructions and their transitive feeders ahead of non-TEX nodes.
+    has_tex_sched = (n >= 50 or (has_discard_or_atest and n >= 40)) and any(mi.opcode.startswith("TEX_") for mi in instrs)
+    feeds_tex: list[bool] = [False] * n
+    tex_defs: set[int] = set()
+    if has_tex_sched:
+        for i in range(n - 1, -1, -1):
+            if instrs[i].opcode.startswith("TEX_"):
+                feeds_tex[i] = True
+                for d in instrs[i].defs:
+                    dv = _extract_vreg(d.text)
+                    if dv is not None:
+                        tex_defs.add(dv)
+            elif any(feeds_tex[s] for s in succs[i]):
+                feeds_tex[i] = True
     has_mem_store = any(mi.opcode.startswith("STORE_") for mi in instrs)
     earliest_dep: list[Optional[int]] = [None] * n
     if has_discard_or_atest:
@@ -371,6 +387,7 @@ def _schedule_region_pre_ra(instrs: list[MachineInstr], *, has_blend_term: bool 
     curr_cycle = 0
     ready_cycle = [0] * n
     live_regs = 0
+    peak_live_regs = 0
 
     def _stall_edge_lat(op: str) -> int:
         if op in ("IMPLICIT_DEF", "REG_SEQUENCE"):
@@ -392,15 +409,10 @@ def _schedule_region_pre_ra(instrs: list[MachineInstr], *, has_blend_term: bool 
                 dep_rank = -ed
             elif mi.opcode.startswith("LD_VAR_"):
                 dep_boost = -1
-        # Avoid hoisting a second wide LD_PKA_i128 (+4 regs) while live pressure is already >= 10
-        # and ready ALU consumers can free registers (models GenericScheduler::tryPressure).
-        wide_pen = 0
-        if mi.opcode == "LD_PKA_i128" and live_regs >= 10:
-            wide_pen = -1
         # Latency stall check: prefer non-stalled ready instructions over stalled FCMP/ALU consumers
         # waiting on LD_PKA_i32 (models GenericScheduler::tryLatency / getLatencyStallCycles).
         # Latency stall check for region-leaf consumers (e.g. FCMP feeding BRANCH) waiting on LD_PKA_i32
-        not_stalled = 0 if (not succs[idx] and ready_cycle[idx] > curr_cycle and dep_boost == 0) else 1
+        not_stalled = 0 if (not has_tex_sched and not succs[idx] and ready_cycle[idx] > curr_cycle and dep_boost == 0) else 1
         # Immediate single-use ALU->ALU consumer locality (pair FRCP -> FMUL to keep live pressure flat)
         chain_bonus = 0
         if scheduled and scheduled[-1] in preds[idx]:
@@ -412,22 +424,55 @@ def _schedule_region_pre_ra(instrs: list[MachineInstr], *, has_blend_term: bool 
                     chain_bonus = 2
         if scheduled and scheduled[-1] in preds[idx] and mi.opcode == "LOAD_i32" and any(m.opcode.startswith("TEX_SINGLE_NOCONV_") for m in instrs):
             chain_bonus = max(chain_bonus, 2)
-        if has_discard_or_atest or has_mem_store:
+        if (has_discard_or_atest and not has_tex_sched) or has_mem_store:
             base_h = height[idx] if (height[idx] >= 16 or (height[idx] >= 4 and not mi.opcode.startswith(("FADD_", "FMUL_", "FMA_")) and not (has_discard_or_atest and mi.opcode.startswith("LD_PKA_")))) else 0
         elif has_blend_term:
             # ValhallPreRASchedulingStrategy::customTryCandidate (0x1fa0290, lines 144-162):
             # Under low register pressure, non-stalled deeper consumers (depth >= 2) beat
             # pressure-increasing root loads (LD_VAR_IMM_* / LD_PKA_* with depth <= 1).
-            base_h = 1 if (depth[idx] >= 2 and height[idx] >= 16 and ready_cycle[idx] <= curr_cycle) else 0
+            base_h = 1 if (live_regs < 7 and depth[idx] >= 2 and height[idx] >= 16 and ready_cycle[idx] <= curr_cycle) else 0
+            # In a post-PHI blend merge block, after Top picks the first root (NodeOrder),
+            # bidirectional Bot places higher-height roots (e.g. height >= 4) above lower-height roots.
+            if has_phi_prefix and scheduled and height[idx] >= 3 and depth[idx] == 0:
+                base_h = max(base_h, height[idx])
         else:
             base_h = 0
-        p_bonus = 1 if (_pressure_bonus(idx) >= 2 and not any(instrs[s].opcode == "WMASK" for s in succs[idx])) else 0
+        if (
+            has_tex_sched
+            and not has_discard_or_atest
+            and feeds_tex[idx]
+            and not mi.opcode.startswith(("LD_", "TEX_", "COPY", "FMA_", "CSEL_"))
+            and succs[idx]
+            and all(instrs[s].opcode == "REG_SEQUENCE" for s in succs[idx])
+        ):
+            base_h -= 1
+        # GenericScheduler::tryPressure (CurrentMax): only boost pressure-reducing
+        # candidates when live pressure is at/above the region's current peak.
+        # GenericScheduler::tryPressure: under TEX-scheduled high-pressure regions,
+        # prefer candidates that strictly reduce physical register pressure by >= 2 words
+        # (e.g. killing a wide gp128regs/gp96regs vector or >= 3 scalar vregs).
+        vd_pb, vu_pb = instr_vu[idx]
+        kills_w_pb = sum(vreg_weight.get(v, 1) for v in vu_pb if rem_uses.get(v, 0) == 1)
+        defs_w_pb = sum(vreg_weight.get(v, 1) for v in vd_pb)
+        is_chain_cont = bool(scheduled and scheduled[-1] in preds[idx] and height[idx] >= 2 and instrs[scheduled[-1]].opcode.startswith("FMA_") and mi.opcode.startswith("FMA_"))
+        p_bonus = 1 if (((has_tex_sched and not feeds_tex[idx]) or has_mem_store) and (ready_cycle[idx] - curr_cycle) <= 10 and (kills_w_pb - defs_w_pb) >= 2) else 0
+        if has_tex_sched and not feeds_tex[idx] and height[idx] == 0 and mi.opcode == "FMUL_f32" and has_ready_tex_fma:
+            chain_bonus = 0
+            base_h -= 1
+        if has_tex_sched and not feeds_tex[idx] and is_chain_cont:
+            p_bonus = max(p_bonus, 1)
         eff_h = base_h + p_bonus + chain_bonus
         # Order by earliest reachable DISCARD index first (compareTrackedPaths, 0x2425040),
         # then dep_boost (DISCARD itself > feeder > normal > independent LD_VAR).
-        return (1 if dep_boost > 0 else dep_boost, dep_rank, dep_boost, wide_pen, not_stalled * 1000 + eff_h, -idx)
+        tex_boost = (1 if feeds_tex[idx] else 0) if has_tex_sched else 0
+        return (1 if dep_boost > 0 else dep_boost, dep_rank, dep_boost, tex_boost, not_stalled * 1000 + eff_h, -idx)
 
+    has_ready_tex_fma = False
     while ready:
+        has_ready_tex_fma = has_tex_sched and any(
+            instrs[r].opcode.startswith("FMA_") and (instr_vu[r][1] & tex_defs)
+            for r in ready
+        )
         ready.sort(key=_priority, reverse=True)
         pick = ready.pop(0)
         scheduled.append(pick)
@@ -439,6 +484,8 @@ def _schedule_region_pre_ra(instrs: list[MachineInstr], *, has_blend_term: bool 
             rem_uses[v] = new_rem
             if new_rem == 0:
                 live_regs = max(0, live_regs - vreg_weight.get(v, 1))
+        if live_regs > peak_live_regs:
+            peak_live_regs = live_regs
         lat_p = _stall_edge_lat(instrs[pick].opcode)
         for s in succs[pick]:
             if curr_cycle + lat_p > ready_cycle[s]:
@@ -469,7 +516,10 @@ def schedule_pre_ra_function(mf: MachineFunction) -> bool:
         # Preserve pinned-start prefix (VARYING_MODE_UPDATE) and pinned-end suffix
         # (C_EOS, BRANCH, JUMP_LOCAL, BLEND_FRAG_TERM, PSEUDO_CALL_*)
         start = 0
-        while start < len(bb.instrs) and bb.instrs[start].opcode in _PINNED_START_OPS:
+        has_phi_prefix = False
+        while start < len(bb.instrs) and (bb.instrs[start].opcode in _PINNED_START_OPS or bb.instrs[start].opcode == "PHI"):
+            if bb.instrs[start].opcode == "PHI":
+                has_phi_prefix = True
             start += 1
         end = len(bb.instrs)
         while end > start and _is_pinned_end(bb.instrs[end - 1].opcode):
@@ -485,7 +535,11 @@ def schedule_pre_ra_function(mf: MachineFunction) -> bool:
                     region = bb.instrs[sub_start:cur]
                     if not any(mi.opcode == "PHI" for mi in region):
                         has_blend = any(m.opcode.startswith('BLEND_FRAG_TERM') for m in bb.instrs[end:])
-                        new_region = _schedule_region_pre_ra(region, has_blend_term=has_blend)
+                        new_region = _schedule_region_pre_ra(
+                            region,
+                            has_blend_term=has_blend,
+                            has_phi_prefix=(has_phi_prefix or len(bb.predecessors) >= 2) and sub_start == start,
+                        )
                         if new_region != region:
                             bb.instrs[sub_start:cur] = new_region
                             changed = True
