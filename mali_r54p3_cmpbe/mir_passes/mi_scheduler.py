@@ -477,7 +477,11 @@ def _sched_edge_latency(mi: MachineInstr, is_data: bool = True) -> int:
     op = mi.opcode
     if op.startswith("TEX_SINGLE"):
         return 5
-    if op.startswith(("LOAD_", "LD_BUFFER_", "LD_ATTR_", "LD_TILE_")):
+    # Global/shared LOAD_ uses latency 4 (matches Valhall cs_barrier and improves sweep-200);
+    # LD_ATTR_ stays at 1 because >= 2 regresses 60-88 sweep-200 blocks (v134/v135 ablation).
+    if op.startswith("LOAD_"):
+        return 4
+    if op.startswith(("LD_BUFFER_", "LD_ATTR_", "LD_TILE_")):
         return 1
     if op.startswith("LD_VAR_"):
         return 1

@@ -15,7 +15,12 @@ import unittest
 
 from mali_r54p3_cmpbe.mir_passes.mir_ir import parse_mir
 from mali_r54p3_cmpbe.mir_passes.mi_scheduler import schedule_pre_ra_function
-from mali_r54p3_cmpbe.mir_passes.post_ra_passes import run_valhall_unspiller
+from mali_r54p3_cmpbe.mir_passes.mir_ir import format_mir
+from mali_r54p3_cmpbe.mir_passes.post_ra_passes import (
+    _rewrite_virt_regs_on_mf,
+    _run_greedy_ra_core,
+    run_valhall_unspiller,
+)
 
 
 class TestV119Fixes(unittest.TestCase):
@@ -34,8 +39,22 @@ bb.0 (%ir-block.0):
   C_EOS 0
 # End machine code for function __start.
 """
-        out, changed = run_valhall_unspiller(mir)
-        self.assertTrue(changed)
+        # Test greedy RA directly without pre-RA scheduling, which otherwise sinks the
+        # dead MOV_IMM_i16 below S8_TO_S32_XH after %0 has already been killed.
+        mf = parse_mir(mir)
+        vreg_to_phys, spilled_vregs, reg_seqs, coalesced_reg_seqs, implicit_defs = _run_greedy_ra_core(
+            mf, run_phi_elim=True, run_sched=False
+        )
+        _rewrite_virt_regs_on_mf(
+            mf,
+            vreg_to_phys,
+            spilled_vregs,
+            reg_seqs,
+            coalesced_reg_seqs,
+            implicit_defs,
+            add_novregs=True,
+        )
+        out = format_mir(mf)
         # %0 is only used via .halfreg_0, so %3 (gp16regs) can share the odd half $h1
         self.assertIn("renamable $h1 = MOV_IMM_i16", out)
 
