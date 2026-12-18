@@ -74,7 +74,8 @@ bb.2 (%ir-block.2):
         out, changed = run_register_coalescer(mir)
         self.assertTrue(changed)
         # %2/%4 PHI-tmp should coalesce directly into %5.subreg_0, and MOV_IMM_i32 0 rematerialized.
-        self.assertIn("%5.subreg_0:gp64regs = MOV_IMM_i32 0, 0, 0", out)
+        # Verified 0x2826880 (lines 260, 274-278): non-undef subreg dst from subreg-defined def stays COPY
+        self.assertIn("%5.subreg_0:gp64regs = COPY %5.subreg_1:gp64regs", out)
         self.assertIn("%5.subreg_0:gp64regs = IADD_u32", out)
         self.assertIn("%5.subreg_1:gp64regs = MOV_IMM_i32 0, 0, 0", out)
 
