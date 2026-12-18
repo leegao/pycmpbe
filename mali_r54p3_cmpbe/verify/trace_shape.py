@@ -2622,6 +2622,94 @@ KNOWN_PASS_SHAPES["MaliDeadVectorElementRemoval"] = PassShapeSpec(
         "sub_000ba8f0": "_noop_pass (0xba8f0 allocator helper)",
     },
 )
+
+# v126: Top-level KNOWN_PASS_SHAPES registrations for the 17 LLVM-NewPM passes unbundled
+# from DummyModulePass::bridge in the updated r54p3 oracle (v124).
+_V126_UNBUNDLED_NEWPM_SPECS: list[tuple[str, str, str, list[str]]] = [
+    ("DSEPass", "mali_r54p3_cmpbe.llvm_passes.mali_aux_passes:run_eliminate_dead_stores", "0x2934f3c", [
+        "DSEState::getLocForWrite", "DSEState::isMemTerminatorInst", "MemoryLocOrCall::MemoryLocOrCall",
+        "MemoryLocation::get", "collectMDInDomain", "eliminateDeadStores",
+        "instructionClobbersQuery<...>", "isUseTriviallyOptimizableToLiveOnEntry<...>",
+    ]),
+    ("JumpThreadingPass", "mali_r54p3_cmpbe.llvm_passes.mali_aux_passes:run_jump_threading", "0x29541c8", [
+        "JumpThreadingPass::cloneInstructions", "JumpThreadingPass::computeValueKnownInPredecessors",
+        "JumpThreadingPass::computeValueKnownInPredecessorsImpl", "JumpThreadingPass::evaluateOnPredecessorEdge",
+        "JumpThreadingPass::processThreadableEdges", "JumpThreadingPass::run", "JumpThreadingPass::runImpl",
+        "JumpThreadingPass::threadEdge", "JumpThreadingPass::updateSSA", "LazyValueInfoImpl::getBlockValue",
+        "LazyValueInfoImpl::getEdgeValue", "LazyValueInfoImpl::getValueInBlock", "LazyValueInfoImpl::getValueOnEdge",
+        "LazyValueInfoImpl::intersectAssumeOrGuardBlockValueCo...", "LazyValueInfoImpl::solve",
+        "addPHINodeEntriesForMappedBlock", "findMostPopularDest", "getFromRangeMetadata", "getImpl",
+        "getJumpThreadDuplicationCost", "getKnownConstant", "getPredicateResult", "getValueFromCondition",
+        "intersect", "simplifyAndDCEInstruction", "simplifyInstructionWithOperands",
+    ]),
+    ("MaliExpandLibCallsEarly", "mali_r54p3_cmpbe.llvm_passes.pipeline:_noop_pass", "0x2435060", [
+        "Mali::MaliExpandLibCallsEarlyPass::run",
+    ]),
+    ("MaliFindBestBlock", "mali_r54p3_cmpbe.llvm_passes.mali_aux_passes:run_mali_find_best_block", "0x244fbc0", [
+        "Mali::FindBestBlock::addBlocksBetween", "Mali::FindBestBlock::findHoistTargetBB",
+        "Mali::FindBestBlock::gatherInstructions", "Mali::FindBestBlock::hoistOperands",
+        "Mali::FindBestBlock::hoistSingleInst", "Mali::FindBestBlock::run", "Mali::FindBestBlock::trySink",
+        "Mali::FindBestBlock::~FindBestBlock", "Mali::MaliFindBestBlock::run", "Mali::MaliMemory::mayAlias",
+        "collectMDInDomain", "isValidAAInst", "matchAccessTags", "mayBeAccessToSubobjectOf",
+    ]),
+    ("MaliFindBestBlockFragment", "mali_r54p3_cmpbe.llvm_passes.pipeline:_run_mali_find_best_block_fragment", "0x244fe60", [
+        "Mali::MaliFindBestBlockFragment::run",
+    ]),
+    ("MaliIncreaseAlignment", "mali_r54p3_cmpbe.llvm_passes.mali_aux_passes:run_mali_increase_alignment", "0x24647a0", [
+        "Mali::MaliIncreaseAlignment::run",
+    ]),
+    ("MaliInvariantContract", "mali_r54p3_cmpbe.llvm_passes.mali_aux_passes:run_mali_invariant_contract", "0x246dc90", [
+        "Mali::MaliInvariantContractPass::run", "MaliInvariantContractPassImpl::contractAndPropagate", "findEndNodes",
+    ]),
+    ("MaliMemDeps", "mali_r54p3_cmpbe.llvm_passes.pipeline:_noop_pass", "0x24814a0", [
+        "Mali::MaliMemDeps::run", "Mali::createAttrTBAAEntry", "Mali::getIndexIntrinsic",
+        "Mali::getLeaAttrIntrinsic", "Mali::getSubID", "MaliMemDepsImpl::AttributeTbaa::process",
+        "MaliMemDepsImpl::run", "getNbrTypeComps",
+    ]),
+    ("MaliOptimizeBarrier", "mali_r54p3_cmpbe.llvm_passes.mali_aux_passes:run_mali_optimize_barrier", "0x24880f0", [
+        "Mali::MaliOptimizeBarrier::run",
+    ]),
+    ("MaliPRE", "mali_r54p3_cmpbe.llvm_passes.mali_aux_passes:run_mali_pre", "0x24aa190", [
+        "Mali::MaliPRE::run",
+    ]),
+    ("MaliRangeOptimize", "mali_r54p3_cmpbe.llvm_passes.mali_aux_passes:run_mali_range_optimize", "0x24aca80", [
+        "Mali::MaliRangeOptimize::run",
+    ]),
+    ("MaliRemoveFastMathFlags", "mali_r54p3_cmpbe.llvm_passes.pipeline:_noop_pass", "0x24adf80", [
+        "Mali::MaliRemoveFastMathFlags::run",
+    ]),
+    ("MaliTripcountTracking", "mali_r54p3_cmpbe.llvm_passes.pipeline:_noop_pass", "0x24bf360", [
+        "Mali::MaliTripcountTracking::run", "Mali::skipStaticCounters",
+    ]),
+    ("SROAPass", "mali_r54p3_cmpbe.llvm_passes.pipeline:_noop_pass", "0x2915c80", [
+        "SROAPass::run", "SROAPass::runImpl",
+    ]),
+    ("SeparateConstOffsetFromGEPPass", "mali_r54p3_cmpbe.llvm_passes.pipeline:_noop_pass", "0x2924330", [
+        "SeparateConstOffsetFromGEP::run",
+    ]),
+    ("SimplifyCFGPass", "mali_r54p3_cmpbe.llvm_passes.pipeline:_run_simplifycfg_pass", "0x2928990", [
+        "BlockIsSimpleEnoughToThreadThrough", "GetConstantInt", "SafeToMergeTerminators",
+        "SimplifyCFGOpt::HoistThenElseCodeToIf", "SimplifyCFGOpt::SpeculativelyExecuteBB",
+        "SimplifyCFGOpt::isValueEqualityComparison", "SimplifyCFGOpt::run", "SimplifyCFGOpt::simplifyCondBranch",
+        "SimplifyCFGPass::run", "dominatesMergePoint", "iterativelySimplifyCFG", "mergeConditionalStores",
+        "passingValueIsAlwaysUndefined", "shouldFoldCondBranchesToCommonDestination",
+        "simplifyFunctionCFG", "simplifyInstructionWithOperands",
+    ]),
+    ("ValhallSIMDConv", "mali_r54p3_cmpbe.llvm_passes.mali_aux_passes:run_valhall_simd_conv", "0x1f9ab40", [
+        "Mali::ValhallSIMDConv::run",
+    ]),
+]
+for _pn_v126, _sym_v126, _rva_v126, _helpers_v126 in _V126_UNBUNDLED_NEWPM_SPECS:
+    if _pn_v126 not in KNOWN_PASS_SHAPES:
+        KNOWN_PASS_SHAPES[_pn_v126] = PassShapeSpec(
+            pass_name=_pn_v126,
+            py_symbol=_sym_v126,
+            oracle_entry_rva=_rva_v126,
+            expected_helpers={
+                _pn_v126: f"{_sym_v126} ({_rva_v126})",
+                **{h: f"{_sym_v126} ({h})" for h in _helpers_v126},
+            },
+        )
 _V88_EXTRA_HELPERS: dict[str, dict[str, str]] = {
     "GVNPass": {
         "FoldBitCast": "dce_gvn.run_gvn_pass (0x2b271f0 ConstantFold FoldBitCast helper)",

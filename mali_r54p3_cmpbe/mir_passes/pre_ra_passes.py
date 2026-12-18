@@ -1095,11 +1095,15 @@ def _early_machine_licm(mf: MachineFunction) -> bool:
     changed = False
 
     def _replace_vreg_all(old_v: int, new_v: int) -> None:
+        # Mirror LLVM MachineCSE::PerformCSE: MRI->clearKillFlags(Reg) when extending liveness.
         for b in mf.blocks:
             for ins in b.instrs:
                 for u in ins.uses:
                     if u.kind == "vreg" and u.vreg == old_v:
                         u.vreg = new_v
+                        u.is_kill = False
+                    elif u.kind == "vreg" and u.vreg == new_v:
+                        u.is_kill = False
                         u.is_kill = False
                     elif u.kind == "vreg" and u.vreg == new_v:
                         u.is_kill = False
@@ -1404,11 +1408,15 @@ def _machine_cse(mf: MachineFunction) -> bool:
                     users_of.setdefault(u.vreg, []).append((bi, ins))
 
     def _replace_vreg_all(old_v: int, new_v: int) -> None:
+        # Mirror LLVM MachineCSE::PerformCSE: MRI->clearKillFlags(Reg) when extending liveness.
         for b in mf.blocks:
             for ins in b.instrs:
                 for u in ins.uses:
                     if u.kind == "vreg" and u.vreg == old_v:
                         u.vreg = new_v
+                        u.is_kill = False
+                    elif u.kind == "vreg" and u.vreg == new_v:
+                        u.is_kill = False
 
     changed = False
 

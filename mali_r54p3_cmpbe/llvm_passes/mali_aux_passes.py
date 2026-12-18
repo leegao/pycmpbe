@@ -4264,6 +4264,55 @@ def run_loop_unroll_and_indvars(ir_text: str, *, mode: str = "all", loop_index: 
         # and un-hoist single-use icmp leaves (0x295c528).
         h_idx = by_lbl[h_lbl]
         if _do_licm and succs.get(p_lbl) == [h_lbl]:
+            # When IndVarSimplifyPass and LICMPass run unbundled as separate passes,
+            # reconstruct SCEV trip-count/exit-value expansion chains
+            # (`add i32 %N, -K` -> `lshr i32 ..., S` -> `shl nuw i32 ..., S` [-> `add i32 ..., K`])
+            # in inner-loop preheaders / exit blocks inside this outer loop.
+            if not scev_expanded_insns:
+                _inner_blks_1c: set[str] = set()
+                for oh, _, _, _, _, obody, _ in discovered_loops:
+                    if oh != h_lbl and obody < loop_body:
+                        _inner_blks_1c |= obody
+                if _inner_blks_1c:
+                    _def_ins_map: dict[str, tuple[str, str]] = {}
+                    for lb in loop_body:
+                        if lb == h_lbl or lb in _inner_blks_1c:
+                            continue
+                        for lins in blocks[by_lbl[lb]][2][:-1]:
+                            eq_p = lins.find(" = ")
+                            if eq_p != -1:
+                                _def_ins_map[lins[:eq_p].strip()] = (lb, lins)
+                    _lshr_re = re.compile(r"^(%\d+)\s*=\s*lshr\s+i32\s+(%\d+),\s*(\d+)$")
+                    _shl_re = re.compile(r"^(%\d+)\s*=\s*shl\s+nuw\s+i32\s+(%\d+),\s*(\d+)$")
+                    _add_neg_re = re.compile(r"^(%\d+)\s*=\s*add(?:\s+nuw)?(?:\s+nsw)?\s+i32\s+(%\d+),\s*(-\d+)$")
+                    _add_pos_re = re.compile(r"^(%\d+)\s*=\s*add(?:\s+nuw)?(?:\s+nsw)?\s+i32\s+(%\d+),\s*(\d+)$")
+                    for r_shl, (lb_shl, ins_shl) in _def_ins_map.items():
+                        ms = _shl_re.match(ins_shl)
+                        if not ms:
+                            continue
+                        r_lshr, sh_amt = ms.group(2), ms.group(3)
+                        if r_lshr not in _def_ins_map:
+                            continue
+                        lb_lshr, ins_lshr = _def_ins_map[r_lshr]
+                        ml = _lshr_re.match(ins_lshr)
+                        if not ml or ml.group(3) != sh_amt:
+                            continue
+                        r_addn = ml.group(2)
+                        if r_addn not in _def_ins_map:
+                            continue
+                        lb_addn, ins_addn = _def_ins_map[r_addn]
+                        ma = _add_neg_re.match(ins_addn)
+                        if not ma:
+                            continue
+                        step_k = str(-int(ma.group(3)))
+                        for lb_c, ins_c in ((lb_addn, ins_addn), (lb_lshr, ins_lshr), (lb_shl, ins_shl)):
+                            scev_expanded_blocks.add(lb_c)
+                            scev_expanded_insns.add(ins_c)
+                        for r_ext, (lb_ext, ins_ext) in _def_ins_map.items():
+                            me = _add_pos_re.match(ins_ext)
+                            if me and me.group(2) == r_shl and me.group(3) == step_k:
+                                scev_expanded_blocks.add(lb_ext)
+                                scev_expanded_insns.add(ins_ext)
             hdr_hoisted_insns: list[str] = []
             licm_changed = True
             while licm_changed:

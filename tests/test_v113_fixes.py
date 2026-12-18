@@ -141,7 +141,7 @@ bb.1 (%ir-block.1):
         self.assertEqual([b.mbb_id for b in mf.blocks], [0, 1, 2])
         self.assertIn("%bb.1(0x40000000)", mf.blocks[0].successors[0])
         phi_vregs = _eliminate_phis(mf)
-        self.assertEqual(phi_vregs, {2})
+        self.assertEqual(phi_vregs, {2, 3})
         self.assertFalse(any(mi.opcode == "PHI" for bb in mf.blocks for mi in bb.instrs))
         self.assertTrue(any(mi.opcode == "COPY" for mi in mf.blocks[0].instrs))
         self.assertTrue(any(mi.opcode == "COPY" for mi in mf.blocks[1].instrs))

@@ -380,7 +380,7 @@ def compare_tex_sched_rank(rank_cand: int, rank_try: int) -> int:
     return 0
 
 
-def _schedule_region_pre_ra(instrs: list[MachineInstr], *, has_blend_term: bool = False, has_phi_prefix: bool = False) -> list[MachineInstr]:
+def _schedule_region_pre_ra(instrs: list[MachineInstr], *, has_blend_term: bool = False, has_phi_prefix: bool = False, exit_uses: set[int] | None = None) -> list[MachineInstr]:
     """Schedule a single non-terminator MBB region using critical-path list scheduling."""
     n = len(instrs)
     if n <= 1:
@@ -423,10 +423,17 @@ def _schedule_region_pre_ra(instrs: list[MachineInstr], *, has_blend_term: bool 
             if v in last_vreg_def:
                 d_idx = last_vreg_def[v]
                 add_edge(d_idx, i, _valhall_latency(instrs[d_idx].opcode))
-        # Vreg WAW / WAR (for non-SSA / tied-def / coalesced vregs)
+        # Vreg WAW / WAR (for non-SSA / tied-def / coalesced vregs).
+        # Output (WAW) edges between disjoint subreg defs of the same vector have latency 0
+        # in LLVM ScheduleDAGInstrs::addVRegDefDeps (no true data dependency).
+        cur_def_subs = {d.vreg: d.subreg for d in mi.defs if d.kind == "vreg" and d.vreg is not None}
         for v in vdefs:
             if v in last_vreg_def:
-                add_edge(last_vreg_def[v], i, 1)
+                prev_mi = instrs[last_vreg_def[v]]
+                prev_sub = next((d.subreg for d in prev_mi.defs if d.kind == "vreg" and d.vreg == v), "")
+                cur_sub = cur_def_subs.get(v, "")
+                waw_lat = 0 if (prev_sub and cur_sub and prev_sub != cur_sub) else 1
+                add_edge(last_vreg_def[v], i, waw_lat)
             for u_idx in last_vreg_uses.get(v, ()):
                 add_edge(u_idx, i, 0)
 
@@ -542,6 +549,16 @@ def _schedule_region_pre_ra(instrs: list[MachineInstr], *, has_blend_term: bool 
             fanout_boost = 1 if (instrs[i].opcode == "LD_PKA_i64" and len(succs[i]) >= 2 and has_mem_st and not has_tex_nc) else 0
             height[i] = max(height[j] + edge_lat for j, edge_lat in succs[i].items()) + fanout_boost
 
+    # Critical-path height specifically toward BRANCH ExitSU (0 if node does not feed BRANCH)
+    branch_height = [0] * n
+    if exit_uses:
+        for i in range(n - 1, -1, -1):
+            bh = 1 if any(d.kind == "vreg" and d.vreg in exit_uses for d in instrs[i].defs) else 0
+            for j, edge_lat in succs[i].items():
+                if branch_height[j] > 0:
+                    bh = max(bh, branch_height[j] + edge_lat)
+            branch_height[i] = bh
+
     # Top-down list scheduling
     indeg = [len(preds[i]) for i in range(n)]
     ready = [i for i in range(n) if indeg[i] == 0]
@@ -630,7 +647,23 @@ def _schedule_region_pre_ra(instrs: list[MachineInstr], *, has_blend_term: bool 
                 vreg_weight[v] = _RC_W.get(d.reg_class, 1)
 
     def _def_weight(idx: int) -> int:
-        return sum(vreg_weight.get(v, 1) for v in instr_vu[idx][0])
+        total = 0
+        for d in instrs[idx].defs:
+            v = _extract_vreg(d.text)
+            if v is None:
+                continue
+            if d.subreg:
+                if d.subreg in ("subreg_01", "subreg_12", "subreg_23", "subreg_45"):
+                    total += 2
+                elif d.subreg in ("subreg_012", "subreg_123"):
+                    total += 3
+                elif d.subreg in ("subreg_0123", "subreg_2345"):
+                    total += 4
+                else:
+                    total += 1
+            else:
+                total += vreg_weight.get(v, 1)
+        return total
 
     def _pressure_bonus(idx: int) -> int:
         # Reward instructions that strictly reduce live register pressure (+2),
@@ -731,7 +764,9 @@ def _schedule_region_pre_ra(instrs: list[MachineInstr], *, has_blend_term: bool 
             # ValhallPreRASchedulingStrategy::customTryCandidate (0x1fa0290, lines 144-162):
             # Under low register pressure, non-stalled deeper consumers (depth >= 2) beat
             # pressure-increasing root loads (LD_VAR_IMM_* / LD_PKA_* with depth <= 1).
-            base_h = 1 if (live_regs < 7 and depth[idx] >= 2 and height[idx] >= 16 and ready_cycle[idx] <= curr_cycle) else 0
+            _vd_l, _vu_l = instr_vu[idx]
+            _kills_l = sum(vreg_weight.get(v, 1) for v in _vu_l if rem_uses.get(v, 0) == 1)
+            base_h = 1 if ((live_regs < 7 or _kills_l > _def_weight(idx)) and depth[idx] >= 2 and height[idx] >= 16 and ready_cycle[idx] <= curr_cycle) else 0
             # In a post-PHI blend merge block, after Top picks the first root (NodeOrder),
             # bidirectional Bot places higher-height roots (e.g. height >= 4) above lower-height roots.
             if has_blend_term and has_phi_prefix and scheduled and height[idx] >= 3 and depth[idx] == 0:
@@ -763,6 +798,12 @@ def _schedule_region_pre_ra(instrs: list[MachineInstr], *, has_blend_term: bool 
                 and has_ready_unblocked_deep
             ):
                 base_h -= 1
+        elif exit_uses and not any(m.opcode.startswith("TEX_") for m in instrs):
+            # GenericScheduler critical-path height toward BRANCH ExitSU (non-TEX blocks):
+            # branch-condition chains (branch_height >= 1) and long-latency loads feeding
+            # the branch (branch_height >= 4) outrank live-out leaves (branch_height == 0).
+            bh = branch_height[idx]
+            base_h = 2 if bh >= 4 else (1 if bh >= 1 else 0)
         else:
             base_h = 0
         if (
@@ -875,7 +916,7 @@ def _schedule_region_pre_ra(instrs: list[MachineInstr], *, has_blend_term: bool 
             pending_dep_count = max(0, pending_dep_count - 1)
         # Update live register estimate
         vd_p, vu_p = instr_vu[pick]
-        live_regs += sum(vreg_weight.get(v, 1) for v in vd_p)
+        live_regs += _def_weight(pick)
         for v in vu_p:
             new_rem = max(0, rem_uses.get(v, 0) - 1)
             rem_uses[v] = new_rem
@@ -934,16 +975,28 @@ def schedule_pre_ra_function(mf: MachineFunction) -> bool:
         # Split at scheduling boundaries (ST_CVT_CO_* side-effecting vertex stores)
         sub_start = start
         for cur in range(start, end + 1):
-            is_bound = cur == end
+            is_bound = (cur == end) or bb.instrs[cur].opcode.startswith("ST_CVT_CO_")
             if is_bound:
                 if cur - sub_start > 1:
                     region = bb.instrs[sub_start:cur]
                     if not any(mi.opcode == "PHI" for mi in region):
-                        has_blend = any(m.opcode.startswith('BLEND_FRAG_TERM') for m in bb.instrs[end:])
+                        has_blend = (cur == end) and any(m.opcode.startswith('BLEND_FRAG_TERM') for m in bb.instrs[end:])
+                        branch_exit_uses = (
+                            {
+                                u.vreg
+                                for m in bb.instrs[end:]
+                                if m.opcode == "BRANCH"
+                                for u in m.uses
+                                if u.kind == "vreg" and u.vreg is not None
+                            }
+                            if cur == end
+                            else set()
+                        )
                         new_region = _schedule_region_pre_ra(
                             region,
                             has_blend_term=has_blend,
                             has_phi_prefix=(has_phi_prefix or len(bb.predecessors) >= 2) and sub_start == start,
+                            exit_uses=branch_exit_uses or None,
                         )
                         if new_region != region:
                             bb.instrs[sub_start:cur] = new_region
