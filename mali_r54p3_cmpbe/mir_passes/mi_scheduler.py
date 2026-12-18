@@ -193,6 +193,7 @@ _RC_HALFREG_WEIGHT = {
     "gp16regs": 1, "gp16loregs": 1, "gp16hiregs": 1,
     "gp32regs": 2, "gpregs": 2, "gploregs": 2, "gphiregs": 2,
     "gp64regs": 4, "gp96regs": 6, "gp128regs": 8, "gp160regs": 10,
+    "gp192regs": 12, "gp224regs": 14, "gp256regs": 16,
 }
 
 
@@ -1139,7 +1140,6 @@ def schedule_pre_ra_function(mf: MachineFunction) -> bool:
             branch_exit_uses = {
                 u.vreg
                 for m in bb.instrs[end:]
-                if m.opcode == "BRANCH"
                 for u in m.uses
                 if u.kind == "vreg" and u.vreg is not None
             }
