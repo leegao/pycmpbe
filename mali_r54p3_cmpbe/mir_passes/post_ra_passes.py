@@ -2127,11 +2127,43 @@ def _run_register_coalescer_stage3(mf: MachineFunction) -> bool:
             _rc_recompute_subreg_undefs(mf, touched_vecs)
             continue
 
-        # --- Step 3d: Cross-BB / Same-BB Scalar/PHI-tmp -> Existing Vector Subreg (`%dst = COPY %vec.sub`) ---
-        s3d_done = False
+        # --- Unified Program-Order Stage 3 Worklist (LLVM RegisterCoalescer::joinAllIntervals) ---
+        # Visits COPY instructions in (bi, ii) program order and dispatches by operand shape:
+        #   - 3d: `%dst = COPY %vec.sub` (scalar/PHI-tmp -> existing vector subreg)
+        #   - 3a: `[undef] %vec.sub = COPY %phi_tmp` (multi-def PHI-tmp -> vector subreg)
+        #   - 3f: `%dst.sub_k:RC = COPY %src.sub_k:RC` (same-RC subreg) or multi-def scalar COPY
+        #   - 3g: `gp128regs`/`gp192regs` super-register widening (`TRI::getCommonSuperRegClass`)
+        #   - 3e: single-def scalar -> subreg or scalar COPY
+        # Restarts liveness after each successful join so earlier copies in a block (e.g.
+        # `%1016.subreg_1 = COPY %1010.subreg_3`) widen before later copies (`%1016.subreg_3 = COPY %1194`).
+        _SUBREG_SHIFT2 = {
+            "": "subreg_2345",
+            "subreg_0": "subreg_2",
+            "subreg_1": "subreg_3",
+            "subreg_2": "subreg_4",
+            "subreg_3": "subreg_5",
+            "subreg_01": "subreg_23",
+            "subreg_23": "subreg_45",
+            "subreg_012": "subreg_234",
+            "subreg_123": "subreg_345",
+            "subreg_0123": "subreg_2345",
+        }
+        _SUBREG_SHIFT0 = {
+            "": "subreg_0123",
+            "subreg_0": "subreg_0",
+            "subreg_1": "subreg_1",
+            "subreg_2": "subreg_2",
+            "subreg_3": "subreg_3",
+            "subreg_01": "subreg_01",
+            "subreg_23": "subreg_23",
+            "subreg_012": "subreg_012",
+            "subreg_123": "subreg_123",
+            "subreg_0123": "subreg_0123",
+        }
+        s3u_done = False
         for bi, bb in enumerate(mf.blocks):
             for ii, mi in enumerate(bb.instrs):
-                if (
+                if not (
                     mi.opcode == "COPY"
                     and len(mi.defs) == 1
                     and len(mi.uses) == 1
@@ -2139,154 +2171,368 @@ def _run_register_coalescer_stage3(mf: MachineFunction) -> bool:
                     and mi.uses[0].kind == "vreg"
                     and mi.defs[0].vreg is not None
                     and mi.uses[0].vreg is not None
-                    and not mi.defs[0].subreg
-                    and mi.uses[0].subreg.startswith("subreg_")
                     and mi.defs[0].vreg != mi.uses[0].vreg
                 ):
-                    dst_v = mi.defs[0].vreg
-                    vec_v = mi.uses[0].vreg
-                    vec_sub = mi.uses[0].subreg
-                    vec_rc = mi.uses[0].reg_class or mf.vreg_classes.get(vec_v, "")
-                    dst_rc = mi.defs[0].reg_class or mf.vreg_classes.get(dst_v, "gpregs")
-                    if dst_rc != "gpregs" or _RC_WIDTH_WORDS.get(vec_rc, 1) <= 1:
-                        continue
-                    sub_mask = _rc_lane_mask(vec_rc, vec_sub)
-                    # Check interference:
-                    # 1. At every OTHER def of %dst, (%vec, sub_mask) must not be live-after.
+                    continue
+                d0 = mi.defs[0]
+                u0 = mi.uses[0]
+                dst_v = d0.vreg
+                src_v = u0.vreg
+                dst_sub = d0.subreg
+                src_sub = u0.subreg
+                dst_rc = d0.reg_class or mf.vreg_classes.get(dst_v, "gpregs")
+                src_rc = u0.reg_class or mf.vreg_classes.get(src_v, "gpregs")
+
+                # Case 3d: `%dst = COPY %vec.sub`
+                if not dst_sub and src_sub.startswith("subreg_") and dst_rc == "gpregs" and _RC_WIDTH_WORDS.get(src_rc, 1) > 1:
+                    sub_mask = _rc_lane_mask(src_rc, src_sub)
                     conflict = False
                     for dbi, dii, dmi in def_locs.get(dst_v, []):
                         if dmi is mi:
                             continue
-                        if live_after[dbi][dii].get(vec_v, 0) & sub_mask:
+                        if live_after[dbi][dii].get(src_v, 0) & sub_mask:
                             conflict = True
                             break
-                    if conflict:
-                        continue
-                    # 2. At every def of (%vec, sub_mask), %dst must not be live-after.
-                    for vbi, vii, vmi in def_locs.get(vec_v, []):
-                        for vd in vmi.defs:
-                            if vd.kind == "vreg" and vd.vreg == vec_v:
-                                vm = _rc_lane_mask(vec_rc, vd.subreg)
-                                if (vm & sub_mask) and live_after[vbi][vii].get(dst_v, 0):
-                                    conflict = True
-                                    break
-                        if conflict:
-                            break
-                    if conflict:
-                        continue
-                    # 3. Also ensure %vec is defined before %dst (single-def %vec or dominates)
-                    v_defs = def_locs.get(vec_v, [])
-                    if not v_defs:
-                        continue
-                    # Rewrite all defs and uses of %dst -> %vec.sub:vec_rc, erase this COPY
-                    for b2 in mf.blocks:
-                        for m2 in b2.instrs:
-                            if m2 is mi:
-                                continue
-                            for op in m2.all_operands():
-                                if op.kind == "vreg" and op.vreg == dst_v:
-                                    op.vreg = vec_v
-                                    op.subreg = vec_sub
-                                    op.reg_class = vec_rc
-                                    op.text = f"%{vec_v}.{vec_sub}:{vec_rc}"
-                    bb.instrs.pop(ii)
-                    touched_vecs.add(vec_v)
-                    iter_changed = True
-                    any_changed = True
-                    s3d_done = True
-                    break
-            if s3d_done:
-                break
-        if s3d_done:
-            _rc_recompute_subreg_undefs(mf, touched_vecs)
-            continue
+                    if not conflict:
+                        for vbi, vii, vmi in def_locs.get(src_v, []):
+                            for vd in vmi.defs:
+                                if vd.kind == "vreg" and vd.vreg == src_v:
+                                    vm = _rc_lane_mask(src_rc, vd.subreg)
+                                    if (vm & sub_mask) and live_after[vbi][vii].get(dst_v, 0):
+                                        conflict = True
+                                        break
+                            if conflict:
+                                break
+                    if not conflict:
+                        for b2 in mf.blocks:
+                            for m2 in b2.instrs:
+                                if m2 is mi:
+                                    continue
+                                for op in m2.all_operands():
+                                    if op.kind == "vreg" and op.vreg == dst_v:
+                                        op.vreg = src_v
+                                        op.subreg = _compose_subreg_names(src_sub, op.subreg)
+                                        op.reg_class = src_rc
+                                        op.text = f"%{src_v}.{op.subreg}:{src_rc}"
+                        bb.instrs.pop(ii)
+                        touched_vecs.add(src_v)
+                        iter_changed = True
+                        any_changed = True
+                        s3u_done = True
+                        break
+                    continue
 
-        # --- Step 3a: Cross-BB PHI-tmp -> Vector Subreg (`[undef] %vec.sub = COPY %tmp`) ---
-        s3a_done = False
-        for bi, bb in enumerate(mf.blocks):
-            for ii, mi in enumerate(bb.instrs):
-                if (
-                    mi.opcode == "COPY"
-                    and len(mi.defs) == 1
-                    and len(mi.uses) == 1
-                    and mi.defs[0].kind == "vreg"
-                    and mi.uses[0].kind == "vreg"
-                    and mi.defs[0].vreg is not None
-                    and mi.uses[0].vreg is not None
-                    and mi.defs[0].subreg.startswith("subreg_")
-                    and not mi.uses[0].subreg
-                    and mi.defs[0].vreg != mi.uses[0].vreg
-                ):
-                    vec_v = mi.defs[0].vreg
-                    vec_sub = mi.defs[0].subreg
-                    vec_rc = mi.defs[0].reg_class or mf.vreg_classes.get(vec_v, "")
-                    tmp_v = mi.uses[0].vreg
-                    tmp_rc = mi.uses[0].reg_class or mf.vreg_classes.get(tmp_v, "gpregs")
-                    if tmp_rc != "gpregs" or _RC_WIDTH_WORDS.get(vec_rc, 1) <= 1:
-                        continue
-                    t_uses = use_locs.get(tmp_v, [])
-                    t_defs = def_locs.get(tmp_v, [])
-                    if not t_defs:
-                        continue
-                    # Let Step 3b (reMaterializeTrivialDef) handle cross-BB multi-use MOV_IMM_i32 first.
-                    if (
-                        len(t_defs) == 1
-                        and t_defs[0][0] != bi
-                        and t_defs[0][2].opcode == "MOV_IMM_i32"
-                        and all(u.kind == "imm" for u in t_defs[0][2].uses)
-                        and len(t_uses) >= 2
-                    ):
-                        continue
-                    # Do not fold if any def of %tmp is a COPY from a physreg (keep physreg constraints)
-                    if any(
-                        dmi.opcode == "COPY" and dmi.uses and dmi.uses[0].kind == "physreg"
-                        for _, _, dmi in t_defs
-                    ):
-                        continue
-                    sub_mask = _rc_lane_mask(vec_rc, vec_sub)
-                    # Check interference:
-                    # 1. At every def of %tmp, (%vec, sub_mask) must not be live-after.
-                    conflict = False
-                    for dbi, dii, _ in t_defs:
-                        if live_after[dbi][dii].get(vec_v, 0) & sub_mask:
-                            conflict = True
+                # Case 3a / 3e (subreg dst, full-reg src): `[undef] %vec.sub = COPY %src`
+                if dst_sub.startswith("subreg_") and not src_sub and src_rc == "gpregs" and _RC_WIDTH_WORDS.get(dst_rc, 1) > 1:
+                    s_defs = def_locs.get(src_v, [])
+                    sub_mask = _rc_lane_mask(dst_rc, dst_sub)
+                    if len(s_defs) >= 2:
+                        # 3a: Multi-def PHI-tmp -> vector subreg
+                        conflict = False
+                        for dbi, dii, _ in s_defs:
+                            if live_after[dbi][dii].get(dst_v, 0) & sub_mask:
+                                conflict = True
+                                break
+                        if not conflict:
+                            for vbi, vii, vmi in def_locs.get(dst_v, []):
+                                if vmi is mi:
+                                    continue
+                                for vd in vmi.defs:
+                                    if vd.kind == "vreg" and vd.vreg == dst_v:
+                                        vm = _rc_lane_mask(dst_rc, vd.subreg)
+                                        if (vm & sub_mask) and live_after[vbi][vii].get(src_v, 0):
+                                            conflict = True
+                                            break
+                                if conflict:
+                                    break
+                        if not conflict:
+                            for b2 in mf.blocks:
+                                for m2 in b2.instrs:
+                                    if m2 is mi:
+                                        continue
+                                    for op in m2.all_operands():
+                                        if op.kind == "vreg" and op.vreg == src_v:
+                                            op.vreg = dst_v
+                                            op.subreg = _compose_subreg_names(dst_sub, op.subreg)
+                                            op.reg_class = dst_rc
+                                            op.text = f"%{dst_v}.{op.subreg}:{dst_rc}"
+                            bb.instrs.pop(ii)
+                            touched_vecs.add(dst_v)
+                            iter_changed = True
+                            any_changed = True
+                            s3u_done = True
                             break
-                    if conflict:
-                        continue
-                    # 2. At every OTHER def of (%vec, sub_mask), %tmp must not be live-after.
-                    for vbi, vii, vmi in def_locs.get(vec_v, []):
-                        if vmi is mi:
+                    elif len(s_defs) == 1:
+                        # 3e: Single-def scalar -> vector subreg
+                        def_bi, def_ii, def_mi = s_defs[0]
+                        if not (def_mi.opcode == "COPY" and def_mi.uses and def_mi.uses[0].kind == "physreg"):
+                            if not (live_after[def_bi][def_ii].get(dst_v, 0) & sub_mask):
+                                conflict = False
+                                for vbi, vii, vmi in def_locs.get(dst_v, []):
+                                    if vmi is mi:
+                                        continue
+                                    for vd in vmi.defs:
+                                        if vd.kind == "vreg" and vd.vreg == dst_v:
+                                            vm = _rc_lane_mask(dst_rc, vd.subreg)
+                                            if (vm & sub_mask) and live_after[vbi][vii].get(src_v, 0):
+                                                conflict = True
+                                                break
+                                    if conflict:
+                                        break
+                                if not conflict:
+                                    for b2 in mf.blocks:
+                                        for m2 in b2.instrs:
+                                            if m2 is mi:
+                                                continue
+                                            for op in m2.all_operands():
+                                                if op.kind == "vreg" and op.vreg == src_v:
+                                                    op.vreg = dst_v
+                                                    op.subreg = _compose_subreg_names(dst_sub, op.subreg)
+                                                    op.reg_class = dst_rc
+                                                    op.text = f"%{dst_v}.{op.subreg}:{dst_rc}"
+                                    bb.instrs.pop(ii)
+                                    touched_vecs.add(dst_v)
+                                    iter_changed = True
+                                    any_changed = True
+                                    s3u_done = True
+                                    break
+                    continue
+
+                # Case 3f-same-subreg & Case 3g (subreg dst, subreg src)
+                if dst_sub and src_sub:
+                    # 3f: Same-RC same-subreg vector coalescing
+                    if dst_rc == src_rc and dst_sub == src_sub and _RC_WIDTH_WORDS.get(dst_rc, 1) > 1:
+                        conflict = False
+                        for dbi, dii, dmi in def_locs.get(dst_v, []):
+                            if dmi is mi:
+                                continue
+                            s_live = live_after[dbi][dii].get(src_v, 0)
+                            if not s_live:
+                                continue
+                            for d_op in dmi.defs:
+                                if d_op.kind == "vreg" and d_op.vreg == dst_v:
+                                    if s_live & _rc_lane_mask(dst_rc, d_op.subreg):
+                                        conflict = True
+                                        break
+                            if conflict:
+                                break
+                        if not conflict:
+                            for sbi, sii, smi in def_locs.get(src_v, []):
+                                d_live = live_after[sbi][sii].get(dst_v, 0)
+                                if not d_live:
+                                    continue
+                                for s_op in smi.defs:
+                                    if s_op.kind == "vreg" and s_op.vreg == src_v:
+                                        if d_live & _rc_lane_mask(src_rc, s_op.subreg):
+                                            conflict = True
+                                            break
+                                if conflict:
+                                    break
+                        if not conflict:
+                            for b2 in mf.blocks:
+                                for m2 in b2.instrs:
+                                    if m2 is mi:
+                                        continue
+                                    for op in m2.all_operands():
+                                        if op.kind == "vreg" and op.vreg == src_v:
+                                            op.vreg = dst_v
+                                            op.reg_class = dst_rc
+                                            op.text = f"%{dst_v}.{op.subreg}:{dst_rc}" if op.subreg else f"%{dst_v}:{dst_rc}"
+                            bb.instrs.pop(ii)
+                            touched_vecs.add(dst_v)
+                            iter_changed = True
+                            any_changed = True
+                            s3u_done = True
+                            break
+                    # 3g: gp128regs / gp192regs super-register widening
+                    if (
+                        dst_sub in _SUBREG_WORD_OFFSET
+                        and src_sub in _SUBREG_WORD_OFFSET
+                        and dst_rc in ("gp128regs", "gp192regs")
+                        and src_rc in ("gp128regs", "gp192regs")
+                        and not (dst_rc == "gp192regs" and src_rc == "gp192regs")
+                    ):
+                        d_lane = _SUBREG_WORD_OFFSET[dst_sub]
+                        s_lane = _SUBREG_WORD_OFFSET[src_sub]
+                        dst_shift = -1
+                        src_shift = -1
+                        if dst_rc == "gp128regs" and src_rc == "gp128regs":
+                            if d_lane - s_lane == 2:
+                                dst_shift, src_shift = 0, 2
+                            elif s_lane - d_lane == 2:
+                                dst_shift, src_shift = 2, 0
+                            surv_v = dst_v
+                        elif dst_rc == "gp192regs" and src_rc == "gp128regs":
+                            off = d_lane - s_lane
+                            if off in (0, 2):
+                                dst_shift, src_shift = 0, off
+                            surv_v = dst_v
+                        else:
+                            off = s_lane - d_lane
+                            if off in (0, 2):
+                                dst_shift, src_shift = off, 0
+                            surv_v = src_v
+                        if dst_shift >= 0 and src_shift >= 0:
+                            ok_map = True
+                            for b2 in mf.blocks:
+                                for m2 in b2.instrs:
+                                    for op in m2.all_operands():
+                                        if op.kind == "vreg" and op.vreg == dst_v and dst_rc == "gp128regs":
+                                            tbl = _SUBREG_SHIFT2 if dst_shift == 2 else _SUBREG_SHIFT0
+                                            if op.subreg not in tbl:
+                                                ok_map = False
+                                                break
+                                        elif op.kind == "vreg" and op.vreg == src_v and src_rc == "gp128regs":
+                                            tbl = _SUBREG_SHIFT2 if src_shift == 2 else _SUBREG_SHIFT0
+                                            if op.subreg not in tbl:
+                                                ok_map = False
+                                                break
+                                    if not ok_map:
+                                        break
+                                if not ok_map:
+                                    break
+                            if ok_map:
+                                dst_bit_shift = dst_shift * 2
+                                src_bit_shift = src_shift * 2
+                                conflict = False
+                                for dbi, dii, dmi in def_locs.get(dst_v, []):
+                                    if dmi is mi:
+                                        continue
+                                    s_live = live_after[dbi][dii].get(src_v, 0) << src_bit_shift
+                                    if not s_live:
+                                        continue
+                                    for d_op in dmi.defs:
+                                        if d_op.kind == "vreg" and d_op.vreg == dst_v:
+                                            dm = _rc_lane_mask(dst_rc, d_op.subreg) << dst_bit_shift
+                                            if s_live & dm:
+                                                conflict = True
+                                                break
+                                    if conflict:
+                                        break
+                                if not conflict:
+                                    for sbi, sii, smi in def_locs.get(src_v, []):
+                                        d_live = live_after[sbi][sii].get(dst_v, 0) << dst_bit_shift
+                                        if not d_live:
+                                            continue
+                                        for s_op in smi.defs:
+                                            if s_op.kind == "vreg" and s_op.vreg == src_v:
+                                                sm = _rc_lane_mask(src_rc, s_op.subreg) << src_bit_shift
+                                                if d_live & sm:
+                                                    conflict = True
+                                                    break
+                                        if conflict:
+                                            break
+                                if not conflict:
+                                    for b2 in mf.blocks:
+                                        for m2 in b2.instrs:
+                                            if m2 is mi:
+                                                continue
+                                            for op in m2.all_operands():
+                                                if op.kind == "vreg" and op.vreg == dst_v:
+                                                    if dst_rc == "gp128regs":
+                                                        tbl = _SUBREG_SHIFT2 if dst_shift == 2 else _SUBREG_SHIFT0
+                                                        op.subreg = tbl[op.subreg]
+                                                    op.vreg = surv_v
+                                                    op.reg_class = "gp192regs"
+                                                    op.text = f"%{surv_v}.{op.subreg}:gp192regs" if op.subreg else f"%{surv_v}:gp192regs"
+                                                elif op.kind == "vreg" and op.vreg == src_v:
+                                                    if src_rc == "gp128regs":
+                                                        tbl = _SUBREG_SHIFT2 if src_shift == 2 else _SUBREG_SHIFT0
+                                                        op.subreg = tbl[op.subreg]
+                                                    op.vreg = surv_v
+                                                    op.reg_class = "gp192regs"
+                                                    op.text = f"%{surv_v}.{op.subreg}:gp192regs" if op.subreg else f"%{surv_v}:gp192regs"
+                                    mf.vreg_classes[surv_v] = "gp192regs"
+                                    bb.instrs.pop(ii)
+                                    touched_vecs.add(surv_v)
+                                    iter_changed = True
+                                    any_changed = True
+                                    s3u_done = True
+                                    break
+                    continue
+
+                # Case 3e-scalar / 3f-scalar: full-reg to full-reg same-RC COPY
+                if not dst_sub and not src_sub and dst_rc == src_rc:
+                    s_defs = def_locs.get(src_v, [])
+                    if len(s_defs) == 1:
+                        def_bi, def_ii, def_mi = s_defs[0]
+                        if def_mi.opcode == "COPY" and def_mi.uses and def_mi.uses[0].kind == "physreg":
                             continue
-                        for vd in vmi.defs:
-                            if vd.kind == "vreg" and vd.vreg == vec_v:
-                                vm = _rc_lane_mask(vec_rc, vd.subreg)
-                                if (vm & sub_mask) and live_after[vbi][vii].get(tmp_v, 0):
+                        dst_mask = _rc_lane_mask(dst_rc, "")
+                        if live_after[def_bi][def_ii].get(dst_v, 0) & dst_mask:
+                            continue
+                        same_copies: set[int] = {id(mi)}
+                        conflict = False
+                        for vbi, vii, vmi in def_locs.get(dst_v, []):
+                            if vmi is mi:
+                                continue
+                            # LLVM JoinVals: another `dst_v = COPY src_v` defines the exact same
+                            # VNInfo as `src_v`, so it does not interfere and becomes an identity COPY.
+                            if (
+                                vmi.opcode == "COPY"
+                                and len(vmi.defs) == 1
+                                and len(vmi.uses) == 1
+                                and vmi.defs[0].kind == "vreg"
+                                and vmi.defs[0].vreg == dst_v
+                                and not vmi.defs[0].subreg
+                                and vmi.uses[0].kind == "vreg"
+                                and vmi.uses[0].vreg == src_v
+                                and not vmi.uses[0].subreg
+                            ):
+                                same_copies.add(id(vmi))
+                                continue
+                            for vd in vmi.defs:
+                                if vd.kind == "vreg" and vd.vreg == dst_v:
+                                    vm = _rc_lane_mask(dst_rc, vd.subreg)
+                                    if (vm & dst_mask) and live_after[vbi][vii].get(src_v, 0):
+                                        conflict = True
+                                        break
+                            if conflict:
+                                break
+                        if not conflict:
+                            for b2 in mf.blocks:
+                                b2.instrs = [m2 for m2 in b2.instrs if id(m2) not in same_copies]
+                                for m2 in b2.instrs:
+                                    for op in m2.all_operands():
+                                        if op.kind == "vreg" and op.vreg == src_v:
+                                            op.vreg = dst_v
+                                            op.reg_class = dst_rc
+                                            op.text = f"%{dst_v}.{op.subreg}:{dst_rc}" if op.subreg else f"%{dst_v}:{dst_rc}"
+                            iter_changed = True
+                            any_changed = True
+                            s3u_done = True
+                            break
+                    elif len(s_defs) >= 2:
+                        conflict = False
+                        for dbi, dii, dmi in def_locs.get(dst_v, []):
+                            if dmi is mi:
+                                continue
+                            if live_after[dbi][dii].get(src_v, 0):
+                                conflict = True
+                                break
+                        if not conflict:
+                            for sbi, sii, _ in s_defs:
+                                if live_after[sbi][sii].get(dst_v, 0):
                                     conflict = True
                                     break
-                        if conflict:
+                        if not conflict:
+                            for b2 in mf.blocks:
+                                for m2 in b2.instrs:
+                                    if m2 is mi:
+                                        continue
+                                    for op in m2.all_operands():
+                                        if op.kind == "vreg" and op.vreg == src_v:
+                                            op.vreg = dst_v
+                                            op.reg_class = dst_rc
+                                            op.text = f"%{dst_v}.{op.subreg}:{dst_rc}" if op.subreg else f"%{dst_v}:{dst_rc}"
+                            bb.instrs.pop(ii)
+                            iter_changed = True
+                            any_changed = True
+                            s3u_done = True
                             break
-                    if conflict:
-                        continue
-                    # Safe! Rewrite all defs and uses of %tmp to %vec.sub:vec_rc and erase this COPY.
-                    for _b2 in mf.blocks:
-                        for _m2 in _b2.instrs:
-                            if _m2 is mi:
-                                continue
-                            for _op in _m2.all_operands():
-                                if _op.kind == "vreg" and _op.vreg == tmp_v:
-                                    _op.vreg = vec_v
-                                    _op.subreg = vec_sub
-                                    _op.reg_class = vec_rc
-                                    _op.text = f"%{vec_v}.{vec_sub}:{vec_rc}"
-                    bb.instrs.pop(ii)
-                    touched_vecs.add(vec_v)
-                    iter_changed = True
-                    any_changed = True
-                    s3a_done = True
-                    break
-            if s3a_done:
+            if s3u_done:
                 break
-        if s3a_done:
+        if s3u_done:
             _rc_recompute_subreg_undefs(mf, touched_vecs)
             continue
 
@@ -2387,332 +2633,6 @@ def _run_register_coalescer_stage3(mf: MachineFunction) -> bool:
             if s3c_done:
                 break
         if s3c_done:
-            _rc_recompute_subreg_undefs(mf, touched_vecs)
-            continue
-
-        # --- Step 3f: Cross-BB / Same-BB Same-Subreg-to-Subreg Vector Coalescing ---
-        # Coalesces `%dst.subreg_k:RC = COPY %src.subreg_k:RC` (same RC) when all lanes of
-        # %dst and %src are non-interfering across the CFG (e.g., %1295 <-> %1355 in d0fb34a5).
-        s3f_done = False
-        for bi, bb in enumerate(mf.blocks):
-            for ii, mi in enumerate(bb.instrs):
-                if (
-                    mi.opcode == "COPY"
-                    and len(mi.defs) == 1
-                    and len(mi.uses) == 1
-                    and mi.defs[0].kind == "vreg"
-                    and mi.uses[0].kind == "vreg"
-                    and mi.defs[0].vreg is not None
-                    and mi.uses[0].vreg is not None
-                    and mi.defs[0].subreg == mi.uses[0].subreg
-                    and mi.defs[0].vreg != mi.uses[0].vreg
-                ):
-                    dst_v = mi.defs[0].vreg
-                    src_v = mi.uses[0].vreg
-                    dst_rc = mi.defs[0].reg_class or mf.vreg_classes.get(dst_v, "gpregs")
-                    src_rc = mi.uses[0].reg_class or mf.vreg_classes.get(src_v, "gpregs")
-                    if dst_rc != src_rc:
-                        continue
-                    # For full-reg copies (subreg==""), skip physreg-copy sources (handled by Stage 1)
-                    if not mi.defs[0].subreg:
-                        if any(
-                            smi.opcode == "COPY" and smi.uses and smi.uses[0].kind == "physreg"
-                            for _, _, smi in def_locs.get(src_v, [])
-                        ):
-                            continue
-                    # Check lane-by-lane interference across all defs of dst_v and src_v.
-                    # Ignore the copy itself (which defines dst_v's copy_mask from src_v's copy_mask).
-                    conflict = False
-                    for dbi, dii, dmi in def_locs.get(dst_v, []):
-                        if dmi is mi:
-                            continue
-                        for d_op in dmi.defs:
-                            if d_op.kind == "vreg" and d_op.vreg == dst_v:
-                                dm = _rc_lane_mask(dst_rc, d_op.subreg)
-                                if live_after[dbi][dii].get(src_v, 0) & dm:
-                                    conflict = True
-                                    break
-                        if conflict:
-                            break
-                    if conflict:
-                        continue
-                    for sbi, sii, smi in def_locs.get(src_v, []):
-                        for s_op in smi.defs:
-                            if s_op.kind == "vreg" and s_op.vreg == src_v:
-                                sm = _rc_lane_mask(src_rc, s_op.subreg)
-                                if live_after[sbi][sii].get(dst_v, 0) & sm:
-                                    conflict = True
-                                    break
-                        if conflict:
-                            break
-                    if conflict:
-                        continue
-                    # Merge src_v into dst_v (keeping dst_v as survivor)
-                    for b2 in mf.blocks:
-                        for m2 in b2.instrs:
-                            for op in m2.all_operands():
-                                if op.kind == "vreg" and op.vreg == src_v:
-                                    op.vreg = dst_v
-                                    op.text = f"%{dst_v}.{op.subreg}:{dst_rc}" if op.subreg else f"%{dst_v}:{dst_rc}"
-                    bb.instrs.pop(ii)
-                    if mi.defs[0].subreg or _RC_WIDTH_WORDS.get(dst_rc, 1) > 1:
-                        touched_vecs.add(dst_v)
-                    iter_changed = True
-                    any_changed = True
-                    s3f_done = True
-                    break
-            if s3f_done:
-                break
-        if s3f_done:
-            _rc_recompute_subreg_undefs(mf, touched_vecs)
-            continue
-
-        # --- Step 3g: Cross-BB gp128regs / gp192regs Super-Register Widening (TRI::getCommonSuperRegClass) ---
-        # Coalesces `%dst.subreg_D = COPY %src.subreg_S` between two gp128regs (with |D - S| == 2)
-        # or between gp192regs and gp128regs (with offset 0 -> subreg_0123 or +2 -> subreg_2345)
-        # into a single gp192regs vreg when all 6 shifted lanes are non-interfering across the CFG.
-        _SUBREG_SHIFT2 = {
-            "": "subreg_2345",
-            "subreg_0": "subreg_2",
-            "subreg_1": "subreg_3",
-            "subreg_2": "subreg_4",
-            "subreg_3": "subreg_5",
-            "subreg_01": "subreg_23",
-            "subreg_23": "subreg_45",
-            "subreg_012": "subreg_234",
-            "subreg_123": "subreg_345",
-            "subreg_0123": "subreg_2345",
-        }
-        _SUBREG_SHIFT0 = {
-            "": "subreg_0123",
-            "subreg_0": "subreg_0",
-            "subreg_1": "subreg_1",
-            "subreg_2": "subreg_2",
-            "subreg_3": "subreg_3",
-            "subreg_01": "subreg_01",
-            "subreg_23": "subreg_23",
-            "subreg_012": "subreg_012",
-            "subreg_123": "subreg_123",
-            "subreg_0123": "subreg_0123",
-        }
-        s3g_done = False
-        for bi, bb in enumerate(mf.blocks):
-            for ii, mi in enumerate(bb.instrs):
-                if (
-                    mi.opcode == "COPY"
-                    and len(mi.defs) == 1
-                    and len(mi.uses) == 1
-                    and mi.defs[0].kind == "vreg"
-                    and mi.uses[0].kind == "vreg"
-                    and mi.defs[0].vreg is not None
-                    and mi.uses[0].vreg is not None
-                    and mi.defs[0].subreg in _SUBREG_WORD_OFFSET
-                    and mi.uses[0].subreg in _SUBREG_WORD_OFFSET
-                    and mi.defs[0].vreg != mi.uses[0].vreg
-                ):
-                    dst_v = mi.defs[0].vreg
-                    src_v = mi.uses[0].vreg
-                    dst_rc = mi.defs[0].reg_class or mf.vreg_classes.get(dst_v, "gpregs")
-                    src_rc = mi.uses[0].reg_class or mf.vreg_classes.get(src_v, "gpregs")
-                    if dst_rc not in ("gp128regs", "gp192regs") or src_rc not in ("gp128regs", "gp192regs"):
-                        continue
-                    if dst_rc == "gp192regs" and src_rc == "gp192regs":
-                        continue
-                    d_lane = _SUBREG_WORD_OFFSET[mi.defs[0].subreg]
-                    s_lane = _SUBREG_WORD_OFFSET[mi.uses[0].subreg]
-                    dst_shift = -1
-                    src_shift = -1
-                    if dst_rc == "gp128regs" and src_rc == "gp128regs":
-                        if d_lane - s_lane == 2:
-                            dst_shift, src_shift = 0, 2
-                        elif s_lane - d_lane == 2:
-                            dst_shift, src_shift = 2, 0
-                        else:
-                            continue
-                        surv_v = dst_v
-                    elif dst_rc == "gp192regs" and src_rc == "gp128regs":
-                        off = d_lane - s_lane
-                        if off not in (0, 2):
-                            continue
-                        dst_shift, src_shift = 0, off
-                        surv_v = dst_v
-                    else:  # dst_rc == "gp128regs" and src_rc == "gp192regs"
-                        off = s_lane - d_lane
-                        if off not in (0, 2):
-                            continue
-                        dst_shift, src_shift = off, 0
-                        surv_v = src_v
-
-                    # Verify every subreg on any gp128regs side can be cleanly remapped
-                    ok_map = True
-                    for b2 in mf.blocks:
-                        for m2 in b2.instrs:
-                            for op in m2.all_operands():
-                                if op.kind == "vreg" and op.vreg == dst_v and dst_rc == "gp128regs":
-                                    tbl = _SUBREG_SHIFT2 if dst_shift == 2 else _SUBREG_SHIFT0
-                                    if op.subreg not in tbl:
-                                        ok_map = False
-                                        break
-                                elif op.kind == "vreg" and op.vreg == src_v and src_rc == "gp128regs":
-                                    tbl = _SUBREG_SHIFT2 if src_shift == 2 else _SUBREG_SHIFT0
-                                    if op.subreg not in tbl:
-                                        ok_map = False
-                                        break
-                            if not ok_map:
-                                break
-                        if not ok_map:
-                            break
-                    if not ok_map:
-                        continue
-
-                    # Check 6-lane interference after shifting masks into gp192regs space
-                    # Note: _rc_lane_mask uses 2 bits per 32-bit word (halfword granularity),
-                    # so shifting by N 32-bit words requires `<< (N * 2)`.
-                    dst_bit_shift = dst_shift * 2
-                    src_bit_shift = src_shift * 2
-                    conflict = False
-                    for dbi, dii, dmi in def_locs.get(dst_v, []):
-                        if dmi is mi:
-                            continue
-                        s_live = live_after[dbi][dii].get(src_v, 0) << src_bit_shift
-                        if not s_live:
-                            continue
-                        for d_op in dmi.defs:
-                            if d_op.kind == "vreg" and d_op.vreg == dst_v:
-                                dm = _rc_lane_mask(dst_rc, d_op.subreg) << dst_bit_shift
-                                if s_live & dm:
-                                    conflict = True
-                                    break
-                        if conflict:
-                            break
-                    if conflict:
-                        continue
-                    for sbi, sii, smi in def_locs.get(src_v, []):
-                        d_live = live_after[sbi][sii].get(dst_v, 0) << dst_bit_shift
-                        if not d_live:
-                            continue
-                        for s_op in smi.defs:
-                            if s_op.kind == "vreg" and s_op.vreg == src_v:
-                                sm = _rc_lane_mask(src_rc, s_op.subreg) << src_bit_shift
-                                if d_live & sm:
-                                    conflict = True
-                                    break
-                        if conflict:
-                            break
-                    if conflict:
-                        continue
-
-                    # Apply widening into surv_v:gp192regs and erase the COPY
-                    for b2 in mf.blocks:
-                        for m2 in b2.instrs:
-                            if m2 is mi:
-                                continue
-                            for op in m2.all_operands():
-                                if op.kind == "vreg" and op.vreg == dst_v:
-                                    if dst_rc == "gp128regs":
-                                        tbl = _SUBREG_SHIFT2 if dst_shift == 2 else _SUBREG_SHIFT0
-                                        op.subreg = tbl[op.subreg]
-                                    op.vreg = surv_v
-                                    op.reg_class = "gp192regs"
-                                    op.text = f"%{surv_v}.{op.subreg}:gp192regs" if op.subreg else f"%{surv_v}:gp192regs"
-                                elif op.kind == "vreg" and op.vreg == src_v:
-                                    if src_rc == "gp128regs":
-                                        tbl = _SUBREG_SHIFT2 if src_shift == 2 else _SUBREG_SHIFT0
-                                        op.subreg = tbl[op.subreg]
-                                    op.vreg = surv_v
-                                    op.reg_class = "gp192regs"
-                                    op.text = f"%{surv_v}.{op.subreg}:gp192regs" if op.subreg else f"%{surv_v}:gp192regs"
-                    mf.vreg_classes[surv_v] = "gp192regs"
-                    bb.instrs.pop(ii)
-                    touched_vecs.add(surv_v)
-                    iter_changed = True
-                    any_changed = True
-                    s3g_done = True
-                    break
-            if s3g_done:
-                break
-        if s3g_done:
-            _rc_recompute_subreg_undefs(mf, touched_vecs)
-            continue
-
-        # --- Step 3e: Cross-BB / Same-BB Single-Def Scalar -> Subreg or Scalar (`%dst[.sub] = COPY %src`) ---
-        s3e_done = False
-        for bi, bb in enumerate(mf.blocks):
-            for ii, mi in enumerate(bb.instrs):
-                if (
-                    mi.opcode == "COPY"
-                    and len(mi.defs) == 1
-                    and len(mi.uses) == 1
-                    and mi.defs[0].kind == "vreg"
-                    and mi.uses[0].kind == "vreg"
-                    and mi.defs[0].vreg is not None
-                    and mi.uses[0].vreg is not None
-                    and not mi.uses[0].subreg
-                    and mi.defs[0].vreg != mi.uses[0].vreg
-                ):
-                    dst_op = mi.defs[0]
-                    src_v = mi.uses[0].vreg
-                    dst_v = dst_op.vreg
-                    dst_sub = dst_op.subreg
-                    dst_rc = dst_op.reg_class or mf.vreg_classes.get(dst_v, "gpregs")
-                    src_rc = mi.uses[0].reg_class or mf.vreg_classes.get(src_v, "gpregs")
-                    if dst_sub:
-                        if src_rc != "gpregs" or not dst_sub.startswith("subreg_"):
-                            continue
-                    else:
-                        if src_rc != dst_rc:
-                            continue
-                    s_defs = def_locs.get(src_v, [])
-                    if len(s_defs) != 1:
-                        continue
-                    def_bi, def_ii, def_mi = s_defs[0]
-                    # Don't coalesce physreg COPYs here (handled by dedicated Stage 1)
-                    if def_mi.opcode == "COPY" and def_mi.uses and def_mi.uses[0].kind == "physreg":
-                        continue
-                    dst_mask = _rc_lane_mask(dst_rc, dst_sub)
-                    # 1. At def_mi (defining %src), (%dst, dst_mask) must NOT be live-after def_mi.
-                    if live_after[def_bi][def_ii].get(dst_v, 0) & dst_mask:
-                        continue
-                    # 2. At every OTHER def of (%dst, dst_mask), %src must NOT be live-after.
-                    conflict = False
-                    for vbi, vii, vmi in def_locs.get(dst_v, []):
-                        if vmi is mi:
-                            continue
-                        for vd in vmi.defs:
-                            if vd.kind == "vreg" and vd.vreg == dst_v:
-                                vm = _rc_lane_mask(dst_rc, vd.subreg)
-                                if (vm & dst_mask) and live_after[vbi][vii].get(src_v, 0):
-                                    conflict = True
-                                    break
-                        if conflict:
-                            break
-                    if conflict:
-                        continue
-                    # 3. Ensure (%dst, dst_mask) is NOT live at any use of %src unless they hold the same value
-                    #    (specifically, if %src has uses outside this COPY, (%dst, dst_mask) must not be
-                    #    redefined while %src is live — already guaranteed by check #2, AND %dst must not be
-                    #    live-in to def_bi if def_bi != bi? Already guaranteed by check #1!).
-                    # Rewrite def_mi's def and all uses of %src -> %dst[.sub]:dst_rc, erase this COPY!
-                    for b2 in mf.blocks:
-                        for m2 in b2.instrs:
-                            if m2 is mi:
-                                continue
-                            for op in m2.all_operands():
-                                if op.kind == "vreg" and op.vreg == src_v:
-                                    op.vreg = dst_v
-                                    op.subreg = dst_sub
-                                    op.reg_class = dst_rc
-                                    op.text = f"%{dst_v}.{dst_sub}:{dst_rc}" if dst_sub else f"%{dst_v}:{dst_rc}"
-                    bb.instrs.pop(ii)
-                    if dst_sub:
-                        touched_vecs.add(dst_v)
-                    iter_changed = True
-                    any_changed = True
-                    s3e_done = True
-                    break
-            if s3e_done:
-                break
-        if s3e_done:
             _rc_recompute_subreg_undefs(mf, touched_vecs)
             continue
 
@@ -2913,6 +2833,84 @@ def run_register_coalescer(mir_text: str) -> tuple[str, bool]:
                         u.subreg = nsub
                         u.reg_class = nrc
                         u.text = f"%{nv}.{nsub}:{nrc}" if nsub else f"%{nv}:{nrc}"
+
+    # Stage 1b: Coalesce PHIElimination `%dst:RC = COPY %phi_tmp:RC` copies at bb.begin()
+    # BEFORE Stage 2 single-def subreg coalescing, matching LLVM RegisterCoalescer's
+    # program-order worklist (where `%dst = COPY %phi_tmp` at bb.begin() joins into `%phi_tmp`
+    # before later `%vec.sub = COPY %dst` instructions are visited).
+    s1b_def_locs: dict[int, list[tuple[int, int, MachineInstr]]] = {}
+    for bi, bb in enumerate(mf.blocks):
+        for ii, mi in enumerate(bb.instrs):
+            for d in mi.defs:
+                if d.kind == "vreg" and d.vreg is not None:
+                    s1b_def_locs.setdefault(d.vreg, []).append((bi, ii, mi))
+    _, s1b_live_out = _rc_compute_lane_liveness(mf)
+    s1b_live_after: list[list[dict[int, int]]] = []
+    for bi, bb in enumerate(mf.blocks):
+        cur = dict(s1b_live_out[bi])
+        la = [{} for _ in bb.instrs]
+        for ii in range(len(bb.instrs) - 1, -1, -1):
+            la[ii] = dict(cur)
+            mi = bb.instrs[ii]
+            for d in mi.defs:
+                if d.kind == "vreg" and d.vreg is not None:
+                    rc_d = d.reg_class or mf.vreg_classes.get(d.vreg, "gpregs")
+                    dm = _rc_lane_mask(rc_d, d.subreg)
+                    cur[d.vreg] = cur.get(d.vreg, 0) & ~dm
+                    if not cur[d.vreg]:
+                        cur.pop(d.vreg, None)
+            for u in mi.uses:
+                if u.kind == "vreg" and u.vreg is not None:
+                    rc_u = u.reg_class or mf.vreg_classes.get(u.vreg, "gpregs")
+                    um = _rc_lane_mask(rc_u, u.subreg)
+                    cur[u.vreg] = cur.get(u.vreg, 0) | um
+        s1b_live_after.append(la)
+
+    s1b_remap: dict[int, int] = {}
+    s1b_erase: set[int] = set()
+    for bi, bb in enumerate(mf.blocks):
+        for ii, mi in enumerate(bb.instrs):
+            if (
+                mi.opcode == "COPY"
+                and len(mi.defs) == 1
+                and len(mi.uses) == 1
+                and mi.defs[0].kind == "vreg"
+                and mi.uses[0].kind == "vreg"
+                and mi.defs[0].vreg is not None
+                and mi.uses[0].vreg is not None
+                and not mi.defs[0].subreg
+                and not mi.uses[0].subreg
+                and mi.defs[0].vreg != mi.uses[0].vreg
+            ):
+                dst_v = mi.defs[0].vreg
+                src_v = mi.uses[0].vreg
+                dst_rc = mi.defs[0].reg_class or mf.vreg_classes.get(dst_v, "gpregs")
+                src_rc = mi.uses[0].reg_class or mf.vreg_classes.get(src_v, "gpregs")
+                if dst_rc != src_rc:
+                    continue
+                if len(s1b_def_locs.get(dst_v, [])) != 1:
+                    continue
+                s_defs = s1b_def_locs.get(src_v, [])
+                if len(s_defs) < 2:
+                    continue
+                if src_v in s1b_remap or dst_v in s1b_remap:
+                    continue
+                # Non-interfering iff %dst is not live after any def of %src
+                if any(s1b_live_after[sbi][sii].get(dst_v, 0) for sbi, sii, _ in s_defs):
+                    continue
+                s1b_remap[dst_v] = src_v
+                s1b_erase.add(id(mi))
+                changed = True
+    if s1b_remap:
+        for bb in mf.blocks:
+            bb.instrs = [mi for mi in bb.instrs if id(mi) not in s1b_erase]
+            for mi in bb.instrs:
+                for op in mi.all_operands():
+                    if op.kind == "vreg" and op.vreg in s1b_remap:
+                        nv = s1b_remap[op.vreg]
+                        op.vreg = nv
+                        rc_n = op.reg_class or mf.vreg_classes.get(nv, "gpregs")
+                        op.text = f"%{nv}.{op.subreg}:{rc_n}" if op.subreg else f"%{nv}:{rc_n}"
 
     # Stage 2: Coalesce single-def virtual register copies into subregs:
     #   %v:gpregs = OP ...

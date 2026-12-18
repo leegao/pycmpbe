@@ -380,7 +380,7 @@ def compare_tex_sched_rank(rank_cand: int, rank_try: int) -> int:
     return 0
 
 
-def _schedule_region_pre_ra(instrs: list[MachineInstr], *, has_blend_term: bool = False, has_phi_prefix: bool = False, exit_uses: set[int] | None = None) -> list[MachineInstr]:
+def _schedule_region_pre_ra(instrs: list[MachineInstr], *, has_blend_term: bool = False, has_phi_prefix: bool = False, exit_uses: set[int] | None = None, has_jump_local: bool = False) -> list[MachineInstr]:
     """Schedule a single non-terminator MBB region using critical-path list scheduling."""
     n = len(instrs)
     if n <= 1:
@@ -638,7 +638,7 @@ def _schedule_region_pre_ra(instrs: list[MachineInstr], *, has_blend_term: bool 
     rem_uses = dict(vreg_use_cnt)
 
     # Register class word weights for pressure delta estimation (GenericScheduler::tryPressure)
-    _RC_W = {"gp160regs": 5, "gp128regs": 4, "gp96regs": 3, "gp64regs": 2}
+    _RC_W = {"gp192regs": 6, "gp160regs": 5, "gp128regs": 4, "gp96regs": 3, "gp64regs": 2}
     vreg_weight: dict[int, int] = {}
     for mi in instrs:
         for d in mi.defs:
@@ -707,6 +707,31 @@ def _schedule_region_pre_ra(instrs: list[MachineInstr], *, has_blend_term: bool 
             return 4
         return 1
 
+    # Precompute GenericScheduler BotReady leaf/wide-def hints for non-TEX BRANCH and JUMP_LOCAL blocks.
+    _is_non_tex_branch = bool(exit_uses) and not any(m.opcode.startswith("TEX_") for m in instrs) and not has_blend_term and not has_discard_or_atest and not has_mem_store
+    _all_roots_feed_branch = _is_non_tex_branch and all(
+        branch_height[i] > 0 for i in range(n) if not preds[i]
+    )
+    _bot_branch_leaf: Optional[int] = None
+    if _is_non_tex_branch and not _all_roots_feed_branch and n >= 2 and branch_height[n - 1] == 1:
+        for _cand_l in range(n - 2, -1, -1):
+            if not succs[_cand_l] and branch_height[_cand_l] == 0:
+                if all(branch_height[j] > 0 for j in range(_cand_l + 1, n)):
+                    _bot_branch_leaf = _cand_l
+                break
+    _has_gp128_mov_imm = (
+        has_jump_local
+        and n >= 24
+        and not has_blend_term
+        and not has_tex_sched
+        and not has_discard_or_atest
+        and not exit_uses
+        and any(
+            m.opcode == "MOV_IMM_i32" and len(m.defs) == 1 and m.defs[0].reg_class == "gp128regs"
+            for m in instrs
+        )
+    )
+
     def _priority(idx: int) -> tuple[int, int, int, int, int, int]:
         mi = instrs[idx]
         dep_boost = 0
@@ -722,7 +747,7 @@ def _schedule_region_pre_ra(instrs: list[MachineInstr], *, has_blend_term: bool 
         # waiting on LD_PKA_i32 (models GenericScheduler::tryLatency / getLatencyStallCycles).
         # Latency stall check for region-leaf consumers (e.g. FCMP feeding BRANCH) waiting on LD_PKA_i32,
         # or stalled ALU consumers when a deferred height==1 REG_SEQUENCE leaf can fill the FMA stall.
-        is_stalled_leaf = (not has_tex_sched and not succs[idx] and ready_cycle[idx] > curr_cycle and dep_boost == 0)
+        is_stalled_leaf = (not has_tex_sched and not _is_non_tex_branch and not succs[idx] and ready_cycle[idx] > curr_cycle and dep_boost == 0)
         is_stalled_for_rs_leaf = (
             not has_tex_sched
             and has_blend_term
@@ -798,12 +823,35 @@ def _schedule_region_pre_ra(instrs: list[MachineInstr], *, has_blend_term: bool 
                 and has_ready_unblocked_deep
             ):
                 base_h -= 1
-        elif exit_uses and not any(m.opcode.startswith("TEX_") for m in instrs):
+        elif _is_non_tex_branch:
             # GenericScheduler critical-path height toward BRANCH ExitSU (non-TEX blocks):
-            # branch-condition chains (branch_height >= 1) and long-latency loads feeding
-            # the branch (branch_height >= 4) outrank live-out leaves (branch_height == 0).
-            bh = branch_height[idx]
-            base_h = 2 if bh >= 4 else (1 if bh >= 1 else 0)
+            # when all roots feed the branch (e.g. d125b0d0 bb.1), prioritize deeper branch
+            # chains; in mixed blocks (e.g. d021cfe3 bb.4, d2557752 bb.4, d125b0d0 bb.0),
+            # preserve NodeOrder while letting BotReady place the trailing non-branch root leaf
+            # right before BRANCH.
+            if _all_roots_feed_branch:
+                bh = branch_height[idx]
+                base_h = 2 if bh >= 4 else (1 if bh >= 1 else 0)
+            elif idx == _bot_branch_leaf:
+                base_h = -1
+            else:
+                base_h = 0
+        elif (
+            _has_gp128_mov_imm
+            and mi.opcode == "MOV_IMM_i32"
+            and len(mi.defs) == 1
+            and mi.defs[0].reg_class == "gp192regs"
+            and not mi.defs[0].is_undef
+            and all(
+                instrs[s].opcode == "MOV_IMM_i32"
+                and len(instrs[s].defs) == 1
+                and instrs[s].defs[0].reg_class == "gp192regs"
+                for s in succs[idx]
+            )
+        ):
+            # BotReady pressure-aware sinking in JUMP_LOCAL blocks: 6-word gp192regs
+            # live-out MOV_IMM_i32 defs sink below 4-word gp128regs defs.
+            base_h = -1
         else:
             base_h = 0
         if (
@@ -992,11 +1040,13 @@ def schedule_pre_ra_function(mf: MachineFunction) -> bool:
                             if cur == end
                             else set()
                         )
+                        has_jump_local = (cur == end) and any(m.opcode == "JUMP_LOCAL" for m in bb.instrs[end:])
                         new_region = _schedule_region_pre_ra(
                             region,
                             has_blend_term=has_blend,
                             has_phi_prefix=(has_phi_prefix or len(bb.predecessors) >= 2) and sub_start == start,
                             exit_uses=branch_exit_uses or None,
+                            has_jump_local=has_jump_local,
                         )
                         if new_region != region:
                             bb.instrs[sub_start:cur] = new_region

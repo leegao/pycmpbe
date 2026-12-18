@@ -1262,8 +1262,9 @@ def _early_machine_licm(mf: MachineFunction) -> bool:
                         iv = _imm_val_u32(ins)
                         if iv is not None:
                             cse_v = dom_imm_u32.get(iv)
-                    if cse_v is not None and cse_v != v_def:
-                        # Only MayCSE if profitable: non-cheap, or used inside loop (not solely in a non-header branch-only tail with no deeper uses)
+                    if cse_v is not None and cse_v != v_def and not ins.opcode.startswith("LD_"):
+                        # Only MayCSE if profitable (LLVM MachineLICMBase::MayCSE skips mayLoad ops):
+                        # non-cheap, or used inside loop (not solely in a non-header branch-only tail with no deeper uses)
                         is_cheap = (ins.opcode == "MOV_IMM_i32")
                         in_inner = loop_depth[bi] > loop_depth[hdr]
                         used_in_inner = any(loop_depth[ubi] > loop_depth[hdr] for ubi, _ in us)
@@ -1319,8 +1320,10 @@ def _early_machine_licm(mf: MachineFunction) -> bool:
                         # Copy-like REG_SEQUENCE: only hoist from inner loops
                         profitable = in_inner
                     elif not is_cheap:
-                        # Non-cheap invariant (ICMP, LD_PKA, IADD): hoist if not phi-only
-                        profitable = True
+                        # Non-cheap invariant (ICMP, LD_PKA, IADD): hoist if not phi-only,
+                        # except duplicate mayLoad ops in non-inner blocks when an identical load
+                        # is already in the preheader (pressure-capped in LLVM MachineLICMBase).
+                        profitable = not (ins.opcode.startswith("LD_") and cse_v is not None and not in_inner)
                     elif not any(umi.opcode == "PHI" for _, umi in us):
                         # Cheap MOV_IMM_i32: hoist if in inner loop, or feeds another hoistable invariant instruction
                         feeds_invar = any(
@@ -1359,9 +1362,14 @@ def _early_machine_licm(mf: MachineFunction) -> bool:
                             profitable = True
 
                     if profitable:
-                        # Clear kill flags on hoisted instruction
+                        # Clear kill flags on hoisted instruction and on all uses of its hoisted def
+                        # (mirrors LLVM MachineLICMBase::Hoist: MRI->clearKillFlags(Reg)).
                         for u in ins.uses:
                             u.is_kill = False
+                        for _, u_mi in us:
+                            for uu in u_mi.uses:
+                                if uu.kind == "vreg" and uu.vreg == v_def:
+                                    uu.is_kill = False
                         pre_bb.instrs.insert(insert_pos, ins)
                         insert_pos += 1
                         def_bb[v_def] = pre_idx
