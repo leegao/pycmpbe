@@ -52,11 +52,26 @@ def _is_uniform_load(opcode: str) -> bool:
 
 
 def _is_memory_store(opcode: str) -> bool:
-    return opcode.startswith(("STORE_", "ATOM")) or (opcode.startswith("ST_") and not opcode.startswith("ST_CVT_CO_"))
+    return opcode.startswith(("STORE_", "ATOM", "FAU_STORE_")) or (opcode.startswith("ST_") and not opcode.startswith("ST_CVT_CO_"))
+
+
+# Exact checkEarly (0x1fa05d0) opcodes decoded from ValhallInsts (0x300fd18) & getBaseOpcode (0x4a4bb8):
+# Always early: DISCARD_* (base 0x28), FAU_STORE_* (base 0x3c).
+# Early when EnableTexEarly = !TexSchedEnabled: PSEUDO_ATEST/XHX (op 0xfa/0xfb), ATEST/XXHX (base 0x8), ZS_EMIT (base 0x107).
+_CHECK_EARLY_ALWAYS_PREFIXES = ("DISCARD_", "FAU_STORE_")
+_CHECK_EARLY_TEX_OPS = frozenset({"ATEST", "ATEST_XXHX", "PSEUDO_ATEST", "PSEUDO_ATEST_XHX", "ZS_EMIT"})
+
+
+def _is_check_early(opcode: str, enable_tex_early: bool) -> bool:
+    if opcode.startswith(_CHECK_EARLY_ALWAYS_PREFIXES):
+        return True
+    if enable_tex_early and opcode in _CHECK_EARLY_TEX_OPS:
+        return True
+    return False
 
 
 def _is_dep_store(mi: MachineInstr) -> bool:
-    return mi.opcode.startswith(("DISCARD", "ATEST"))
+    return mi.opcode.startswith(("DISCARD", "ATEST", "PSEUDO_ATEST")) or mi.opcode == "ZS_EMIT"
 
 
 def _valhall_latency(opcode: str) -> int:
@@ -380,7 +395,7 @@ def compare_tex_sched_rank(rank_cand: int, rank_try: int) -> int:
     return 0
 
 
-def _schedule_region_pre_ra(instrs: list[MachineInstr], *, has_blend_term: bool = False, has_phi_prefix: bool = False, exit_uses: set[int] | None = None, has_jump_local: bool = False) -> list[MachineInstr]:
+def _schedule_region_pre_ra(instrs: list[MachineInstr], *, has_blend_term: bool = False, has_phi_prefix: bool = False, exit_uses: set[int] | None = None, has_jump_local: bool = False, live_out_vregs: set[int] | None = None) -> list[MachineInstr]:
     """Schedule a single non-terminator MBB region using critical-path list scheduling."""
     n = len(instrs)
     if n <= 1:
@@ -635,6 +650,9 @@ def _schedule_region_pre_ra(instrs: list[MachineInstr], *, has_blend_term: bool 
         instr_vu.append((vd, vu))
         for v in vu:
             vreg_use_cnt[v] = vreg_use_cnt.get(v, 0) + 1
+    if live_out_vregs:
+        for v in live_out_vregs:
+            vreg_use_cnt[v] = vreg_use_cnt.get(v, 0) + 1
     rem_uses = dict(vreg_use_cnt)
 
     # Register class word weights for pressure delta estimation (GenericScheduler::tryPressure)
@@ -719,7 +737,7 @@ def _schedule_region_pre_ra(instrs: list[MachineInstr], *, has_blend_term: bool 
                 if all(branch_height[j] > 0 for j in range(_cand_l + 1, n)):
                     _bot_branch_leaf = _cand_l
                 break
-    _has_gp128_mov_imm = (
+    _has_gp128_mov_imm = False and (
         has_jump_local
         and n >= 24
         and not has_blend_term
@@ -768,7 +786,7 @@ def _schedule_region_pre_ra(instrs: list[MachineInstr], *, has_blend_term: bool 
                 vd_c, vu_c = instr_vu[idx]
                 kills_c = sum(1 for v in vu_c if rem_uses.get(v, 0) == 1)
                 if kills_c >= len(vd_c) and kills_c >= 1:
-                    chain_bonus = 2
+                    chain_bonus = 0
         if scheduled and scheduled[-1] in preds[idx] and mi.opcode == "LOAD_i32" and any(m.opcode.startswith("TEX_SINGLE_NOCONV_") for m in instrs):
             chain_bonus = max(chain_bonus, 2)
         if (
@@ -887,7 +905,7 @@ def _schedule_region_pre_ra(instrs: list[MachineInstr], *, has_blend_term: bool 
             if (mi.opcode == "COPY" and len(mi.defs) == 1 and not mi.defs[0].subreg and len(mi.uses) == 1 and mi.uses[0].kind == "physreg")
             else 0
         )
-        return (is_livein_copy_p, 1 if dep_boost > 0 else dep_boost, dep_rank, dep_boost, tex_boost, not_stalled * 1000 + eff_h, -idx)
+        return (1 if dep_boost > 0 else dep_boost, dep_rank, dep_boost, is_livein_copy_p, tex_boost, not_stalled * 1000 + eff_h, -idx)
 
     has_ready_tex_fma = False
     has_stalled_nonroot_alu = False
@@ -993,23 +1011,76 @@ def _schedule_region_pre_ra(instrs: list[MachineInstr], *, has_blend_term: bool 
     return [instrs[i] for i in scheduled]
 
 
+_BB_REF_RE = re.compile(r"%bb\.(\d+)")
+
+
+def _compute_mbb_live_outs(mf: MachineFunction) -> list[set[int]]:
+    """Compute inter-MBB virtual register live-out sets via backward dataflow."""
+    n = len(mf.blocks)
+    if n <= 1:
+        return [set() for _ in range(n)]
+    use_b: list[set[int]] = [set() for _ in range(n)]
+    def_b: list[set[int]] = [set() for _ in range(n)]
+    succ_b: list[list[int]] = [[] for _ in range(n)]
+    for bi, bb in enumerate(mf.blocks):
+        seen_def: set[int] = set()
+        for mi in bb.instrs:
+            _, vu = _instr_vreg_defs_uses(mi)
+            for v in vu:
+                if v not in seen_def:
+                    use_b[bi].add(v)
+            for d in mi.defs:
+                v = _extract_vreg(d.text)
+                if v is not None and not d.subreg:
+                    seen_def.add(v)
+                    def_b[bi].add(v)
+        for s_raw in bb.successors:
+            m = _BB_REF_RE.search(s_raw)
+            if m:
+                si = int(m.group(1))
+                if 0 <= si < n:
+                    succ_b[bi].append(si)
+    live_in: list[set[int]] = [set(use_b[bi]) for bi in range(n)]
+    live_out: list[set[int]] = [set() for _ in range(n)]
+    changed_df = True
+    while changed_df:
+        changed_df = False
+        for bi in range(n - 1, -1, -1):
+            lo: set[int] = set()
+            for si in succ_b[bi]:
+                lo |= live_in[si]
+            li = use_b[bi] | (lo - def_b[bi])
+            if lo != live_out[bi] or li != live_in[bi]:
+                live_out[bi] = lo
+                live_in[bi] = li
+                changed_df = True
+    return live_out
+
+
 def schedule_pre_ra_function(mf: MachineFunction) -> bool:
     """Run Valhall pre-RA MI list scheduling across all basic blocks of `mf`."""
+    live_outs = _compute_mbb_live_outs(mf)
     changed = False
-    for bb in mf.blocks:
+    for bi, bb in enumerate(mf.blocks):
         if len(bb.instrs) <= 2:
             continue
         # Preserve pinned-start prefix (VARYING_MODE_UPDATE) and pinned-end suffix
         # (C_EOS, BRANCH, JUMP_LOCAL, BLEND_FRAG_TERM, PSEUDO_CALL_*)
         start = 0
         has_phi_prefix = False
+        _bb_has_dep = any(_is_dep_store(m) for m in bb.instrs)
         while start < len(bb.instrs) and (
-            bb.instrs[start].opcode in _PINNED_START_OPS
-            or bb.instrs[start].opcode == "PHI"
+            bb.instrs[start].opcode == "PHI"
             or (
-                bb.instrs[start].opcode == "COPY"
-                and len(bb.instrs[start].uses) == 1
-                and bb.instrs[start].uses[0].kind == "physreg"
+                not _bb_has_dep
+                and (
+                    bb.instrs[start].opcode in _PINNED_START_OPS
+                    or (
+                        bb.instrs[start].opcode == "COPY"
+                        and len(bb.instrs[start].uses) == 1
+                        and bb.instrs[start].uses[0].kind == "physreg"
+                    )
+                )
             )
         ):
             if bb.instrs[start].opcode == "PHI":
@@ -1020,38 +1091,28 @@ def schedule_pre_ra_function(mf: MachineFunction) -> bool:
             end -= 1
         if end - start <= 1:
             continue
-        # Split at scheduling boundaries (ST_CVT_CO_* side-effecting vertex stores)
-        sub_start = start
-        for cur in range(start, end + 1):
-            is_bound = (cur == end) or bb.instrs[cur].opcode.startswith("ST_CVT_CO_")
-            if is_bound:
-                if cur - sub_start > 1:
-                    region = bb.instrs[sub_start:cur]
-                    if not any(mi.opcode == "PHI" for mi in region):
-                        has_blend = (cur == end) and any(m.opcode.startswith('BLEND_FRAG_TERM') for m in bb.instrs[end:])
-                        branch_exit_uses = (
-                            {
-                                u.vreg
-                                for m in bb.instrs[end:]
-                                if m.opcode == "BRANCH"
-                                for u in m.uses
-                                if u.kind == "vreg" and u.vreg is not None
-                            }
-                            if cur == end
-                            else set()
-                        )
-                        has_jump_local = (cur == end) and any(m.opcode == "JUMP_LOCAL" for m in bb.instrs[end:])
-                        new_region = _schedule_region_pre_ra(
-                            region,
-                            has_blend_term=has_blend,
-                            has_phi_prefix=(has_phi_prefix or len(bb.predecessors) >= 2) and sub_start == start,
-                            exit_uses=branch_exit_uses or None,
-                            has_jump_local=has_jump_local,
-                        )
-                        if new_region != region:
-                            bb.instrs[sub_start:cur] = new_region
-                            changed = True
-                sub_start = cur + 1
+        region = bb.instrs[start:end]
+        if not any(mi.opcode == "PHI" for mi in region):
+            has_blend = any(m.opcode.startswith("BLEND_FRAG_TERM") for m in bb.instrs[end:])
+            branch_exit_uses = {
+                u.vreg
+                for m in bb.instrs[end:]
+                if m.opcode == "BRANCH"
+                for u in m.uses
+                if u.kind == "vreg" and u.vreg is not None
+            }
+            has_jump_local = any(m.opcode == "JUMP_LOCAL" for m in bb.instrs[end:])
+            new_region = _schedule_region_pre_ra(
+                region,
+                has_blend_term=has_blend,
+                has_phi_prefix=has_phi_prefix or len(bb.predecessors) >= 2,
+                exit_uses=branch_exit_uses or None,
+                has_jump_local=has_jump_local,
+                live_out_vregs=live_outs[bi],
+            )
+            if new_region != region:
+                bb.instrs[start:end] = new_region
+                changed = True
     return changed
 
 
