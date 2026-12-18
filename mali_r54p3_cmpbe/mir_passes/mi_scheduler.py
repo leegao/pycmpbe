@@ -14,6 +14,8 @@ Models the upstream ARM Mali r54p3 (`libGLES_mali.so`) scheduling passes:
 """
 from __future__ import annotations
 
+import copy
+
 import re
 from typing import Optional
 
@@ -395,620 +397,659 @@ def compare_tex_sched_rank(rank_cand: int, rank_try: int) -> int:
     return 0
 
 
-def _schedule_region_pre_ra(instrs: list[MachineInstr], *, has_blend_term: bool = False, has_phi_prefix: bool = False, exit_uses: set[int] | None = None, has_jump_local: bool = False, live_out_vregs: set[int] | None = None) -> list[MachineInstr]:
-    """Schedule a single non-terminator MBB region using critical-path list scheduling."""
+_SUBREG_DIGITS_RE = re.compile(r"^subreg_([0-7]+)(?:_(lo|hi))?$")
+_FULL_LANE_MASK = 0xFFFF
+
+_TRANSIENT_SCHED_OPS = frozenset({
+    "COPY", "IMPLICIT_DEF", "KILL", "INSERT_SUBREG", "EXTRACT_SUBREG",
+    "REG_SEQUENCE", "SUBREG_TO_REG", "PHI", "LIFETIME_START", "LIFETIME_END",
+})
+
+# Message-passing opcodes in Valhall (ValhallInstrInfo::getMsgPassInstrInfo < 0x11).
+_MSG_PASS_PREFIXES = (
+    "LD_ATTR", "LD_VAR", "LD_TILE", "LD_CVT", "ST_CVT",
+    "TEX_", "LEA_TEX", "LOAD_", "STORE_", "LD_BUFFER", "ST_BUFFER",
+    "LD_G_BUFFER", "ST_G_BUFFER", "LD_G_", "ST_G_", "LD_L_", "ST_L_",
+    "LD_S_", "ST_S_", "ATOM_", "BLEND_", "ATEST", "PSEUDO_ATEST",
+    "ZS_EMIT", "BARRIER", "IMAGE_", "LEA_IMAGE",
+)
+
+
+def _subreg_lane_mask(subreg: str | None) -> int:
+    """Return a 16-bit half-register lane mask for a Valhall subregister index."""
+    if not subreg:
+        return _FULL_LANE_MASK
+    if subreg in ("subreg_lo", "subreg_h0"):
+        return 0x1
+    if subreg in ("subreg_hi", "subreg_h1"):
+        return 0x2
+    m = _SUBREG_DIGITS_RE.match(subreg)
+    if m:
+        digits, half = m.group(1), m.group(2)
+        mask = 0
+        for ch in digits:
+            idx = int(ch)
+            if half == "lo":
+                mask |= 1 << (2 * idx)
+            elif half == "hi":
+                mask |= 1 << (2 * idx + 1)
+            else:
+                mask |= 3 << (2 * idx)
+        return mask
+    if subreg.startswith("subreg_h") and subreg[8:].isdigit():
+        return 1 << int(subreg[8:])
+    return _FULL_LANE_MASK
+
+
+def _instr_vreg_lane_defs_uses(
+    mi: MachineInstr,
+) -> tuple[list[tuple[int, int, bool]], list[tuple[int, int]]]:
+    """Return `(defs, uses)` with per-halfreg lane masks for `enableSubRegLiveness=true`."""
+    defs: list[tuple[int, int, bool]] = []
+    uses: list[tuple[int, int]] = []
+    for d in mi.defs:
+        if d.kind == "vreg" and d.vreg is not None:
+            defs.append((d.vreg, _subreg_lane_mask(d.subreg), bool(d.is_undef)))
+    for u in mi.uses:
+        if u.kind == "vreg" and u.vreg is not None and not u.is_undef:
+            uses.append((u.vreg, _subreg_lane_mask(u.subreg)))
+    return defs, uses
+
+
+def _is_barrier_op(mi: MachineInstr) -> bool:
+    op = mi.opcode
+    return op == "BARRIER" or op.startswith(("FENCE", "MEMORY_BARRIER", "BARRIER_")) or "BARRIER" in op
+
+
+def _is_discard_op(op: str) -> bool:
+    return op.startswith(("DISCARD", "ATEST", "ZS_EMIT"))
+
+
+def _is_msg_pass_op(opcode: str) -> bool:
+    if opcode.startswith(("LD_UBO", "LD_FAU", "LD_SHADER")):
+        return False
+    return opcode.startswith(_MSG_PASS_PREFIXES)
+
+
+def _sched_edge_latency(mi: MachineInstr, is_data: bool = True) -> int:
+    """Valhall pre-RA edge latency (MCSchedModel @ 0x302ff50, InstrStages @ 0x510000)."""
+    op = mi.opcode
+    if op.startswith("TEX_SINGLE"):
+        return 5
+    if op.startswith(("LOAD_", "LD_BUFFER_", "LD_ATTR_", "LD_TILE_")):
+        return 1
+    if op.startswith("LD_VAR_"):
+        return 1
+    if not is_data or op in _TRANSIENT_SCHED_OPS:
+        return 0
+    return 1
+
+
+def _bias_phys_reg(mi: MachineInstr, at_top: bool = False) -> int:
+    """GenericScheduler::biasPhysReg (0x27ce530): prefer physreg COPY at zone boundary."""
+    if mi.opcode != "COPY":
+        return 0
+    dst_is_phys = any(d.text.startswith("$") for d in mi.defs)
+    src_is_phys = any(u.text.startswith("$") for u in mi.uses)
+    if not at_top:
+        if dst_is_phys and not src_is_phys:
+            return 1
+        if src_is_phys and not dst_is_phys:
+            return -1
+    return 0
+
+
+def _has_dag_path(succs: list[dict[int, int]], src: int, dst: int) -> bool:
+    """Return True if `dst` is reachable from `src` in `succs`."""
+    if src == dst:
+        return True
+    seen = {src}
+    stack = [src]
+    while stack:
+        u = stack.pop()
+        for v in succs[u]:
+            if v == dst:
+                return True
+            if v not in seen:
+                seen.add(v)
+                stack.append(v)
+    return False
+
+
+def _apply_valhall_cluster_dag_mutation(
+    instrs: list[MachineInstr],
+    succs: list[dict[int, int]],
+    preds: list[dict[int, int]],
+    data_preds: list[list[tuple[int, int]]],
+    depth: list[int],
+    vreg_h: dict[int, int],
+    *,
+    ratio_thresh: float = 0.1,
+) -> int:
+    """Apply `ValhallClusterDAGMutation::apply` (`0x1f80010`) with ratio gate `0.1f` (`0x314f070`)."""
+    n = len(instrs)
+    if n < 4:
+        return 0
+
+    cone = [False] * n
+    max_depth = 0
+    has_msg = False
+    for i, mi in enumerate(instrs):
+        if _is_msg_pass_op(mi.opcode):
+            has_msg = True
+            if depth[i] > max_depth:
+                max_depth = depth[i]
+            if not cone[i]:
+                stack = [i]
+                cone[i] = True
+                while stack:
+                    u = stack.pop()
+                    for p in preds[u]:
+                        if not cone[p]:
+                            cone[p] = True
+                            stack.append(p)
+    if not has_msg:
+        return 0
+    cone_size = sum(cone)
+    if cone_size == 0 or (float(max_depth) / float(cone_size)) > ratio_thresh:
+        return 0
+
+    vreg_def_cnt: dict[int, int] = {}
+    for mi in instrs:
+        for d in mi.defs:
+            if d.kind == "vreg" and d.vreg is not None:
+                vreg_def_cnt[d.vreg] = vreg_def_cnt.get(d.vreg, 0) + 1
+
+    vreg_to_cluster: dict[int, int] = {}
+    clusters: list[dict] = []
+
+    for u in range(n):
+        if not cone[u]:
+            continue
+        mi = instrs[u]
+        if len(mi.defs) != 1:
+            continue
+        d0 = mi.defs[0]
+        if d0.kind != "vreg" or d0.vreg is None or vreg_def_cnt.get(d0.vreg, 0) != 1:
+            continue
+        num_preds = len(preds[u])
+        if num_preds == 0 or num_preds > 3:
+            continue
+        dp = data_preds[u]
+        if len(dp) != num_preds:
+            continue
+
+        state = 0
+        cid = -1
+        ok = True
+        for _, pv in dp:
+            if pv not in vreg_to_cluster:
+                if state == 0:
+                    state = 1
+                elif state != 1:
+                    ok = False
+                    break
+            else:
+                ec = vreg_to_cluster[pv]
+                if ec == -1:
+                    ok = False
+                    break
+                if state == 0:
+                    state = 2
+                    cid = ec
+                elif state != 2 or cid != ec:
+                    ok = False
+                    break
+        if not ok:
+            continue
+
+        if state == 1:
+            cid = len(clusters)
+            clusters.append({"sus": [], "preds": [], "pred_set": set(), "valid": True})
+        elif len(clusters[cid]["sus"]) >= 4:
+            continue
+
+        cl = clusters[cid]
+        cl["sus"].append(u)
+        for _, pv in dp:
+            if pv not in cl["pred_set"]:
+                cl["pred_set"].add(pv)
+                cl["preds"].append(pv)
+            vreg_to_cluster[pv] = cid
+
+    if not clusters:
+        return 0
+
+    su_to_cluster: dict[int, int] = {}
+    for cid, cl in enumerate(clusters):
+        for u in cl["sus"]:
+            su_to_cluster[u] = cid
+    for u in range(n):
+        for _, pv in data_preds[u]:
+            ec = vreg_to_cluster.get(pv)
+            if ec is not None and ec >= 0 and su_to_cluster.get(u) != ec:
+                clusters[ec]["valid"] = False
+
+    applied = 0
+    for cl in clusters:
+        if not cl["valid"] or len(cl["sus"]) < 2:
+            continue
+        sus = cl["sus"]
+        def_w = sum(vreg_h.get(instrs[u].defs[0].vreg, 2) for u in sus)
+        pred_w = sum(vreg_h.get(pv, 2) for pv in cl["preds"])
+        if def_w > pred_w:
+            continue
+
+        ok = True
+        for idx in range(1, len(sus)):
+            a, b = sus[idx - 1], sus[idx]
+            if b not in succs[a]:
+                if _has_dag_path(succs, b, a):
+                    ok = False
+                    break
+                succs[a][b] = 0
+                preds[b][a] = 0
+        if not ok:
+            continue
+
+        for idx in range(len(sus) - 1):
+            a, b = sus[idx], sus[idx + 1]
+            for s in list(succs[a].keys()):
+                if s != b and s not in succs[b]:
+                    if _has_dag_path(succs, s, b):
+                        ok = False
+                        break
+                    succs[b][s] = 0
+                    preds[s][b] = 0
+            if not ok:
+                break
+        if ok:
+            applied += 1
+    return applied
+
+
+def _repair_undef_partial_defs(
+    orig_region: list[MachineInstr],
+    sched_region: list[MachineInstr],
+) -> list[MachineInstr]:
+    """Ensure `undef` stays on the earliest partial subreg def when reordering."""
+    undef_partial_vregs: set[int] = set()
+    for mi in orig_region:
+        for d in mi.defs:
+            if d.kind == "vreg" and d.vreg is not None and d.subreg and d.is_undef:
+                undef_partial_vregs.add(d.vreg)
+    if not undef_partial_vregs:
+        return sched_region
+
+    seen_def: set[int] = set()
+    out: list[MachineInstr] = []
+    for mi in sched_region:
+        changed = False
+        new_defs = None
+        for idx, d in enumerate(mi.defs):
+            if d.kind == "vreg" and d.vreg in undef_partial_vregs:
+                if d.subreg:
+                    should_undef = d.vreg not in seen_def
+                    seen_def.add(d.vreg)
+                    if bool(d.is_undef) != should_undef:
+                        if new_defs is None:
+                            new_defs = [copy.copy(x) for x in mi.defs]
+                        new_defs[idx].is_undef = should_undef
+                        changed = True
+                else:
+                    seen_def.add(d.vreg)
+        if changed:
+            mi2 = copy.copy(mi)
+            mi2.defs = new_defs
+            out.append(mi2)
+        else:
+            out.append(mi)
+    return out
+
+
+def _schedule_region_pre_ra(
+    instrs: list[MachineInstr],
+    *,
+    has_blend_term: bool = False,
+    has_phi_prefix: bool = False,
+    exit_uses: set[int] | None = None,
+    has_jump_local: bool = False,
+    live_out_vregs: set[int] | None = None,
+    vreg_h: dict[int, int] | None = None,
+) -> list[MachineInstr]:
+    """Schedule a single non-terminator MBB region bottom-up.
+
+    Models `ScheduleDAGMILive` + `ValhallClusterDAGMutation::apply` (`0x1f80010`)
+    + `ValhallPreRASchedulingStrategy::customTryCandidate` (`0x1fa0290`) /
+    `GenericScheduler::tryCandidate` (`0x27ce530`) with per-halfreg subregister
+    liveness and `OnlyBottomUp = true` (`GenericScheduler::initPolicy`, `0x27cdb10`).
+    """
     n = len(instrs)
     if n <= 1:
-        return instrs
+        return list(instrs)
 
-    # Build DAG edges: preds[j] -> set of i; succs[i] -> dict[j, edge_latency]
+    vreg_weights = vreg_h or {}
+    exit_use_set = exit_uses or set()
+    live_out_set = live_out_vregs or set()
+
     succs: list[dict[int, int]] = [{} for _ in range(n)]
-    preds: list[set[int]] = [set() for _ in range(n)]
+    preds: list[dict[int, int]] = [{} for _ in range(n)]
+    data_preds: list[list[tuple[int, int]]] = [[] for _ in range(n)]
+    exit_edge_lat: list[int] = [-1] * n
 
     def add_edge(u: int, v: int, lat: int) -> None:
-        if u >= v:
+        if u == v:
             return
-        prev = succs[u].get(v, -1)
-        if lat > prev:
+        if v == n:
+            if lat > exit_edge_lat[u]:
+                exit_edge_lat[u] = lat
+            return
+        prev = succs[u].get(v)
+        if prev is None or lat > prev:
             succs[u][v] = lat
-        preds[v].add(u)
+            preds[v][u] = lat
 
-    # Track last def and uses of vregs, physical registers, and memory chains.
-    last_vreg_def: dict[int, int] = {}
-    last_vreg_uses: dict[int, list[int]] = {}
+    instr_lanes = [_instr_vreg_lane_defs_uses(mi) for mi in instrs]
+    instr_vu = [_instr_vreg_defs_uses(mi) for mi in instrs]
+    instr_phys = [_instr_phys_defs_uses(mi) for mi in instrs]
+
+    last_lane_def: dict[int, dict[int, int]] = {}
+    last_lane_uses: dict[int, dict[int, list[int]]] = {}
     last_gp_def: dict[int, int] = {}
     last_gp_uses: dict[int, list[int]] = {}
     last_sp_def: dict[str, int] = {}
     last_sp_uses: dict[str, list[int]] = {}
-
-    last_barrier: Optional[int] = None
-    last_varying_mode: Optional[int] = None
-    last_dep_store: Optional[int] = None
-    mem_loads_since_barrier: list[int] = []
-    mem_stores_since_barrier: list[int] = []
-    stores_by_as: dict[Optional[int], list[int]] = {}
-    loads_by_as: dict[Optional[int], list[int]] = {}
+    last_stores: list[int] = []
+    last_loads: list[int] = []
+    last_barrier: int | None = None
+    last_dep_store: int | None = None
 
     for i, mi in enumerate(instrs):
-        vdefs, vuses = _instr_vreg_defs_uses(mi)
-        gp_defs, gp_uses, sp_defs, sp_uses = _instr_phys_defs_uses(mi)
+        vdefs, vuses = instr_lanes[i]
+        gp_d, gp_u, sp_d, sp_u = instr_phys[i]
 
-        # Vreg RAW
-        for v in vuses:
-            if v in last_vreg_def:
-                d_idx = last_vreg_def[v]
-                add_edge(d_idx, i, _valhall_latency(instrs[d_idx].opcode))
-        # Vreg WAW / WAR (for non-SSA / tied-def / coalesced vregs).
-        # Output (WAW) edges between disjoint subreg defs of the same vector have latency 0
-        # in LLVM ScheduleDAGInstrs::addVRegDefDeps (no true data dependency).
-        cur_def_subs = {d.vreg: d.subreg for d in mi.defs if d.kind == "vreg" and d.vreg is not None}
-        for v in vdefs:
-            if v in last_vreg_def:
-                prev_mi = instrs[last_vreg_def[v]]
-                prev_sub = next((d.subreg for d in prev_mi.defs if d.kind == "vreg" and d.vreg == v), "")
-                cur_sub = cur_def_subs.get(v, "")
-                waw_lat = 0 if (prev_sub and cur_sub and prev_sub != cur_sub) else 1
-                add_edge(last_vreg_def[v], i, waw_lat)
-            for u_idx in last_vreg_uses.get(v, ()):
-                add_edge(u_idx, i, 0)
+        seen_dp: set[tuple[int, int]] = set()
+        for v, mask in vuses:
+            ld = last_lane_def.get(v)
+            if ld:
+                seen_p: set[int] = set()
+                for bit, p in ld.items():
+                    if (mask & (1 << bit)) and p not in seen_p:
+                        seen_p.add(p)
+                        add_edge(p, i, _sched_edge_latency(instrs[p], True))
+                        if (p, v) not in seen_dp:
+                            seen_dp.add((p, v))
+                            data_preds[i].append((p, v))
+            lu = last_lane_uses.setdefault(v, {})
+            m = mask
+            while m:
+                lsb = m & -m
+                bit = lsb.bit_length() - 1
+                lu.setdefault(bit, []).append(i)
+                m ^= lsb
 
-        # GP physreg RAW/WAR/WAW
-        for h in gp_uses:
+        for v, mask, _is_undef in vdefs:
+            ld = last_lane_def.setdefault(v, {})
+            lu = last_lane_uses.setdefault(v, {})
+            seen_waw: set[int] = set()
+            seen_war: set[int] = set()
+            m = mask
+            while m:
+                lsb = m & -m
+                bit = lsb.bit_length() - 1
+                if bit in ld:
+                    p = ld[bit]
+                    if p != i and p not in seen_waw:
+                        seen_waw.add(p)
+                        wlat = 0 if instrs[p].opcode in _TRANSIENT_SCHED_OPS else 1
+                        add_edge(p, i, wlat)
+                if bit in lu:
+                    for u in lu[bit]:
+                        if u != i and u not in seen_war:
+                            seen_war.add(u)
+                            add_edge(u, i, 0)
+                    lu[bit] = []
+                ld[bit] = i
+                m ^= lsb
+
+        for h in gp_u:
             if h in last_gp_def:
-                d_idx = last_gp_def[h]
-                add_edge(d_idx, i, _valhall_latency(instrs[d_idx].opcode))
-        for h in gp_defs:
+                p = last_gp_def[h]
+                add_edge(p, i, _sched_edge_latency(instrs[p], True))
+            last_gp_uses.setdefault(h, []).append(i)
+        for h in gp_d:
             if h in last_gp_def:
                 add_edge(last_gp_def[h], i, 1)
-            for u_idx in last_gp_uses.get(h, ()):
-                add_edge(u_idx, i, 0)
-
-        # Special physreg ($hiddenreg, $atestdatumw0, etc.)
-        for sp in sp_uses:
-            if sp in last_sp_def:
-                d_idx = last_sp_def[sp]
-                add_edge(d_idx, i, 1)
-        for sp in sp_defs:
-            if sp in last_sp_def:
-                add_edge(last_sp_def[sp], i, 1)
-            for u_idx in last_sp_uses.get(sp, ()):
-                add_edge(u_idx, i, 0)
-
-        # VARYING_MODE_UPDATE orders only before LD_VAR_* loads (not live-in COPYs)
-        if mi.opcode == "VARYING_MODE_UPDATE":
-            if last_varying_mode is not None:
-                add_edge(last_varying_mode, i, 1)
-            last_varying_mode = i
-        elif mi.opcode.startswith("LD_VAR_") and last_varying_mode is not None:
-            add_edge(last_varying_mode, i, 1)
-
-        # Memory & side-effect ordering
-        if mi.opcode == "BARRIER":
-            for m_idx in mem_loads_since_barrier + mem_stores_since_barrier:
-                add_edge(m_idx, i, 1)
-            if last_barrier is not None:
-                add_edge(last_barrier, i, 1)
-            last_barrier = i
-            mem_loads_since_barrier.clear()
-            mem_stores_since_barrier.clear()
-        else:
-            is_ld = _is_memory_load(mi.opcode)
-            is_st = _is_memory_store(mi.opcode)
-            is_dep = _is_dep_store(mi)
-            aspace = _mem_addrspace(mi)
-
-            if is_dep:
-                if last_barrier is not None:
-                    add_edge(last_barrier, i, 1)
-                for st_idx in mem_stores_since_barrier:
-                    add_edge(st_idx, i, 1)
-                if last_dep_store is not None:
-                    add_edge(last_dep_store, i, 1)
-                last_dep_store = i
-
-            if is_ld:
-                if last_barrier is not None:
-                    add_edge(last_barrier, i, 1)
-                for st_idx in stores_by_as.get(aspace, ()):
-                    if _mem_ops_may_alias(instrs[st_idx], mi):
-                        add_edge(st_idx, i, 1)
-                mem_loads_since_barrier.append(i)
-                loads_by_as.setdefault(aspace, []).append(i)
-
-            if is_st:
-                if last_barrier is not None:
-                    add_edge(last_barrier, i, 1)
-                for ld_idx in loads_by_as.get(aspace, ()):
-                    if _mem_ops_may_alias(instrs[ld_idx], mi):
-                        add_edge(ld_idx, i, 0)
-                for st_idx in stores_by_as.get(aspace, ()):
-                    if _mem_ops_may_alias(instrs[st_idx], mi):
-                        add_edge(st_idx, i, 1)
-                mem_stores_since_barrier.append(i)
-                stores_by_as.setdefault(aspace, []).append(i)
-
-        # Update last defs/uses
-        for v in vuses:
-            last_vreg_uses.setdefault(v, []).append(i)
-        for v in vdefs:
-            last_vreg_def[v] = i
-            last_vreg_uses[v] = []
-        for h in gp_uses:
-            last_gp_uses.setdefault(h, []).append(i)
-        for h in gp_defs:
+            for u in last_gp_uses.get(h, ()):
+                if u != i:
+                    add_edge(u, i, 0)
             last_gp_def[h] = i
             last_gp_uses[h] = []
-        for sp in sp_uses:
-            last_sp_uses.setdefault(sp, []).append(i)
-        for sp in sp_defs:
-            last_sp_def[sp] = i
-            last_sp_uses[sp] = []
 
-    # Compute DAG depth (longest edge path from any root; models SUnit::ComputeDepth in 0x1fa0290)
+        for s in sp_u:
+            if s in last_sp_def:
+                p = last_sp_def[s]
+                add_edge(p, i, _sched_edge_latency(instrs[p], True))
+            last_sp_uses.setdefault(s, []).append(i)
+        for s in sp_d:
+            if s in last_sp_def:
+                add_edge(last_sp_def[s], i, 1)
+            for u in last_sp_uses.get(s, ()):
+                if u != i:
+                    add_edge(u, i, 0)
+            last_sp_def[s] = i
+            last_sp_uses[s] = []
+
+        is_bar = _is_barrier_op(mi)
+        is_dep = _is_dep_store(mi)
+        is_st = _is_memory_store(mi.opcode)
+        is_ld = _is_memory_load(mi.opcode) and not _is_uniform_load(mi.opcode)
+
+        if last_barrier is not None and (is_bar or is_st or is_ld or is_dep):
+            add_edge(last_barrier, i, 0)
+        if last_dep_store is not None and (is_st or is_dep or is_bar):
+            add_edge(last_dep_store, i, 0)
+
+        if is_bar:
+            for u in last_stores:
+                add_edge(u, i, 0)
+            for u in last_loads:
+                add_edge(u, i, 0)
+            last_barrier = i
+            last_stores.clear()
+            last_loads.clear()
+        elif is_st:
+            for u in last_stores:
+                if _mem_ops_may_alias(instrs[u], mi):
+                    add_edge(u, i, 0)
+            for u in last_loads:
+                if _mem_ops_may_alias(instrs[u], mi):
+                    add_edge(u, i, 0)
+            last_stores.append(i)
+        elif is_ld:
+            for u in last_stores:
+                if _mem_ops_may_alias(instrs[u], mi):
+                    add_edge(u, i, 0)
+            last_loads.append(i)
+
+        if is_dep:
+            for u in last_stores:
+                add_edge(u, i, 0)
+            last_dep_store = i
+
+    for v in exit_use_set:
+        ld = last_lane_def.get(v)
+        if ld:
+            for p in set(ld.values()):
+                add_edge(p, n, _sched_edge_latency(instrs[p], True))
+
     depth = [0] * n
     for i in range(n):
-        if preds[i]:
-            depth[i] = max(depth[p] + 1 for p in preds[i])
+        d = 0
+        for p, lat in preds[i].items():
+            cand = depth[p] + lat
+            if cand > d:
+                d = cand
+        depth[i] = d
 
-    # Compute critical-path height (longest latency path to any exit node)
-    height = [0] * n
+    n_cl = _apply_valhall_cluster_dag_mutation(
+        instrs, succs, preds, data_preds, depth, vreg_weights, ratio_thresh=0.1
+    )
+    if n_cl > 0:
+        indeg = [len(preds[i]) for i in range(n)]
+        q = [i for i in range(n) if indeg[i] == 0]
+        topo: list[int] = []
+        while q:
+            u = q.pop()
+            topo.append(u)
+            for v in succs[u]:
+                indeg[v] -= 1
+                if indeg[v] == 0:
+                    q.append(v)
+        depth = [0] * n
+        for u in topo:
+            d = 0
+            for p, lat in preds[u].items():
+                cand = depth[p] + lat
+                if cand > d:
+                    d = cand
+            depth[u] = d
+        height = [0] * n
+        for u in reversed(topo):
+            h = exit_edge_lat[u] if exit_edge_lat[u] >= 0 else 0
+            for s, lat in succs[u].items():
+                cand = height[s] + lat
+                if cand > h:
+                    h = cand
+            height[u] = h
+    else:
+        height = [0] * n
+        for i in range(n - 1, -1, -1):
+            h = exit_edge_lat[i] if exit_edge_lat[i] >= 0 else 0
+            for s, lat in succs[i].items():
+                cand = height[s] + lat
+                if cand > h:
+                    h = cand
+            height[i] = h
+
+    INF = 1 << 30
+    discard_rank = [INF] * n
+    disc_idx = 0
+    for i, mi in enumerate(instrs):
+        if _is_discard_op(mi.opcode):
+            stack = [i]
+            while stack:
+                u = stack.pop()
+                if discard_rank[u] > disc_idx:
+                    discard_rank[u] = disc_idx
+                    for p in preds[u]:
+                        if discard_rank[p] > disc_idx:
+                            stack.append(p)
+            disc_idx += 1
+
+    bot_live = set(live_out_set) | set(exit_use_set)
+    tmp_live = set(bot_live)
+    cur_rp = sum(vreg_weights.get(v, 2) for v in tmp_live)
+    init_max_rp = cur_rp
     for i in range(n - 1, -1, -1):
-        base_lat = _valhall_latency(instrs[i].opcode)
-        if not succs[i]:
-            height[i] = base_lat if instrs[i].opcode.startswith("STORE_") else 0
-        else:
-            # Multi-use base pointer loads (e.g. LD_PKA feeding 2+ address chains)
-            # get +1 priority boost matching GenericScheduler's multi-successor critical path.
-            has_tex_nc = any(m.opcode.startswith("TEX_SINGLE_NOCONV_") for m in instrs)
-            has_mem_st = any(m.opcode.startswith("STORE_") for m in instrs)
-            fanout_boost = 1 if (instrs[i].opcode == "LD_PKA_i64" and len(succs[i]) >= 2 and has_mem_st and not has_tex_nc) else 0
-            height[i] = max(height[j] + edge_lat for j, edge_lat in succs[i].items()) + fanout_boost
-
-    # Critical-path height specifically toward BRANCH ExitSU (0 if node does not feed BRANCH)
-    branch_height = [0] * n
-    if exit_uses:
-        for i in range(n - 1, -1, -1):
-            bh = 1 if any(d.kind == "vreg" and d.vreg in exit_uses for d in instrs[i].defs) else 0
-            for j, edge_lat in succs[i].items():
-                if branch_height[j] > 0:
-                    bh = max(bh, branch_height[j] + edge_lat)
-            branch_height[i] = bh
-
-    # Top-down list scheduling
-    indeg = [len(preds[i]) for i in range(n)]
-    ready = [i for i in range(n) if indeg[i] == 0]
-    scheduled: list[int] = []
-
-    # Track DISCARD/ATEST presence and earliest reachable DISCARD/ATEST index
-    # (mirrors Mali::DiscardPathTrackerBase::compareTrackedPaths at 0x2425040):
-    # nodes reaching an earlier DISCARD/ATEST strictly outrank nodes reaching a later
-    # DISCARD/ATEST, which in turn outrank non-discard nodes (while independent LD_VAR sinks).
-    has_discard_or_atest = any(_is_dep_store(mi) for mi in instrs)
-    # Precompute vreg defs/uses and half-register weights for exact MaxRP and TexSchedRank.
-    _early_vreg_h: dict[int, int] = {}
-    _early_instr_vu: list[tuple[set[int], set[int]]] = []
-    for mi in instrs:
-        for d in mi.defs:
-            dv = _extract_vreg(d.text)
-            if dv is not None:
-                _early_vreg_h[dv] = _RC_HALFREG_WEIGHT.get(d.reg_class, 2)
-        _early_instr_vu.append(_instr_vreg_defs_uses(mi))
-    max_rp_halfregs = _region_max_rp_halfregs(instrs, _early_instr_vu, _early_vreg_h)
-
-    # Exact ValhallPreRASchedulingStrategy::tryEnableTexScheduler (0x1f9e4e0):
-    tex_sched_rank = compute_tex_sched_rank(
-        instrs,
-        succs,
-        preds,
-        height,
-        depth,
-        _early_vreg_h,
-        has_blend_term=has_blend_term,
-        max_rp_halfregs=max_rp_halfregs,
-    )
-    # Under low register pressure (MaxRP <= 0.4 * 128 = 51.2 half-regs, 0x1fa0290 lines 129-165),
-    # TEX chains in medium regions outrank depth-0 root loads; above 51.2 half-regs and below
-    # 128 half-regs / 400 SUs, neither tryEnableTexScheduler nor low-pressure depth fires.
-    has_tex_sched = (
-        tex_sched_rank is not None
-        or (
-            max_rp_halfregs <= VALHALL_PRESCHED_LOW_RP_LIMIT
-            and (n >= 50 or (has_discard_or_atest and n >= 40))
-            and any(mi.opcode.startswith("TEX_") for mi in instrs)
-        )
-    )
-    feeds_tex: list[bool] = [False] * n
-    tex_defs: set[int] = set()
-    if has_tex_sched:
-        for i in range(n - 1, -1, -1):
-            if instrs[i].opcode.startswith("TEX_"):
-                feeds_tex[i] = True
-                for d in instrs[i].defs:
-                    dv = _extract_vreg(d.text)
-                    if dv is not None:
-                        tex_defs.add(dv)
-            elif any(feeds_tex[s] for s in succs[i]):
-                feeds_tex[i] = True
-    has_mem_store = any(mi.opcode.startswith("STORE_") for mi in instrs)
-    has_tex_single = any(mi.opcode.startswith("TEX_SINGLE_") for mi in instrs)
-    pending_dep_count = sum(1 for mi in instrs if _is_dep_store(mi))
-    earliest_dep: list[Optional[int]] = [None] * n
-    if has_discard_or_atest:
-        for i in range(n - 1, -1, -1):
-            best_d: Optional[int] = i if _is_dep_store(instrs[i]) else None
-            for s in succs[i]:
-                sd = earliest_dep[s]
-                if sd is not None and (best_d is None or sd < best_d):
-                    best_d = sd
-            earliest_dep[i] = best_d
-
-    # Precompute vreg defs/uses for register-pressure delta estimation (tryPressure)
-    vreg_use_cnt: dict[int, int] = {}
-    instr_vu: list[tuple[set[int], set[int]]] = []
-    for mi in instrs:
-        vd, vu = _instr_vreg_defs_uses(mi)
-        instr_vu.append((vd, vu))
+        vd, vu = instr_vu[i]
+        for v in vd:
+            if v in tmp_live:
+                tmp_live.remove(v)
+                cur_rp -= vreg_weights.get(v, 2)
         for v in vu:
-            vreg_use_cnt[v] = vreg_use_cnt.get(v, 0) + 1
-    if live_out_vregs:
-        for v in live_out_vregs:
-            vreg_use_cnt[v] = vreg_use_cnt.get(v, 0) + 1
-    rem_uses = dict(vreg_use_cnt)
+            if v not in tmp_live:
+                tmp_live.add(v)
+                cur_rp += vreg_weights.get(v, 2)
+        if cur_rp > init_max_rp:
+            init_max_rp = cur_rp
 
-    # Register class word weights for pressure delta estimation (GenericScheduler::tryPressure)
-    _RC_W = {"gp192regs": 6, "gp160regs": 5, "gp128regs": 4, "gp96regs": 3, "gp64regs": 2}
-    vreg_weight: dict[int, int] = {}
-    for mi in instrs:
-        for d in mi.defs:
-            v = _extract_vreg(d.text)
-            if v is not None:
-                vreg_weight[v] = _RC_W.get(d.reg_class, 1)
+    tex_rank = compute_tex_sched_rank(
+        instrs, succs, [set(p.keys()) for p in preds], height, depth, vreg_weights,
+        has_blend_term=has_blend_term, max_rp_halfregs=init_max_rp,
+    )
+    enable_tex_early = tex_rank is None
 
-    def _def_weight(idx: int) -> int:
-        total = 0
-        for d in instrs[idx].defs:
-            v = _extract_vreg(d.text)
-            if v is None:
-                continue
-            if d.subreg:
-                if d.subreg in ("subreg_01", "subreg_12", "subreg_23", "subreg_45"):
-                    total += 2
-                elif d.subreg in ("subreg_012", "subreg_123"):
-                    total += 3
-                elif d.subreg in ("subreg_0123", "subreg_2345"):
-                    total += 4
-                else:
-                    total += 1
-            else:
-                total += vreg_weight.get(v, 1)
-        return total
+    ce_cache = [_is_check_early(mi.opcode, enable_tex_early) for mi in instrs]
+    subdag_size = [0] * n
+    early_nodes = [i for i in range(n) if ce_cache[i]]
+    if len(early_nodes) >= 2:
+        for i in early_nodes:
+            seen = {i}
+            stack = [i]
+            while stack:
+                u = stack.pop()
+                for p in preds[u]:
+                    if p not in seen:
+                        seen.add(p)
+                        stack.append(p)
+            subdag_size[i] = len(seen)
 
-    def _pressure_bonus(idx: int) -> int:
-        # Reward instructions that strictly reduce live register pressure (+2),
-        # or consume a single-use intermediate without increasing pressure (+1,
-        # e.g., FMUL immediately following FRCP in GenericScheduler::tryPressure).
-        vd, vu = instr_vu[idx]
-        kills = sum(1 for v in vu if rem_uses.get(v, 0) == 1)
-        kills_w = sum(vreg_weight.get(v, 1) for v in vu if rem_uses.get(v, 0) == 1)
-        defs_w = sum(vreg_weight.get(v, 1) for v in vd)
-        relief = kills - len(vd)
-        if relief >= 1 and kills_w > defs_w:
-            return 2
-        if relief == 0 and kills >= 1:
-            return 1
-        return 0
-
-    # Track issue cycle & ready cycle for LD_PKA latency-stall hiding (GenericScheduler::tryLatency)
-    # Initialize live_regs from region live-in vregs (used before defined in this region),
-    # mirroring ScheduleDAGMILive::initRegPressure so non-entry blocks don't falsely trip
-    # low-pressure heuristics in ValhallPreRASchedulingStrategy::customTryCandidate (0x1fa0290).
-    region_defs: set[int] = set()
-    region_live_ins: set[int] = set()
-    for vd_i, vu_i in instr_vu:
-        for v in vu_i:
-            if v not in region_defs:
-                region_live_ins.add(v)
-        region_defs.update(vd_i)
+    rem_succs = [len(succs[i]) for i in range(n)]
+    bot_ready_cyc = [0] * n
+    ready_q = [i for i in range(n) if rem_succs[i] == 0]
     curr_cycle = 0
-    ready_cycle = [0] * n
-    live_regs = sum(vreg_weight.get(v, 1) for v in region_live_ins)
-    peak_live_regs = live_regs
+    bias_cache = [_bias_phys_reg(mi, at_top=False) for mi in instrs]
 
-    def _stall_edge_lat(op: str) -> int:
-        if op in ("IMPLICIT_DEF", "REG_SEQUENCE"):
-            return 0
-        if op == "LD_PKA_i32":
-            return 5
-        if op.startswith("TEX_"):
-            return 24 if has_tex_sched else 12
-        if op.startswith("FMA_") and has_blend_term and not has_tex_sched and not has_discard_or_atest:
-            return 4
-        return 1
+    def try_cand(cand: int, try_c: int) -> bool:
+        if discard_rank[try_c] != discard_rank[cand]:
+            return discard_rank[try_c] > discard_rank[cand]
+        if ce_cache[try_c] != ce_cache[cand]:
+            return not ce_cache[try_c]
+        if ce_cache[try_c] and ce_cache[cand]:
+            if subdag_size[try_c] != subdag_size[cand]:
+                return subdag_size[try_c] > subdag_size[cand]
+            if depth[try_c] != depth[cand]:
+                return depth[try_c] > depth[cand]
+        if tex_rank is not None:
+            cmp_tex = compare_tex_sched_rank(tex_rank[cand], tex_rank[try_c])
+            if cmp_tex != 0:
+                return cmp_tex > 0
+        if bias_cache[try_c] != bias_cache[cand]:
+            return bias_cache[try_c] > bias_cache[cand]
 
-    # Precompute GenericScheduler BotReady leaf/wide-def hints for non-TEX BRANCH and JUMP_LOCAL blocks.
-    _is_non_tex_branch = bool(exit_uses) and not any(m.opcode.startswith("TEX_") for m in instrs) and not has_blend_term and not has_discard_or_atest and not has_mem_store
-    _all_roots_feed_branch = _is_non_tex_branch and all(
-        branch_height[i] > 0 for i in range(n) if not preds[i]
-    )
-    _bot_branch_leaf: Optional[int] = None
-    if _is_non_tex_branch and not _all_roots_feed_branch and n >= 2 and branch_height[n - 1] == 1:
-        for _cand_l in range(n - 2, -1, -1):
-            if not succs[_cand_l] and branch_height[_cand_l] == 0:
-                if all(branch_height[j] > 0 for j in range(_cand_l + 1, n)):
-                    _bot_branch_leaf = _cand_l
-                break
-    _has_gp128_mov_imm = False and (
-        has_jump_local
-        and n >= 24
-        and not has_blend_term
-        and not has_tex_sched
-        and not has_discard_or_atest
-        and not exit_uses
-        and any(
-            m.opcode == "MOV_IMM_i32" and len(m.defs) == 1 and m.defs[0].reg_class == "gp128regs"
-            for m in instrs
-        )
-    )
+        st_t = bot_ready_cyc[try_c] - curr_cycle
+        if st_t < 0:
+            st_t = 0
+        st_c = bot_ready_cyc[cand] - curr_cycle
+        if st_c < 0:
+            st_c = 0
+        if st_t != st_c:
+            return st_t < st_c
 
-    def _priority(idx: int) -> tuple[int, int, int, int, int, int]:
-        mi = instrs[idx]
-        dep_boost = 0
-        dep_rank = 0
-        if has_discard_or_atest:
-            ed = earliest_dep[idx]
-            if ed is not None:
-                dep_boost = 2 if _is_dep_store(mi) else 1
-                dep_rank = -ed
-            elif has_pending_dep and mi.opcode.startswith("LD_VAR_"):
-                dep_boost = -1
-        # Latency stall check: prefer non-stalled ready instructions over stalled FCMP/ALU consumers
-        # waiting on LD_PKA_i32 (models GenericScheduler::tryLatency / getLatencyStallCycles).
-        # Latency stall check for region-leaf consumers (e.g. FCMP feeding BRANCH) waiting on LD_PKA_i32,
-        # or stalled ALU consumers when a deferred height==1 REG_SEQUENCE leaf can fill the FMA stall.
-        is_stalled_leaf = (not has_tex_sched and not _is_non_tex_branch and not succs[idx] and ready_cycle[idx] > curr_cycle and dep_boost == 0)
-        is_stalled_for_rs_leaf = (
-            not has_tex_sched
-            and has_blend_term
-            and not has_discard_or_atest
-            and live_regs < peak_live_regs
-            and ready_cycle[idx] > curr_cycle
-            and height[idx] >= 2
-            and not mi.opcode.startswith(("LD_", "TEX_"))
-            and has_ready_rs_leaf
-            and not has_ready_unblocked_deep
-        )
-        not_stalled = 0 if (is_stalled_leaf or is_stalled_for_rs_leaf) else 1
-        # Immediate single-use ALU->ALU consumer locality (pair FRCP -> FMUL to keep live pressure flat)
-        chain_bonus = 0
-        if scheduled and scheduled[-1] in preds[idx]:
-            prev_op = instrs[scheduled[-1]].opcode
-            if prev_op.startswith(("FRCP_", "FRSQ_", "FLOG", "FEXP", "FMUL_")) and _valhall_latency(prev_op) == 1 and _valhall_latency(mi.opcode) == 1 and not _is_uniform_load(mi.opcode):
-                vd_c, vu_c = instr_vu[idx]
-                kills_c = sum(1 for v in vu_c if rem_uses.get(v, 0) == 1)
-                if kills_c >= len(vd_c) and kills_c >= 1:
-                    chain_bonus = 0
-        if scheduled and scheduled[-1] in preds[idx] and mi.opcode == "LOAD_i32" and any(m.opcode.startswith("TEX_SINGLE_NOCONV_") for m in instrs):
-            chain_bonus = max(chain_bonus, 2)
-        if (
-            not has_tex_sched
-            and has_blend_term
-            and not has_discard_or_atest
-            and scheduled
-            and height[idx] == 1
-            and succs[idx]
-            and all(instrs[s].opcode == "REG_SEQUENCE" for s in succs[idx])
-            and succs[scheduled[-1]] == succs[idx]
-            and not has_any_ready_deep
-        ):
-            chain_bonus = max(chain_bonus, 1)
-        if (has_discard_or_atest and not has_tex_sched and max_rp_halfregs <= VALHALL_PRESCHED_LOW_RP_LIMIT) or (has_mem_store and not has_discard_or_atest):
-            base_h = height[idx] if (height[idx] >= 16 or (height[idx] >= 4 and not mi.opcode.startswith(("FADD_", "FMUL_", "FMA_")) and not (has_discard_or_atest and mi.opcode.startswith("LD_PKA_")))) else 0
-        elif has_blend_term:
-            # ValhallPreRASchedulingStrategy::customTryCandidate (0x1fa0290, lines 144-162):
-            # Under low register pressure, non-stalled deeper consumers (depth >= 2) beat
-            # pressure-increasing root loads (LD_VAR_IMM_* / LD_PKA_* with depth <= 1).
-            _vd_l, _vu_l = instr_vu[idx]
-            _kills_l = sum(vreg_weight.get(v, 1) for v in _vu_l if rem_uses.get(v, 0) == 1)
-            base_h = 1 if ((live_regs < 7 or _kills_l > _def_weight(idx)) and depth[idx] >= 2 and height[idx] >= 16 and ready_cycle[idx] <= curr_cycle) else 0
-            # In a post-PHI blend merge block, after Top picks the first root (NodeOrder),
-            # bidirectional Bot places higher-height roots (e.g. height >= 4) above lower-height roots.
-            if has_blend_term and has_phi_prefix and scheduled and height[idx] >= 3 and depth[idx] == 0:
-                base_h = max(base_h, height[idx])
-            # Below-peak GenericScheduler::tryLatency: when the frontmost ALU consumer is stalled
-            # on LD_PKA_i32, a non-stalled pressure-reducing TEX op fills the stall slot.
-            if (
-                has_blend_term
-                and not has_tex_sched
-                and not has_discard_or_atest
-                and live_regs < peak_live_regs
-                and mi.opcode.startswith("TEX_")
-                and ready_cycle[idx] <= curr_cycle
-                and sum(vreg_weight.get(v, 1) for v in instr_vu[idx][1] if rem_uses.get(v, 0) == 1) > _def_weight(idx)
-                and has_stalled_nonroot_alu
-            ):
-                base_h = max(base_h, 2)
-            # Defer height==1 REG_SEQUENCE-feeding leaves behind non-stalled height>=2 chains
-            # when live pressure is below peak, so they fill downstream FMA stalls.
-            if (
-                has_blend_term
-                and not has_tex_sched
-                and not has_discard_or_atest
-                and live_regs < peak_live_regs
-                and height[idx] == 1
-                and mi.opcode.startswith("FMUL_")
-                and succs[idx]
-                and all(instrs[s].opcode == "REG_SEQUENCE" for s in succs[idx])
-                and has_ready_unblocked_deep
-            ):
-                base_h -= 1
-        elif _is_non_tex_branch:
-            # GenericScheduler critical-path height toward BRANCH ExitSU (non-TEX blocks):
-            # when all roots feed the branch (e.g. d125b0d0 bb.1), prioritize deeper branch
-            # chains; in mixed blocks (e.g. d021cfe3 bb.4, d2557752 bb.4, d125b0d0 bb.0),
-            # preserve NodeOrder while letting BotReady place the trailing non-branch root leaf
-            # right before BRANCH.
-            if _all_roots_feed_branch:
-                bh = branch_height[idx]
-                base_h = 2 if bh >= 4 else (1 if bh >= 1 else 0)
-            elif idx == _bot_branch_leaf:
-                base_h = -1
-            else:
-                base_h = 0
-        elif (
-            _has_gp128_mov_imm
-            and mi.opcode == "MOV_IMM_i32"
-            and len(mi.defs) == 1
-            and mi.defs[0].reg_class == "gp192regs"
-            and not mi.defs[0].is_undef
-            and all(
-                instrs[s].opcode == "MOV_IMM_i32"
-                and len(instrs[s].defs) == 1
-                and instrs[s].defs[0].reg_class == "gp192regs"
-                for s in succs[idx]
-            )
-        ):
-            # BotReady pressure-aware sinking in JUMP_LOCAL blocks: 6-word gp192regs
-            # live-out MOV_IMM_i32 defs sink below 4-word gp128regs defs.
-            base_h = -1
+        max_h = height[try_c] if height[try_c] > height[cand] else height[cand]
+        if max_h > curr_cycle and height[try_c] != height[cand]:
+            return height[try_c] < height[cand]
+
+        return try_c > cand
+
+    result_rev: list[int] = []
+    for _ in range(n):
+        if len(ready_q) == 1:
+            best = ready_q[0]
         else:
-            base_h = 0
-        if (
-            has_tex_sched
-            and not has_discard_or_atest
-            and feeds_tex[idx]
-            and not mi.opcode.startswith(("LD_", "TEX_", "COPY", "FMA_", "CSEL_"))
-            and succs[idx]
-            and all(instrs[s].opcode == "REG_SEQUENCE" for s in succs[idx])
-        ):
-            base_h -= 1
-        # GenericScheduler::tryPressure (CurrentMax): only boost pressure-reducing
-        # candidates when live pressure is at/above the region's current peak.
-        # GenericScheduler::tryPressure: under TEX-scheduled high-pressure regions,
-        # prefer candidates that strictly reduce physical register pressure by >= 2 words
-        # (e.g. killing a wide gp128regs/gp96regs vector or >= 3 scalar vregs).
-        vd_pb, vu_pb = instr_vu[idx]
-        kills_w_pb = sum(vreg_weight.get(v, 1) for v in vu_pb if rem_uses.get(v, 0) == 1)
-        defs_w_pb = sum(vreg_weight.get(v, 1) for v in vd_pb)
-        is_chain_cont = bool(scheduled and scheduled[-1] in preds[idx] and height[idx] >= 2 and instrs[scheduled[-1]].opcode.startswith("FMA_") and mi.opcode.startswith("FMA_"))
-        p_bonus = 1 if (((has_tex_sched and not feeds_tex[idx]) or has_mem_store) and (ready_cycle[idx] - curr_cycle) <= 10 and (kills_w_pb - defs_w_pb) >= 2) else 0
-        if has_tex_sched and not feeds_tex[idx] and height[idx] == 0 and mi.opcode == "FMUL_f32" and has_ready_tex_fma:
-            chain_bonus = 0
-            base_h -= 1
-        if has_tex_sched and not feeds_tex[idx] and is_chain_cont:
-            p_bonus = max(p_bonus, 1)
-        eff_h = base_h + p_bonus + chain_bonus
-        # Order by earliest reachable DISCARD index first (compareTrackedPaths, 0x2425040),
-        # then dep_boost (DISCARD itself > feeder > normal > independent LD_VAR).
-        tex_boost = (1 if feeds_tex[idx] else 0) if has_tex_sched else 0
-        is_livein_copy_p = (
-            1
-            if (mi.opcode == "COPY" and len(mi.defs) == 1 and not mi.defs[0].subreg and len(mi.uses) == 1 and mi.uses[0].kind == "physreg")
-            else 0
-        )
-        return (1 if dep_boost > 0 else dep_boost, dep_rank, dep_boost, is_livein_copy_p, tex_boost, not_stalled * 1000 + eff_h, -idx)
-
-    has_ready_tex_fma = False
-    has_stalled_nonroot_alu = False
-    has_ready_unblocked_deep = False
-    has_any_ready_deep = False
-    has_ready_rs_leaf = False
-    has_pending_dep = pending_dep_count > 0
-    while ready:
-        has_pending_dep = pending_dep_count > 0
-        has_ready_tex_fma = has_tex_sched and any(
-            instrs[r].opcode.startswith("FMA_") and (instr_vu[r][1] & tex_defs)
-            for r in ready
-        )
-        _is_blend_non_tex = (not has_tex_sched and has_blend_term and not has_discard_or_atest)
-        _front_r = min(ready)
-        _front_net_relief = (
-            sum(vreg_weight.get(v, 1) for v in instr_vu[_front_r][1] if rem_uses.get(v, 0) == 1)
-            - _def_weight(_front_r)
-        )
-        has_stalled_nonroot_alu = (
-            _is_blend_non_tex
-            and ready_cycle[_front_r] > curr_cycle + 1
-            and depth[_front_r] >= 1
-            and not instrs[_front_r].opcode.startswith(("LD_", "TEX_"))
-            and _front_net_relief <= 1
-        )
-        has_any_ready_deep = _is_blend_non_tex and any(
-            height[r] >= 2
-            and not (succs[r] and all(instrs[s].opcode == "REG_SEQUENCE" for s in succs[r]))
-            for r in ready
-        )
-        has_ready_unblocked_deep = _is_blend_non_tex and any(
-            ready_cycle[r] <= curr_cycle
-            and height[r] >= 2
-            and not (succs[r] and all(instrs[s].opcode == "REG_SEQUENCE" for s in succs[r]))
-            for r in ready
-        )
-        has_ready_rs_leaf = _is_blend_non_tex and any(
-            ready_cycle[r] <= curr_cycle
-            and height[r] == 1
-            and succs[r]
-            and all(instrs[s].opcode == "REG_SEQUENCE" for s in succs[r])
-            for r in ready
-        )
-        if tex_sched_rank is not None and len(ready) > 1:
-            # Pairwise selection mirroring ValhallPreRASchedulingStrategy::customTryCandidate
-            # (0x1fa0290 lines 102-127): DiscardPathTracker -> TexSchedRank -> GenericScheduler.
-            ready_ord = sorted(ready)
-            cand = ready_ord[0]
-            cand_prio = _priority(cand)
-            for try_idx in ready_ord[1:]:
-                try_prio = _priority(try_idx)
-                # 1. DiscardPathTracker (first 3 tuple elements)
-                if try_prio[:3] != cand_prio[:3]:
-                    if try_prio[:3] > cand_prio[:3]:
-                        cand, cand_prio = try_idx, try_prio
-                    continue
-                # 2. Exact TexSchedRank pairwise comparator
-                rcmp = compare_tex_sched_rank(tex_sched_rank[cand], tex_sched_rank[try_idx])
-                if rcmp != 0:
-                    if rcmp > 0:
-                        cand, cand_prio = try_idx, try_prio
-                    continue
-                # 3. GenericScheduler tie-break
-                if try_prio[4:] > cand_prio[4:]:
-                    cand, cand_prio = try_idx, try_prio
-            pick = cand
-            ready.remove(pick)
-        else:
-            ready.sort(key=_priority, reverse=True)
-            pick = ready.pop(0)
-        scheduled.append(pick)
-        if _is_dep_store(instrs[pick]):
-            pending_dep_count = max(0, pending_dep_count - 1)
-        # Update live register estimate
-        vd_p, vu_p = instr_vu[pick]
-        live_regs += _def_weight(pick)
-        for v in vu_p:
-            new_rem = max(0, rem_uses.get(v, 0) - 1)
-            rem_uses[v] = new_rem
-            if new_rem == 0:
-                live_regs = max(0, live_regs - vreg_weight.get(v, 1))
-        if live_regs > peak_live_regs:
-            peak_live_regs = live_regs
-        lat_p = _stall_edge_lat(instrs[pick].opcode)
-        for s in succs[pick]:
-            if curr_cycle + lat_p > ready_cycle[s]:
-                ready_cycle[s] = curr_cycle + lat_p
-            indeg[s] -= 1
-            if indeg[s] == 0:
-                ready.append(s)
-        pick_mi = instrs[pick]
-        is_livein_copy = (
-            pick_mi.opcode == "COPY"
-            and len(pick_mi.uses) == 1
-            and pick_mi.uses[0].kind == "physreg"
-        )
-        if pick_mi.opcode not in ("IMPLICIT_DEF", "REG_SEQUENCE") and not is_livein_copy:
+            best = ready_q[0]
+            for u in ready_q[1:]:
+                if try_cand(best, u):
+                    best = u
+        ready_q.remove(best)
+        result_rev.append(best)
+        cyc_before = curr_cycle
+        if bot_ready_cyc[best] > curr_cycle:
+            curr_cycle = bot_ready_cyc[best]
+        if instrs[best].opcode not in _TRANSIENT_SCHED_OPS:
             curr_cycle += 1
+        for p, lat in preds[best].items():
+            ready_at = cyc_before + lat
+            if ready_at > bot_ready_cyc[p]:
+                bot_ready_cyc[p] = ready_at
+            rem_succs[p] -= 1
+            if rem_succs[p] == 0:
+                ready_q.append(p)
 
-    if len(scheduled) != n:
-        return instrs
-    return [instrs[i] for i in scheduled]
+    result_rev.reverse()
+    sched = [instrs[i] for i in result_rev]
+    return _repair_undef_partial_defs(instrs, sched)
 
 
 _BB_REF_RE = re.compile(r"%bb\.(\d+)")
@@ -1060,6 +1101,7 @@ def _compute_mbb_live_outs(mf: MachineFunction) -> list[set[int]]:
 def schedule_pre_ra_function(mf: MachineFunction) -> bool:
     """Run Valhall pre-RA MI list scheduling across all basic blocks of `mf`."""
     live_outs = _compute_mbb_live_outs(mf)
+    vreg_h = {v_id: _RC_HALFREG_WEIGHT.get(rc, 2) for v_id, rc in mf.vreg_classes.items()}
     changed = False
     for bi, bb in enumerate(mf.blocks):
         if len(bb.instrs) <= 2:
@@ -1109,6 +1151,7 @@ def schedule_pre_ra_function(mf: MachineFunction) -> bool:
                 exit_uses=branch_exit_uses or None,
                 has_jump_local=has_jump_local,
                 live_out_vregs=live_outs[bi],
+                vreg_h=vreg_h,
             )
             if new_region != region:
                 bb.instrs[start:end] = new_region
