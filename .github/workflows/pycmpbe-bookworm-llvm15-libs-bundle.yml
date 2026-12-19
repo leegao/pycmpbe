@@ -75,23 +75,22 @@ jobs:
         cp -L /usr/lib/llvm-15/bin/llvm-config "${DEST}/bin/llvm-config-15"
         ln -sf llvm-config-15 "${DEST}/bin/llvm-config"
 
-        # Copy all shared libraries (preserving soname symlinks) from /usr/lib/llvm-15/lib.
-        find /usr/lib/llvm-15/lib -maxdepth 1 \( -name '*.so' -o -name '*.so.*' \) \
-          -exec cp -a {} "${DEST}/lib/" \;
+        # Copy the real libLLVM-15.so.1 first so relative symlinks from
+        # /usr/lib/llvm-15/lib/ never become dangling copy targets.
+        REAL_LIBLLVM="$(readlink -f /usr/lib/x86_64-linux-gnu/libLLVM-15.so.1)"
+        cp -L "${REAL_LIBLLVM}" "${DEST}/lib/libLLVM-15.so.1"
+        ln -sf libLLVM-15.so.1 "${DEST}/lib/libLLVM-15.so"
+        ln -sf libLLVM-15.so.1 "${DEST}/lib/libLLVM.so"
 
-        # Ensure the versioned runtime libLLVM-15.so.1 is present as a real file
-        # (Debian places it in /usr/lib/x86_64-linux-gnu/libLLVM-15.so.1 and
-        # symlinks to it from /usr/lib/llvm-15/lib/).
-        for soname in /usr/lib/x86_64-linux-gnu/libLLVM-15.so*; do
-          if [ -e "${soname}" ]; then
-            cp -L "${soname}" "${DEST}/lib/$(basename "${soname}")"
-          fi
-        done
-        # Guarantee canonical soname symlinks resolve locally inside llvm-15/lib/.
-        if [ -f "${DEST}/lib/libLLVM-15.so.1" ]; then
-          ln -sf libLLVM-15.so.1 "${DEST}/lib/libLLVM-15.so"
-          ln -sf libLLVM-15.so.1 "${DEST}/lib/libLLVM.so"
-        fi
+        # Copy all other shared libraries from /usr/lib/llvm-15/lib, dereferencing
+        # symlinks that may point outside /usr/lib/llvm-15/lib.
+        find /usr/lib/llvm-15/lib -maxdepth 1 \( -name '*.so' -o -name '*.so.*' \) \
+          ! -name 'libLLVM-15.so*' ! -name 'libLLVM.so*' \
+          | sort \
+          | while read -r src; do
+              [ -e "${src}" ] || continue
+              cp -L "${src}" "${DEST}/lib/$(basename "${src}")"
+            done
 
         # Copy all static (.a) archives from /usr/lib/llvm-15/lib if requested.
         if [ "${{ inputs.include_static_libs }}" = "true" ]; then
