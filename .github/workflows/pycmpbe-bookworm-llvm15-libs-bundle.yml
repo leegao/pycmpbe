@@ -1,0 +1,298 @@
+name: pycmpbe Bookworm LLVM 15 Libraries Bundle
+
+# Packages all LLVM 15 static (.a) and dynamic (.so) libraries — plus the
+# non-glibc system libraries they reference, and optional headers/CMake configs —
+# into a maximum-compression (-9) `.tar.xz` archive for Debian 12 (bookworm)
+# x86-64 offline sandboxes (GLIBC 2.36).
+#
+# Matches `libGLES_mali.so` (which embeds LLVM 15.0.0svn) so C++/LLVM MIR
+# passes can be built and linked against Debian Bookworm's LLVM 15 toolchain
+# (`1:15.0.6-4+b1`).
+#
+# Included components:
+#   * llvm-15/lib/              : libLLVM-15.so*, libLTO.so*, libRemarks.so*, all libLLVM*.a (if enabled), cmake/
+#   * llvm-15/include/          : LLVM 15 headers (if include_headers is true)
+#   * llvm-15/bin/llvm-config   : llvm-config-15 (for flags/libs discovery)
+#   * sysroot/lib/              : Non-glibc dynamic & static system libs referenced by libLLVM-15 / llvm-config
+#   * manifest.txt              : Inventory of staged libs, DT_NEEDED, and llvm-config flags
+#   * env.sh                    : Sourceable environment setup script for gVisor sandboxes
+
+on:
+  workflow_dispatch:
+    inputs:
+      include_static_libs:
+        description: 'Include all LLVM 15 static (.a) libraries'
+        required: false
+        default: true
+        type: boolean
+      include_headers:
+        description: 'Include LLVM 15 C/C++ headers and CMake config files for compiling MIR passes'
+        required: false
+        default: true
+        type: boolean
+      include_system_static_libs:
+        description: 'Include static (.a) counterparts for system libs listed by llvm-config --system-libs (zlib, zstd, tinfo, xml2, ffi)'
+        required: false
+        default: true
+        type: boolean
+
+permissions:
+  contents: read
+
+jobs:
+  package-llvm15-libs:
+    name: Package Bookworm LLVM 15 Libs (-9 .tar.xz)
+    runs-on: ubuntu-latest
+    container:
+      image: debian:bookworm
+
+    steps:
+    - name: Install Bookworm LLVM 15 dev packages and build tools
+      shell: bash
+      run: |
+        set -euo pipefail
+        export DEBIAN_FRONTEND=noninteractive
+        apt-get update
+        PKGS=(
+          ca-certificates xz-utils tar file binutils
+          llvm-15 llvm-15-dev libllvm15
+          build-essential
+        )
+        if [ "${{ inputs.include_system_static_libs }}" = "true" ]; then
+          PKGS+=(zlib1g-dev libzstd-dev libtinfo-dev libxml2-dev libffi-dev)
+        fi
+        apt-get install -y --no-install-recommends "${PKGS[@]}"
+        llvm-config-15 --version
+
+    - name: Stage LLVM 15 dynamic and static libraries
+      shell: bash
+      run: |
+        set -euo pipefail
+        DEST="stage/llvm-15"
+        mkdir -p "${DEST}/bin" "${DEST}/lib" stage/sysroot/lib
+
+        # llvm-config is needed to query exact link flags inside offline sandboxes.
+        cp -L /usr/lib/llvm-15/bin/llvm-config "${DEST}/bin/llvm-config-15"
+        ln -sf llvm-config-15 "${DEST}/bin/llvm-config"
+
+        # Copy all shared libraries (preserving soname symlinks) from /usr/lib/llvm-15/lib.
+        find /usr/lib/llvm-15/lib -maxdepth 1 \( -name '*.so' -o -name '*.so.*' \) \
+          -exec cp -a {} "${DEST}/lib/" \;
+
+        # Ensure the versioned runtime libLLVM-15.so.1 is present as a real file
+        # (Debian places it in /usr/lib/x86_64-linux-gnu/libLLVM-15.so.1 and
+        # symlinks to it from /usr/lib/llvm-15/lib/).
+        for soname in /usr/lib/x86_64-linux-gnu/libLLVM-15.so*; do
+          if [ -e "${soname}" ]; then
+            cp -L "${soname}" "${DEST}/lib/$(basename "${soname}")"
+          fi
+        done
+        # Guarantee canonical soname symlinks resolve locally inside llvm-15/lib/.
+        if [ -f "${DEST}/lib/libLLVM-15.so.1" ]; then
+          ln -sf libLLVM-15.so.1 "${DEST}/lib/libLLVM-15.so"
+          ln -sf libLLVM-15.so.1 "${DEST}/lib/libLLVM.so"
+        fi
+
+        # Copy all static (.a) archives from /usr/lib/llvm-15/lib if requested.
+        if [ "${{ inputs.include_static_libs }}" = "true" ]; then
+          find /usr/lib/llvm-15/lib -maxdepth 1 -name '*.a' \
+            -exec cp -a {} "${DEST}/lib/" \;
+        fi
+
+        # Copy headers and CMake package configs if requested.
+        if [ "${{ inputs.include_headers }}" = "true" ]; then
+          mkdir -p "${DEST}/include"
+          cp -a /usr/lib/llvm-15/include/. "${DEST}/include/"
+          if [ -d /usr/lib/llvm-15/lib/cmake ]; then
+            cp -a /usr/lib/llvm-15/lib/cmake "${DEST}/lib/cmake"
+          fi
+        fi
+
+    - name: Stage referenced non-glibc dynamic and static system libraries
+      shell: bash
+      run: |
+        set -euo pipefail
+        DEST_SYS="stage/sysroot/lib"
+        mkdir -p "${DEST_SYS}"
+
+        # Collect every non-core-glibc shared library needed by staged LLVM .so files.
+        CORE_RE='/(libc|libm|libdl|libpthread|librt|libgcc_s|libstdc\+\+|ld-linux[^/]*)\.so([.-]|$)'
+        find stage/llvm-15/lib -maxdepth 1 -type f \( -name '*.so' -o -name '*.so.*' \) \
+          | sort \
+          | while read -r so; do
+              ldd "${so}" 2>/dev/null || true
+            done \
+          | awk '/=> \// {print $3}' \
+          | sort -u \
+          | grep -Ev "${CORE_RE}" \
+          | while read -r dep; do
+              [ -e "${dep}" ] || continue
+              base="$(basename "${dep}")"
+              # Skip libs already staged directly in stage/llvm-15/lib.
+              if [ -e "stage/llvm-15/lib/${base}" ]; then
+                continue
+              fi
+              cp -L "${dep}" "${DEST_SYS}/${base}"
+              # Also create an unversioned .so symlink if a dev package installed one.
+              unver="${base%%.so*}.so"
+              if [ "${unver}" != "${base}" ] && [ ! -e "${DEST_SYS}/${unver}" ]; then
+                ln -sf "${base}" "${DEST_SYS}/${unver}"
+              fi
+            done
+
+        # Capture any additional dynamic or static system libraries reported by llvm-config.
+        SYS_LIBS="$(llvm-config-15 --system-libs --link-static 2>/dev/null || true)"
+        echo "llvm-config-15 --system-libs --link-static: ${SYS_LIBS}"
+        for flag in ${SYS_LIBS}; do
+          case "${flag}" in
+            -l*)
+              name="${flag#-l}"
+              case "${name}" in
+                c|m|dl|pthread|rt|gcc_s|stdc++) continue ;;
+              esac
+              # Stage matching shared library if not already copied.
+              if [ ! -e "${DEST_SYS}/lib${name}.so" ]; then
+                so_hit="$(find /usr/lib/x86_64-linux-gnu /lib/x86_64-linux-gnu -maxdepth 1 \( -name "lib${name}.so" -o -name "lib${name}.so.*" \) 2>/dev/null | sort | head -n 1 || true)"
+                if [ -n "${so_hit}" ]; then
+                  base="$(basename "${so_hit}")"
+                  cp -L "${so_hit}" "${DEST_SYS}/${base}"
+                  unver="lib${name}.so"
+                  if [ "${unver}" != "${base}" ]; then
+                    ln -sf "${base}" "${DEST_SYS}/${unver}"
+                  fi
+                fi
+              fi
+              # Stage matching static archive if requested and present.
+              if [ "${{ inputs.include_system_static_libs }}" = "true" ]; then
+                a_hit="/usr/lib/x86_64-linux-gnu/lib${name}.a"
+                if [ -f "${a_hit}" ] && [ ! -e "${DEST_SYS}/lib${name}.a" ]; then
+                  cp -L "${a_hit}" "${DEST_SYS}/lib${name}.a"
+                fi
+              fi
+              ;;
+          esac
+        done
+
+    - name: Generate manifest.txt, env.sh, and README.md
+      shell: bash
+      run: |
+        set -euo pipefail
+        {
+          echo "=== LLVM 15 Bundle Manifest ==="
+          echo "llvm-config --version: $(llvm-config-15 --version)"
+          echo "llvm-config --host-target: $(llvm-config-15 --host-target)"
+          echo "llvm-config --cxxflags: $(llvm-config-15 --cxxflags)"
+          echo "llvm-config --libs all: $(llvm-config-15 --libs all)"
+          echo "llvm-config --system-libs --link-static: $(llvm-config-15 --system-libs --link-static)"
+          echo
+          echo "=== DT_NEEDED (libLLVM-15.so.1) ==="
+          readelf -d stage/llvm-15/lib/libLLVM-15.so.1 | grep -E "NEEDED|SONAME|RUNPATH|RPATH" || true
+          echo
+          echo "=== Staged Files ==="
+          find stage/llvm-15/lib stage/sysroot/lib -maxdepth 1 -ls | sort -k11
+        } > stage/manifest.txt
+
+        cat > stage/env.sh <<'EOF'
+        #!/usr/bin/env bash
+        # Source after extracting with `xz -dc -T0 ... | tar -m -xf -`:
+        _BUNDLE_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+        export LLVM15_ROOT="${_BUNDLE_DIR}/llvm-15"
+        export LLVM_DIR="${LLVM15_ROOT}/lib/cmake/llvm"
+        export LLVM_CONFIG="${LLVM15_ROOT}/bin/llvm-config-15"
+        export PATH="${LLVM15_ROOT}/bin:${PATH}"
+        export LD_LIBRARY_PATH="${LLVM15_ROOT}/lib:${_BUNDLE_DIR}/sysroot/lib${LD_LIBRARY_PATH:+:${LD_LIBRARY_PATH}}"
+        export LIBRARY_PATH="${LLVM15_ROOT}/lib:${_BUNDLE_DIR}/sysroot/lib${LIBRARY_PATH:+:${LIBRARY_PATH}}"
+        export CMAKE_PREFIX_PATH="${LLVM15_ROOT}${CMAKE_PREFIX_PATH:+:${CMAKE_PREFIX_PATH}}"
+        if [ -d "${LLVM15_ROOT}/include" ]; then
+          export CPATH="${LLVM15_ROOT}/include${CPATH:+:${CPATH}}"
+        fi
+        EOF
+        chmod +x stage/env.sh
+
+        cat > stage/README.md <<'EOF'
+        # pycmpbe Bookworm LLVM 15 Libraries Bundle
+
+        Matches the LLVM version embedded in `libGLES_mali.so` (`LLVM 15.0.0svn`)
+        using Debian 12 (bookworm) `llvm-15` packages (`1:15.0.6-4+b1`).
+
+        ## Extract (always pass `-m` for `vmaas_tiered_fs` TTL safety)
+        ```bash
+        mkdir -p llvm15_env
+        xz -dc -T0 pycmpbe-bookworm-llvm15-libs.tar.xz | tar -m -xf - -C llvm15_env
+        source llvm15_env/env.sh
+        ```
+
+        ## Usage
+        - Dynamic link against `libLLVM-15.so`:
+          ```bash
+          g++ -std=c++17 pass.cpp -I"${LLVM15_ROOT}/include" -L"${LLVM15_ROOT}/lib" -L"${LIBRARY_PATH##*:}" -lLLVM-15 -o pass
+          ```
+        - Static link against specific LLVM 15 components (e.g. MIR / CodeGen):
+          ```bash
+          g++ -std=c++17 pass.cpp -I"${LLVM15_ROOT}/include" \
+            -L"${LLVM15_ROOT}/lib" -L"$(dirname "${LLVM15_ROOT}")/sysroot/lib" \
+            $(llvm-config-15 --link-static --libs codegen core support) \
+            $(llvm-config-15 --link-static --system-libs) -o pass
+          ```
+        See `manifest.txt` for the exact list of staged static and dynamic libraries.
+        EOF
+
+    - name: Package and verify -9 .tar.xz bundle
+      shell: bash
+      run: |
+        set -euo pipefail
+        find stage -exec touch {} +
+        tar -cf - -C stage . | xz -9 -T0 -c > pycmpbe-bookworm-llvm15-libs.tar.xz
+        ls -lh pycmpbe-bookworm-llvm15-libs.tar.xz
+
+        mkdir -p verify_extract
+        xz -dc -T0 pycmpbe-bookworm-llvm15-libs.tar.xz | tar -m -xf - -C verify_extract
+        bash -c '
+          set -euo pipefail
+          source verify_extract/env.sh
+          llvm-config-15 --version
+
+          # Verify no unresolved dynamic dependencies on libLLVM-15.so.1.
+          if ldd "${LLVM15_ROOT}/lib/libLLVM-15.so.1" | grep -q "not found"; then
+            echo "ERROR: Unresolved shared library dependency in libLLVM-15.so.1" >&2
+            ldd "${LLVM15_ROOT}/lib/libLLVM-15.so.1" >&2
+            exit 1
+          fi
+
+          # Smoke-test compiling & linking a tiny MIR/CodeGen C++ snippet.
+          if [ -d "${LLVM15_ROOT}/include/llvm/CodeGen" ]; then
+            cat > /tmp/mir-smoke.cpp <<CPP
+        #include "llvm/CodeGen/MachineFunction.h"
+        #include "llvm/Support/raw_ostream.h"
+        int main() {
+          llvm::outs() << "llvm15 mir ok\n";
+          return 0;
+        }
+        CPP
+            g++ -std=c++17 /tmp/mir-smoke.cpp \
+              -I"${LLVM15_ROOT}/include" \
+              -L"${LLVM15_ROOT}/lib" \
+              -L"verify_extract/sysroot/lib" \
+              -lLLVM-15 -o /tmp/mir-smoke-dyn
+            /tmp/mir-smoke-dyn | grep -q "llvm15 mir ok"
+
+            if [ -f "${LLVM15_ROOT}/lib/libLLVMCodeGen.a" ]; then
+              # Only link the minimal static archives needed for the smoke test.
+              g++ -std=c++17 /tmp/mir-smoke.cpp \
+                -I"${LLVM15_ROOT}/include" \
+                -L"${LLVM15_ROOT}/lib" \
+                -L"verify_extract/sysroot/lib" \
+                -Wl,--start-group -lLLVMCodeGen -lLLVMCore -lLLVMSupport -lLLVMDemangle -Wl,--end-group \
+                $(llvm-config-15 --link-static --system-libs) \
+                -o /tmp/mir-smoke-static
+              /tmp/mir-smoke-static | grep -q "llvm15 mir ok"
+            fi
+          fi
+        '
+
+    - name: Upload pycmpbe-bookworm-llvm15-libs.tar.xz
+      uses: actions/upload-artifact@v4
+      with:
+        name: pycmpbe-bookworm-llvm15-libs
+        path: pycmpbe-bookworm-llvm15-libs.tar.xz
+        retention-days: 14
