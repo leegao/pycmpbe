@@ -8,6 +8,7 @@ from dataclasses import dataclass
 from mali_r54p3_cmpbe.mir_passes.mir_ir import MachineFunction
 from mali_r54p3_cmpbe.pyllvm.ffi import (
     C_PyLLVMLiveInfoResult,
+    C_PyLLVMMIRResult,
     C_PyLLVMSchedResult,
     PYLLVM_OK,
     PyLLVMError,
@@ -16,6 +17,7 @@ from mali_r54p3_cmpbe.pyllvm.ffi import (
 )
 from mali_r54p3_cmpbe.pyllvm.mir_adapter import (
     apply_sched_result,
+    decode_machine_function,
     encode_machine_function,
 )
 
@@ -42,10 +44,10 @@ class MachineSchedulerReport:
     block_max_gp16_pressure: list[int]
 
 
-def roundtrip_mir_llvm15(mf: MachineFunction) -> bool:
-    """Build a real llvm::MachineFunction from ``mf`` and export it back unchanged."""
+def roundtrip_mir_llvm15(mf: MachineFunction, *, verify: bool = False) -> bool:
+    """Build a real llvm::MachineFunction from ``mf`` and export its order unchanged."""
     lib = load_lib()
-    encoded = encode_machine_function(mf)
+    encoded = encode_machine_function(mf, verify=verify)
     res = C_PyLLVMSchedResult()
     err = ctypes.c_void_p(0)
     try:
@@ -58,6 +60,25 @@ def roundtrip_mir_llvm15(mf: MachineFunction) -> bool:
         return not changed
     finally:
         lib.pyllvm_free_sched_result(ctypes.byref(res))
+
+
+def export_roundtrip_mir_llvm15(
+    mf: MachineFunction, *, verify: bool = False
+) -> MachineFunction:
+    """Full ABI v2 structural round-trip: import into LLVM 15 MF and export back."""
+    lib = load_lib()
+    encoded = encode_machine_function(mf, verify=verify)
+    res = C_PyLLVMMIRResult()
+    err = ctypes.c_void_p(0)
+    try:
+        rc = lib.pyllvm_export_roundtrip_mir(
+            ctypes.byref(encoded.c_func), ctypes.byref(res), ctypes.byref(err)
+        )
+        if rc != PYLLVM_OK:
+            raise PyLLVMError(rc, _consume_err(lib, err))
+        return decode_machine_function(mf, encoded, res)
+    finally:
+        lib.pyllvm_free_mir_result(ctypes.byref(res))
 
 
 def run_live_intervals_llvm15(
@@ -123,3 +144,41 @@ def run_machine_scheduler_llvm15(
         return MachineSchedulerReport(changed=changed, block_max_gp16_pressure=block_rp)
     finally:
         lib.pyllvm_free_sched_result(ctypes.byref(res))
+
+
+def run_register_coalescer_llvm15(
+    mf: MachineFunction, *, verify: bool = False
+) -> MachineFunction:
+    """Run upstream LLVM 15 Simple Register Coalescing on ``mf`` and return mutated MF."""
+    lib = load_lib()
+    encoded = encode_machine_function(mf, verify=verify)
+    res = C_PyLLVMMIRResult()
+    err = ctypes.c_void_p(0)
+    try:
+        rc = lib.pyllvm_run_register_coalescer(
+            ctypes.byref(encoded.c_func), ctypes.byref(res), ctypes.byref(err)
+        )
+        if rc != PYLLVM_OK:
+            raise PyLLVMError(rc, _consume_err(lib, err))
+        return decode_machine_function(mf, encoded, res)
+    finally:
+        lib.pyllvm_free_mir_result(ctypes.byref(res))
+
+
+def run_rename_independent_subregs_llvm15(
+    mf: MachineFunction, *, verify: bool = False
+) -> MachineFunction:
+    """Run upstream LLVM 15 RenameIndependentSubregs on ``mf`` and return mutated MF."""
+    lib = load_lib()
+    encoded = encode_machine_function(mf, verify=verify)
+    res = C_PyLLVMMIRResult()
+    err = ctypes.c_void_p(0)
+    try:
+        rc = lib.pyllvm_run_rename_independent_subregs(
+            ctypes.byref(encoded.c_func), ctypes.byref(res), ctypes.byref(err)
+        )
+        if rc != PYLLVM_OK:
+            raise PyLLVMError(rc, _consume_err(lib, err))
+        return decode_machine_function(mf, encoded, res)
+    finally:
+        lib.pyllvm_free_mir_result(ctypes.byref(res))

@@ -8,15 +8,16 @@
 extern "C" {
 #endif
 
-#define PYLLVM_ABI_VERSION 1u
+#define PYLLVM_ABI_VERSION 2u
 
 typedef enum PyLLVMStatus {
-  PYLLVM_OK                  = 0,
-  PYLLVM_ERR_INVALID_INPUT   = 1,
+  PYLLVM_OK                   = 0,
+  PYLLVM_ERR_INVALID_INPUT    = 1,
   PYLLVM_ERR_UNKNOWN_REGCLASS = 2,
-  PYLLVM_ERR_UNKNOWN_SUBREG  = 3,
-  PYLLVM_ERR_UNKNOWN_PHYSREG = 4,
-  PYLLVM_ERR_INTERNAL        = 5,
+  PYLLVM_ERR_UNKNOWN_SUBREG   = 3,
+  PYLLVM_ERR_UNKNOWN_PHYSREG  = 4,
+  PYLLVM_ERR_INTERNAL         = 5,
+  PYLLVM_ERR_VERIFIER         = 6,
 } PyLLVMStatus;
 
 typedef enum PyLLVMOperandKind {
@@ -25,6 +26,7 @@ typedef enum PyLLVMOperandKind {
   PYLLVM_OP_IMM     = 2,
   PYLLVM_OP_MBB     = 3,
   PYLLVM_OP_RAW     = 4,
+  PYLLVM_OP_FI      = 5,
 } PyLLVMOperandKind;
 
 enum PyLLVMOperandFlags {
@@ -64,6 +66,10 @@ enum PyLLVMOpcodeFlags {
   PYLLVM_OPF_TEX_SINGLE       = 1u << 22,
   PYLLVM_OPF_BASE_LOAD        = 1u << 23,
   PYLLVM_OPF_LOAD_I128        = 1u << 24,
+  PYLLVM_OPF_IS_SUBREG_TO_REG = 1u << 25,
+  PYLLVM_OPF_IS_INSERT_SUBREG = 1u << 26,
+  PYLLVM_OPF_IS_EXTRACT_SUBREG = 1u << 27,
+  PYLLVM_OPF_TIED_USE1_TO_DEF0 = 1u << 28,
 };
 
 typedef struct PyLLVMOpcodeDesc {
@@ -78,10 +84,19 @@ typedef struct PyLLVMVRegDecl {
   const char *reg_class;
 } PyLLVMVRegDecl;
 
+typedef struct PyLLVMFrameObject {
+  int32_t  frame_index;
+  int64_t  size;          /* < 0 indicates dead stack object */
+  uint32_t align;
+  uint32_t is_spill_slot;
+  uint32_t is_dead;
+} PyLLVMFrameObject;
+
 typedef struct PyLLVMOperand {
   uint32_t kind;
   uint32_t flags;
   int64_t  val;
+  int32_t  tied_to;       /* -1 if not tied; else tied def operand index */
   const char *name;
   const char *subreg;
 } PyLLVMOperand;
@@ -114,14 +129,16 @@ typedef struct PyLLVMFunction {
   uint32_t rp_limit;       /* GP16Regs limit (default 128) */
   uint32_t enable_tex_sched;
   uint32_t enable_tex_early;
+  uint32_t verify;         /* 1=run MachineVerifier before exporting */
 
-  const PyLLVMOpcodeDesc *opcodes;   uint32_t num_opcodes;
-  const PyLLVMVRegDecl   *vregs;     uint32_t num_vregs;
-  const PyLLVMOperand    *operands;  uint32_t num_operands;
-  const PyLLVMInstr      *instrs;    uint32_t num_instrs;
-  const PyLLVMBlock      *blocks;    uint32_t num_blocks;
-  const uint32_t         *succs;     uint32_t num_succs;
-  const char *const      *liveins;   uint32_t num_liveins;
+  const PyLLVMOpcodeDesc  *opcodes;       uint32_t num_opcodes;
+  const PyLLVMVRegDecl    *vregs;         uint32_t num_vregs;
+  const PyLLVMOperand     *operands;      uint32_t num_operands;
+  const PyLLVMInstr       *instrs;        uint32_t num_instrs;
+  const PyLLVMBlock       *blocks;        uint32_t num_blocks;
+  const uint32_t          *succs;         uint32_t num_succs;
+  const char *const       *liveins;       uint32_t num_liveins;
+  const PyLLVMFrameObject *frame_objects; uint32_t num_frame_objects;
 } PyLLVMFunction;
 
 typedef struct PyLLVMBlockResult {
@@ -156,6 +173,48 @@ typedef struct PyLLVMLiveInfoResult {
   uint32_t *block_max_gp16_pressure;
 } PyLLVMLiveInfoResult;
 
+/* ABI v2: Full structural MachineFunction export for mutating passes */
+typedef struct PyLLVMExportOperand {
+  uint32_t kind;
+  uint32_t flags;
+  int64_t  val;
+  int32_t  tied_to;        /* -1 if not tied; else tied def operand index */
+  const char *name;        /* into string_arena */
+  const char *subreg;      /* into string_arena (or NULL) */
+} PyLLVMExportOperand;
+
+typedef struct PyLLVMExportInstr {
+  int32_t  orig_index;     /* -1 for newly synthesized instructions */
+  const char *opcode;      /* into string_arena */
+  uint32_t op_offset;
+  uint32_t num_operands;
+  uint32_t num_defs;
+  uint32_t mem_addrspace;  /* 0xFFFFFFFFu if none */
+  uint32_t mem_flags;      /* 1=load, 2=store, 4=volatile, 8=invariant */
+} PyLLVMExportInstr;
+
+typedef struct PyLLVMExportBlock {
+  uint32_t mbb_id;
+  uint32_t instr_offset;
+  uint32_t num_instrs;
+  uint32_t succ_offset;
+  uint32_t num_succs;
+  uint32_t livein_offset;
+  uint32_t num_liveins;
+} PyLLVMExportBlock;
+
+typedef struct PyLLVMMIRResult {
+  uint32_t changed;
+  char *string_arena;      /* owns all exported NUL-terminated strings */
+  PyLLVMFrameObject   *frame_objects; uint32_t num_frame_objects;
+  PyLLVMVRegDecl      *vregs;         uint32_t num_vregs;
+  PyLLVMExportOperand *operands;      uint32_t num_operands;
+  PyLLVMExportInstr   *instrs;        uint32_t num_instrs;
+  PyLLVMExportBlock   *blocks;        uint32_t num_blocks;
+  uint32_t            *succs;         uint32_t num_succs;
+  const char         **liveins;       uint32_t num_liveins;
+} PyLLVMMIRResult;
+
 uint32_t pyllvm_abi_version(void);
 const char *pyllvm_llvm_version(void);
 
@@ -169,6 +228,10 @@ int pyllvm_roundtrip_mir(const PyLLVMFunction *fn,
                          PyLLVMSchedResult *out,
                          char **err_out);
 
+int pyllvm_export_roundtrip_mir(const PyLLVMFunction *fn,
+                                PyLLVMMIRResult *out,
+                                char **err_out);
+
 int pyllvm_run_live_intervals(const PyLLVMFunction *fn,
                               PyLLVMLiveInfoResult *out,
                               char **err_out);
@@ -177,8 +240,17 @@ int pyllvm_run_machine_scheduler(const PyLLVMFunction *fn,
                                  PyLLVMSchedResult *out,
                                  char **err_out);
 
+int pyllvm_run_register_coalescer(const PyLLVMFunction *fn,
+                                  PyLLVMMIRResult *out,
+                                  char **err_out);
+
+int pyllvm_run_rename_independent_subregs(const PyLLVMFunction *fn,
+                                          PyLLVMMIRResult *out,
+                                          char **err_out);
+
 void pyllvm_free_sched_result(PyLLVMSchedResult *res);
 void pyllvm_free_live_result(PyLLVMLiveInfoResult *res);
+void pyllvm_free_mir_result(PyLLVMMIRResult *res);
 void pyllvm_free_string(char *s);
 
 #ifdef __cplusplus

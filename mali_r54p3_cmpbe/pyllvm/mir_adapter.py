@@ -8,6 +8,7 @@ from dataclasses import dataclass
 from typing import Optional
 
 from mali_r54p3_cmpbe.mir_passes.mir_ir import (
+    FrameObject,
     MachineBasicBlock,
     MachineFunction,
     MachineInstr,
@@ -15,8 +16,10 @@ from mali_r54p3_cmpbe.mir_passes.mir_ir import (
 )
 from mali_r54p3_cmpbe.pyllvm.ffi import (
     C_PyLLVMBlock,
+    C_PyLLVMFrameObject,
     C_PyLLVMFunction,
     C_PyLLVMInstr,
+    C_PyLLVMMIRResult,
     C_PyLLVMOpcodeDesc,
     C_PyLLVMOperand,
     C_PyLLVMSchedResult,
@@ -33,15 +36,20 @@ from mali_r54p3_cmpbe.pyllvm.ffi import (
     PYLLVM_OPF_CHECK_EARLY,
     PYLLVM_OPF_DISCARD,
     PYLLVM_OPF_IS_COPY,
+    PYLLVM_OPF_IS_EXTRACT_SUBREG,
+    PYLLVM_OPF_TIED_USE1_TO_DEF0,
     PYLLVM_OPF_IS_IMPLICIT_DEF,
+    PYLLVM_OPF_IS_INSERT_SUBREG,
     PYLLVM_OPF_IS_KILL,
     PYLLVM_OPF_IS_MSG_PASS,
     PYLLVM_OPF_IS_PHI,
     PYLLVM_OPF_IS_REG_SEQ,
+    PYLLVM_OPF_IS_SUBREG_TO_REG,
     PYLLVM_OPF_IS_TEX_OR_LD,
     PYLLVM_OPF_LOAD_I128,
     PYLLVM_OPF_TEX_EARLY,
     PYLLVM_OPF_TEX_SINGLE,
+    PYLLVM_OP_FI,
     PYLLVM_OP_IMM,
     PYLLVM_OP_MBB,
     PYLLVM_OP_PHYSREG,
@@ -55,8 +63,15 @@ _RE_TBAA = re.compile(r"!tbaa\s+!(\d+)")
 _RE_ALIAS_SCOPE = re.compile(r"!alias\.scope\s+!(\d+)")
 _RE_NOALIAS = re.compile(r"!noalias\s+!(\d+)")
 _RE_MBB_ID = re.compile(r"%bb\.(\d+)")
-_RE_TIED_VREG = re.compile(r"^%(\d+)(?:\.([A-Za-z0-9_]+))?(?::([A-Za-z0-9_]+))?\(tied-def \d+\)$")
-_RE_TIED_PHYS = re.compile(r"^(\$[A-Za-z0-9_]+)\(tied-def \d+\)$")
+_RE_STACK_FI = re.compile(r"^%stack\.(-?\d+)$")
+_RE_TIED_VREG = re.compile(
+    r"^(?:(killed|undef|early-clobber|dead|implicit|implicit-def)\s+)*"
+    r"%(\d+)(?:\.([A-Za-z0-9_]+))?(?::([A-Za-z0-9_]+))?\(tied-def (\d+)\)$"
+)
+_RE_TIED_PHYS = re.compile(
+    r"^(?:(killed|undef|early-clobber|dead|implicit|implicit-def|renamable)\s+)*"
+    r"(\$[A-Za-z0-9_]+)\(tied-def (\d+)\)$"
+)
 
 # Exact checkEarly (0x1fa05d0) opcodes decoded from ValhallInsts (0x300fd18) & getBaseOpcode (0x4a4bb8):
 # Always early: DISCARD_* (base 0x28), FAU_STORE_* (base 0x3c).
@@ -89,6 +104,12 @@ def _classify_opcode(opcode: str, num_defs: int) -> tuple[int, int]:
         return PYLLVM_OPF_IS_KILL, 0
     if opcode == "REG_SEQUENCE":
         return PYLLVM_OPF_IS_REG_SEQ, 0
+    if opcode == "SUBREG_TO_REG":
+        return PYLLVM_OPF_IS_SUBREG_TO_REG, 0
+    if opcode == "INSERT_SUBREG":
+        return PYLLVM_OPF_IS_INSERT_SUBREG, 0
+    if opcode == "EXTRACT_SUBREG":
+        return PYLLVM_OPF_IS_EXTRACT_SUBREG, 0
 
     # Exact MCInstrDesc::Flags extracted from libGLES_mali.so ValhallInsts @ 0x300fd18.
     # Opcodes absent from VALHALL_MCID_FLAGS have MCID flags == 0 in libGLES_mali.so.
@@ -208,6 +229,8 @@ class EncodedMIR:
     _keepalive: list
     orig_to_instr: dict[int, MachineInstr]
     flat_operands: list[MachineOperand]
+    orig_blocks_by_id: dict[int, MachineBasicBlock]
+    orig_frame_objects_by_fi: dict[int, FrameObject]
 
 
 def encode_machine_function(
@@ -216,8 +239,9 @@ def encode_machine_function(
     rp_limit: int = 0,
     enable_tex_sched: bool = False,
     enable_tex_early: bool = False,
+    verify: bool = False,
 ) -> EncodedMIR:
-    """Serialize a Python mir_ir.MachineFunction into C_PyLLVMFunction."""
+    """Serialize a Python mir_ir.MachineFunction into C_PyLLVMFunction (ABI v2)."""
     keepalive: list = []
 
     def cstr(s: Optional[str]) -> Optional[bytes]:
@@ -226,6 +250,23 @@ def encode_machine_function(
         b = s.encode("utf-8")
         keepalive.append(b)
         return b
+
+    # 0) Frame objects
+    orig_fo_by_fi: dict[int, FrameObject] = {}
+    fo_list_c: list[C_PyLLVMFrameObject] = []
+    for fo in mf.frame_objects:
+        orig_fo_by_fi[fo.index] = fo
+        fo_list_c.append(
+            C_PyLLVMFrameObject(
+                frame_index=int(fo.index),
+                size=int(fo.size),
+                align=int(fo.align) if fo.align else 4,
+                is_spill_slot=1 if fo.is_spill_slot else 0,
+                is_dead=1 if fo.size < 0 else 0,
+            )
+        )
+    fo_arr = (C_PyLLVMFrameObject * max(len(fo_list_c), 1))(*fo_list_c)
+    keepalive.append(fo_arr)
 
     # 1) Collect all virtual registers (from vreg_classes + any operand references)
     vreg_rc: dict[int, str] = dict(mf.vreg_classes)
@@ -238,9 +279,9 @@ def encode_machine_function(
                 elif op.kind == "raw" and op.text:
                     mt = _RE_TIED_VREG.match(op.text.strip())
                     if mt:
-                        vid = int(mt.group(1))
+                        vid = int(mt.group(2))
                         if vid not in vreg_rc:
-                            vreg_rc[vid] = mt.group(3) or "gpregs"
+                            vreg_rc[vid] = mt.group(4) or "gpregs"
 
     sorted_vregs = sorted(vreg_rc.items())
     vreg_arr = (C_PyLLVMVRegDecl * max(len(sorted_vregs), 1))()
@@ -259,8 +300,9 @@ def encode_machine_function(
     flat_succs: list[int] = []
     flat_liveins: list[bytes] = []
     orig_to_instr: dict[int, MachineInstr] = {}
+    orig_blocks_by_id: dict[int, MachineBasicBlock] = {bb.mbb_id: bb for bb in mf.blocks}
 
-    valid_mbb_ids = {bb.mbb_id for bb in mf.blocks}
+    valid_mbb_ids = set(orig_blocks_by_id.keys())
     next_orig_idx = 0
     for bb in mf.blocks:
         instr_off = len(flat_instrs_c)
@@ -294,12 +336,26 @@ def encode_machine_function(
 
         for mi in bb.instrs:
             explicit_defs = sum(1 for d in mi.defs if not d.is_implicit and not d.is_implicit_def)
-            key = (mi.opcode, explicit_defs)
+            all_ops_peek = mi.defs + mi.uses
+            has_tied1_0 = (
+                explicit_defs >= 1
+                and len(all_ops_peek) >= 2
+                and (
+                    getattr(all_ops_peek[1], "tied_def", -1) == 0
+                    or (
+                        bool(all_ops_peek[1].text)
+                        and "(tied-def 0)" in all_ops_peek[1].text
+                    )
+                )
+            )
+            key = (mi.opcode, explicit_defs, has_tied1_0)
             op_idx = opcode_key_to_idx.get(key)
             if op_idx is None:
                 op_idx = len(opcode_specs)
                 opcode_key_to_idx[key] = op_idx
                 op_flags, lat = _classify_opcode(mi.opcode, explicit_defs)
+                if has_tied1_0:
+                    op_flags |= PYLLVM_OPF_TIED_USE1_TO_DEF0
                 opcode_specs.append((mi.opcode, explicit_defs, op_flags, lat))
 
             op_off = len(flat_operands_c)
@@ -311,15 +367,24 @@ def encode_machine_function(
                         kind=PYLLVM_OP_VREG,
                         flags=_pack_operand_flags(op),
                         val=int(op.vreg),
+                        tied_to=-1,
                         name=None,
                         subreg=cstr(op.subreg) if op.subreg else None,
                     )
                 elif op.kind == "physreg":
+                    phys_name = op.text
+                    tied_to = -1
+                    if phys_name and "(tied-def " in phys_name:
+                        mp = _RE_TIED_PHYS.match(phys_name.strip())
+                        if mp:
+                            phys_name = mp.group(2)
+                            tied_to = int(mp.group(3))
                     c_op = C_PyLLVMOperand(
                         kind=PYLLVM_OP_PHYSREG,
                         flags=_pack_operand_flags(op),
                         val=0,
-                        name=cstr(op.text),
+                        tied_to=tied_to,
+                        name=cstr(phys_name),
                         subreg=cstr(op.subreg) if op.subreg else None,
                     )
                 elif op.kind == "imm" and op.imm is not None:
@@ -327,6 +392,7 @@ def encode_machine_function(
                         kind=PYLLVM_OP_IMM,
                         flags=0,
                         val=int(op.imm),
+                        tied_to=-1,
                         name=None,
                         subreg=None,
                     )
@@ -337,26 +403,52 @@ def encode_machine_function(
                         kind=PYLLVM_OP_MBB,
                         flags=0,
                         val=mbb_val,
+                        tied_to=-1,
                         name=None,
                         subreg=None,
                     )
                 else:
-                    mt_v = _RE_TIED_VREG.match(op.text.strip()) if op.text else None
-                    mt_p = _RE_TIED_PHYS.match(op.text.strip()) if (op.text and not mt_v) else None
+                    stripped = op.text.strip() if op.text else ""
+                    mt_v = _RE_TIED_VREG.match(stripped) if stripped else None
+                    mt_p = _RE_TIED_PHYS.match(stripped) if (stripped and not mt_v) else None
+                    mt_fi = _RE_STACK_FI.match(stripped) if (stripped and not mt_v and not mt_p) else None
                     if mt_v:
+                        flags = _pack_operand_flags(op)
+                        if "killed " in stripped:
+                            flags |= PYLLVM_MOF_KILL
+                        if "undef " in stripped:
+                            flags |= PYLLVM_MOF_UNDEF
                         c_op = C_PyLLVMOperand(
                             kind=PYLLVM_OP_VREG,
-                            flags=_pack_operand_flags(op),
-                            val=int(mt_v.group(1)),
+                            flags=flags,
+                            val=int(mt_v.group(2)),
+                            tied_to=int(mt_v.group(5)),
                             name=None,
-                            subreg=cstr(mt_v.group(2)) if mt_v.group(2) else None,
+                            subreg=cstr(mt_v.group(3)) if mt_v.group(3) else None,
                         )
                     elif mt_p:
+                        flags = _pack_operand_flags(op)
+                        if "killed " in stripped:
+                            flags |= PYLLVM_MOF_KILL
+                        if "undef " in stripped:
+                            flags |= PYLLVM_MOF_UNDEF
+                        if "renamable " in stripped:
+                            flags |= PYLLVM_MOF_RENAMABLE
                         c_op = C_PyLLVMOperand(
                             kind=PYLLVM_OP_PHYSREG,
-                            flags=_pack_operand_flags(op),
+                            flags=flags,
                             val=0,
-                            name=cstr(mt_p.group(1)),
+                            tied_to=int(mt_p.group(3)),
+                            name=cstr(mt_p.group(2)),
+                            subreg=None,
+                        )
+                    elif mt_fi:
+                        c_op = C_PyLLVMOperand(
+                            kind=PYLLVM_OP_FI,
+                            flags=0,
+                            val=int(mt_fi.group(1)),
+                            tied_to=-1,
+                            name=None,
                             subreg=None,
                         )
                     else:
@@ -364,6 +456,7 @@ def encode_machine_function(
                             kind=PYLLVM_OP_RAW,
                             flags=0,
                             val=0,
+                            tied_to=-1,
                             name=cstr(op.text),
                             subreg=None,
                         )
@@ -419,6 +512,7 @@ def encode_machine_function(
         rp_limit=rp_limit,
         enable_tex_sched=1 if enable_tex_sched else 0,
         enable_tex_early=1 if enable_tex_early else 0,
+        verify=1 if verify else 0,
         opcodes=opcodes_arr,
         num_opcodes=len(opcode_specs),
         vregs=vreg_arr,
@@ -433,6 +527,8 @@ def encode_machine_function(
         num_succs=len(flat_succs),
         liveins=liveins_arr,
         num_liveins=len(flat_liveins),
+        frame_objects=fo_arr,
+        num_frame_objects=len(fo_list_c),
     )
 
     return EncodedMIR(
@@ -440,6 +536,8 @@ def encode_machine_function(
         _keepalive=keepalive,
         orig_to_instr=orig_to_instr,
         flat_operands=flat_operands_py,
+        orig_blocks_by_id=orig_blocks_by_id,
+        orig_frame_objects_by_fi=orig_fo_by_fi,
     )
 
 
@@ -496,3 +594,254 @@ def apply_sched_result(
                 changed = True
 
     return changed, block_rp
+
+
+def _decode_cstr(ptr: Optional[bytes]) -> str:
+    if not ptr:
+        return ""
+    return ptr.decode("utf-8")
+
+
+def decode_machine_function(
+    mf_template: MachineFunction,
+    encoded: EncodedMIR,
+    res: C_PyLLVMMIRResult,
+) -> MachineFunction:
+    """Rebuild a full Python ``mir_ir.MachineFunction`` from ABI v2 ``C_PyLLVMMIRResult``.
+
+    Preserves instruction metadata (``flags``, ``mem_operands``) via ``orig_index``
+    for instructions that survived unchanged, while cleanly materializing newly
+    synthesized instructions, virtual registers, frame objects, and CFG edges.
+    """
+    vreg_classes: dict[int, str] = {}
+    for i in range(res.num_vregs):
+        vd = res.vregs[i]
+        vreg_classes[int(vd.mir_vreg_id)] = _decode_cstr(vd.reg_class)
+
+    frame_objects: list[FrameObject] = []
+    for i in range(res.num_frame_objects):
+        cfo = res.frame_objects[i]
+        fi = int(cfo.frame_index)
+        orig_fo = encoded.orig_frame_objects_by_fi.get(fi)
+        frame_objects.append(
+            FrameObject(
+                index=fi,
+                size=-1 if cfo.is_dead else int(cfo.size),
+                align=int(cfo.align) if cfo.align else 4,
+                location=orig_fo.location if orig_fo else "[SP]",
+                is_spill_slot=bool(cfo.is_spill_slot),
+            )
+        )
+
+    blocks: list[MachineBasicBlock] = []
+    for bi in range(res.num_blocks):
+        cb = res.blocks[bi]
+        mbb_id = int(cb.mbb_id)
+        orig_bb = encoded.orig_blocks_by_id.get(mbb_id)
+
+        exported_succ_ids = [
+            int(res.succs[cb.succ_offset + si]) for si in range(cb.num_succs)
+        ]
+        # Preserve original successor probability annotations when CFG edge list is unchanged
+        orig_succ_ids: list[int] = []
+        if orig_bb is not None:
+            seen_os: set[int] = set()
+            for raw_s in orig_bb.successors:
+                s_str = str(raw_s)
+                hit_c = ";" in s_str
+                if hit_c:
+                    s_str = s_str.split(";", 1)[0]
+                m_os = _RE_MBB_ID.search(s_str)
+                if m_os:
+                    osid = int(m_os.group(1))
+                    if osid not in seen_os:
+                        seen_os.add(osid)
+                        orig_succ_ids.append(osid)
+                if hit_c:
+                    break
+        if orig_bb is not None and exported_succ_ids == orig_succ_ids:
+            succs = list(orig_bb.successors)
+        else:
+            succs = [f"%bb.{sid}" for sid in exported_succ_ids]
+        # Preserve original livein lane-mask annotations where register name matches
+        orig_livein_map: dict[str, str] = {}
+        if orig_bb is not None:
+            for li_txt in orig_bb.liveins:
+                rname = li_txt.split(":", 1)[0].strip()
+                if rname:
+                    orig_livein_map[rname] = li_txt
+        liveins: list[str] = []
+        for li in range(cb.num_liveins):
+            rname = _decode_cstr(res.liveins[cb.livein_offset + li])
+            liveins.append(orig_livein_map.get(rname, rname))
+
+        instrs: list[MachineInstr] = []
+        for ii in range(cb.num_instrs):
+            ci = res.instrs[cb.instr_offset + ii]
+            opcode = _decode_cstr(ci.opcode)
+            orig_mi = encoded.orig_to_instr.get(int(ci.orig_index)) if ci.orig_index >= 0 else None
+
+            defs: list[MachineOperand] = []
+            uses: list[MachineOperand] = []
+            for oi in range(ci.num_operands):
+                co = res.operands[ci.op_offset + oi]
+                flags = int(co.flags)
+                is_def = bool(flags & PYLLVM_MOF_DEF)
+                is_implicit = bool(flags & PYLLVM_MOF_IMPLICIT)
+                is_kill = bool(flags & PYLLVM_MOF_KILL)
+                is_dead = bool(flags & PYLLVM_MOF_DEAD)
+                is_undef = bool(flags & PYLLVM_MOF_UNDEF)
+                is_ec = bool(flags & PYLLVM_MOF_EARLY_CLOBBER)
+                is_renamable = bool(flags & PYLLVM_MOF_RENAMABLE)
+                is_imp_def = bool(flags & PYLLVM_MOF_IMPLICIT_DEF) or (is_implicit and is_def)
+                subreg = _decode_cstr(co.subreg)
+                tied_to = int(co.tied_to)
+
+                if co.kind == PYLLVM_OP_VREG:
+                    vid = int(co.val)
+                    rc = vreg_classes.get(vid, "gpregs")
+                    if tied_to >= 0:
+                        # Reconstruct mir_ir tied-def raw operand format verbatim
+                        pfx = []
+                        if is_kill:
+                            pfx.append("killed")
+                        if is_undef:
+                            pfx.append("undef")
+                        reg_s = f"%{vid}"
+                        if subreg:
+                            reg_s += f".{subreg}"
+                        if rc:
+                            reg_s += f":{rc}"
+                        txt = " ".join(pfx + [f"{reg_s}(tied-def {tied_to})"])
+                        mop = MachineOperand(
+                            kind="raw",
+                            text=txt,
+                            vreg=vid,
+                            reg_class=rc,
+                            subreg=subreg,
+                            is_def=False,
+                            is_kill=is_kill,
+                            is_undef=is_undef,
+                        )
+                    else:
+                        mop = MachineOperand(
+                            kind="vreg",
+                            vreg=vid,
+                            reg_class=rc,
+                            subreg=subreg,
+                            is_def=is_def,
+                            is_kill=is_kill,
+                            is_dead=is_dead,
+                            is_undef=is_undef,
+                            is_early_clobber=is_ec,
+                            is_implicit=is_implicit,
+                            is_implicit_def=is_imp_def,
+                            is_renamable=is_renamable,
+                        )
+                elif co.kind == PYLLVM_OP_PHYSREG:
+                    pname = _decode_cstr(co.name)
+                    if tied_to >= 0:
+                        pfx = []
+                        if is_kill:
+                            pfx.append("killed")
+                        if is_undef:
+                            pfx.append("undef")
+                        if is_renamable:
+                            pfx.append("renamable")
+                        txt = " ".join(pfx + [f"{pname}(tied-def {tied_to})"])
+                        mop = MachineOperand(
+                            kind="raw",
+                            text=txt,
+                            is_def=False,
+                            is_kill=is_kill,
+                            is_undef=is_undef,
+                            is_renamable=is_renamable,
+                        )
+                    else:
+                        mop = MachineOperand(
+                            kind="physreg",
+                            text=pname,
+                            subreg=subreg,
+                            is_def=is_def,
+                            is_kill=is_kill,
+                            is_dead=is_dead,
+                            is_undef=is_undef,
+                            is_early_clobber=is_ec,
+                            is_implicit=is_implicit,
+                            is_implicit_def=is_imp_def,
+                            is_renamable=is_renamable,
+                        )
+                elif co.kind == PYLLVM_OP_IMM:
+                    imm_val = int(co.val)
+                    mop = MachineOperand(kind="imm", text=str(imm_val), imm=imm_val)
+                elif co.kind == PYLLVM_OP_MBB:
+                    mop = MachineOperand(kind="mbb", text=f"%bb.{int(co.val)}")
+                elif co.kind == PYLLVM_OP_FI:
+                    mop = MachineOperand(kind="raw", text=f"%stack.{int(co.val)}")
+                else:
+                    raw_txt = _decode_cstr(co.name)
+                    if raw_txt.startswith("%subreg."):
+                        mop = MachineOperand(
+                            kind="subreg",
+                            text=raw_txt,
+                            subreg=raw_txt[len("%subreg."):],
+                        )
+                    else:
+                        mop = MachineOperand(kind="raw", text=raw_txt)
+
+                # Explicit defs go to defs[]; implicit defs and all uses go to uses[]
+                # (matching mir_ir.parse_mir convention: defs are LHS of '=', uses are RHS).
+                if is_def and not is_implicit and not is_imp_def:
+                    defs.append(mop)
+                else:
+                    uses.append(mop)
+
+            instrs.append(
+                MachineInstr(
+                    opcode=opcode,
+                    defs=defs,
+                    uses=uses,
+                    flags=list(orig_mi.flags) if orig_mi is not None else [],
+                    mem_operands=orig_mi.mem_operands if orig_mi is not None else "",
+                )
+            )
+
+        blocks.append(
+            MachineBasicBlock(
+                mbb_id=mbb_id,
+                ir_block=orig_bb.ir_block if orig_bb is not None else "",
+                header_extra=orig_bb.header_extra if orig_bb is not None else "",
+                predecessors=list(orig_bb.predecessors) if orig_bb is not None else [],
+                liveins=liveins,
+                instrs=instrs,
+                successors=succs if (orig_bb is None or orig_bb.successors) else [],
+            )
+        )
+
+    # Recompute predecessors from successors cleanly when CFG exists
+    pred_map: dict[int, list[str]] = {b.mbb_id: [] for b in blocks}
+    for b in blocks:
+        for s_txt in b.successors:
+            m = _RE_MBB_ID.search(s_txt)
+            if m:
+                sid = int(m.group(1))
+                if sid in pred_map:
+                    p_str = f"%bb.{b.mbb_id}"
+                    if p_str not in pred_map[sid]:
+                        pred_map[sid].append(p_str)
+    for b in blocks:
+        computed = pred_map[b.mbb_id]
+        if set(computed) != set(b.predecessors):
+            b.predecessors = computed
+
+    next_vreg = max(vreg_classes.keys(), default=-1) + 1
+    return MachineFunction(
+        name=mf_template.name,
+        properties=mf_template.properties,
+        live_ins=list(mf_template.live_ins),
+        frame_objects=frame_objects,
+        extra_header_lines=list(mf_template.extra_header_lines),
+        blocks=blocks,
+        vreg_classes=vreg_classes,
+        next_vreg=max(next_vreg, mf_template.next_vreg),
+    )

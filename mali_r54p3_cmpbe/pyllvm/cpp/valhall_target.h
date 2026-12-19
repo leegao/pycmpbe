@@ -70,6 +70,12 @@ public:
   llvm::MCRegister lookupPhysReg(const char *name) const;
   unsigned getRegClassHalfregWeight(const llvm::TargetRegisterClass *RC) const;
 
+  const char *getRegClassName(const llvm::TargetRegisterClass *RC) const;
+  const char *getSubRegName(unsigned Idx) const;
+  const llvm::TargetRegisterClass *getRegClassForSubReg(unsigned Idx) const;
+  const llvm::TargetRegisterClass *getMinimalRegClassForPhysReg(llvm::MCRegister Reg) const;
+  std::string getPhysRegName(llvm::MCRegister PhysReg) const;
+
   void setRPLimit(unsigned limit) { rp_limit_ = limit ? limit : 128; }
   unsigned getRPLimit() const { return rp_limit_; }
 
@@ -107,6 +113,11 @@ public:
   llvm::LaneBitmask
   reverseComposeSubRegIndexLaneMaskImpl(unsigned IdxA,
                                         llvm::LaneBitmask Mask) const override;
+  unsigned composeSubRegIndicesImpl(unsigned IdxA,
+                                    unsigned IdxB) const override;
+  const llvm::TargetRegisterClass *
+  getLargestLegalSuperClass(const llvm::TargetRegisterClass *RC,
+                            const llvm::MachineFunction &MF) const override;
   const llvm::TargetRegisterClass *
   getSubClassWithSubReg(const llvm::TargetRegisterClass *RC,
                         unsigned Idx) const override;
@@ -132,8 +143,10 @@ public:
   // Returns mapped LLVM opcode ID for each PyLLVMOpcodeDesc.
   std::vector<unsigned>
   registerOpcodes(const PyLLVMOpcodeDesc *descs, uint32_t count);
+  void setOpcodeDef0RegClass(unsigned llvm_op, int16_t rc_id);
 
   const ValhallOpcodeMeta *getOpcodeMeta(unsigned llvm_opcode) const;
+  const char *getOpcodeName(unsigned llvm_opcode) const;
   int32_t getValhallLatency(unsigned llvm_opcode) const;
 
   bool isSchedulingBoundary(const llvm::MachineInstr &MI,

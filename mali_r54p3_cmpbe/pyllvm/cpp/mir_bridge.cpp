@@ -2,15 +2,17 @@
 
 #include "llvm/Analysis/MemoryLocation.h"
 #include "llvm/CodeGen/MachineBasicBlock.h"
+#include "llvm/CodeGen/MachineFrameInfo.h"
 #include "llvm/CodeGen/MachineInstrBuilder.h"
 #include "llvm/CodeGen/MachineMemOperand.h"
-#include "llvm/IR/MDBuilder.h"
-#include "llvm/IR/Metadata.h"
 #include "llvm/CodeGen/MachineRegisterInfo.h"
 #include "llvm/IR/BasicBlock.h"
 #include "llvm/IR/Function.h"
+#include "llvm/IR/MDBuilder.h"
+#include "llvm/IR/Metadata.h"
 #include "llvm/Support/Alignment.h"
 
+#include <algorithm>
 #include <cstdlib>
 #include <cstring>
 #include <sstream>
@@ -65,9 +67,27 @@ PyLLVMStatus buildMachineFunction(const PyLLVMFunction &fn,
   mapping.opcode_map = TII->registerOpcodes(fn.opcodes, fn.num_opcodes);
 
   MachineRegisterInfo &MRI = MF.getRegInfo();
+  MachineFrameInfo &MFI = MF.getFrameInfo();
   MF.getProperties().set(MachineFunctionProperties::Property::TracksLiveness);
 
+  // 0) Create MachineFrameInfo stack objects if present
+  std::unordered_map<int32_t, int> mir_fi_to_llvm_fi;
+  if (fn.frame_objects && fn.num_frame_objects > 0) {
+    for (uint32_t i = 0; i < fn.num_frame_objects; ++i) {
+      const PyLLVMFrameObject &fo = fn.frame_objects[i];
+      uint64_t sz = (fo.size > 0) ? static_cast<uint64_t>(fo.size) : 4u;
+      Align al(fo.align ? fo.align : 4u);
+      int llvm_fi = MFI.CreateStackObject(sz, al, fo.is_spill_slot != 0);
+      if (fo.is_dead || fo.size < 0) {
+        MFI.RemoveStackObject(llvm_fi);
+      }
+      mir_fi_to_llvm_fi[fo.frame_index] = llvm_fi;
+      mapping.llvm_fi_to_mir_fi[llvm_fi] = fo.frame_index;
+    }
+  }
+
   // 1) Create virtual registers with exact TargetRegisterClass
+  mapping.next_mir_vreg_id = 0;
   for (uint32_t i = 0; i < fn.num_vregs; ++i) {
     const PyLLVMVRegDecl &vd = fn.vregs[i];
     const TargetRegisterClass *RC = TRI->lookupRegClass(vd.reg_class);
@@ -82,20 +102,21 @@ PyLLVMStatus buildMachineFunction(const PyLLVMFunction &fn,
     Register llvm_reg = MRI.createVirtualRegister(RC);
     mapping.mir_to_llvm_vreg[vd.mir_vreg_id] = llvm_reg;
     mapping.llvm_to_mir_vreg[llvm_reg] = vd.mir_vreg_id;
+    if (vd.mir_vreg_id >= mapping.next_mir_vreg_id) {
+      mapping.next_mir_vreg_id = vd.mir_vreg_id + 1;
+    }
   }
 
   // 2) Create MachineBasicBlocks
-  Function &IRFunc = MF.getFunction();
-  LLVMContext &Ctx = IRFunc.getContext();
   std::vector<MachineBasicBlock *> mbb_list;
   mbb_list.reserve(fn.num_blocks);
 
   for (uint32_t bi = 0; bi < fn.num_blocks; ++bi) {
     const PyLLVMBlock &blk = fn.blocks[bi];
-    (void)IRFunc; (void)Ctx;
     MachineBasicBlock *MBB = MF.CreateMachineBasicBlock(nullptr);
     MF.push_back(MBB);
     mapping.mbb_map[blk.mbb_id] = MBB;
+    mapping.mbb_to_id[MBB] = blk.mbb_id;
     mbb_list.push_back(MBB);
   }
 
@@ -176,6 +197,8 @@ PyLLVMStatus buildMachineFunction(const PyLLVMFunction &fn,
       const MCInstrDesc &MCID = TII->get(llvm_op);
 
       MachineInstrBuilder MIB = BuildMI(MBB, DebugLoc(), MCID);
+      SmallVector<std::pair<unsigned, unsigned>, 2> pending_ties;
+
       for (uint32_t oi = 0; oi < ins.num_operands; ++oi) {
         const PyLLVMOperand &op = fn.operands[ins.op_offset + oi];
         switch (op.kind) {
@@ -199,6 +222,9 @@ PyLLVMStatus buildMachineFunction(const PyLLVMFunction &fn,
               return PYLLVM_ERR_UNKNOWN_SUBREG;
             }
             MIB.addReg(vit->second, toLLVMRegState(op.flags), sub_idx);
+            if (op.tied_to >= 0) {
+              pending_ties.push_back({static_cast<unsigned>(op.tied_to), oi});
+            }
             break;
           }
           case PYLLVM_OP_PHYSREG: {
@@ -221,6 +247,9 @@ PyLLVMStatus buildMachineFunction(const PyLLVMFunction &fn,
               return PYLLVM_ERR_UNKNOWN_SUBREG;
             }
             MIB.addReg(pr, toLLVMRegState(op.flags), sub_idx);
+            if (op.tied_to >= 0) {
+              pending_ties.push_back({static_cast<unsigned>(op.tied_to), oi});
+            }
             break;
           }
           case PYLLVM_OP_IMM: {
@@ -231,18 +260,44 @@ PyLLVMStatus buildMachineFunction(const PyLLVMFunction &fn,
             uint32_t target_id = static_cast<uint32_t>(op.val);
             auto mit = mapping.mbb_map.find(target_id);
             if (mit == mapping.mbb_map.end()) {
-              // Fallback to immediate if target block isn't in map
               MIB.addImm(op.val);
             } else {
               MIB.addMBB(mit->second);
             }
             break;
           }
-          case PYLLVM_OP_RAW:
-          default: {
-            MIB.addImm(0);
+          case PYLLVM_OP_FI: {
+            int32_t mir_fi = static_cast<int32_t>(op.val);
+            auto fit = mir_fi_to_llvm_fi.find(mir_fi);
+            int llvm_fi = 0;
+            if (fit != mir_fi_to_llvm_fi.end()) {
+              llvm_fi = fit->second;
+            } else {
+              llvm_fi = MFI.CreateStackObject(4, Align(4), true);
+              mir_fi_to_llvm_fi[mir_fi] = llvm_fi;
+              mapping.llvm_fi_to_mir_fi[llvm_fi] = mir_fi;
+            }
+            MIB.addFrameIndex(llvm_fi);
             break;
           }
+          case PYLLVM_OP_RAW:
+          default: {
+            int raw_idx = static_cast<int>(mapping.raw_texts.size());
+            mapping.raw_texts.emplace_back(op.name ? op.name : "");
+            MIB.addTargetIndex(raw_idx);
+            break;
+          }
+        }
+      }
+
+      MachineInstr *MI = MIB.getInstr();
+      for (const auto &tie : pending_ties) {
+        unsigned def_idx = tie.first;
+        unsigned use_idx = tie.second;
+        if (def_idx < MI->getNumOperands() && use_idx < MI->getNumOperands() &&
+            MI->getOperand(def_idx).isReg() && MI->getOperand(use_idx).isReg() &&
+            MI->getOperand(def_idx).isDef() && MI->getOperand(use_idx).isUse()) {
+          MI->tieOperands(def_idx, use_idx);
         }
       }
 
@@ -292,8 +347,25 @@ PyLLVMStatus buildMachineFunction(const PyLLVMFunction &fn,
         MIB.addMemOperand(MMO);
       }
 
-      MachineInstr *MI = MIB.getInstr();
       mapping.mi_to_orig_idx[MI] = ins.orig_index;
+      // Populate MCInstrDesc::OpInfo[0].RegClass for non-generic opcodes so
+      // RegisterCoalescer::joinCopy / reMaterializeTrivialDef get a valid RC
+      // from TII->getRegClass(MI.getDesc(), 0, TRI, MF).
+      if (llvm_op > TargetOpcode::GENERIC_OP_END && MI->getNumOperands() > 0 &&
+          MI->getOperand(0).isReg() && MI->getOperand(0).isDef()) {
+        const MachineOperand &d0 = MI->getOperand(0);
+        const TargetRegisterClass *d0_rc = nullptr;
+        if (d0.getSubReg() != 0) {
+          d0_rc = TRI->getRegClassForSubReg(d0.getSubReg());
+        } else if (d0.getReg().isVirtual()) {
+          d0_rc = MRI.getRegClass(d0.getReg());
+        } else if (d0.getReg().isPhysical()) {
+          d0_rc = TRI->getMinimalRegClassForPhysReg(d0.getReg().asMCReg());
+        }
+        if (d0_rc) {
+          TII->setOpcodeDef0RegClass(llvm_op, static_cast<int16_t>(d0_rc->getID()));
+        }
+      }
       mapping.mi_to_input_pos[MI] = input_pos;
     }
   }
@@ -337,7 +409,6 @@ PyLLVMStatus exportSchedResult(const PyLLVMFunction &fn,
     return PYLLVM_ERR_INTERNAL;
   }
 
-  // Initialize updated_op_flags from input operands
   for (uint32_t i = 0; i < fn.num_operands; ++i) {
     out.updated_op_flags[i] = fn.operands[i].flags;
   }
@@ -374,6 +445,333 @@ PyLLVMStatus exportSchedResult(const PyLLVMFunction &fn,
       }
     }
     ++bi;
+  }
+
+  return PYLLVM_OK;
+}
+
+namespace {
+
+// Intern strings into a single flat arena buffer; returns offset into arena.
+struct StringArenaBuilder {
+  std::string buf;
+  std::unordered_map<std::string, size_t> intern;
+
+  StringArenaBuilder() {
+    // Reserve offset 0 as empty string ""
+    buf.push_back('\0');
+    intern[""] = 0;
+  }
+
+  size_t add(const std::string &s) {
+    auto it = intern.find(s);
+    if (it != intern.end()) return it->second;
+    size_t off = buf.size();
+    buf.append(s);
+    buf.push_back('\0');
+    intern.emplace(s, off);
+    return off;
+  }
+
+  size_t add(const char *s) {
+    return add(s ? std::string(s) : std::string());
+  }
+};
+
+}  // namespace
+
+PyLLVMStatus exportMachineFunction(const PyLLVMFunction &fn,
+                                   const MachineFunction &MF,
+                                   const ValhallTargetMachine &TM,
+                                   const BuiltMFMapping &mapping,
+                                   bool changed,
+                                   PyLLVMMIRResult &out,
+                                   std::string &err_msg) {
+  std::memset(&out, 0, sizeof(out));
+  out.changed = changed ? 1u : 0u;
+
+  const auto &ST = TM.getValhallSubtarget();
+  const ValhallRegisterInfo *TRI = ST.getRegisterInfo();
+  const ValhallInstrInfo *TII = ST.getInstrInfo();
+  const MachineRegisterInfo &MRI = MF.getRegInfo();
+  const MachineFrameInfo &MFI = MF.getFrameInfo();
+
+  StringArenaBuilder arena;
+
+  // 1) Assign deterministic MIR vreg IDs to all LLVM virtual registers
+  //    (preserve original IDs from mapping; assign sequential IDs to new vregs).
+  llvm::DenseMap<Register, uint32_t> llvm_to_mir = mapping.llvm_to_mir_vreg;
+  uint32_t next_vid = mapping.next_mir_vreg_id;
+  const unsigned num_llvm_vregs = MRI.getNumVirtRegs();
+
+  struct VRegEntry {
+    uint32_t mir_id;
+    size_t rc_off;
+  };
+  std::vector<VRegEntry> vreg_entries;
+  vreg_entries.reserve(num_llvm_vregs);
+
+  for (unsigned idx = 0; idx < num_llvm_vregs; ++idx) {
+    Register reg = Register::index2VirtReg(idx);
+    const TargetRegisterClass *RC = MRI.getRegClassOrNull(reg);
+    if (!RC) continue;
+    // Skip dead/unused vregs that were not in the original function and have no uses/defs
+    auto it = llvm_to_mir.find(reg);
+    if (it == llvm_to_mir.end()) {
+      if (MRI.reg_empty(reg)) continue;
+      uint32_t nid = next_vid++;
+      llvm_to_mir[reg] = nid;
+      vreg_entries.push_back({nid, arena.add(TRI->getRegClassName(RC))});
+    } else {
+      // Keep original vregs if they still have uses/defs OR if unchanged
+      if (!MRI.reg_empty(reg) || !changed) {
+        vreg_entries.push_back({it->second, arena.add(TRI->getRegClassName(RC))});
+      }
+    }
+  }
+  std::sort(vreg_entries.begin(), vreg_entries.end(),
+            [](const VRegEntry &a, const VRegEntry &b) {
+              return a.mir_id < b.mir_id;
+            });
+
+  // 2) Export Frame Objects
+  std::vector<PyLLVMFrameObject> frame_objs;
+  const int fi_begin = MFI.getObjectIndexBegin();
+  const int fi_end = MFI.getObjectIndexEnd();
+  for (int fi = fi_begin; fi < fi_end; ++fi) {
+    PyLLVMFrameObject fo{};
+    auto fit = mapping.llvm_fi_to_mir_fi.find(fi);
+    fo.frame_index = (fit != mapping.llvm_fi_to_mir_fi.end()) ? fit->second : fi;
+    fo.is_dead = MFI.isDeadObjectIndex(fi) ? 1u : 0u;
+    fo.size = fo.is_dead ? -1 : static_cast<int64_t>(MFI.getObjectSize(fi));
+    fo.align = static_cast<uint32_t>(MFI.getObjectAlign(fi).value());
+    fo.is_spill_slot = MFI.isSpillSlotObjectIndex(fi) ? 1u : 0u;
+    frame_objs.push_back(fo);
+  }
+
+  // 3) Assign deterministic MBB IDs (preserve original IDs; assign new IDs to split blocks)
+  llvm::DenseMap<const MachineBasicBlock *, uint32_t> mbb_ids = mapping.mbb_to_id;
+  uint32_t next_mbb_id = 0;
+  for (const auto &kv : mbb_ids) {
+    if (kv.second >= next_mbb_id) next_mbb_id = kv.second + 1;
+  }
+  for (const MachineBasicBlock &MBB : MF) {
+    if (mbb_ids.find(&MBB) == mbb_ids.end()) {
+      mbb_ids[&MBB] = next_mbb_id++;
+    }
+  }
+
+  // 4) Export blocks, successors, liveins, instructions, and operands
+  struct OpTmp {
+    uint32_t kind;
+    uint32_t flags;
+    int64_t  val;
+    int32_t  tied_to;
+    size_t   name_off;   // SIZE_MAX for NULL
+    size_t   subreg_off; // SIZE_MAX for NULL
+  };
+  struct InstrTmp {
+    int32_t  orig_index;
+    size_t   opcode_off;
+    uint32_t op_offset;
+    uint32_t num_operands;
+    uint32_t num_defs;
+    uint32_t mem_addrspace;
+    uint32_t mem_flags;
+  };
+  constexpr size_t kNullOff = static_cast<size_t>(-1);
+
+  std::vector<OpTmp> ops_tmp;
+  std::vector<InstrTmp> instrs_tmp;
+  std::vector<PyLLVMExportBlock> blocks_tmp;
+  std::vector<uint32_t> succs_tmp;
+  std::vector<size_t> liveins_tmp;
+
+  for (const MachineBasicBlock &MBB : MF) {
+    PyLLVMExportBlock eb{};
+    eb.mbb_id = mbb_ids[&MBB];
+    eb.instr_offset = static_cast<uint32_t>(instrs_tmp.size());
+    eb.succ_offset = static_cast<uint32_t>(succs_tmp.size());
+    eb.livein_offset = static_cast<uint32_t>(liveins_tmp.size());
+
+    for (const MachineBasicBlock *Succ : MBB.successors()) {
+      auto sit = mbb_ids.find(Succ);
+      if (sit != mbb_ids.end()) {
+        succs_tmp.push_back(sit->second);
+      }
+    }
+    for (const auto &LI : MBB.liveins()) {
+      std::string pname = TRI->getPhysRegName(LI.PhysReg);
+      if (!pname.empty()) {
+        liveins_tmp.push_back(arena.add(pname));
+      }
+    }
+
+    for (const MachineInstr &MI : MBB) {
+      InstrTmp itmp{};
+      auto oit = mapping.mi_to_orig_idx.find(&MI);
+      itmp.orig_index = (oit != mapping.mi_to_orig_idx.end())
+                            ? static_cast<int32_t>(oit->second)
+                            : -1;
+      itmp.opcode_off = arena.add(TII->getOpcodeName(MI.getOpcode()));
+      itmp.op_offset = static_cast<uint32_t>(ops_tmp.size());
+      itmp.num_defs = MI.getDesc().getNumDefs();
+      itmp.mem_addrspace = 0xFFFFFFFFu;
+      itmp.mem_flags = 0u;
+
+      if (!MI.memoperands_empty()) {
+        const MachineMemOperand *MMO = *MI.memoperands_begin();
+        itmp.mem_addrspace = MMO->getAddrSpace();
+        if (MMO->isLoad())      itmp.mem_flags |= 1u;
+        if (MMO->isStore())     itmp.mem_flags |= 2u;
+        if (MMO->isVolatile())  itmp.mem_flags |= 4u;
+        if (MMO->isInvariant()) itmp.mem_flags |= 8u;
+      }
+
+      const unsigned nops = MI.getNumOperands();
+      for (unsigned oi = 0; oi < nops; ++oi) {
+        const MachineOperand &MO = MI.getOperand(oi);
+        OpTmp ot{};
+        ot.tied_to = -1;
+        ot.name_off = kNullOff;
+        ot.subreg_off = kNullOff;
+
+        if (MO.isReg()) {
+          Register r = MO.getReg();
+          ot.flags = fromLLVMOperandFlags(MO);
+          if (MO.getSubReg() != 0) {
+            const char *sname = TRI->getSubRegName(MO.getSubReg());
+            if (sname && sname[0] != '\0') {
+              ot.subreg_off = arena.add(sname);
+            }
+          }
+          if (MO.isUse() && MO.isTied()) {
+            ot.tied_to = static_cast<int32_t>(MI.findTiedOperandIdx(oi));
+          }
+          if (r.isVirtual()) {
+            ot.kind = PYLLVM_OP_VREG;
+            auto vit = llvm_to_mir.find(r);
+            if (vit == llvm_to_mir.end()) {
+              uint32_t nid = next_vid++;
+              llvm_to_mir[r] = nid;
+              const TargetRegisterClass *RC = MRI.getRegClassOrNull(r);
+              vreg_entries.push_back({nid, arena.add(RC ? TRI->getRegClassName(RC) : "gpregs")});
+              ot.val = nid;
+            } else {
+              ot.val = vit->second;
+            }
+          } else {
+            ot.kind = PYLLVM_OP_PHYSREG;
+            ot.val = 0;
+            std::string pname = TRI->getPhysRegName(r.asMCReg());
+            ot.name_off = arena.add(pname);
+          }
+        } else if (MO.isImm()) {
+          ot.kind = PYLLVM_OP_IMM;
+          ot.val = MO.getImm();
+        } else if (MO.isMBB()) {
+          ot.kind = PYLLVM_OP_MBB;
+          auto mit = mbb_ids.find(MO.getMBB());
+          ot.val = (mit != mbb_ids.end()) ? static_cast<int64_t>(mit->second) : 0;
+        } else if (MO.isFI()) {
+          ot.kind = PYLLVM_OP_FI;
+          int llvm_fi = MO.getIndex();
+          auto fit = mapping.llvm_fi_to_mir_fi.find(llvm_fi);
+          ot.val = (fit != mapping.llvm_fi_to_mir_fi.end()) ? fit->second : llvm_fi;
+        } else if (MO.isTargetIndex()) {
+          ot.kind = PYLLVM_OP_RAW;
+          int idx = MO.getIndex();
+          if (idx >= 0 && static_cast<size_t>(idx) < mapping.raw_texts.size()) {
+            ot.name_off = arena.add(mapping.raw_texts[idx]);
+          } else {
+            ot.name_off = arena.add("");
+          }
+        } else {
+          ot.kind = PYLLVM_OP_RAW;
+          ot.name_off = arena.add("");
+        }
+        ops_tmp.push_back(ot);
+      }
+
+      itmp.num_operands = static_cast<uint32_t>(ops_tmp.size()) - itmp.op_offset;
+      instrs_tmp.push_back(itmp);
+    }
+
+    eb.num_instrs = static_cast<uint32_t>(instrs_tmp.size()) - eb.instr_offset;
+    eb.num_succs = static_cast<uint32_t>(succs_tmp.size()) - eb.succ_offset;
+    eb.num_liveins = static_cast<uint32_t>(liveins_tmp.size()) - eb.livein_offset;
+    blocks_tmp.push_back(eb);
+  }
+
+  // 5) Materialize flat C arrays with single contiguous string_arena
+  out.string_arena = static_cast<char *>(std::malloc(arena.buf.size()));
+  out.num_frame_objects = static_cast<uint32_t>(frame_objs.size());
+  out.num_vregs = static_cast<uint32_t>(vreg_entries.size());
+  out.num_operands = static_cast<uint32_t>(ops_tmp.size());
+  out.num_instrs = static_cast<uint32_t>(instrs_tmp.size());
+  out.num_blocks = static_cast<uint32_t>(blocks_tmp.size());
+  out.num_succs = static_cast<uint32_t>(succs_tmp.size());
+  out.num_liveins = static_cast<uint32_t>(liveins_tmp.size());
+
+  out.frame_objects = static_cast<PyLLVMFrameObject *>(
+      std::calloc(std::max<size_t>(frame_objs.size(), 1), sizeof(PyLLVMFrameObject)));
+  out.vregs = static_cast<PyLLVMVRegDecl *>(
+      std::calloc(std::max<size_t>(vreg_entries.size(), 1), sizeof(PyLLVMVRegDecl)));
+  out.operands = static_cast<PyLLVMExportOperand *>(
+      std::calloc(std::max<size_t>(ops_tmp.size(), 1), sizeof(PyLLVMExportOperand)));
+  out.instrs = static_cast<PyLLVMExportInstr *>(
+      std::calloc(std::max<size_t>(instrs_tmp.size(), 1), sizeof(PyLLVMExportInstr)));
+  out.blocks = static_cast<PyLLVMExportBlock *>(
+      std::calloc(std::max<size_t>(blocks_tmp.size(), 1), sizeof(PyLLVMExportBlock)));
+  out.succs = static_cast<uint32_t *>(
+      std::calloc(std::max<size_t>(succs_tmp.size(), 1), sizeof(uint32_t)));
+  out.liveins = static_cast<const char **>(
+      std::calloc(std::max<size_t>(liveins_tmp.size(), 1), sizeof(const char *)));
+
+  if (!out.string_arena || !out.frame_objects || !out.vregs || !out.operands ||
+      !out.instrs || !out.blocks || !out.succs || !out.liveins) {
+    pyllvm_free_mir_result(&out);
+    err_msg = "Out of memory allocating PyLLVMMIRResult";
+    return PYLLVM_ERR_INTERNAL;
+  }
+
+  std::memcpy(out.string_arena, arena.buf.data(), arena.buf.size());
+  auto strPtr = [&](size_t off) -> const char * {
+    return (off == kNullOff) ? nullptr : (out.string_arena + off);
+  };
+
+  for (size_t i = 0; i < frame_objs.size(); ++i) {
+    out.frame_objects[i] = frame_objs[i];
+  }
+  for (size_t i = 0; i < vreg_entries.size(); ++i) {
+    out.vregs[i].mir_vreg_id = vreg_entries[i].mir_id;
+    out.vregs[i].reg_class = strPtr(vreg_entries[i].rc_off);
+  }
+  for (size_t i = 0; i < ops_tmp.size(); ++i) {
+    out.operands[i].kind = ops_tmp[i].kind;
+    out.operands[i].flags = ops_tmp[i].flags;
+    out.operands[i].val = ops_tmp[i].val;
+    out.operands[i].tied_to = ops_tmp[i].tied_to;
+    out.operands[i].name = strPtr(ops_tmp[i].name_off);
+    out.operands[i].subreg = strPtr(ops_tmp[i].subreg_off);
+  }
+  for (size_t i = 0; i < instrs_tmp.size(); ++i) {
+    out.instrs[i].orig_index = instrs_tmp[i].orig_index;
+    out.instrs[i].opcode = strPtr(instrs_tmp[i].opcode_off);
+    out.instrs[i].op_offset = instrs_tmp[i].op_offset;
+    out.instrs[i].num_operands = instrs_tmp[i].num_operands;
+    out.instrs[i].num_defs = instrs_tmp[i].num_defs;
+    out.instrs[i].mem_addrspace = instrs_tmp[i].mem_addrspace;
+    out.instrs[i].mem_flags = instrs_tmp[i].mem_flags;
+  }
+  for (size_t i = 0; i < blocks_tmp.size(); ++i) {
+    out.blocks[i] = blocks_tmp[i];
+  }
+  for (size_t i = 0; i < succs_tmp.size(); ++i) {
+    out.succs[i] = succs_tmp[i];
+  }
+  for (size_t i = 0; i < liveins_tmp.size(); ++i) {
+    out.liveins[i] = strPtr(liveins_tmp[i]);
   }
 
   return PYLLVM_OK;

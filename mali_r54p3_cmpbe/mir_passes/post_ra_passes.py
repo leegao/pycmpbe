@@ -12,6 +12,8 @@ Implements the post-ValhallGlobalConstProp MIR lowering pipeline matching ARM Ma
 """
 from __future__ import annotations
 
+import os
+
 import re
 from typing import Optional
 
@@ -2933,6 +2935,16 @@ def _run_register_coalescer_stage3(mf: MachineFunction) -> bool:
 
 def run_register_coalescer(mir_text: str) -> tuple[str, bool]:
     """`RegisterCoalescer` (`0x2835460`): coalesce live-in physreg COPYs into subreg COPYs and fold PHI copies."""
+    if os.environ.get("PYCMPBE_USE_PYLLVM_RC", "0") == "1":
+        from mali_r54p3_cmpbe.pyllvm.passes import run_register_coalescer_llvm15
+        mf = parse_mir(mir_text)
+        verify = os.environ.get("PYCMPBE_PYLLVM_VERIFY", "0") == "1"
+        mf_out = run_register_coalescer_llvm15(mf, verify=verify)
+        out = format_mir(mf_out)
+        prev_phi = _PHI_COPY_COUNT_CACHE.get(hash(mir_text))
+        if prev_phi is not None:
+            _PHI_COPY_COUNT_CACHE[hash(out)] = prev_phi
+        return out, (out != mir_text)
     mf = parse_mir(mir_text)
     # Record LLVM LiveIntervals SlotIndex (16 per MI, +16 per MBB boundary) before erasing COPYs
     # so MachineScheduler and RAGreedy preserve the exact holes left by coalesced COPYs.
@@ -3646,6 +3658,13 @@ def run_register_coalescer(mir_text: str) -> tuple[str, bool]:
 
 def run_rename_independent_subregs(mir_text: str) -> tuple[str, bool]:
     """`RenameIndependentSubregs` (`0x283e720`): pass-through when subregs are already independent."""
+    if os.environ.get("PYCMPBE_USE_PYLLVM_RIS", "0") == "1":
+        from mali_r54p3_cmpbe.pyllvm.passes import run_rename_independent_subregs_llvm15
+        mf = parse_mir(mir_text)
+        verify = os.environ.get("PYCMPBE_PYLLVM_VERIFY", "0") == "1"
+        mf_out = run_rename_independent_subregs_llvm15(mf, verify=verify)
+        out = format_mir(mf_out)
+        return out, (out != mir_text)
     return mir_text, False
 
 

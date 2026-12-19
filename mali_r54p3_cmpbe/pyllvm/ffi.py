@@ -12,7 +12,7 @@ import os
 from pathlib import Path
 from typing import Optional
 
-PYLLVM_ABI_VERSION = 1
+PYLLVM_ABI_VERSION = 2
 
 _REPO_ROOT = Path(__file__).resolve().parents[2]
 _CMAKE_SO_PATH = _REPO_ROOT / "build" / "libpyllvm15.so"
@@ -39,6 +39,7 @@ PYLLVM_ERR_UNKNOWN_REGCLASS = 2
 PYLLVM_ERR_UNKNOWN_SUBREG = 3
 PYLLVM_ERR_UNKNOWN_PHYSREG = 4
 PYLLVM_ERR_INTERNAL = 5
+PYLLVM_ERR_VERIFIER = 6
 
 # Operand kinds
 PYLLVM_OP_VREG = 0
@@ -46,6 +47,7 @@ PYLLVM_OP_PHYSREG = 1
 PYLLVM_OP_IMM = 2
 PYLLVM_OP_MBB = 3
 PYLLVM_OP_RAW = 4
+PYLLVM_OP_FI = 5
 
 # Operand flags
 PYLLVM_MOF_DEF = 1 << 0
@@ -83,6 +85,10 @@ PYLLVM_OPF_REMATERIALIZABLE = 1 << 21
 PYLLVM_OPF_TEX_SINGLE = 1 << 22
 PYLLVM_OPF_BASE_LOAD = 1 << 23
 PYLLVM_OPF_LOAD_I128 = 1 << 24
+PYLLVM_OPF_IS_SUBREG_TO_REG = 1 << 25
+PYLLVM_OPF_IS_INSERT_SUBREG = 1 << 26
+PYLLVM_OPF_IS_EXTRACT_SUBREG = 1 << 27
+PYLLVM_OPF_TIED_USE1_TO_DEF0 = 1 << 28
 
 
 class PyLLVMError(RuntimeError):
@@ -110,11 +116,22 @@ class C_PyLLVMVRegDecl(ctypes.Structure):
     ]
 
 
+class C_PyLLVMFrameObject(ctypes.Structure):
+    _fields_ = [
+        ("frame_index", ctypes.c_int32),
+        ("size", ctypes.c_int64),
+        ("align", ctypes.c_uint32),
+        ("is_spill_slot", ctypes.c_uint32),
+        ("is_dead", ctypes.c_uint32),
+    ]
+
+
 class C_PyLLVMOperand(ctypes.Structure):
     _fields_ = [
         ("kind", ctypes.c_uint32),
         ("flags", ctypes.c_uint32),
         ("val", ctypes.c_int64),
+        ("tied_to", ctypes.c_int32),
         ("name", ctypes.c_char_p),
         ("subreg", ctypes.c_char_p),
     ]
@@ -153,6 +170,7 @@ class C_PyLLVMFunction(ctypes.Structure):
         ("rp_limit", ctypes.c_uint32),
         ("enable_tex_sched", ctypes.c_uint32),
         ("enable_tex_early", ctypes.c_uint32),
+        ("verify", ctypes.c_uint32),
         ("opcodes", ctypes.POINTER(C_PyLLVMOpcodeDesc)),
         ("num_opcodes", ctypes.c_uint32),
         ("vregs", ctypes.POINTER(C_PyLLVMVRegDecl)),
@@ -167,6 +185,8 @@ class C_PyLLVMFunction(ctypes.Structure):
         ("num_succs", ctypes.c_uint32),
         ("liveins", ctypes.POINTER(ctypes.c_char_p)),
         ("num_liveins", ctypes.c_uint32),
+        ("frame_objects", ctypes.POINTER(C_PyLLVMFrameObject)),
+        ("num_frame_objects", ctypes.c_uint32),
     ]
 
 
@@ -210,6 +230,62 @@ class C_PyLLVMLiveInfoResult(ctypes.Structure):
     ]
 
 
+class C_PyLLVMExportOperand(ctypes.Structure):
+    _fields_ = [
+        ("kind", ctypes.c_uint32),
+        ("flags", ctypes.c_uint32),
+        ("val", ctypes.c_int64),
+        ("tied_to", ctypes.c_int32),
+        ("name", ctypes.c_char_p),
+        ("subreg", ctypes.c_char_p),
+    ]
+
+
+class C_PyLLVMExportInstr(ctypes.Structure):
+    _fields_ = [
+        ("orig_index", ctypes.c_int32),
+        ("opcode", ctypes.c_char_p),
+        ("op_offset", ctypes.c_uint32),
+        ("num_operands", ctypes.c_uint32),
+        ("num_defs", ctypes.c_uint32),
+        ("mem_addrspace", ctypes.c_uint32),
+        ("mem_flags", ctypes.c_uint32),
+    ]
+
+
+class C_PyLLVMExportBlock(ctypes.Structure):
+    _fields_ = [
+        ("mbb_id", ctypes.c_uint32),
+        ("instr_offset", ctypes.c_uint32),
+        ("num_instrs", ctypes.c_uint32),
+        ("succ_offset", ctypes.c_uint32),
+        ("num_succs", ctypes.c_uint32),
+        ("livein_offset", ctypes.c_uint32),
+        ("num_liveins", ctypes.c_uint32),
+    ]
+
+
+class C_PyLLVMMIRResult(ctypes.Structure):
+    _fields_ = [
+        ("changed", ctypes.c_uint32),
+        ("string_arena", ctypes.c_void_p),
+        ("frame_objects", ctypes.POINTER(C_PyLLVMFrameObject)),
+        ("num_frame_objects", ctypes.c_uint32),
+        ("vregs", ctypes.POINTER(C_PyLLVMVRegDecl)),
+        ("num_vregs", ctypes.c_uint32),
+        ("operands", ctypes.POINTER(C_PyLLVMExportOperand)),
+        ("num_operands", ctypes.c_uint32),
+        ("instrs", ctypes.POINTER(C_PyLLVMExportInstr)),
+        ("num_instrs", ctypes.c_uint32),
+        ("blocks", ctypes.POINTER(C_PyLLVMExportBlock)),
+        ("num_blocks", ctypes.c_uint32),
+        ("succs", ctypes.POINTER(ctypes.c_uint32)),
+        ("num_succs", ctypes.c_uint32),
+        ("liveins", ctypes.POINTER(ctypes.c_char_p)),
+        ("num_liveins", ctypes.c_uint32),
+    ]
+
+
 _LIB: Optional[ctypes.CDLL] = None
 
 
@@ -227,6 +303,15 @@ def load_lib(so_path: Optional[Path] = None) -> ctypes.CDLL:
             f"libpyllvm15.so not found at {resolved}. "
             f"Build it with `cmake -B build && cmake --build build -j2`.",
         )
+    # If a local libxml2.so.2 shim was built (hosts lacking system libxml2.so.2),
+    # preload it RTLD_GLOBAL so libLLVM-15.so.1 satisfies DT_NEEDED libxml2.so.2.
+    for _shim in (
+        Path(resolved).parent / "libxml2.so.2",
+        _REPO_ROOT / "third_party" / "prebuilts" / "llvm-15" / "lib" / "libxml2.so.2",
+    ):
+        if _shim.exists():
+            ctypes.CDLL(str(_shim), mode=ctypes.RTLD_GLOBAL)
+            break
 
     lib = ctypes.CDLL(str(resolved))
 
@@ -252,6 +337,13 @@ def load_lib(so_path: Optional[Path] = None) -> ctypes.CDLL:
     ]
     lib.pyllvm_roundtrip_mir.restype = ctypes.c_int
 
+    lib.pyllvm_export_roundtrip_mir.argtypes = [
+        ctypes.POINTER(C_PyLLVMFunction),
+        ctypes.POINTER(C_PyLLVMMIRResult),
+        ctypes.POINTER(ctypes.c_void_p),
+    ]
+    lib.pyllvm_export_roundtrip_mir.restype = ctypes.c_int
+
     lib.pyllvm_run_live_intervals.argtypes = [
         ctypes.POINTER(C_PyLLVMFunction),
         ctypes.POINTER(C_PyLLVMLiveInfoResult),
@@ -266,11 +358,28 @@ def load_lib(so_path: Optional[Path] = None) -> ctypes.CDLL:
     ]
     lib.pyllvm_run_machine_scheduler.restype = ctypes.c_int
 
+    lib.pyllvm_run_register_coalescer.argtypes = [
+        ctypes.POINTER(C_PyLLVMFunction),
+        ctypes.POINTER(C_PyLLVMMIRResult),
+        ctypes.POINTER(ctypes.c_void_p),
+    ]
+    lib.pyllvm_run_register_coalescer.restype = ctypes.c_int
+
+    lib.pyllvm_run_rename_independent_subregs.argtypes = [
+        ctypes.POINTER(C_PyLLVMFunction),
+        ctypes.POINTER(C_PyLLVMMIRResult),
+        ctypes.POINTER(ctypes.c_void_p),
+    ]
+    lib.pyllvm_run_rename_independent_subregs.restype = ctypes.c_int
+
     lib.pyllvm_free_sched_result.argtypes = [ctypes.POINTER(C_PyLLVMSchedResult)]
     lib.pyllvm_free_sched_result.restype = None
 
     lib.pyllvm_free_live_result.argtypes = [ctypes.POINTER(C_PyLLVMLiveInfoResult)]
     lib.pyllvm_free_live_result.restype = None
+
+    lib.pyllvm_free_mir_result.argtypes = [ctypes.POINTER(C_PyLLVMMIRResult)]
+    lib.pyllvm_free_mir_result.restype = None
 
     lib.pyllvm_free_string.argtypes = [ctypes.c_void_p]
     lib.pyllvm_free_string.restype = None

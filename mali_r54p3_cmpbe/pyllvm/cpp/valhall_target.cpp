@@ -47,9 +47,11 @@ struct ValhallRegTables {
   // Per-class backing storage
   std::array<std::vector<MCPhysReg>, RC_COUNT> rc_regs;
   std::array<std::vector<uint8_t>, RC_COUNT> rc_bitsets;
-  std::array<uint32_t, RC_COUNT> rc_subclass_masks{};
-  std::array<uint16_t, 1> empty_super_indices{0};
-  std::array<const TargetRegisterClass *, 1> empty_super_classes{nullptr};
+  // Per-class SubClassMask table: entry 0 = subclass mask of RC itself;
+  // entry k+1 = bitmask of super-classes projecting into RC via rc_super_indices[rc][k].
+  std::array<std::vector<uint32_t>, RC_COUNT> rc_subclass_masks;
+  std::array<std::vector<uint16_t>, RC_COUNT> rc_super_indices;
+  std::array<std::vector<const TargetRegisterClass *>, RC_COUNT> rc_super_classes;
 
   std::vector<MCRegisterClass> mc_classes;
   std::vector<TargetRegisterClass> target_classes;
@@ -61,6 +63,7 @@ struct ValhallRegTables {
   std::array<const char *, SubReg_COUNT - 1> sri_names{};
   std::array<LaneBitmask, SubReg_COUNT> sri_lane_masks{};
   std::array<unsigned, SubReg_COUNT> sri_shifts{};
+  std::array<unsigned, SubReg_COUNT> sri_widths{};
 
   // Lookup maps
   std::unordered_map<std::string, unsigned> name_to_physreg;
@@ -200,10 +203,10 @@ struct ValhallRegTables {
         rc_regs[rc].push_back(static_cast<MCPhysReg>(r));
       }
     };
-    addWideTuple(RC_gp160regs, "w5_", 5);
-    addWideTuple(RC_gp192regs, "w6_", 6);
-    addWideTuple(RC_gp224regs, "w7_", 7);
-    addWideTuple(RC_gp256regs, "w8_", 8);
+    addWideTuple(RC_gp160regs, "p", 5);
+    addWideTuple(RC_gp192regs, "s", 6);
+    addWideTuple(RC_gp224regs, "sep", 7);
+    addWideTuple(RC_gp256regs, "o", 8);
 
     // 8) Reserved uniform & special physical registers (weight 0, empty PSet)
     first_reserved_reg = static_cast<unsigned>(reg_descs.size());
@@ -276,6 +279,7 @@ struct ValhallRegTables {
       uint64_t m = ((1ULL << width_h) - 1ULL) << shift_h;
       sri_lane_masks[idx] = LaneBitmask(m);
       sri_shifts[idx] = shift_h;
+      sri_widths[idx] = width_h;
       sub_idx_ranges[idx] = {static_cast<uint16_t>(shift_h * 16),
                              static_cast<uint16_t>(width_h * 16)};
       name_to_subreg[name] = idx;
@@ -340,29 +344,70 @@ struct ValhallRegTables {
           /*Allocatable=*/true,
       });
 
-      rc_subclass_masks[i] = (1u << i);
+      uint32_t self_mask = (1u << i);
       if (i == RC_gp16regs) {
-        rc_subclass_masks[i] |= (1u << RC_gp16loregs) | (1u << RC_gp16hiregs);
+        self_mask |= (1u << RC_gp16loregs) | (1u << RC_gp16hiregs);
       }
+      rc_subclass_masks[i].push_back(self_mask);
+      // Populate SuperRegIndices & per-index SuperRC bitmasks for
+      // TargetRegisterInfo::getMatchingSuperRegClass(A, B, Idx).
+      // Verified against libGLES_mali.so strings: multi-word Valhall subreg
+      // indices (64/96/128-bit) are strictly 64-bit-pair-aligned (sh % 4 == 0:
+      // subreg_01/23/45/67, subreg_012/234/456, subreg_0123/2345/4567).
+      // Odd-word multi-word indices (subreg_12, subreg_123, subreg_1234, etc.)
+      // do not exist in ValhallGenRegisterInfo.inc.
+      for (unsigned idx = 1; idx < SubReg_COUNT; ++idx) {
+        unsigned w = sri_widths[idx];
+        unsigned sh = sri_shifts[idx];
+        if (w != sp.halfregs) continue;
+        if (w >= 4 && (sh & 3u) != 0) continue;
+        if (i == RC_gp16loregs && (sh & 1u) != 0) continue;
+        if (i == RC_gp16hiregs && (sh & 1u) != 1) continue;
+        uint32_t super_mask = 0;
+        for (unsigned j = 0; j < RC_COUNT; ++j) {
+          if (kSpecs[j].halfregs > sp.halfregs &&
+              sh + w <= kSpecs[j].halfregs) {
+            super_mask |= (1u << j);
+          }
+        }
+        if (super_mask != 0) {
+          rc_super_indices[i].push_back(static_cast<uint16_t>(idx));
+          rc_subclass_masks[i].push_back(super_mask);
+        }
+      }
+      rc_super_indices[i].push_back(0);
+      // Reserve SuperClasses (populated after target_classes vector is complete).
+      rc_super_classes[i].assign(2, nullptr);
 
       uint64_t lmask = (sp.halfregs >= 64) ? ~0ULL : ((1ULL << sp.halfregs) - 1ULL);
       target_classes.push_back(TargetRegisterClass{
           &mc_classes[i],
-          &rc_subclass_masks[i],
-          empty_super_indices.data(),
+          rc_subclass_masks[i].data(),
+          rc_super_indices[i].data(),
           LaneBitmask(lmask),
           /*AllocationPriority=*/0,
           /*TSFlags=*/0,
           /*HasDisjunctSubRegs=*/(sp.halfregs > 1),
           /*CoveredBySubRegs=*/(sp.halfregs > 1),
-          empty_super_classes.data(),
+          rc_super_classes[i].data(),
           /*OrderFunc=*/nullptr,
       });
       rc_ptrs[i] = &target_classes[i];
-      rc_infos[i] = {sp.bits, sp.bits, static_cast<unsigned>(sp.bits / 8), nullptr};
+      static const MVT::SimpleValueType kVTs16[] = {MVT::i16, MVT::f16, MVT::Other};
+      static const MVT::SimpleValueType kVTs32[] = {MVT::i32, MVT::f32, MVT::Other};
+      static const MVT::SimpleValueType kVTs64[] = {MVT::i64, MVT::f64, MVT::Other};
+      static const MVT::SimpleValueType kVTsEmpty[] = {MVT::Other};
+      const MVT::SimpleValueType *vts = kVTsEmpty;
+      if (sp.bits == 16) vts = kVTs16;
+      else if (sp.bits == 32) vts = kVTs32;
+      else if (sp.bits == 64) vts = kVTs64;
+      rc_infos[i] = {sp.bits, sp.bits, static_cast<unsigned>(sp.bits / 8), vts};
       rc_weights[i] = {sp.halfregs, kNumGP16Units};
       name_to_rc[sp.name] = &target_classes[i];
     }
+    rc_super_classes[RC_gp16loregs][0] = rc_ptrs[RC_gp16regs];
+    rc_super_classes[RC_gp16hiregs][0] = rc_ptrs[RC_gp16regs];
+
     // 32-bit GP sub-register-class aliases (all have identical 2-halfreg GP16 weight)
     name_to_rc["gp32regs"] = rc_ptrs[RC_gpregs];
     name_to_rc["gploregs"] = rc_ptrs[RC_gpregs];
@@ -492,6 +537,57 @@ unsigned ValhallRegisterInfo::getRegClassHalfregWeight(
   return getRegClassWeight(RC).RegWeight;
 }
 
+const char *ValhallRegisterInfo::getRegClassName(
+    const TargetRegisterClass *RC) const {
+  if (!RC) return "gpregs";
+  return TargetRegisterInfo::getRegClassName(RC);
+}
+
+const char *ValhallRegisterInfo::getSubRegName(unsigned Idx) const {
+  if (Idx == NoSubReg || Idx >= SubReg_COUNT) return "";
+  return getRegTables().sri_names[Idx - 1];
+}
+
+const TargetRegisterClass *
+ValhallRegisterInfo::getRegClassForSubReg(unsigned Idx) const {
+  if (Idx == NoSubReg || Idx >= SubReg_COUNT) return nullptr;
+  const auto &T = getRegTables();
+  switch (T.sri_widths[Idx]) {
+    case 1:  return T.rc_ptrs[RC_gp16regs];
+    case 2:  return T.rc_ptrs[RC_gpregs];
+    case 3:  return T.rc_ptrs[RC_gp48regs];
+    case 4:  return T.rc_ptrs[RC_gp64regs];
+    case 6:  return T.rc_ptrs[RC_gp96regs];
+    case 8:  return T.rc_ptrs[RC_gp128regs];
+    case 10: return T.rc_ptrs[RC_gp160regs];
+    case 12: return T.rc_ptrs[RC_gp192regs];
+    case 14: return T.rc_ptrs[RC_gp224regs];
+    case 16: return T.rc_ptrs[RC_gp256regs];
+    default: return nullptr;
+  }
+}
+
+const TargetRegisterClass *
+ValhallRegisterInfo::getMinimalRegClassForPhysReg(MCRegister Reg) const {
+  if (!Reg.isValid()) return nullptr;
+  const auto &T = getRegTables();
+  static const ValhallRCId kOrder[] = {
+      RC_gp16regs, RC_gpregs, RC_gp48regs, RC_gp64regs, RC_gp96regs,
+      RC_gp128regs, RC_gp160regs, RC_gp192regs, RC_gp224regs, RC_gp256regs};
+  for (ValhallRCId id : kOrder) {
+    if (T.rc_ptrs[id]->contains(Reg)) return T.rc_ptrs[id];
+  }
+  return nullptr;
+}
+
+std::string ValhallRegisterInfo::getPhysRegName(MCRegister PhysReg) const {
+  if (!PhysReg.isValid()) return "";
+  const char *raw = getName(PhysReg);
+  if (!raw || raw[0] == '\0') return "";
+  if (raw[0] == '$') return std::string(raw);
+  return std::string("$") + raw;
+}
+
 const MCPhysReg *
 ValhallRegisterInfo::getCalleeSavedRegs(const MachineFunction *) const {
   static const MCPhysReg kEmpty[] = {0};
@@ -584,6 +680,31 @@ LaneBitmask ValhallRegisterInfo::reverseComposeSubRegIndexLaneMaskImpl(
   return LaneBitmask((Mask & sub_mask).getAsInteger() >> shift);
 }
 
+unsigned ValhallRegisterInfo::composeSubRegIndicesImpl(unsigned IdxA,
+                                                       unsigned IdxB) const {
+  if (IdxA == NoSubReg) return IdxB;
+  if (IdxB == NoSubReg) return IdxA;
+  if (IdxA >= SubReg_COUNT || IdxB >= SubReg_COUNT) return NoSubReg;
+  const auto &T = getRegTables();
+  unsigned shift = T.sri_shifts[IdxA] + T.sri_shifts[IdxB];
+  unsigned width = T.sri_widths[IdxB];
+  for (unsigned idx = 1; idx < SubReg_COUNT; ++idx) {
+    if (T.sri_shifts[idx] == shift && T.sri_widths[idx] == width) {
+      return idx;
+    }
+  }
+  return NoSubReg;
+}
+
+const TargetRegisterClass *ValhallRegisterInfo::getLargestLegalSuperClass(
+    const TargetRegisterClass *RC, const MachineFunction &) const {
+  if (!RC) return nullptr;
+  if (RC->getID() == RC_gp16loregs || RC->getID() == RC_gp16hiregs) {
+    return getRegTables().rc_ptrs[RC_gp16regs];
+  }
+  return RC;
+}
+
 const TargetRegisterClass *
 ValhallRegisterInfo::getSubClassWithSubReg(const TargetRegisterClass *RC,
                                            unsigned Idx) const {
@@ -613,6 +734,28 @@ ValhallRegisterInfo::getCommonSubClass(const TargetRegisterClass *A,
 // ============================================================================
 
 ValhallInstrInfo::ValhallInstrInfo() : TargetInstrInfo() {}
+
+void ValhallInstrInfo::setOpcodeDef0RegClass(unsigned llvm_op, int16_t rc_id) {
+  if (llvm_op <= TargetOpcode::GENERIC_OP_END || llvm_op >= desc_table_.size())
+    return;
+  if (rc_id < 0 || rc_id >= RC_COUNT) return;
+  MCInstrDesc &d = desc_table_[llvm_op];
+  if (d.NumDefs == 0 || !d.OpInfo) return;
+  auto *oi = const_cast<MCOperandInfo *>(d.OpInfo);
+  int16_t cur = oi[0].RegClass;
+  if (cur < 0) {
+    oi[0].RegClass = rc_id;
+  } else if (cur != rc_id) {
+    bool cur16 = (cur == RC_gp16regs || cur == RC_gp16loregs || cur == RC_gp16hiregs);
+    bool new16 = (rc_id == RC_gp16regs || rc_id == RC_gp16loregs || rc_id == RC_gp16hiregs);
+    if (cur16 && new16) {
+      oi[0].RegClass = RC_gp16regs;
+    }
+  }
+  if (d.NumOperands >= 2 && oi[1].Constraints != 0) {
+    oi[1].RegClass = oi[0].RegClass;
+  }
+}
 
 std::vector<unsigned>
 ValhallInstrInfo::registerOpcodes(const PyLLVMOpcodeDesc *descs,
@@ -655,21 +798,47 @@ ValhallInstrInfo::registerOpcodes(const PyLLVMOpcodeDesc *descs,
   desc_table_[TargetOpcode::REG_SEQUENCE].Flags =
       (1ULL << MCID::Pseudo) | (1ULL << MCID::Variadic);
 
+  desc_table_[TargetOpcode::SUBREG_TO_REG].NumDefs = 1;
+  desc_table_[TargetOpcode::SUBREG_TO_REG].NumOperands = 4;
+  desc_table_[TargetOpcode::SUBREG_TO_REG].Flags =
+      (1ULL << MCID::Pseudo) | (1ULL << MCID::Variadic);
+
+  desc_table_[TargetOpcode::INSERT_SUBREG].NumDefs = 1;
+  desc_table_[TargetOpcode::INSERT_SUBREG].NumOperands = 4;
+  desc_table_[TargetOpcode::INSERT_SUBREG].Flags =
+      (1ULL << MCID::Pseudo) | (1ULL << MCID::Variadic);
+
+  desc_table_[TargetOpcode::EXTRACT_SUBREG].NumDefs = 1;
+  desc_table_[TargetOpcode::EXTRACT_SUBREG].NumOperands = 3;
+  desc_table_[TargetOpcode::EXTRACT_SUBREG].Flags =
+      (1ULL << MCID::Pseudo) | (1ULL << MCID::Variadic);
+
   std::vector<unsigned> mapped(count, 0);
   // Reserve enough MCOperandInfo slots so vector never reallocates
-  size_t total_op_infos = 2;  // for COPY
+  size_t total_op_infos = 4;  // for COPY / SUBREG_TO_REG / INSERT_SUBREG
   for (uint32_t i = 0; i < count; ++i) {
-    total_op_infos += std::max<uint32_t>(descs[i].num_defs, 1u);
+    uint32_t min_ops = std::max<uint32_t>(descs[i].num_defs, 1u);
+    if (descs[i].flags & PYLLVM_OPF_TIED_USE1_TO_DEF0) {
+      min_ops = std::max<uint32_t>(min_ops, 2u);
+    }
+    total_op_infos += min_ops;
   }
   op_info_pool_.resize(total_op_infos);
-  std::memset(op_info_pool_.data(), 0,
-              op_info_pool_.size() * sizeof(MCOperandInfo));
+  for (auto &oi : op_info_pool_) {
+    oi.RegClass = -1;  // unconstrained (0 would be RC_gp16regs!)
+    oi.Flags = 0;
+    oi.OperandType = MCOI::OPERAND_UNKNOWN;
+    oi.Constraints = 0;
+  }
   desc_table_[TargetOpcode::COPY].OpInfo = &op_info_pool_[0];
   desc_table_[TargetOpcode::IMPLICIT_DEF].OpInfo = &op_info_pool_[0];
   desc_table_[TargetOpcode::PHI].OpInfo = &op_info_pool_[0];
   desc_table_[TargetOpcode::REG_SEQUENCE].OpInfo = &op_info_pool_[0];
+  desc_table_[TargetOpcode::SUBREG_TO_REG].OpInfo = &op_info_pool_[0];
+  desc_table_[TargetOpcode::INSERT_SUBREG].OpInfo = &op_info_pool_[0];
+  desc_table_[TargetOpcode::EXTRACT_SUBREG].OpInfo = &op_info_pool_[0];
 
-  size_t pool_cursor = 2;
+  size_t pool_cursor = 4;
   for (uint32_t i = 0; i < count; ++i) {
     const PyLLVMOpcodeDesc &src = descs[i];
     unsigned llvm_op = kBaseEnd + i;
@@ -683,15 +852,30 @@ ValhallInstrInfo::registerOpcodes(const PyLLVMOpcodeDesc *descs,
       llvm_op = TargetOpcode::KILL;
     } else if (src.flags & PYLLVM_OPF_IS_REG_SEQ) {
       llvm_op = TargetOpcode::REG_SEQUENCE;
+    } else if (src.flags & PYLLVM_OPF_IS_SUBREG_TO_REG) {
+      llvm_op = TargetOpcode::SUBREG_TO_REG;
+    } else if (src.flags & PYLLVM_OPF_IS_INSERT_SUBREG) {
+      llvm_op = TargetOpcode::INSERT_SUBREG;
+    } else if (src.flags & PYLLVM_OPF_IS_EXTRACT_SUBREG) {
+      llvm_op = TargetOpcode::EXTRACT_SUBREG;
     } else {
       MCInstrDesc &d = desc_table_[llvm_op];
       std::memset(&d, 0, sizeof(d));
       d.Opcode = static_cast<unsigned short>(llvm_op);
       d.SchedClass = 2;
       d.NumDefs = static_cast<unsigned char>(std::min<uint32_t>(src.num_defs, 255));
-      d.NumOperands = d.NumDefs;
-      d.OpInfo = (d.NumDefs > 0) ? &op_info_pool_[pool_cursor] : nullptr;
-      pool_cursor += d.NumDefs;
+      unsigned min_ops = d.NumDefs;
+      if ((src.flags & PYLLVM_OPF_TIED_USE1_TO_DEF0) && d.NumDefs >= 1) {
+        min_ops = std::max<unsigned>(min_ops, 2u);
+      }
+      d.NumOperands = static_cast<unsigned char>(min_ops);
+      d.OpInfo = (min_ops > 0) ? &op_info_pool_[pool_cursor] : nullptr;
+      if ((src.flags & PYLLVM_OPF_TIED_USE1_TO_DEF0) && min_ops >= 2) {
+        // Tie operand 1 to def 0 in MCInstrDesc so MachineVerifier validates explicit tied use.
+        op_info_pool_[pool_cursor + 1].Constraints =
+            static_cast<uint16_t>((1u << MCOI::TIED_TO) | (0u << 4));
+      }
+      pool_cursor += min_ops;
 
       uint64_t f = (1ULL << MCID::Variadic);
       if (src.flags & PYLLVM_OPF_MAY_LOAD)     f |= (1ULL << MCID::MayLoad);
@@ -726,6 +910,23 @@ const ValhallOpcodeMeta *
 ValhallInstrInfo::getOpcodeMeta(unsigned llvm_opcode) const {
   auto it = meta_.find(llvm_opcode);
   return (it != meta_.end()) ? &it->second : nullptr;
+}
+
+const char *ValhallInstrInfo::getOpcodeName(unsigned llvm_opcode) const {
+  if (const auto *m = getOpcodeMeta(llvm_opcode)) {
+    if (!m->name.empty()) return m->name.c_str();
+  }
+  switch (llvm_opcode) {
+    case TargetOpcode::COPY:           return "COPY";
+    case TargetOpcode::PHI:            return "PHI";
+    case TargetOpcode::IMPLICIT_DEF:   return "IMPLICIT_DEF";
+    case TargetOpcode::KILL:           return "KILL";
+    case TargetOpcode::REG_SEQUENCE:   return "REG_SEQUENCE";
+    case TargetOpcode::SUBREG_TO_REG:  return "SUBREG_TO_REG";
+    case TargetOpcode::INSERT_SUBREG:  return "INSERT_SUBREG";
+    case TargetOpcode::EXTRACT_SUBREG: return "EXTRACT_SUBREG";
+    default:                           return "UNKNOWN";
+  }
 }
 
 int32_t ValhallInstrInfo::getValhallLatency(unsigned llvm_opcode) const {
@@ -768,9 +969,6 @@ bool ValhallInstrInfo::areMemAccessesTriviallyDisjoint(
   const AAMDNodes AAa = MMOa->getAAInfo();
   const AAMDNodes AAb = MMOb->getAAInfo();
   if (AAa.TBAA && AAb.TBAA && AAa.TBAA != AAb.TBAA) return true;
-  if (MMOa->getAddrSpace() != MMOb->getAddrSpace() &&
-      MMOa->getAddrSpace() != 0 && MMOb->getAddrSpace() != 0)
-    return true;
   return false;
 }
 

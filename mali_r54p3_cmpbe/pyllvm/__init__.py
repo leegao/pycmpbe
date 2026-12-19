@@ -11,9 +11,12 @@ from mali_r54p3_cmpbe.pyllvm.passes import (
     LiveIntervalsReport,
     MachineSchedulerReport,
     VRegLiveInfo,
+    export_roundtrip_mir_llvm15,
     roundtrip_mir_llvm15,
     run_live_intervals_llvm15,
     run_machine_scheduler_llvm15,
+    run_register_coalescer_llvm15,
+    run_rename_independent_subregs_llvm15,
 )
 
 __all__ = [
@@ -26,6 +29,9 @@ __all__ = [
     "load_lib",
     "query_reg_info",
     "roundtrip_mir_llvm15",
+    "export_roundtrip_mir_llvm15",
     "run_live_intervals_llvm15",
     "run_machine_scheduler_llvm15",
+    "run_register_coalescer_llvm15",
+    "run_rename_independent_subregs_llvm15",
 ]

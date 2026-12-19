@@ -12,6 +12,7 @@
 #include "llvm/CodeGen/MachineLoopInfo.h"
 #include "llvm/CodeGen/MachineModuleInfo.h"
 #include "llvm/CodeGen/MachineScheduler.h"
+#include "llvm/CodeGen/Passes.h"
 #include "llvm/CodeGen/RegisterClassInfo.h"
 #include "llvm/CodeGen/RegisterPressure.h"
 #include "llvm/CodeGen/ScheduleDAGMutation.h"
@@ -70,6 +71,8 @@ void ensureLLVMPassesInitialized() {
     initializeMachineLoopInfoPass(PR);
     initializeSlotIndexesPass(PR);
     initializeLiveIntervalsPass(PR);
+    initializeRegisterCoalescerPass(PR);
+    initializeRenameIndependentSubregsPass(PR);
     initializeAAResultsWrapperPassPass(PR);
   });
 }
@@ -976,8 +979,11 @@ uint32_t computeBlockMaxGP16Pressure(const MachineBasicBlock &MBB,
 
 enum class RunMode {
   RoundTrip,
+  ExportRoundTrip,
   LiveIntervalsOnly,
   MachineScheduler,
+  RegisterCoalescer,
+  RenameIndependentSubregs,
 };
 
 struct PassSharedState {
@@ -991,6 +997,7 @@ struct PassSharedState {
 
   PyLLVMSchedResult *sched_out = nullptr;
   PyLLVMLiveInfoResult *live_out = nullptr;
+  PyLLVMMIRResult *mir_out = nullptr;
 };
 
 class PyLLVMPopulatePass final : public MachineFunctionPass {
@@ -1032,7 +1039,8 @@ public:
 
   void getAnalysisUsage(AnalysisUsage &AU) const override {
     AU.setPreservesAll();
-    if (State && State->mode != RunMode::RoundTrip) {
+    if (State && (State->mode == RunMode::LiveIntervalsOnly ||
+                  State->mode == RunMode::MachineScheduler)) {
       AU.addRequired<MachineDominatorTree>();
       AU.addRequired<MachineLoopInfo>();
       AU.addRequired<SlotIndexes>();
@@ -1046,9 +1054,29 @@ public:
     if (State->status != PYLLVM_OK) return false;
 
     if (State->mode == RunMode::RoundTrip) {
+      if (State->fn->verify && !MF.verify(this, "pyllvm MachineVerifier", /*AbortOnError=*/false)) {
+        State->status = PYLLVM_ERR_VERIFIER;
+        State->err_msg = "MachineVerifier failed on input MachineFunction";
+        return false;
+      }
       std::vector<uint32_t> rp(MF.size(), 0u);
       State->status = exportSchedResult(*State->fn, MF, State->mapping, rp,
                                         *State->sched_out, State->err_msg);
+      return false;
+    }
+
+    if (State->mode == RunMode::ExportRoundTrip ||
+        State->mode == RunMode::RegisterCoalescer ||
+        State->mode == RunMode::RenameIndependentSubregs) {
+      if (State->fn->verify && !MF.verify(this, "pyllvm MachineVerifier", /*AbortOnError=*/false)) {
+        State->status = PYLLVM_ERR_VERIFIER;
+        State->err_msg = "MachineVerifier failed after pass execution";
+        return false;
+      }
+      bool mutated = (State->mode != RunMode::ExportRoundTrip);
+      State->status = exportMachineFunction(*State->fn, MF, *State->TM,
+                                            State->mapping, mutated,
+                                            *State->mir_out, State->err_msg);
       return false;
     }
 
@@ -1207,6 +1235,7 @@ PyLLVMStatus runPipeline(const PyLLVMFunction *fn,
                          RunMode mode,
                          PyLLVMSchedResult *sched_out,
                          PyLLVMLiveInfoResult *live_out,
+                         PyLLVMMIRResult *mir_out,
                          char **err_out) {
   if (!fn) {
     setErr(err_out, "PyLLVMFunction pointer is null");
@@ -1215,6 +1244,7 @@ PyLLVMStatus runPipeline(const PyLLVMFunction *fn,
   if (fn->num_blocks == 0) {
     if (sched_out) std::memset(sched_out, 0, sizeof(*sched_out));
     if (live_out) std::memset(live_out, 0, sizeof(*live_out));
+    if (mir_out) std::memset(mir_out, 0, sizeof(*mir_out));
     return PYLLVM_OK;
   }
   static std::mutex g_pipeline_mutex;
@@ -1237,6 +1267,7 @@ PyLLVMStatus runPipeline(const PyLLVMFunction *fn,
   State.mode = mode;
   State.sched_out = sched_out;
   State.live_out = live_out;
+  State.mir_out = mir_out;
 
   legacy::PassManager PM;
   PM.add(createTypeBasedAAWrapperPass());
@@ -1245,6 +1276,21 @@ PyLLVMStatus runPipeline(const PyLLVMFunction *fn,
   PM.add(createAAResultsWrapperPass());
   PM.add(new MachineModuleInfoWrapperPass(&TM));
   PM.add(new PyLLVMPopulatePass(&State));
+  if (mode == RunMode::RegisterCoalescer) {
+    const PassInfo *PI = PassRegistry::getPassRegistry()->getPassInfo(&RegisterCoalescerID);
+    if (!PI) {
+      setErr(err_out, "LLVM RegisterCoalescer pass not registered");
+      return PYLLVM_ERR_INTERNAL;
+    }
+    PM.add(PI->createPass());
+  } else if (mode == RunMode::RenameIndependentSubregs) {
+    const PassInfo *PI = PassRegistry::getPassRegistry()->getPassInfo(&RenameIndependentSubregsID);
+    if (!PI) {
+      setErr(err_out, "LLVM RenameIndependentSubregs pass not registered");
+      return PYLLVM_ERR_INTERNAL;
+    }
+    PM.add(PI->createPass());
+  }
   PM.add(new PyLLVMExecutePass(&State));
   PM.run(Mod);
 
@@ -1302,7 +1348,17 @@ int pyllvm_roundtrip_mir(const PyLLVMFunction *fn,
     pyllvm::setErr(err_out, "PyLLVMSchedResult out pointer is null");
     return PYLLVM_ERR_INVALID_INPUT;
   }
-  return pyllvm::runPipeline(fn, pyllvm::RunMode::RoundTrip, out, nullptr, err_out);
+  return pyllvm::runPipeline(fn, pyllvm::RunMode::RoundTrip, out, nullptr, nullptr, err_out);
+}
+
+int pyllvm_export_roundtrip_mir(const PyLLVMFunction *fn,
+                                PyLLVMMIRResult *out,
+                                char **err_out) {
+  if (!out) {
+    pyllvm::setErr(err_out, "PyLLVMMIRResult out pointer is null");
+    return PYLLVM_ERR_INVALID_INPUT;
+  }
+  return pyllvm::runPipeline(fn, pyllvm::RunMode::ExportRoundTrip, nullptr, nullptr, out, err_out);
 }
 
 int pyllvm_run_live_intervals(const PyLLVMFunction *fn,
@@ -1313,7 +1369,7 @@ int pyllvm_run_live_intervals(const PyLLVMFunction *fn,
     return PYLLVM_ERR_INVALID_INPUT;
   }
   return pyllvm::runPipeline(fn, pyllvm::RunMode::LiveIntervalsOnly, nullptr,
-                             out, err_out);
+                             out, nullptr, err_out);
 }
 
 int pyllvm_run_machine_scheduler(const PyLLVMFunction *fn,
@@ -1324,7 +1380,29 @@ int pyllvm_run_machine_scheduler(const PyLLVMFunction *fn,
     return PYLLVM_ERR_INVALID_INPUT;
   }
   return pyllvm::runPipeline(fn, pyllvm::RunMode::MachineScheduler, out,
-                             nullptr, err_out);
+                             nullptr, nullptr, err_out);
+}
+
+int pyllvm_run_register_coalescer(const PyLLVMFunction *fn,
+                                  PyLLVMMIRResult *out,
+                                  char **err_out) {
+  if (!out) {
+    pyllvm::setErr(err_out, "PyLLVMMIRResult out pointer is null");
+    return PYLLVM_ERR_INVALID_INPUT;
+  }
+  return pyllvm::runPipeline(fn, pyllvm::RunMode::RegisterCoalescer, nullptr,
+                             nullptr, out, err_out);
+}
+
+int pyllvm_run_rename_independent_subregs(const PyLLVMFunction *fn,
+                                          PyLLVMMIRResult *out,
+                                          char **err_out) {
+  if (!out) {
+    pyllvm::setErr(err_out, "PyLLVMMIRResult out pointer is null");
+    return PYLLVM_ERR_INVALID_INPUT;
+  }
+  return pyllvm::runPipeline(fn, pyllvm::RunMode::RenameIndependentSubregs, nullptr,
+                             nullptr, out, err_out);
 }
 
 void pyllvm_free_sched_result(PyLLVMSchedResult *res) {
@@ -1339,6 +1417,19 @@ void pyllvm_free_live_result(PyLLVMLiveInfoResult *res) {
   if (!res) return;
   std::free(res->vregs);
   std::free(res->block_max_gp16_pressure);
+  std::memset(res, 0, sizeof(*res));
+}
+
+void pyllvm_free_mir_result(PyLLVMMIRResult *res) {
+  if (!res) return;
+  std::free(res->string_arena);
+  std::free(res->frame_objects);
+  std::free(res->vregs);
+  std::free(res->operands);
+  std::free(res->instrs);
+  std::free(res->blocks);
+  std::free(res->succs);
+  std::free(res->liveins);
   std::memset(res, 0, sizeof(*res));
 }
 

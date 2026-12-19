@@ -392,3 +392,79 @@ bb.0 (%ir-block.0):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TestPyLLVMAbiV2AndMilestoneC(unittest.TestCase):
+    """Tests for ABI v2 full MIR export, MachineVerifier, RegisterCoalescer, and RenameIndependentSubregs."""
+
+    SIMPLE_COPY_MIR = """\
+# Machine code for function test_rc: IsSSA, TracksLiveness
+Function Live Ins: $r0 in %0, $r1 in %1
+
+bb.0:
+  liveins: $r0, $r1
+  %0:gpregs = COPY $r0
+  %1:gpregs = COPY $r1
+  %2:gpregs = FMA_f32 %0:gpregs, %1:gpregs, 0, 0, 0
+  %3:gpregs = COPY %2:gpregs
+  $r0 = COPY %3:gpregs
+  RET_i32 implicit $r0
+
+# End machine code for function test_rc.
+"""
+
+    FRAME_OBJ_MIR = """\
+# Machine code for function test_frame: TracksLiveness
+Frame Objects:
+  fi#0: size=4, align=4, at location [SP]
+
+bb.0:
+  liveins: $r0
+  %0:gpregs = COPY $r0
+  $r0 = COPY %0:gpregs
+  RET_i32 implicit $r0
+
+# End machine code for function test_frame.
+"""
+
+    def test_abi_v2_roundtrip_and_verify(self):
+        from mali_r54p3_cmpbe.mir_passes.mir_ir import parse_mir, format_mir
+        from mali_r54p3_cmpbe.pyllvm.passes import export_roundtrip_mir_llvm15
+        from mali_r54p3_cmpbe.pyllvm.ffi import PYLLVM_ABI_VERSION, load_lib
+
+        self.assertEqual(PYLLVM_ABI_VERSION, 2)
+        self.assertEqual(load_lib().pyllvm_abi_version(), 2)
+        mf = parse_mir(self.SIMPLE_COPY_MIR)
+        self.assertEqual(len(mf.blocks), 1)
+        mf2 = export_roundtrip_mir_llvm15(mf, verify=True)
+        self.assertEqual(format_mir(mf2), format_mir(mf))
+
+    def test_abi_v2_frame_objects_roundtrip(self):
+        from mali_r54p3_cmpbe.mir_passes.mir_ir import parse_mir
+        from mali_r54p3_cmpbe.pyllvm.passes import export_roundtrip_mir_llvm15
+
+        mf = parse_mir(self.FRAME_OBJ_MIR)
+        self.assertEqual(len(mf.frame_objects), 1)
+        mf2 = export_roundtrip_mir_llvm15(mf, verify=True)
+        self.assertEqual(len(mf2.frame_objects), 1)
+        self.assertEqual(mf2.frame_objects[0].size, 4)
+        self.assertEqual(mf2.frame_objects[0].align, 4)
+
+    def test_register_coalescer_eliminates_vreg_copy(self):
+        from mali_r54p3_cmpbe.mir_passes.mir_ir import parse_mir
+        from mali_r54p3_cmpbe.pyllvm.passes import run_register_coalescer_llvm15
+
+        mf = parse_mir(self.SIMPLE_COPY_MIR)
+        copies_before = sum(1 for b in mf.blocks for i in b.instrs if i.opcode == "COPY")
+        self.assertGreaterEqual(copies_before, 3)
+        mf_out = run_register_coalescer_llvm15(mf, verify=True)
+        copies_after = sum(1 for b in mf_out.blocks for i in b.instrs if i.opcode == "COPY")
+        self.assertLess(copies_after, copies_before)
+
+    def test_rename_independent_subregs_verifies(self):
+        from mali_r54p3_cmpbe.mir_passes.mir_ir import parse_mir
+        from mali_r54p3_cmpbe.pyllvm.passes import run_rename_independent_subregs_llvm15
+
+        mf = parse_mir(self.SIMPLE_COPY_MIR)
+        mf_out = run_rename_independent_subregs_llvm15(mf, verify=True)
+        self.assertEqual(len(mf_out.blocks), 1)

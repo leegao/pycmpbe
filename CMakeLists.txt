@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.20)
-project(pycmpbe LANGUAGES CXX)
+project(pycmpbe LANGUAGES C CXX)
 
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -20,6 +20,26 @@ endif()
 
 set(PYLLVM_CPP_DIR "${CMAKE_SOURCE_DIR}/mali_r54p3_cmpbe/pyllvm/cpp")
 
+# Prebuilt Debian libLLVM-15.so.1 declares DT_NEEDED libxml2.so.2 solely for
+# WindowsManifestMerger (unused by pyllvm). On newer Linux hosts lacking
+# libxml2.so.2 (e.g., distros on libxml2.so.16), build a minimal versioned
+# SONAME=libxml2.so.2 shim in build/ so linking and ctypes loading succeed.
+option(PYLLVM_BUILD_LIBXML2_SHIM "Force building the libxml2.so.2 runtime shim" OFF)
+find_library(HOST_LIBXML2_SO2 NAMES libxml2.so.2)
+if(PYLLVM_BUILD_LIBXML2_SHIM OR NOT HOST_LIBXML2_SO2)
+    message(STATUS "Host libxml2.so.2 not found (or shim forced) — building build/libxml2.so.2 shim")
+    add_library(pyllvm_libxml2_shim SHARED "${PYLLVM_CPP_DIR}/libxml2_shim.c")
+    set_target_properties(pyllvm_libxml2_shim PROPERTIES
+        OUTPUT_NAME "xml2"
+        SOVERSION "2"
+        VERSION "2"
+        LIBRARY_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}"
+    )
+    target_link_options(pyllvm_libxml2_shim PRIVATE
+        "-Wl,--version-script=${PYLLVM_CPP_DIR}/libxml2_shim.map"
+    )
+endif()
+
 add_library(pyllvm15 SHARED
     "${PYLLVM_CPP_DIR}/valhall_target.cpp"
     "${PYLLVM_CPP_DIR}/mir_bridge.cpp"
@@ -27,11 +47,12 @@ add_library(pyllvm15 SHARED
 )
 
 # Output build/libpyllvm15.so directly in the top-level build directory.
+set(PYLLVM_RPATH "\$ORIGIN:\$ORIGIN/../third_party/prebuilts/llvm-15/lib:${LLVM15_LIB}")
 set_target_properties(pyllvm15 PROPERTIES
     OUTPUT_NAME "pyllvm15"
     LIBRARY_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}"
-    BUILD_RPATH "${LLVM15_LIB}"
-    INSTALL_RPATH "${LLVM15_LIB}"
+    BUILD_RPATH "${PYLLVM_RPATH}"
+    INSTALL_RPATH "${PYLLVM_RPATH}"
 )
 
 target_include_directories(pyllvm15 PRIVATE
@@ -50,5 +71,9 @@ target_compile_options(pyllvm15 PRIVATE
     -Wno-unused-parameter
 )
 
-target_link_directories(pyllvm15 PRIVATE "${LLVM15_LIB}")
+target_link_directories(pyllvm15 PRIVATE "${LLVM15_LIB}" "${CMAKE_BINARY_DIR}")
 target_link_libraries(pyllvm15 PRIVATE LLVM-15)
+if(TARGET pyllvm_libxml2_shim)
+    add_dependencies(pyllvm15 pyllvm_libxml2_shim)
+    target_link_options(pyllvm15 PRIVATE "-Wl,-rpath-link,${CMAKE_BINARY_DIR}")
+endif()
