@@ -239,3 +239,5 @@ unhandled_jit.txt
 oracle_cache/
 trace.txt
 waterfall.txt
+third_party/prebuilts/llvm-15/
+third_party/llvm-15/include/
