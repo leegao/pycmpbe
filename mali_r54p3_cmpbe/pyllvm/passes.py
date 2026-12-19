@@ -95,11 +95,15 @@ def run_live_intervals_llvm15(
 def run_machine_scheduler_llvm15(
     mf: MachineFunction,
     *,
-    rp_limit: int = 128,
+    rp_limit: int = 0,
     enable_tex_sched: bool = False,
     enable_tex_early: bool = False,
 ) -> MachineSchedulerReport:
-    """Run upstream LLVM 15 ScheduleDAGMILive + ValhallPreRASchedulingStrategy on ``mf``."""
+    """Run upstream LLVM 15 ScheduleDAGMILive + ValhallPreRASchedulingStrategy on ``mf``.
+
+    ``rp_limit=0`` (default) selects dynamic per-region GP16 pressure limits
+    (64 for regions with max GP16 pressure < 124, else 128).
+    """
     lib = load_lib()
     encoded = encode_machine_function(
         mf,

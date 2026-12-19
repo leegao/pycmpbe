@@ -1174,7 +1174,12 @@ def _is_fragment_mf(mf: MachineFunction) -> bool:
 def schedule_pre_ra_function(mf: MachineFunction) -> bool:
     """Run Valhall pre-RA MI list scheduling across all basic blocks of `mf`."""
     import os
-    if os.environ.get("PYCMPBE_USE_PYLLVM_SCHED") == "1":
+    use_legacy = (
+        os.environ.get("PYCMPBE_USE_PYLLVM_SCHED") == "0"
+        or os.environ.get("PYCMPBE_USE_LEGACY_SCHED") == "1"
+    )
+    has_phis = any(mi.opcode == "PHI" for bb in mf.blocks for mi in bb.instrs)
+    if not use_legacy and not has_phis:
         from mali_r54p3_cmpbe.pyllvm import run_machine_scheduler_llvm15
         return run_machine_scheduler_llvm15(mf).changed
     live_outs = _compute_mbb_live_outs(mf)

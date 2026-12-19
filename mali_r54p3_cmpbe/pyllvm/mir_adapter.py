@@ -29,10 +29,8 @@ from mali_r54p3_cmpbe.pyllvm.ffi import (
     PYLLVM_MOF_KILL,
     PYLLVM_MOF_RENAMABLE,
     PYLLVM_MOF_UNDEF,
-    PYLLVM_OPF_BARRIER,
-    PYLLVM_OPF_BRANCH,
+    PYLLVM_OPF_BASE_LOAD,
     PYLLVM_OPF_CHECK_EARLY,
-    PYLLVM_OPF_CONVERGENT,
     PYLLVM_OPF_DISCARD,
     PYLLVM_OPF_IS_COPY,
     PYLLVM_OPF_IS_IMPLICIT_DEF,
@@ -41,80 +39,80 @@ from mali_r54p3_cmpbe.pyllvm.ffi import (
     PYLLVM_OPF_IS_PHI,
     PYLLVM_OPF_IS_REG_SEQ,
     PYLLVM_OPF_IS_TEX_OR_LD,
-    PYLLVM_OPF_MAY_LOAD,
-    PYLLVM_OPF_MAY_STORE,
-    PYLLVM_OPF_RETURN,
-    PYLLVM_OPF_SIDE_EFFECTS,
-    PYLLVM_OPF_TERMINATOR,
+    PYLLVM_OPF_LOAD_I128,
     PYLLVM_OPF_TEX_EARLY,
+    PYLLVM_OPF_TEX_SINGLE,
     PYLLVM_OP_IMM,
     PYLLVM_OP_MBB,
     PYLLVM_OP_PHYSREG,
     PYLLVM_OP_RAW,
     PYLLVM_OP_VREG,
 )
+from mali_r54p3_cmpbe.pyllvm.valhall_mcid import VALHALL_MCID_FLAGS
 
 _RE_ADDRSPACE = re.compile(r"addrspace\s+(\d+)")
 _RE_MBB_ID = re.compile(r"%bb\.(\d+)")
+_RE_TIED_VREG = re.compile(r"^%(\d+)(?:\.([A-Za-z0-9_]+))?(?::([A-Za-z0-9_]+))?\(tied-def \d+\)$")
+_RE_TIED_PHYS = re.compile(r"^(\$[A-Za-z0-9_]+)\(tied-def \d+\)$")
 
-_CHECK_EARLY_PREFIXES = ("DISCARD", "FAU_STORE")
+# Exact checkEarly (0x1fa05d0) opcodes decoded from ValhallInsts (0x300fd18) & getBaseOpcode (0x4a4bb8):
+# Always early: DISCARD_* (base 0x28), FAU_STORE_* (base 0x3c).
+# Early when EnableTexEarly = !TexSchedEnabled: PSEUDO_ATEST/XHX (op 0xfa/0xfb), ATEST/XXHX (base 0x8), ZS_EMIT (base 0x107).
+_CHECK_EARLY_ALWAYS_PREFIXES = ("DISCARD_", "FAU_STORE_")
 _TEX_EARLY_OPCODES = frozenset({
     "ATEST", "ATEST_XXHX", "PSEUDO_ATEST", "PSEUDO_ATEST_XHX", "ZS_EMIT",
 })
-_TERMINATOR_PREFIXES = ("BRANCH", "JUMP", "C_EOS", "END_SHADER", "RET")
-_BARRIER_OPCODES = frozenset({
-    "BARRIER", "MEM_BARRIER", "VARYING_MODE_UPDATE", "C_EOS", "END_SHADER",
-})
+
+# Message-passing opcodes in Valhall (ValhallInstrInfo::getMsgPassInstrInfo < 0x11)
+_MSG_PASS_PREFIXES = (
+    "LD_ATTR", "LD_VAR", "LD_TILE", "LD_CVT", "ST_CVT",
+    "TEX_", "LEA_TEX", "LOAD_", "STORE_", "LD_BUFFER", "ST_BUFFER",
+    "LD_G_BUFFER", "ST_G_BUFFER", "LD_G_", "ST_G_", "LD_L_", "ST_L_",
+    "LD_S_", "ST_S_", "ATOM_", "BLEND_", "ATEST", "PSEUDO_ATEST",
+    "ZS_EMIT", "BARRIER", "IMAGE_", "LEA_IMAGE",
+)
 
 
 def _classify_opcode(opcode: str, num_defs: int) -> tuple[int, int]:
-    """Return (PyLLVMOpcodeFlags, latency_cycles) for a Valhall MIR opcode."""
-    flags = 0
+    """Return (PyLLVMOpcodeFlags, base_latency) grounded in libGLES_mali.so ValhallInsts."""
+    # Transient LLVM target-independent opcodes (latency 0)
+    if opcode == "COPY":
+        return PYLLVM_OPF_IS_COPY, 0
+    if opcode == "PHI":
+        return PYLLVM_OPF_IS_PHI, 0
+    if opcode == "IMPLICIT_DEF":
+        return PYLLVM_OPF_IS_IMPLICIT_DEF, 0
+    if opcode == "KILL":
+        return PYLLVM_OPF_IS_KILL, 0
+    if opcode == "REG_SEQUENCE":
+        return PYLLVM_OPF_IS_REG_SEQ, 0
+
+    # Exact MCInstrDesc::Flags extracted from libGLES_mali.so ValhallInsts @ 0x300fd18.
+    # Opcodes absent from VALHALL_MCID_FLAGS have MCID flags == 0 in libGLES_mali.so.
+    flags = VALHALL_MCID_FLAGS.get(opcode, 0)
+
+    # Valhall MCSchedModel @ 0x302ff50 has NumSchedClasses == 0 and LoadLatency == 1:
+    # all non-transient instructions have base latency 1; ValhallPreRASchedulingStrategy::initialize
+    # (0x1f9e1c0) overrides outgoing SDep latencies to 5 for TEX_SINGLE* and non-fragment LOAD_*.
     lat = 1
 
-    if opcode == "COPY":
-        flags |= PYLLVM_OPF_IS_COPY
-        return flags, 1
-    if opcode == "PHI":
-        flags |= PYLLVM_OPF_IS_PHI
-        return flags, 0
-    if opcode == "IMPLICIT_DEF":
-        flags |= PYLLVM_OPF_IS_IMPLICIT_DEF
-        return flags, 0
-    if opcode == "KILL":
-        flags |= PYLLVM_OPF_IS_KILL
-        return flags, 0
-    if opcode == "REG_SEQUENCE":
-        flags |= PYLLVM_OPF_IS_REG_SEQ
-        return flags, 1
-
-    if any(opcode.startswith(p) for p in _TERMINATOR_PREFIXES):
-        flags |= PYLLVM_OPF_TERMINATOR
-        if opcode.startswith(("BRANCH", "JUMP")):
-            flags |= PYLLVM_OPF_BRANCH
-        else:
-            flags |= PYLLVM_OPF_RETURN
-    if opcode in _BARRIER_OPCODES or "BARRIER" in opcode:
-        flags |= PYLLVM_OPF_BARRIER | PYLLVM_OPF_SIDE_EFFECTS
-    if opcode.startswith("DISCARD"):
-        flags |= PYLLVM_OPF_DISCARD | PYLLVM_OPF_CHECK_EARLY | PYLLVM_OPF_SIDE_EFFECTS
-    if opcode.startswith(_CHECK_EARLY_PREFIXES):
-        flags |= PYLLVM_OPF_CHECK_EARLY | PYLLVM_OPF_SIDE_EFFECTS
+    if opcode.startswith(("DISCARD", "ATEST", "PSEUDO_ATEST")) or opcode == "ZS_EMIT":
+        flags |= PYLLVM_OPF_DISCARD
+    if opcode.startswith(_CHECK_EARLY_ALWAYS_PREFIXES):
+        flags |= PYLLVM_OPF_CHECK_EARLY
     if opcode in _TEX_EARLY_OPCODES:
-        flags |= PYLLVM_OPF_TEX_EARLY | PYLLVM_OPF_SIDE_EFFECTS
+        flags |= PYLLVM_OPF_TEX_EARLY
 
-    if any(k in opcode for k in ("TEX_", "TEXEL", "LOAD", "LD_", "LD_VAR", "LD_TILE", "LD_BUFFER", "LD_ATTR")):
-        flags |= PYLLVM_OPF_MAY_LOAD | PYLLVM_OPF_IS_TEX_OR_LD
-        lat = 10 if "TEX" in opcode else 4
-    if any(k in opcode for k in ("STORE", "ST_", "ST_TILE", "ST_CVT", "ATOMIC", "BLEND", "ZS_EMIT")):
-        flags |= PYLLVM_OPF_MAY_STORE | PYLLVM_OPF_SIDE_EFFECTS
-        lat = 4
-    if opcode.startswith(("LEA_", "VARYING_", "ATEST")):
+    if opcode.startswith("TEX_SINGLE"):
+        flags |= PYLLVM_OPF_TEX_SINGLE
+    if opcode.startswith("LOAD_"):
+        flags |= PYLLVM_OPF_BASE_LOAD
+    if opcode == "LOAD_i128":
+        flags |= PYLLVM_OPF_LOAD_I128
+    if opcode.startswith(("TEX_", "LD_VAR_", "LOAD_", "LD_ATTR_")):
+        flags |= PYLLVM_OPF_IS_TEX_OR_LD
+    if not opcode.startswith(("LD_UBO", "LD_FAU", "LD_SHADER")) and opcode.startswith(_MSG_PASS_PREFIXES):
         flags |= PYLLVM_OPF_IS_MSG_PASS
-        if lat < 4:
-            lat = 4
-    if any(k in opcode for k in ("DIV", "RCP", "RSQ", "SQRT", "SIN", "COS", "EXP", "LOG", "POW")):
-        lat = max(lat, 4)
 
     return flags, lat
 
@@ -146,7 +144,9 @@ def _extract_mem_info(mi: MachineInstr) -> tuple[int, int]:
         return 0xFFFFFFFF, 0
     as_val = 0xFFFFFFFF
     mf = 0
-    for txt in mi.mem_operands:
+    # mi.mem_operands may be a single string or a list of strings
+    items = [mi.mem_operands] if isinstance(mi.mem_operands, str) else mi.mem_operands
+    for txt in items:
         if "load" in txt:
             mf |= 1
         if "store" in txt:
@@ -162,6 +162,16 @@ def _extract_mem_info(mi: MachineInstr) -> tuple[int, int]:
 
 
 def _detect_shader_stage(mf: MachineFunction) -> int:
+    for bb in mf.blocks:
+        for mi in bb.instrs:
+            if mi.opcode.startswith((
+                "BLEND_FRAG_TERM", "LD_VAR_", "ATEST", "PSEUDO_ATEST",
+                "DISCARD_", "ZS_EMIT", "VARYING_MODE_UPDATE", "ST_CVT_CO_",
+            )):
+                return 2
+            for u in mi.uses:
+                if u.text in ("$sample", "$blenddescriptor0", "$atestdatumw0", "$hiddenreg"):
+                    return 2
     name = (mf.name or "").lower()
     if "frag" in name or "fs" in name:
         return 2
@@ -169,11 +179,6 @@ def _detect_shader_stage(mf: MachineFunction) -> int:
         return 1
     if "comp" in name or "cs" in name:
         return 3
-    # Inspect opcodes for fragment-only instructions
-    for bb in mf.blocks:
-        for mi in bb.instrs:
-            if mi.opcode.startswith(("LD_VAR", "ATEST", "BLEND", "DISCARD", "ZS_EMIT")):
-                return 2
     return 0
 
 
@@ -182,18 +187,15 @@ class EncodedMIR:
     """Holds ctypes arrays alive for the duration of a single C FFI call."""
 
     c_func: C_PyLLVMFunction
-    # Keep backing arrays and bytes alive so ctypes pointers stay valid
     _keepalive: list
-    # Map orig_index -> (block_idx, instr_idx_in_block, MachineInstr)
     orig_to_instr: dict[int, MachineInstr]
-    # Flat list of (MachineOperand) parallel to c_func.operands[]
     flat_operands: list[MachineOperand]
 
 
 def encode_machine_function(
     mf: MachineFunction,
     *,
-    rp_limit: int = 128,
+    rp_limit: int = 0,
     enable_tex_sched: bool = False,
     enable_tex_early: bool = False,
 ) -> EncodedMIR:
@@ -215,6 +217,12 @@ def encode_machine_function(
                 if op.kind == "vreg" and op.vreg is not None:
                     if op.vreg not in vreg_rc:
                         vreg_rc[op.vreg] = op.reg_class or "gpregs"
+                elif op.kind == "raw" and op.text:
+                    mt = _RE_TIED_VREG.match(op.text.strip())
+                    if mt:
+                        vid = int(mt.group(1))
+                        if vid not in vreg_rc:
+                            vreg_rc[vid] = mt.group(3) or "gpregs"
 
     sorted_vregs = sorted(vreg_rc.items())
     vreg_arr = (C_PyLLVMVRegDecl * max(len(sorted_vregs), 1))()
@@ -234,6 +242,7 @@ def encode_machine_function(
     flat_liveins: list[bytes] = []
     orig_to_instr: dict[int, MachineInstr] = {}
 
+    valid_mbb_ids = {bb.mbb_id for bb in mf.blocks}
     next_orig_idx = 0
     for bb in mf.blocks:
         instr_off = len(flat_instrs_c)
@@ -241,15 +250,17 @@ def encode_machine_function(
         livein_off = len(flat_liveins)
 
         for succ_id in bb.successors:
+            sid = None
             if isinstance(succ_id, int):
-                flat_succs.append(succ_id)
+                sid = succ_id
             else:
                 m = _RE_MBB_ID.search(str(succ_id))
                 if m:
-                    flat_succs.append(int(m.group(1)))
+                    sid = int(m.group(1))
+            if sid is not None and sid in valid_mbb_ids:
+                flat_succs.append(sid)
 
         for li in bb.liveins:
-            # liveins entries look like "$r0" or "$r0:gpregs"
             reg_name = li.split(":", 1)[0].strip()
             if reg_name:
                 flat_liveins.append(cstr(reg_name))
@@ -303,13 +314,32 @@ def encode_machine_function(
                         subreg=None,
                     )
                 else:
-                    c_op = C_PyLLVMOperand(
-                        kind=PYLLVM_OP_RAW,
-                        flags=0,
-                        val=0,
-                        name=cstr(op.text),
-                        subreg=None,
-                    )
+                    mt_v = _RE_TIED_VREG.match(op.text.strip()) if op.text else None
+                    mt_p = _RE_TIED_PHYS.match(op.text.strip()) if (op.text and not mt_v) else None
+                    if mt_v:
+                        c_op = C_PyLLVMOperand(
+                            kind=PYLLVM_OP_VREG,
+                            flags=_pack_operand_flags(op),
+                            val=int(mt_v.group(1)),
+                            name=None,
+                            subreg=cstr(mt_v.group(2)) if mt_v.group(2) else None,
+                        )
+                    elif mt_p:
+                        c_op = C_PyLLVMOperand(
+                            kind=PYLLVM_OP_PHYSREG,
+                            flags=_pack_operand_flags(op),
+                            val=0,
+                            name=cstr(mt_p.group(1)),
+                            subreg=None,
+                        )
+                    else:
+                        c_op = C_PyLLVMOperand(
+                            kind=PYLLVM_OP_RAW,
+                            flags=0,
+                            val=0,
+                            name=cstr(op.text),
+                            subreg=None,
+                        )
                 flat_operands_c.append(c_op)
 
             as_val, mem_flags = _extract_mem_info(mi)
@@ -333,7 +363,7 @@ def encode_machine_function(
                 instr_offset=instr_off,
                 num_instrs=len(bb.instrs),
                 succ_offset=succ_off,
-                num_succs=len(bb.successors),
+                num_succs=len(flat_succs) - succ_off,
                 livein_offset=livein_off,
                 num_liveins=len(flat_liveins) - livein_off,
             )

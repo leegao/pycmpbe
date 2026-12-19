@@ -161,8 +161,8 @@ public:
 
 class ValhallTargetLowering final : public llvm::TargetLowering {
 public:
-  explicit ValhallTargetLowering(const llvm::TargetMachine &TM)
-      : llvm::TargetLowering(TM) {}
+  ValhallTargetLowering(const llvm::TargetMachine &TM,
+                        const ValhallRegisterInfo *TRI);
 };
 
 class ValhallSubtarget final : public llvm::TargetSubtargetInfo {

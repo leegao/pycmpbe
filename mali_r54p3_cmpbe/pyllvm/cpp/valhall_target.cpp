@@ -7,6 +7,7 @@
 #include "llvm/CodeGen/TargetOpcodes.h"
 #include "llvm/MC/MCAsmInfo.h"
 #include "llvm/MC/MCRegisterInfo.h"
+#include "llvm/MC/MCInstrItineraries.h"
 #include "llvm/MC/MCSchedule.h"
 #include "llvm/MC/TargetRegistry.h"
 
@@ -220,9 +221,6 @@ struct ValhallRegTables {
     for (unsigned i = 0; i < 64; ++i)  addReserved("ud" + std::to_string(i));
     for (unsigned i = 0; i < 32; ++i)  addReserved("uq" + std::to_string(i));
 
-    hidden_frame_reg = addReserved("hiddenreg");
-    addReserved("sample");
-    addReserved("atestdatumw0");
     addReserved("threadlocalpointer");
     addReserved("workgrouplocalpointer");
     addReserved("wls_base");
@@ -231,6 +229,11 @@ struct ValhallRegTables {
       addReserved("blenddescriptor" + std::to_string(i));
       addReserved("blenddescriptor" + std::to_string(i) + "w1");
     }
+    // Mutable reserved physregs (NOT constant: must preserve RAW/WAR/WAW DAG edges,
+    // e.g. VARYING_MODE_UPDATE -> LD_VAR_* via $hiddenreg!)
+    hidden_frame_reg = addReserved("hiddenreg");
+    addReserved("sample");
+    addReserved("atestdatumw0");
 
     total_regs = static_cast<unsigned>(reg_descs.size());
     total_units = static_cast<unsigned>(reg_unit_roots.size());
@@ -377,16 +380,39 @@ Target &getValhallLLVMTarget() {
   return T;
 }
 
-// Default Valhall MCSchedModel
+// Exact ValhallItineraries from libGLES_mali.so @ 0x53665e + 0x302ff50
+static const InstrStage kValhallStages[] = {
+  {0, 0, 0, InstrStage::Required},
+  {1, 0, 0, InstrStage::Required},
+  {1, 0, 0, InstrStage::Required},
+};
+
+static const InstrItinerary kValhallItineraries[] = {
+  {0, 0, 0, 0, 0},
+  {0, 0, 0, 0, 0},
+  {1, 1, 2, 0, 0},
+  {1, 2, 3, 0, 0},
+  {0, 0xffff, 0xffff, 0xffff, 0xffff},
+};
+
+// Default Valhall MCSchedModel (0x302ff50)
 const MCSchedModel &getValhallSchedModel() {
   static const MCSchedModel M = []() {
     MCSchedModel m = MCSchedModel::GetDefaultSchedModel();
     m.IssueWidth = 1;
-    m.MicroOpBufferSize = 0;  // In-order GPU shader core
-    m.LoadLatency = 4;
+    m.MicroOpBufferSize = 0;      // Buffered in-order (no Pending queue / no bumpNode jump, matching libGLES_mali.so)
+    m.LoopMicroOpBufferSize = 0;
+    m.LoadLatency = 1;            // Exact LoadLatency=1 from libGLES_mali.so @ 0x302ff50
     m.HighLatency = 10;
     m.MispredictPenalty = 10;
+    m.PostRAScheduler = true;
     m.CompleteModel = false;
+    m.ProcID = 1;
+    m.ProcResourceTable = nullptr;
+    m.SchedClassTable = nullptr;
+    m.NumProcResourceKinds = 0;
+    m.NumSchedClasses = 0;
+    m.InstrItineraries = kValhallItineraries;
     return m;
   }();
   return M;
@@ -496,7 +522,8 @@ BitVector ValhallRegisterInfo::getReservedRegs(const MachineFunction &) const {
 }
 
 bool ValhallRegisterInfo::isConstantPhysReg(MCRegister PhysReg) const {
-  return PhysReg.id() >= getRegTables().first_reserved_reg;
+  const auto &T = getRegTables();
+  return PhysReg.id() >= T.first_reserved_reg && PhysReg.id() < T.hidden_frame_reg;
 }
 
 const RegClassWeight &
@@ -655,6 +682,7 @@ ValhallInstrInfo::registerOpcodes(const PyLLVMOpcodeDesc *descs,
       MCInstrDesc &d = desc_table_[llvm_op];
       std::memset(&d, 0, sizeof(d));
       d.Opcode = static_cast<unsigned short>(llvm_op);
+      d.SchedClass = 2;
       d.NumDefs = static_cast<unsigned char>(std::min<uint32_t>(src.num_defs, 255));
       d.NumOperands = d.NumDefs;
       d.OpInfo = (d.NumDefs > 0) ? &op_info_pool_[pool_cursor] : nullptr;
@@ -667,8 +695,12 @@ ValhallInstrInfo::registerOpcodes(const PyLLVMOpcodeDesc *descs,
       if (src.flags & PYLLVM_OPF_TERMINATOR)   f |= (1ULL << MCID::Terminator);
       if (src.flags & PYLLVM_OPF_BRANCH)       f |= (1ULL << MCID::Branch);
       if (src.flags & PYLLVM_OPF_RETURN)       f |= (1ULL << MCID::Return);
-      if (src.flags & PYLLVM_OPF_BARRIER)      f |= (1ULL << MCID::Barrier);
-      if (src.flags & PYLLVM_OPF_CONVERGENT)   f |= (1ULL << MCID::Convergent);
+      if (src.flags & PYLLVM_OPF_BARRIER)          f |= (1ULL << MCID::Barrier);
+      if (src.flags & PYLLVM_OPF_CONVERGENT)       f |= (1ULL << MCID::Convergent);
+      if (src.flags & PYLLVM_OPF_CALL)             f |= (1ULL << MCID::Call);
+      if (src.flags & PYLLVM_OPF_INDIRECT_BRANCH)  f |= (1ULL << MCID::IndirectBranch);
+      if (src.flags & PYLLVM_OPF_CHEAP_AS_MOVE)    f |= (1ULL << MCID::CheapAsAMove);
+      if (src.flags & PYLLVM_OPF_REMATERIALIZABLE) f |= (1ULL << MCID::Rematerializable);
       d.Flags = f;
     }
 
@@ -676,7 +708,7 @@ ValhallInstrInfo::registerOpcodes(const PyLLVMOpcodeDesc *descs,
     meta_[llvm_op] = ValhallOpcodeMeta{
         src.name ? std::string(src.name) : std::string(),
         src.flags,
-        src.latency > 0 ? src.latency : 1,
+        src.latency >= 0 ? src.latency : 1,
     };
   }
 
@@ -699,9 +731,11 @@ int32_t ValhallInstrInfo::getValhallLatency(unsigned llvm_opcode) const {
 bool ValhallInstrInfo::isSchedulingBoundary(const MachineInstr &MI,
                                             const MachineBasicBlock *MBB,
                                             const MachineFunction &MF) const {
-  if (MI.isTerminator() || MI.isPosition() || MI.isInlineAsm()) return true;
+  if (MI.isTerminator() || MI.isPosition() || MI.isInlineAsm() || MI.isCall())
+    return true;
   if (const auto *m = getOpcodeMeta(MI.getOpcode())) {
-    if (m->flags & (PYLLVM_OPF_TERMINATOR | PYLLVM_OPF_BARRIER | PYLLVM_OPF_RETURN))
+    if (m->flags & (PYLLVM_OPF_TERMINATOR | PYLLVM_OPF_BARRIER |
+                    PYLLVM_OPF_RETURN | PYLLVM_OPF_CALL))
       return true;
   }
   return false;
@@ -711,27 +745,42 @@ unsigned ValhallInstrInfo::getInstrLatency(const InstrItineraryData *,
                                            const MachineInstr &MI,
                                            unsigned *) const {
   int32_t lat = getValhallLatency(MI.getOpcode());
-  return lat > 0 ? static_cast<unsigned>(lat) : 1u;
+  return lat >= 0 ? static_cast<unsigned>(lat) : 1u;
 }
 
 // ============================================================================
 // ValhallSubtarget & ValhallTargetMachine
 // ============================================================================
 
+ValhallTargetLowering::ValhallTargetLowering(const TargetMachine &TM,
+                                             const ValhallRegisterInfo *TRI)
+    : TargetLowering(TM) {
+  // Register legal scalar types so GenericScheduler::initPolicy (0x27cdb10)
+  // computes ShouldTrackPressure = (NumRegionInstrs > getNumAllocatableRegs(i32) / 2),
+  // matching libGLES_mali.so (64 GP32 regs / 2 = 32 instructions).
+  addRegisterClass(MVT::i32, getRegTables().rc_ptrs[RC_gpregs]);
+  addRegisterClass(MVT::i64, getRegTables().rc_ptrs[RC_gp64regs]);
+  addRegisterClass(MVT::f16, getRegTables().rc_ptrs[RC_gp16regs]);
+  addRegisterClass(MVT::f32, getRegTables().rc_ptrs[RC_gpregs]);
+  addRegisterClass(MVT::f64, getRegTables().rc_ptrs[RC_gp64regs]);
+  computeRegisterProperties(TRI);
+}
+
 ValhallSubtarget::ValhallSubtarget(const Triple &TT, const TargetMachine &TM, unsigned rp_limit)
     : TargetSubtargetInfo(TT, "valhall", "valhall", "",
                           ArrayRef<SubtargetFeatureKV>(),
                           ArrayRef<SubtargetSubTypeKV>(getValhallSubTypeKV(), 1),
-                          nullptr, nullptr, nullptr, nullptr, nullptr, nullptr),
+                          nullptr, nullptr, nullptr, kValhallStages, nullptr, nullptr),
       TRI_(rp_limit),
       TII_(),
       TFL_(),
-      TLI_(TM),
+      TLI_(TM, &TRI_),
       SchedModel_(getValhallSchedModel()) {}
 
 void ValhallSubtarget::overrideSchedPolicy(MachineSchedPolicy &Policy,
                                            unsigned) const {
-  Policy.ShouldTrackPressure = true;
+  // Enable lane mask tracking so ScheduleDAGInstrs does not add false
+  // SDep::Output (lat=1) edges between disjoint subregister writes of the same vreg.
   Policy.ShouldTrackLaneMasks = true;
 }
 

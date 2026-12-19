@@ -44,12 +44,18 @@ class TestV142MachineSchedulerFixes(unittest.TestCase):
 
     def test_copy_constrain_defers_src_def_after_dst_war_use(self) -> None:
         mir = """bb.0:
+  liveins: $r0, $r1, $r2, $r3, $r4
+  %10:gpregs = COPY $r0
+  %11:gpregs = COPY $r1
+  %12:gpregs = COPY $r2
+  %13:gpregs = COPY $r3
+  %20:gpregs = COPY $r4
   %1:gpregs = FADD_f32 %10:gpregs, 0, %11:gpregs, 0, 0
   %2:gpregs = FMUL_f32 %12:gpregs, 0, %13:gpregs, 0, 0
   %3:gpregs = FADD_f32 %20:gpregs, 0, %2:gpregs, 0, 0
   %4:gpregs = FMUL_f32 %3:gpregs, 0, %10:gpregs, 0, 0
   %20:gpregs = COPY %1:gpregs
-  C_EOS
+  C_EOS implicit %4:gpregs, implicit %20:gpregs
 """
         mf = parse_mir(mir)
         schedule_pre_ra_function(mf)

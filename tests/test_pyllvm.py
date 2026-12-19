@@ -4,9 +4,12 @@ from __future__ import annotations
 
 import glob
 import json
+import os
 from pathlib import Path
 import unittest
+from unittest import mock
 
+from mali_r54p3_cmpbe.mir_passes.mi_scheduler import schedule_pre_ra_function
 from mali_r54p3_cmpbe.mir_passes.mir_ir import parse_mir
 from mali_r54p3_cmpbe.pyllvm import (
     PYLLVM_ABI_VERSION,
@@ -18,6 +21,7 @@ from mali_r54p3_cmpbe.pyllvm import (
     run_live_intervals_llvm15,
     run_machine_scheduler_llvm15,
 )
+from mali_r54p3_cmpbe.pyllvm.valhall_mcid import VALHALL_MCID_FLAGS
 
 
 _SAMPLE_MIR = """\
@@ -116,26 +120,191 @@ class TestPyLLVMCore(unittest.TestCase):
         self.assertEqual(len(rep.block_max_gp16_pressure), 1)
         self.assertGreater(rep.block_max_gp16_pressure[0], 0)
 
-    def test_oracle_cache_smoke_shaders(self) -> None:
+
+class TestPyLLVMValhallScheduler(unittest.TestCase):
+    """Targeted tests for Milestone B Valhall MachineScheduler parity components."""
+
+    def test_valhall_mcid_exact_flags(self) -> None:
+        # Verified directly from ValhallInsts in libGLES_mali.so
+        self.assertIn("ST_CVT_CO_HXXX_i16", VALHALL_MCID_FLAGS)
+        self.assertIn("LEA_ATTR_IMM", VALHALL_MCID_FLAGS)
+        self.assertIn("LOAD_i32", VALHALL_MCID_FLAGS)
+        self.assertIn("STORE_i32", VALHALL_MCID_FLAGS)
+        self.assertIn("BARRIER", VALHALL_MCID_FLAGS)
+        # LOAD_i32 has MayLoad (0x1), STORE_i32 has MayStore (0x2)
+        self.assertTrue(VALHALL_MCID_FLAGS["LOAD_i32"] & 0x1)
+        self.assertTrue(VALHALL_MCID_FLAGS["STORE_i32"] & 0x2)
+        # ST_CVT_CO_HXXX_i16 is MayStore (0x2); BARRIER has HasUnmodeledSideEffects (0x4);
+        # MOV_IMM_i32 is CheapAsAMove | Rematerializable (0x300000)
+        self.assertEqual(VALHALL_MCID_FLAGS["ST_CVT_CO_HXXX_i16"], 0x2)
+        self.assertTrue(VALHALL_MCID_FLAGS["BARRIER"] & 0x4)
+        self.assertEqual(VALHALL_MCID_FLAGS["MOV_IMM_i32"], 0x300000)
+
+    def test_tied_def_preserves_live_partial_copy_on_atest(self) -> None:
+        """Tied-def use `%59:gpregs(tied-def 0)` must keep preceding halfreg COPY live."""
+        mir = """\
+# Machine code for function frag_atest: NoPHIs, TracksLiveness
+bb.0 (%ir-block.0):
+  liveins: $h120, $atestdatumw0
+  undef %59.halfreg_0:gpregs = COPY $h120
+  %59:gpregs = ATEST_XXHX %59:gpregs(tied-def 0), 0, 0, 0, $atestdatumw0, 0, 0 :: (store (s8) into Dependency)
+  $r0 = COPY %59:gpregs
+  C_EOS implicit $r0
+"""
+        mf = parse_mir(mir)
+        run_machine_scheduler_llvm15(mf)
+        copy_mi = next(mi for mi in mf.blocks[0].instrs if mi.opcode == "COPY" and mi.defs[0].vreg == 59)
+        self.assertFalse(copy_mi.defs[0].is_dead, "halfreg_0 COPY feeding tied-def ATEST_XXHX must not be dead")
+        ops = [mi.opcode for mi in mf.blocks[0].instrs]
+        self.assertLess(ops.index("COPY"), ops.index("ATEST_XXHX"))
+
+    def test_valhall_callconv_cluster_dag_mutation(self) -> None:
+        """Physreg copies feeding PSEUDO_CALL_BLEND stay clustered next to the call."""
+        mir = """\
+# Machine code for function frag_blend: NoPHIs, TracksLiveness
+bb.0 (%ir-block.0):
+  liveins: $r0, $r1, $r2, $r3, $blenddescriptor0w1
+  %0:gpregs = COPY $r0
+  %1:gpregs = COPY $r1
+  %2:gpregs = FADD_f32 %0:gpregs, 0, %1:gpregs, 0, 0
+  %3:gpregs = FMUL_f32 %0:gpregs, 0, %1:gpregs, 0, 0
+  $r0 = COPY %2:gpregs
+  $r1 = COPY %3:gpregs
+  PSEUDO_CALL_BLEND_IND_NORET_i32 $blenddescriptor0w1, 0, 0, implicit $r0, implicit $r1
+"""
+        mf = parse_mir(mir)
+        run_machine_scheduler_llvm15(mf)
+        ops = [mi.opcode for mi in mf.blocks[0].instrs]
+        self.assertEqual(ops[-1], "PSEUDO_CALL_BLEND_IND_NORET_i32")
+        # Both physreg $r0/$r1 COPYs should immediately precede the call
+        self.assertEqual(ops[-3], "COPY")
+        self.assertEqual(ops[-2], "COPY")
+
+    def test_valhall_vector_load_order_and_cluster_mutations(self) -> None:
+        """Consecutive memory loads from the same base preserve program order."""
+        mir = """\
+# Machine code for function comp_loads: NoPHIs, TracksLiveness
+bb.0 (%ir-block.0):
+  liveins: $d0
+  %0:gp64regs = COPY $d0
+  %1:gp128regs = LOAD_i128 %0:gp64regs, 0, 0, 0, 0 :: (load (s128))
+  %2:gp128regs = LOAD_i128 %0:gp64regs, 0, 16, 0, 0 :: (load (s128))
+  %3:gpregs = FADD_f32 %1.subreg_0:gp128regs, 0, %2.subreg_0:gp128regs, 0, 0
+  $r0 = COPY %3:gpregs
+  C_EOS implicit $r0
+"""
+        mf = parse_mir(mir)
+        run_machine_scheduler_llvm15(mf)
+        load_vregs = [mi.defs[0].vreg for mi in mf.blocks[0].instrs if mi.opcode == "LOAD_i128"]
+        self.assertEqual(load_vregs, [1, 2])
+
+    def test_should_track_lane_masks_disjoint_subreg_writes(self) -> None:
+        """Disjoint subreg writes on gp128regs schedule cleanly under ShouldTrackLaneMasks=true."""
+        mir = """\
+# Machine code for function frag_lanes: NoPHIs, TracksLiveness
+bb.0 (%ir-block.0):
+  liveins: $r0, $r1, $r2, $r3
+  %0:gpregs = COPY $r0
+  %1:gpregs = COPY $r1
+  %2:gpregs = COPY $r2
+  %3:gpregs = COPY $r3
+  undef %10.subreg_0:gp128regs = FADD_f32 %0:gpregs, 0, %1:gpregs, 0, 0
+  %10.subreg_1:gp128regs = FMUL_f32 %1:gpregs, 0, %2:gpregs, 0, 0
+  %10.subreg_2:gp128regs = FADD_f32 %2:gpregs, 0, %3:gpregs, 0, 0
+  %10.subreg_3:gp128regs = FMUL_f32 %3:gpregs, 0, %0:gpregs, 0, 0
+  $q0 = COPY %10:gp128regs
+  C_EOS implicit $q0
+"""
+        mf = parse_mir(mir)
+        rep = run_machine_scheduler_llvm15(mf)
+        self.assertEqual(len(mf.blocks[0].instrs), 10)
+        self.assertEqual(mf.blocks[0].instrs[-1].opcode, "C_EOS")
+        self.assertGreater(rep.block_max_gp16_pressure[0], 0)
+
+    def test_check_early_and_discard_path_tracker(self) -> None:
+        """DISCARD_f32 and its producer chain are prioritized early ahead of unrelated ALU work."""
+        mir = """\
+# Machine code for function frag_discard: NoPHIs, TracksLiveness
+bb.0 (%ir-block.0):
+  liveins: $r0, $r1, $r2, $r3
+  %0:gpregs = COPY $r0
+  %1:gpregs = COPY $r1
+  %2:gpregs = COPY $r2
+  %3:gpregs = COPY $r3
+  %4:gpregs = FADD_f32 %2:gpregs, 0, %3:gpregs, 0, 0
+  %5:gpregs = FMUL_f32 %4:gpregs, 0, %2:gpregs, 0, 0
+  %6:gpregs = FADD_f32 %5:gpregs, 0, %3:gpregs, 0, 0
+  %7:gpregs = FCMP_f32 %0:gpregs, 0, %1:gpregs, 0, 0
+  DISCARD_f32 %7:gpregs, 0, 0, 0, 0 :: (store (s8) into Dependency)
+  $r0 = COPY %6:gpregs
+  C_EOS implicit $r0
+"""
+        mf = parse_mir(mir)
+        run_machine_scheduler_llvm15(mf, enable_tex_early=True)
+        ops = [mi.opcode for mi in mf.blocks[0].instrs]
+        self.assertLess(ops.index("FCMP_f32"), ops.index("DISCARD_f32"))
+        # DISCARD_f32 should be scheduled before the final unrelated COPY to $r0
+        self.assertLess(ops.index("DISCARD_f32"), len(ops) - 2)
+
+    def test_dynamic_rp_limit_modes(self) -> None:
+        """rp_limit=0 (auto), 64, and 128 all run cleanly and preserve instruction count."""
+        for limit in (0, 64, 128):
+            mf = parse_mir(_SAMPLE_MIR)
+            rep = run_machine_scheduler_llvm15(mf, rp_limit=limit)
+            self.assertEqual(len(mf.blocks[0].instrs), 10)
+            self.assertGreater(rep.block_max_gp16_pressure[0], 0)
+
+    def test_default_schedule_pre_ra_routes_to_pyllvm(self) -> None:
+        """schedule_pre_ra_function uses pyllvm by default and honors PYCMPBE_USE_PYLLVM_SCHED=0."""
+        mf_default = parse_mir(_SAMPLE_MIR)
+        with mock.patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("PYCMPBE_USE_PYLLVM_SCHED", None)
+            os.environ.pop("PYCMPBE_USE_LEGACY_SCHED", None)
+            with mock.patch(
+                "mali_r54p3_cmpbe.pyllvm.run_machine_scheduler_llvm15",
+                wraps=run_machine_scheduler_llvm15,
+            ) as spy:
+                schedule_pre_ra_function(mf_default)
+                self.assertEqual(spy.call_count, 1)
+
+        mf_legacy = parse_mir(_SAMPLE_MIR)
+        with mock.patch.dict(os.environ, {"PYCMPBE_USE_PYLLVM_SCHED": "0"}):
+            with mock.patch(
+                "mali_r54p3_cmpbe.pyllvm.run_machine_scheduler_llvm15",
+                wraps=run_machine_scheduler_llvm15,
+            ) as spy:
+                schedule_pre_ra_function(mf_legacy)
+                self.assertEqual(spy.call_count, 0)
+
+    def test_oracle_cache_parity_floor(self) -> None:
+        """Verify >= 90% exact BB parity on a 20-shader deterministic slice of the oracle cache."""
         cache_dir = Path(__file__).resolve().parent.parent.parent / "artifacts" / "oracle_cache"
-        files = sorted(glob.glob(str(cache_dir / "*ValhallUnspiller.json")))[:5]
+        files = sorted(glob.glob(str(cache_dir / "*_all_ValhallUnspiller.json")))[:20]
         if not files:
             self.skipTest("Warm oracle cache not present")
+        tot_bb = 0
+        exact_bb = 0
         for fp in files:
             with open(fp) as f:
                 d = json.load(f)
-            ris = next(
-                (p["body"] for p in d.get("mir_dumps", []) if p["pass_name"] == "RenameIndependentSubregs"),
-                None,
-            )
-            if not ris:
+            dumps = {p["pass_name"]: p["body"] for p in d.get("mir_dumps", [])}
+            if "RenameIndependentSubregs" not in dumps or "MachineScheduler" not in dumps:
                 continue
-            mf = parse_mir(ris)
+            mf = parse_mir(dumps["RenameIndependentSubregs"])
+            mf_or = parse_mir(dumps["MachineScheduler"])
             self.assertTrue(roundtrip_mir_llvm15(mf), f"roundtrip failed on {fp}")
-            li = run_live_intervals_llvm15(mf)
-            self.assertEqual(len(li.block_max_gp16_pressure), len(mf.blocks))
-            ms = run_machine_scheduler_llvm15(mf)
-            self.assertEqual(len(ms.block_max_gp16_pressure), len(mf.blocks))
+            run_machine_scheduler_llvm15(mf)
+            for bb_p, bb_o in zip(mf.blocks, mf_or.blocks):
+                tot_bb += 1
+                if [m.format().strip() for m in bb_p.instrs] == [m.format().strip() for m in bb_o.instrs]:
+                    exact_bb += 1
+        self.assertGreater(tot_bb, 0)
+        ratio = exact_bb / tot_bb
+        self.assertGreaterEqual(
+            ratio,
+            0.90,
+            f"pyllvm MachineScheduler parity regressed below 90%: {exact_bb}/{tot_bb} ({100*ratio:.2f}%)",
+        )
 
 
 if __name__ == "__main__":

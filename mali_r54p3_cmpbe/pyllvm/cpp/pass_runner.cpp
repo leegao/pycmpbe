@@ -27,10 +27,13 @@
 #include <algorithm>
 #include <cstdlib>
 #include <cstring>
+#include <limits>
 #include <memory>
 #include <mutex>
 #include <sstream>
 #include <string>
+#include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 using namespace llvm;
@@ -38,6 +41,16 @@ using namespace llvm;
 namespace pyllvm {
 
 namespace {
+
+// Exact Valhall cl::opt defaults extracted from libGLES_mali.so ctor 0x24d2804:
+constexpr float kValhallLowRPFactor = 0.4f;          // 0x31697c0
+constexpr unsigned kValhallTexRootFactor = 11u;      // 0x3169960
+constexpr unsigned kValhallTexRegionSizeLimit = 400u;// 0x3169a30
+constexpr unsigned kValhallTexRegLimit = 128u;       // 0x3169b00
+constexpr float kValhallTexRPFactor = 3.0f;          // 0x3169ca0
+constexpr unsigned kValhallTexSingleLatency = 5u;    // 0x3169d70
+constexpr unsigned kValhallLoadLatency = 5u;         // 0x3169e40
+constexpr float kValhallClusterRatioThresh = 0.1f;   // 0x314f070
 
 void ensureLLVMPassesInitialized() {
   static std::once_flag once;
@@ -65,41 +78,350 @@ void setErr(char **err_out, const std::string &msg) {
 }
 
 // ============================================================================
-// Valhall DAG Mutations (matching libGLES_mali.so createValhallMachineScheduler)
+// Valhall DAG Mutations (matching libGLES_mali.so createMachineScheduler 0x1f59ff0)
+// Order:
+//   1. ValhallClusterDAGMutation (0x1f80010)
+//   2. ValhallCallConvClusterDAGMutation (0x1f81110)
+//   3. ValhallVectorLoadOrderDAGMutation (0x1f81420)
+//   4. createCopyConstrainDAGMutation(TII, TRI)
 // ============================================================================
 
-// Clusters COPY instructions that feed/drain physical registers (calling conv)
-// matching ValhallCallConvClusterDAGMutation (0x1f81110).
-class ValhallCallConvClusterDAGMutation final : public ScheduleDAGMutation {
+// 1. ValhallClusterDAGMutation (0x1f80010)
+class ValhallClusterDAGMutation final : public ScheduleDAGMutation {
 public:
+  ValhallClusterDAGMutation(const ValhallInstrInfo *TII,
+                            const ValhallRegisterInfo *TRI)
+      : VTII_(TII), VTRI_(TRI) {}
+
   void apply(ScheduleDAGInstrs *DAG) override {
-    SmallVector<std::pair<SUnit *, SUnit *>, 8> Edges;
+    const unsigned N = static_cast<unsigned>(DAG->SUnits.size());
+    if (N < 4) return;
+
+    // Step 1: Collect backward cone of message-passing / mayStore SUnits and max Depth
+    std::vector<bool> cone(N, false);
+    unsigned max_depth = 0;
+    bool has_msg = false;
+
     for (SUnit &SU : DAG->SUnits) {
+      if (SU.isBoundaryNode()) continue;
       MachineInstr *MI = SU.getInstr();
-      if (!MI || !MI->isCopy()) continue;
-      if (MI->getNumOperands() < 2) continue;
-      const MachineOperand &Dst = MI->getOperand(0);
-      if (!Dst.isReg() || !Dst.getReg().isPhysical()) continue;
-      // Add weak cluster edges from predecessors of physreg COPYs
-      for (const SDep &Pred : SU.Preds) {
-        if (Pred.getKind() == SDep::Data && Pred.getSUnit()) {
-          Edges.push_back({Pred.getSUnit(), &SU});
+      if (!MI) continue;
+      const auto *m = VTII_->getOpcodeMeta(MI->getOpcode());
+      bool is_msg = (m && (m->flags & PYLLVM_OPF_IS_MSG_PASS)) || MI->mayStore();
+      if (!is_msg) continue;
+
+      has_msg = true;
+      unsigned d = SU.getDepth();
+      if (d > max_depth) max_depth = d;
+
+      if (!cone[SU.NodeNum]) {
+        SmallVector<SUnit *, 32> stack;
+        stack.push_back(&SU);
+        cone[SU.NodeNum] = true;
+        while (!stack.empty()) {
+          SUnit *U = stack.pop_back_val();
+          for (const SDep &P : U->Preds) {
+            SUnit *PSU = P.getSUnit();
+            if (PSU && !PSU->isBoundaryNode() && PSU->NodeNum < N &&
+                !cone[PSU->NodeNum]) {
+              cone[PSU->NodeNum] = true;
+              stack.push_back(PSU);
+            }
+          }
         }
       }
     }
-    for (auto &E : Edges) {
-      if (!DAG->IsReachable(E.first, E.second) &&
-          !DAG->IsReachable(E.second, E.first)) {
-        E.second->addPred(SDep(E.first, SDep::Cluster));
+    if (!has_msg) return;
+
+    unsigned cone_size = 0;
+    for (bool b : cone) if (b) ++cone_size;
+    if (cone_size == 0) return;
+    if (static_cast<float>(max_depth) / static_cast<float>(cone_size) >
+        kValhallClusterRatioThresh) {
+      return;
+    }
+
+    const MachineRegisterInfo &MRI = DAG->MF.getRegInfo();
+    auto vregWeight = [&](Register R) -> unsigned {
+      if (!R.isVirtual()) return 0;
+      const TargetRegisterClass *RC = MRI.getRegClassOrNull(R);
+      return RC ? VTRI_->getRegClassHalfregWeight(RC) : 2u;
+    };
+
+    struct Cluster {
+      SmallVector<SUnit *, 4> sus;
+      SmallVector<Register, 8> preds;
+      std::unordered_set<unsigned> pred_set;
+      bool valid = true;
+    };
+    std::vector<Cluster> clusters;
+    std::unordered_map<unsigned, int> vreg_to_cluster;
+
+    for (SUnit &SU : DAG->SUnits) {
+      if (SU.isBoundaryNode() || !cone[SU.NodeNum]) continue;
+      MachineInstr *MI = SU.getInstr();
+      if (!MI || MI->getNumExplicitDefs() != 1) continue;
+      const MachineOperand &Def0 = MI->getOperand(0);
+      if (!Def0.isReg() || !Def0.isDef() || !Def0.getReg().isVirtual()) continue;
+      if (!MRI.hasOneDef(Def0.getReg())) continue;
+
+      if (SU.Preds.empty() || SU.Preds.size() > 3) continue;
+
+      // All predecessors must be Data dependencies on virtual registers
+      SmallVector<Register, 3> dp_regs;
+      bool all_data = true;
+      for (const SDep &P : SU.Preds) {
+        if (P.getKind() != SDep::Data || !Register(P.getReg()).isVirtual()) {
+          all_data = false;
+          break;
+        }
+        dp_regs.push_back(P.getReg());
       }
+      if (!all_data) continue;
+
+      int state = 0;
+      int cid = -1;
+      bool ok = true;
+      for (Register PR : dp_regs) {
+        auto it = vreg_to_cluster.find(PR.id());
+        if (it == vreg_to_cluster.end()) {
+          if (state == 0) state = 1;
+          else if (state != 1) { ok = false; break; }
+        } else {
+          int ec = it->second;
+          if (ec == -1) { ok = false; break; }
+          if (state == 0) { state = 2; cid = ec; }
+          else if (state != 2 || cid != ec) { ok = false; break; }
+        }
+      }
+      if (!ok) continue;
+
+      if (state == 1) {
+        cid = static_cast<int>(clusters.size());
+        clusters.emplace_back();
+      } else if (clusters[cid].sus.size() >= 4) {
+        continue;
+      }
+
+      Cluster &cl = clusters[cid];
+      cl.sus.push_back(&SU);
+      for (Register PR : dp_regs) {
+        if (cl.pred_set.insert(PR.id()).second) {
+          cl.preds.push_back(PR);
+        }
+        vreg_to_cluster[PR.id()] = cid;
+      }
+    }
+
+    if (clusters.empty()) return;
+
+    std::unordered_map<unsigned, int> su_to_cluster;
+    for (int cid = 0; cid < static_cast<int>(clusters.size()); ++cid) {
+      for (SUnit *SU : clusters[cid].sus) {
+        su_to_cluster[SU->NodeNum] = cid;
+      }
+    }
+    // Invalidate clusters whose predecessor vregs are used outside the cluster
+    for (SUnit &SU : DAG->SUnits) {
+      if (SU.isBoundaryNode()) continue;
+      auto sit = su_to_cluster.find(SU.NodeNum);
+      int my_cid = (sit != su_to_cluster.end()) ? sit->second : -1;
+      for (const SDep &P : SU.Preds) {
+        if (P.getKind() != SDep::Data || !Register(P.getReg()).isVirtual()) continue;
+        auto vit = vreg_to_cluster.find(P.getReg());
+        if (vit != vreg_to_cluster.end() && vit->second >= 0 &&
+            vit->second != my_cid) {
+          clusters[vit->second].valid = false;
+        }
+      }
+    }
+
+    // Apply cluster edges for valid clusters where def_w <= pred_w
+    for (const Cluster &cl : clusters) {
+      if (!cl.valid || cl.sus.size() < 2) continue;
+      unsigned def_w = 0, pred_w = 0;
+      for (SUnit *SU : cl.sus) {
+        def_w += vregWeight(SU->getInstr()->getOperand(0).getReg());
+      }
+      for (Register PR : cl.preds) {
+        pred_w += vregWeight(PR);
+      }
+      if (def_w > pred_w) continue;
+
+      bool ok = true;
+      for (size_t idx = 1; idx < cl.sus.size(); ++idx) {
+        SUnit *A = cl.sus[idx - 1];
+        SUnit *B = cl.sus[idx];
+        if (!DAG->addEdge(B, SDep(A, SDep::Cluster))) {
+          ok = false;
+          break;
+        }
+      }
+      if (!ok) continue;
+
+      for (size_t idx = 0; idx + 1 < cl.sus.size(); ++idx) {
+        SUnit *A = cl.sus[idx];
+        SUnit *B = cl.sus[idx + 1];
+        SmallVector<SUnit *, 8> a_succs;
+        for (const SDep &S : A->Succs) {
+          if (S.getSUnit() && !S.getSUnit()->isBoundaryNode() &&
+              S.getSUnit() != B) {
+            a_succs.push_back(S.getSUnit());
+          }
+        }
+        for (SUnit *S : a_succs) {
+          if (!DAG->addEdge(S, SDep(B, SDep::Cluster))) {
+            ok = false;
+            break;
+          }
+        }
+        if (!ok) break;
+      }
+    }
+  }
+
+private:
+  const ValhallInstrInfo *VTII_;
+  const ValhallRegisterInfo *VTRI_;
+};
+
+// 2. ValhallCallConvClusterDAGMutation (0x1f81110)
+// Exact match to valhall_callconv_dag_mut.md:
+//   Case A: COPY with physreg source and 0 preds -> add Cluster edge from COPY to each Succ
+//   Case B: COPY with physreg dest -> for each Order(Barrier) Succ that is Call or Return,
+//           add Cluster edge from COPY to Succ.
+class ValhallCallConvClusterDAGMutation final : public ScheduleDAGMutation {
+public:
+  void apply(ScheduleDAGInstrs *DAG) override {
+    SmallVector<std::pair<SUnit *, SUnit *>, 8> ArgEdges;
+    SmallVector<std::pair<SUnit *, SUnit *>, 8> CallEdges;
+
+    for (SUnit &SU : DAG->SUnits) {
+      if (SU.isBoundaryNode()) continue;
+      MachineInstr *MI = SU.getInstr();
+      if (!MI || !MI->isCopy() || MI->getNumOperands() < 2) continue;
+      const MachineOperand &Dst = MI->getOperand(0);
+      const MachineOperand &Src = MI->getOperand(1);
+
+      // Case A: physreg source (incoming arg COPY) with no preds
+      if (Src.isReg() && Src.getReg().isPhysical() && SU.Preds.empty()) {
+        for (const SDep &Succ : SU.Succs) {
+          if (Succ.getSUnit() && !Succ.getSUnit()->isBoundaryNode()) {
+            ArgEdges.push_back({Succ.getSUnit(), &SU});
+          }
+        }
+      } else if (Dst.isReg() && Dst.getReg().isPhysical()) {
+        // Case B: physreg dest feeding a Call or Return
+        for (const SDep &Succ : SU.Succs) {
+          if (Succ.getKind() != SDep::Order) continue;
+          SUnit *SSU = Succ.getSUnit();
+          if (!SSU || SSU->isBoundaryNode() || !SSU->getInstr()) continue;
+          MachineInstr *SMI = SSU->getInstr();
+          if (SMI->isCall() || SMI->isReturn()) {
+            CallEdges.push_back({SSU, &SU});
+          }
+        }
+      }
+    }
+
+    for (auto &E : CallEdges) {
+      SDep Dep(E.second, SDep::Cluster);
+      E.first->addPred(Dep, /*Required=*/true);
+    }
+    for (auto &E : ArgEdges) {
+      SDep Dep(E.second, SDep::Artificial);
+      Dep.setLatency(1);
+      E.first->addPred(Dep, /*Required=*/true);
     }
   }
 };
 
+// 3. ValhallVectorLoadOrderDAGMutation (0x1f81420)
+// Exact match to valhall_vecload_dag_mut.md:
+//   Groups LOAD_i128 (op 0x2b5) with addrspace 1 and imm offset by their base-pointer
+//   Data predecessor SUnit, sorts each group by imm offset, chains them with Cluster edges,
+//   and chains across groups by first->NodeNum.
+class ValhallVectorLoadOrderDAGMutation final : public ScheduleDAGMutation {
+public:
+  explicit ValhallVectorLoadOrderDAGMutation(const ValhallInstrInfo *TII)
+      : VTII_(TII) {}
+
+  void apply(ScheduleDAGInstrs *DAG) override {
+    std::unordered_map<SUnit *, SmallVector<SUnit *, 4>> Groups;
+    SmallVector<SUnit *, 8> GroupOrder;
+
+    for (SUnit &SU : DAG->SUnits) {
+      if (SU.isBoundaryNode()) continue;
+      MachineInstr *MI = SU.getInstr();
+      if (!MI) continue;
+      const auto *m = VTII_->getOpcodeMeta(MI->getOpcode());
+      if (!m || !(m->flags & PYLLVM_OPF_LOAD_I128)) continue;
+      if (MI->getNumOperands() < 4) continue;
+      if (!MI->getOperand(1).isReg() || !MI->getOperand(3).isImm()) continue;
+      if (!MI->hasOneMemOperand()) continue;
+      if ((*MI->memoperands_begin())->getAddrSpace() != 1) continue;
+
+      Register BaseReg = MI->getOperand(1).getReg();
+      for (const SDep &P : SU.Preds) {
+        if (P.getKind() == SDep::Data && P.getReg() == BaseReg &&
+            P.getSUnit() && !P.getSUnit()->isBoundaryNode()) {
+          auto &vec = Groups[P.getSUnit()];
+          if (vec.empty()) GroupOrder.push_back(P.getSUnit());
+          vec.push_back(&SU);
+          break;
+        }
+      }
+    }
+
+    if (Groups.empty()) return;
+
+    SmallVector<std::pair<SUnit *, SUnit *>, 8> Chains;
+    for (SUnit *BaseSU : GroupOrder) {
+      auto &Loads = Groups[BaseSU];
+      if (Loads.size() <= 1) continue;
+      std::sort(Loads.begin(), Loads.end(), [](SUnit *A, SUnit *B) {
+        int64_t oa = A->getInstr()->getOperand(3).getImm();
+        int64_t ob = B->getInstr()->getOperand(3).getImm();
+        if (oa != ob) return oa < ob;
+        return A->NodeNum < B->NodeNum;
+      });
+      bool ok = true;
+      for (size_t i = 1; i < Loads.size(); ++i) {
+        if (!DAG->addEdge(Loads[i], SDep(Loads[i - 1], SDep::Artificial))) {
+          ok = false;
+          break;
+        }
+      }
+      if (ok) {
+        Chains.push_back({Loads.front(), Loads.back()});
+      }
+    }
+
+    if (Chains.size() > 1) {
+      std::sort(Chains.begin(), Chains.end(),
+                [](const std::pair<SUnit *, SUnit *> &A,
+                   const std::pair<SUnit *, SUnit *> &B) {
+                  return A.first->NodeNum < B.first->NodeNum;
+                });
+      for (size_t i = 0; i + 1 < Chains.size(); ++i) {
+        DAG->addEdge(Chains[i + 1].first,
+                     SDep(Chains[i].second, SDep::Artificial));
+      }
+    }
+  }
+
+private:
+  const ValhallInstrInfo *VTII_;
+};
+
 // ============================================================================
 // ValhallPreRASchedulingStrategy (subclasses llvm::GenericScheduler)
-// Mirrors ValhallPreRASchedulingStrategy::customTryCandidate (0x1fa0290)
-// and MaliPreRASchedulingStrategy::checkEarly (0x1fa05d0).
+// Mirrors:
+//   - ValhallPreRASchedulingStrategy::initialize (0x1f9e1c0)
+//   - ValhallPreRASchedulingStrategy::tryEnableTexScheduler (0x1f9e4e0)
+//   - ValhallPreRASchedulingStrategy::customTryCandidate (0x1fa0290)
+//   - MaliPreRASchedulingStrategy::checkEarly (0x1fa05d0)
+//   - DiscardPathTrackerBase::compareTrackedPaths
 // ============================================================================
 
 class ValhallPreRASchedulingStrategy final : public GenericScheduler {
@@ -107,54 +429,196 @@ public:
   ValhallPreRASchedulingStrategy(const MachineSchedContext *C,
                                  const ValhallInstrInfo *TII,
                                  const ValhallRegisterInfo *TRI,
-                                 uint32_t shader_stage,
-                                 bool enable_tex_early)
+                                 uint32_t shader_stage)
       : GenericScheduler(C),
         VTII_(TII),
         VTRI_(TRI),
-        ShaderStage_(shader_stage),
-        EnableTexEarly_(enable_tex_early) {}
+        ShaderStage_(shader_stage) {}
+
+  void releaseBottomNode(SUnit *SU) override {
+    if (SU->isScheduled)
+      return;
+    // Match libGLES_mali.so SchedBoundary::releaseNode (0x27cc600, LLVM 15.0.0svn):
+    // Mali's LLVM 15.0.0svn does not defer ReadyCycle > CurrCycle to Pending when
+    // MicroOpBufferSize == 0; it pushes directly to Available while preserving
+    // SU->BotReadyCycle for GenericScheduler::tryCandidate Stall checks.
+    SU->isUnbuffered = true;
+    Bot.releaseNode(SU, Bot.getCurrCycle(), false);
+    BotCand.SU = nullptr;
+  }
 
   void initPolicy(MachineBasicBlock::iterator Begin,
                   MachineBasicBlock::iterator End,
                   unsigned NumRegionInstrs) override {
-    RegionPolicy.ShouldTrackPressure = true;
-    RegionPolicy.ShouldTrackLaneMasks = true;
-    RegionPolicy.OnlyTopDown = false;
+    GenericScheduler::initPolicy(Begin, End, NumRegionInstrs);
+    // Exact match to GenericScheduler::initPolicy (0x27cdb10) + no-op
+    // ValhallSubtarget::overrideSchedPolicy (Checkpoint-v132.md):
     RegionPolicy.OnlyBottomUp = true;
+    RegionPolicy.OnlyTopDown = false;
   }
 
   void initialize(ScheduleDAGMI *dag) override {
     GenericScheduler::initialize(dag);
+
+    const unsigned N = static_cast<unsigned>(dag->SUnits.size());
+    TexSchedRank_.clear();
+    DiscardRank_.clear();
+    SubDAGSize_.clear();
+    TexSchedEnabled_ = false;
+    EnableTexEarly_ = true;
+
+    if (N == 0) return;
+
+    // 1. Latency overrides (ValhallPreRASchedulingStrategy::initialize 0x1f9e1c0):
+    //    - TEX_SINGLE* -> 5 cycles
+    //    - LOAD_* (base opcode 0x99) in non-fragment shaders -> 5 cycles
+    for (SUnit &SU : dag->SUnits) {
+      if (SU.isBoundaryNode() || !SU.getInstr()) continue;
+      const auto *m = VTII_->getOpcodeMeta(SU.getInstr()->getOpcode());
+      if (!m) continue;
+      unsigned override_lat = 0;
+      if (m->flags & PYLLVM_OPF_TEX_SINGLE) {
+        override_lat = kValhallTexSingleLatency;
+      } else if ((m->flags & PYLLVM_OPF_BASE_LOAD) && ShaderStage_ != 2) {
+        override_lat = kValhallLoadLatency;
+      }
+      if (override_lat == 0) continue;
+
+      for (SDep &Succ : SU.Succs) {
+        bool match = (Succ.getKind() == SDep::Data) ||
+                     (Succ.getKind() == SDep::Order &&
+                      Succ.getLatency() > 0);
+        if (!match) continue;
+        SUnit *SSU = Succ.getSUnit();
+        if (!SSU) continue;
+        unsigned old_lat = Succ.getLatency();
+        Succ.setLatency(override_lat);
+        // Mirror latency update on matching Pred edge of SSU
+        for (SDep &Pred : SSU->Preds) {
+          if (Pred.getSUnit() == &SU && Pred.getKind() == Succ.getKind() &&
+              Pred.getLatency() == old_lat) {
+            Pred.setLatency(override_lat);
+            break;
+          }
+        }
+        SSU->setDepthDirty();
+        SSU->setHeightDirty();
+      }
+    }
+
+    // 2. tryEnableTexScheduler (0x1f9e4e0)
+    TexSchedEnabled_ = runTryEnableTexScheduler(dag);
+    EnableTexEarly_ = !TexSchedEnabled_;
+
+    // 3. DiscardPathTracker (fragment shaders, ShaderStage_ == 2)
+    constexpr uint32_t kInf = std::numeric_limits<uint32_t>::max();
+    DiscardRank_.assign(N, kInf);
+    if (ShaderStage_ == 2) {
+      uint32_t disc_idx = 0;
+      for (SUnit &SU : dag->SUnits) {
+        if (SU.isBoundaryNode() || !SU.getInstr()) continue;
+        const auto *m = VTII_->getOpcodeMeta(SU.getInstr()->getOpcode());
+        if (!m || !(m->flags & PYLLVM_OPF_DISCARD)) continue;
+        SmallVector<SUnit *, 32> stack;
+        stack.push_back(&SU);
+        while (!stack.empty()) {
+          SUnit *U = stack.pop_back_val();
+          if (U->isBoundaryNode() || U->NodeNum >= N) continue;
+          if (DiscardRank_[U->NodeNum] > disc_idx) {
+            DiscardRank_[U->NodeNum] = disc_idx;
+            for (const SDep &P : U->Preds) {
+              if (P.getSUnit() && !P.getSUnit()->isBoundaryNode() &&
+                  P.getSUnit()->NodeNum < N &&
+                  DiscardRank_[P.getSUnit()->NodeNum] > disc_idx) {
+                stack.push_back(P.getSUnit());
+              }
+            }
+          }
+        }
+        ++disc_idx;
+      }
+    }
+
+    // 4. Precompute SubDAGSize for checkEarly nodes (0x1fa05d0)
+    SubDAGSize_.assign(N, 0u);
+    SmallVector<SUnit *, 8> early_nodes;
+    for (SUnit &SU : dag->SUnits) {
+      if (!SU.isBoundaryNode() && isCheckEarly(&SU)) {
+        early_nodes.push_back(&SU);
+      }
+    }
+    if (early_nodes.size() >= 2) {
+      std::vector<uint32_t> vis(N, 0);
+      uint32_t stamp = 0;
+      for (SUnit *E : early_nodes) {
+        ++stamp;
+        SmallVector<SUnit *, 32> stack;
+        stack.push_back(E);
+        vis[E->NodeNum] = stamp;
+        uint32_t cnt = 0;
+        while (!stack.empty()) {
+          SUnit *U = stack.pop_back_val();
+          ++cnt;
+          for (const SDep &P : U->Preds) {
+            SUnit *PSU = P.getSUnit();
+            if (PSU && !PSU->isBoundaryNode() && PSU->NodeNum < N &&
+                vis[PSU->NodeNum] != stamp) {
+              vis[PSU->NodeNum] = stamp;
+              stack.push_back(PSU);
+            }
+          }
+        }
+        SubDAGSize_[E->NodeNum] = cnt;
+      }
+    }
   }
 
 protected:
   bool isCheckEarly(const SUnit *SU) const {
-    if (!SU || !SU->getInstr()) return false;
+    if (!SU || SU->isBoundaryNode() || !SU->getInstr()) return false;
     const auto *m = VTII_->getOpcodeMeta(SU->getInstr()->getOpcode());
     if (!m) return false;
-    if (m->flags & (PYLLVM_OPF_CHECK_EARLY | PYLLVM_OPF_DISCARD)) return true;
+    if (m->flags & PYLLVM_OPF_CHECK_EARLY) return true;
     if (EnableTexEarly_ && (m->flags & PYLLVM_OPF_TEX_EARLY)) return true;
     return false;
+  }
+
+  static int compareTexSchedRank(uint32_t rank_cand, uint32_t rank_try) {
+    constexpr uint32_t kDefer = 0xFFFFFFFFu;
+    if (rank_cand != 0) {
+      if (rank_try == 0) return (rank_cand == kDefer) ? 1 : 0;
+      if (rank_cand == kDefer) return (rank_try == kDefer) ? 0 : 1;
+      if (rank_try == kDefer) return -1;
+      if (rank_try < rank_cand) return 1;
+      if (rank_cand < rank_try) return -1;
+      return 0;
+    }
+    if (rank_try == kDefer) return -1;
+    return 0;
   }
 
   bool tryCandidate(SchedCandidate &Cand,
                     SchedCandidate &TryCand,
                     SchedBoundary *Zone) const override {
-    // Initialize the candidate if needed (same as GenericScheduler).
     if (!Cand.isValid()) {
       TryCand.Reason = NodeOrder;
       return true;
     }
+    if (!Cand.SU || !TryCand.SU ||
+        Cand.SU->isBoundaryNode() || TryCand.SU->isBoundaryNode()) {
+      return GenericScheduler::tryCandidate(Cand, TryCand, Zone);
+    }
 
-    // Step 1: MaliPreRASchedulingStrategy::checkEarly (0x1fa05d0)
-    // Prefer DISCARD / FAU_STORE (and ATEST / ZS_EMIT when EnableTexEarly)
-    // when scheduling top-down (or defer bottom-up).
-    bool try_early = isCheckEarly(TryCand.SU);
-    bool cand_early = isCheckEarly(Cand.SU);
-    if (try_early != cand_early) {
-      if (Zone && Zone->isTop()) {
-        if (try_early) {
+    const unsigned N = static_cast<unsigned>(DiscardRank_.size());
+    const unsigned c_id = Cand.SU->NodeNum;
+    const unsigned t_id = TryCand.SU->NodeNum;
+
+    // Step 1: DiscardPathTrackerBase::compareTrackedPaths (0x1fa0290 lines 36-44)
+    // In bottom-up scheduling, higher discard_rank (non-discard / later discard)
+    // is scheduled closer to bottom so earlier discard chains move to the top.
+    if (ShaderStage_ == 2 && c_id < N && t_id < N) {
+      if (DiscardRank_[t_id] != DiscardRank_[c_id]) {
+        if (DiscardRank_[t_id] > DiscardRank_[c_id]) {
           TryCand.Reason = NodeOrder;
           return true;
         }
@@ -162,42 +626,276 @@ protected:
       }
     }
 
-    // Step 2: Low-RP Depth override (0x1fa0290)
+    // Step 2: MaliPreRASchedulingStrategy::checkEarly (0x1fa05d0)
+    // In bottom-up scheduling: prefer NON-early over early; if both early,
+    // prefer larger SubDAGSize, then larger Depth.
+    bool try_early = isCheckEarly(TryCand.SU);
+    bool cand_early = isCheckEarly(Cand.SU);
+    if (try_early != cand_early) {
+      if (!try_early) {
+        TryCand.Reason = NodeOrder;
+        return true;
+      }
+      return false;
+    }
+    if (try_early && cand_early && c_id < SubDAGSize_.size() &&
+        t_id < SubDAGSize_.size()) {
+      if (SubDAGSize_[t_id] != SubDAGSize_[c_id]) {
+        if (SubDAGSize_[t_id] > SubDAGSize_[c_id]) {
+          TryCand.Reason = NodeOrder;
+          return true;
+        }
+        return false;
+      }
+      unsigned td = TryCand.SU->getDepth();
+      unsigned cd = Cand.SU->getDepth();
+      if (td != cd) {
+        if (td > cd) {
+          TryCand.Reason = NodeOrder;
+          return true;
+        }
+        return false;
+      }
+    }
+
+    // Step 3: TexSchedRank (0x1fa0290 lines 102-127)
+    if (TexSchedEnabled_ && c_id < TexSchedRank_.size() &&
+        t_id < TexSchedRank_.size()) {
+      int cmp = compareTexSchedRank(TexSchedRank_[c_id], TexSchedRank_[t_id]);
+      if (cmp != 0) {
+        if (cmp > 0) {
+          TryCand.Reason = NodeOrder;
+          return true;
+        }
+        return false;
+      }
+    }
+
+    // Step 4: Low-RP Depth override (0x1fa0290 lines 129-165)
     // When tracking pressure, if CriticalMax increases pressure AND current
-    // pressure <= 40% of PSet 0 limit, break by smaller SU->getDepth().
+    // pressure <= 40% of PSet limit, prefer LARGER SU->getDepth() (bottom-up!).
     if (Zone && DAG->isTrackingPressure() && Cand.RPDelta.CriticalMax.isValid()) {
       unsigned pset_id = Cand.RPDelta.CriticalMax.getPSet();
       unsigned limit = VTRI_->getRegPressureSetLimit(DAG->MF, pset_id);
-      const auto &curr_p = Zone->isTop()
-                               ? DAG->getTopRPTracker().getRegSetPressureAtPos()
-                               : DAG->getBotRPTracker().getRegSetPressureAtPos();
+      const auto &curr_p = DAG->getRegPressure().MaxSetPressure;
       unsigned curr_val = (pset_id < curr_p.size()) ? curr_p[pset_id] : 0;
-      if (static_cast<float>(curr_val) <= 0.4f * static_cast<float>(limit) &&
+      if (static_cast<float>(curr_val) <= kValhallLowRPFactor * static_cast<float>(limit) &&
           Cand.RPDelta.CriticalMax.getUnitInc() > 0) {
-        if (TryCand.SU->getDepth() != Cand.SU->getDepth()) {
-          if (TryCand.SU->getDepth() < Cand.SU->getDepth()) {
-            TryCand.Reason = TopDepthReduce;
-            return true;
-          }
+        unsigned cd = Cand.SU->getDepth();
+        unsigned td = TryCand.SU->getDepth();
+        if (cd < td) {
+          TryCand.Reason = RegCritical;
+          return true;
+        }
+        if (td < cd) {
           return false;
         }
       }
     }
 
-    // Step 3: Fall through to stock upstream LLVM 15 GenericScheduler::tryCandidate!
+    // Step 5: Stock upstream LLVM 15 GenericScheduler::tryCandidate!
     return GenericScheduler::tryCandidate(Cand, TryCand, Zone);
   }
 
 private:
+  bool isTexOrLd(const SUnit *SU) const {
+    if (!SU || SU->isBoundaryNode() || !SU->getInstr()) return false;
+    const auto *m = VTII_->getOpcodeMeta(SU->getInstr()->getOpcode());
+    return m && (m->flags & PYLLVM_OPF_IS_TEX_OR_LD);
+  }
+
+  bool runTryEnableTexScheduler(ScheduleDAGMI *dag) {
+    const unsigned N = static_cast<unsigned>(dag->SUnits.size());
+    if (N == 0) return false;
+
+    // Gate: max_rp >= 128 OR N >= 400
+    unsigned max_rp = 0;
+    if (auto *LiveDAG = static_cast<ScheduleDAGMILive *>(dag)) {
+      const auto &RP = LiveDAG->getRegPressure();
+      if (!RP.MaxSetPressure.empty()) max_rp = RP.MaxSetPressure[0];
+    }
+    if (max_rp < kValhallTexRegLimit && N < kValhallTexRegionSizeLimit) {
+      return false;
+    }
+
+    // 1. Collect ExitRoots
+    SmallVector<SUnit *, 16> exit_roots;
+    for (SUnit &SU : dag->SUnits) {
+      if (SU.isBoundaryNode()) continue;
+      bool has_non_boundary_succ = false;
+      for (const SDep &S : SU.Succs) {
+        if (S.getSUnit() && !S.getSUnit()->isBoundaryNode()) {
+          has_non_boundary_succ = true;
+          break;
+        }
+      }
+      if (!has_non_boundary_succ || (SU.getInstr() && SU.getInstr()->mayStore())) {
+        exit_roots.push_back(&SU);
+      }
+    }
+    if (exit_roots.empty()) return false;
+
+    // 2. Backward DFS for leaf TexRoots
+    std::vector<bool> vis(N, false);
+    SmallVector<SUnit *, 32> stack(exit_roots.begin(), exit_roots.end());
+    SmallVector<SUnit *, 16> cand_roots;
+    while (!stack.empty()) {
+      SUnit *U = stack.pop_back_val();
+      if (U->isBoundaryNode() || U->NodeNum >= N || vis[U->NodeNum]) continue;
+      vis[U->NodeNum] = true;
+      if (isTexOrLd(U)) {
+        cand_roots.push_back(U);
+        continue;
+      }
+      for (const SDep &P : U->Preds) {
+        if (P.getSUnit() && !P.getSUnit()->isBoundaryNode() &&
+            P.getSUnit()->NodeNum < N && !vis[P.getSUnit()->NodeNum]) {
+          stack.push_back(P.getSUnit());
+        }
+      }
+    }
+    if (cand_roots.empty()) return false;
+
+    // Filter out roots whose forward data successors reach another TEX/LD
+    SmallVector<SUnit *, 16> tex_roots;
+    std::vector<uint32_t> fvis(N, 0);
+    uint32_t fstamp = 0;
+    for (SUnit *R : cand_roots) {
+      ++fstamp;
+      SmallVector<SUnit *, 32> fstack;
+      for (const SDep &S : R->Succs) {
+        if (S.getSUnit() && !S.getSUnit()->isBoundaryNode())
+          fstack.push_back(S.getSUnit());
+      }
+      bool reaches_other = false;
+      while (!fstack.empty()) {
+        SUnit *V = fstack.pop_back_val();
+        if (V->NodeNum >= N || fvis[V->NodeNum] == fstamp) continue;
+        fvis[V->NodeNum] = fstamp;
+        if (isTexOrLd(V)) {
+          reaches_other = true;
+          break;
+        }
+        for (const SDep &S : V->Succs) {
+          if (S.getSUnit() && !S.getSUnit()->isBoundaryNode())
+            fstack.push_back(S.getSUnit());
+        }
+      }
+      if (!reaches_other) tex_roots.push_back(R);
+    }
+    if (tex_roots.empty()) return false;
+
+    // 3. Activation check
+    const MachineRegisterInfo &MRI = dag->MF.getRegInfo();
+    unsigned def_h = 0, use_h = 0;
+    for (SUnit *R : tex_roots) {
+      for (const MachineOperand &MO : R->getInstr()->operands()) {
+        if (!MO.isReg() || !MO.getReg().isVirtual()) continue;
+        const TargetRegisterClass *RC = MRI.getRegClassOrNull(MO.getReg());
+        unsigned w = RC ? VTRI_->getRegClassHalfregWeight(RC) : 2u;
+        if (MO.isDef()) def_h += w;
+        else use_h += w;
+      }
+    }
+    if (tex_roots.size() < kValhallTexRootFactor * exit_roots.size() &&
+        !(static_cast<float>(def_h) > kValhallTexRPFactor * static_cast<float>(use_h))) {
+      return false;
+    }
+
+    // 4. Sort TexRoots by (Height, -Depth, -NodeNum)
+    std::sort(tex_roots.begin(), tex_roots.end(), [](SUnit *A, SUnit *B) {
+      unsigned ha = A->getHeight(), hb = B->getHeight();
+      if (ha != hb) return ha < hb;
+      unsigned da = A->getDepth(), db = B->getDepth();
+      if (da != db) return da > db;
+      return A->NodeNum > B->NodeNum;
+    });
+
+    // 5. Populate TexSchedRank
+    TexSchedRank_.assign(N, 0u);
+    const uint32_t num_roots = static_cast<uint32_t>(tex_roots.size());
+    for (uint32_t idx = 0; idx < num_roots; ++idx) {
+      uint32_t r1 = idx + 1;
+      SUnit *R = tex_roots[idx];
+      SmallVector<SUnit *, 32> st;
+      for (const SDep &P : R->Preds) {
+        if (P.getSUnit() && !P.getSUnit()->isBoundaryNode())
+          st.push_back(P.getSUnit());
+      }
+      while (!st.empty()) {
+        SUnit *U = st.pop_back_val();
+        if (U->NodeNum < N && TexSchedRank_[U->NodeNum] == 0) {
+          TexSchedRank_[U->NodeNum] = r1;
+          for (const SDep &P : U->Preds) {
+            if (P.getSUnit() && !P.getSUnit()->isBoundaryNode())
+              st.push_back(P.getSUnit());
+          }
+        }
+      }
+      for (const SDep &S : R->Succs) {
+        if (S.getSUnit() && !S.getSUnit()->isBoundaryNode())
+          st.push_back(S.getSUnit());
+      }
+      while (!st.empty()) {
+        SUnit *U = st.pop_back_val();
+        if (U->NodeNum < N && TexSchedRank_[U->NodeNum] == 0) {
+          TexSchedRank_[U->NodeNum] = r1 + num_roots;
+          for (const SDep &S : U->Succs) {
+            if (S.getSUnit() && !S.getSUnit()->isBoundaryNode())
+              st.push_back(S.getSUnit());
+          }
+        }
+      }
+      TexSchedRank_[R->NodeNum] = r1;
+    }
+
+    for (SUnit *ER : exit_roots) {
+      bool has_succ = false;
+      for (const SDep &S : ER->Succs) {
+        if (S.getSUnit() && !S.getSUnit()->isBoundaryNode()) {
+          has_succ = true;
+          break;
+        }
+      }
+      if (has_succ && ER->NodeNum < N) {
+        TexSchedRank_[ER->NodeNum] = 0xFFFFFFFFu;
+      }
+    }
+    return true;
+  }
+
   const ValhallInstrInfo *VTII_;
   const ValhallRegisterInfo *VTRI_;
   uint32_t ShaderStage_;
-  bool EnableTexEarly_;
+  bool TexSchedEnabled_ = false;
+  bool EnableTexEarly_ = true;
+  std::vector<uint32_t> TexSchedRank_;
+  std::vector<uint32_t> DiscardRank_;
+  std::vector<uint32_t> SubDAGSize_;
 };
 
 // ============================================================================
 // Helper: compute per-block max GP16Regs pressure via real RegPressureTracker
 // ============================================================================
+
+uint32_t computeRegionMaxGP16Pressure(const MachineBasicBlock &MBB,
+                                      MachineBasicBlock::const_iterator RegionBegin,
+                                      MachineBasicBlock::const_iterator RegionEnd,
+                                      const LiveIntervals &LIS,
+                                      const RegisterClassInfo &RCI) {
+  if (RegionBegin == RegionEnd) return 0;
+  IntervalPressure RP;
+  RegPressureTracker Tracker(RP);
+  Tracker.init(MBB.getParent(), &RCI, &LIS, &MBB, RegionEnd,
+               /*TrackLaneMasks=*/true, /*TrackUntiedDefs=*/true);
+  for (auto I = RegionEnd; I != RegionBegin;) {
+    --I;
+    if (I->isDebugInstr()) continue;
+    Tracker.recede();
+  }
+  Tracker.closeTop();
+  return RP.MaxSetPressure.empty() ? 0u : RP.MaxSetPressure[0];
+}
 
 uint32_t computeBlockMaxGP16Pressure(const MachineBasicBlock &MBB,
                                      const LiveIntervals &LIS,
@@ -344,7 +1042,7 @@ public:
     }
 
     // RunMode::MachineScheduler: Real upstream ScheduleDAGMILive +
-    // ValhallPreRASchedulingStrategy + Valhall DAG mutations!
+    // ValhallPreRASchedulingStrategy + exact 4 Valhall DAG mutations in 0x1f59ff0 order!
     MachineSchedContext Ctx;
     Ctx.MF = &MF;
     Ctx.MLI = &MLI;
@@ -357,12 +1055,13 @@ public:
     const auto *TRI = ST.getRegisterInfo();
 
     auto Strategy = std::make_unique<ValhallPreRASchedulingStrategy>(
-        &Ctx, TII, TRI, State->fn->shader_stage,
-        State->fn->enable_tex_early != 0);
+        &Ctx, TII, TRI, State->fn->shader_stage);
 
     ScheduleDAGMILive DAG(&Ctx, std::move(Strategy));
-    DAG.addMutation(createCopyConstrainDAGMutation(TII, TRI));
+    DAG.addMutation(std::make_unique<ValhallClusterDAGMutation>(TII, TRI));
     DAG.addMutation(std::make_unique<ValhallCallConvClusterDAGMutation>());
+    DAG.addMutation(std::make_unique<ValhallVectorLoadOrderDAGMutation>(TII));
+    DAG.addMutation(createCopyConstrainDAGMutation(TII, TRI));
 
     std::vector<uint32_t> block_max_rp;
     block_max_rp.reserve(MF.size());
@@ -404,6 +1103,16 @@ public:
         }
 
         if (NumRegionInstrs > 1) {
+          if (State->fn->rp_limit == 0) {
+            uint32_t reg_rp = computeRegionMaxGP16Pressure(
+                MBB, RegionBegin, RegionEnd, LIS, *Ctx.RegClassInfo);
+            unsigned target_lim = (reg_rp >= 124u) ? 128u : 64u;
+            if (target_lim != TRI->getRPLimit()) {
+              const_cast<ValhallRegisterInfo *>(TRI)->setRPLimit(target_lim);
+              *Ctx.RegClassInfo = RegisterClassInfo();
+              Ctx.RegClassInfo->runOnMachineFunction(MF);
+            }
+          }
           DAG.enterRegion(&MBB, RegionBegin, RegionEnd, NumRegionInstrs);
           DAG.schedule();
           const auto &RP = DAG.getRegPressure();
@@ -454,7 +1163,6 @@ PyLLVMStatus runPipeline(const PyLLVMFunction *fn,
   FunctionType *FTy = FunctionType::get(Type::getVoidTy(Ctx), false);
   Function *F = Function::Create(FTy, Function::ExternalLinkage,
                                  fn->name ? fn->name : "shader", &Mod);
-  // Add an entry IR block so MachineModuleInfo creates the MachineFunction
   BasicBlock::Create(Ctx, "entry", F);
 
   PassSharedState State;

@@ -9,7 +9,6 @@ if the library is missing or the ABI version mismatches.
 from __future__ import annotations
 
 import ctypes
-from dataclasses import dataclass
 from pathlib import Path
 from typing import Optional
 
@@ -60,6 +59,13 @@ PYLLVM_OPF_IS_KILL = 1 << 14
 PYLLVM_OPF_IS_REG_SEQ = 1 << 15
 PYLLVM_OPF_IS_TEX_OR_LD = 1 << 16
 PYLLVM_OPF_IS_MSG_PASS = 1 << 17
+PYLLVM_OPF_CALL = 1 << 18
+PYLLVM_OPF_INDIRECT_BRANCH = 1 << 19
+PYLLVM_OPF_CHEAP_AS_MOVE = 1 << 20
+PYLLVM_OPF_REMATERIALIZABLE = 1 << 21
+PYLLVM_OPF_TEX_SINGLE = 1 << 22
+PYLLVM_OPF_BASE_LOAD = 1 << 23
+PYLLVM_OPF_LOAD_I128 = 1 << 24
 
 
 class PyLLVMError(RuntimeError):
