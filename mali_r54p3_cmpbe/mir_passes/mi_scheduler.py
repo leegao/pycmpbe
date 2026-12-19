@@ -807,11 +807,9 @@ def _schedule_region_pre_ra(
                 m ^= lsb
 
         for v, mask, _is_undef in vdefs:
-            def_mask = (
-                (ALL_LANE_MASK if _is_undef else mask)
-                if track_lane_masks
-                else ALL_LANE_MASK
-            )
+            # v141: Keep exact subreg lane mask for partial undef defs under TrackLaneMasks
+            # so disjoint lanes do not falsely serialize through ALL_LANE_MASK.
+            def_mask = mask if track_lane_masks else ALL_LANE_MASK
             ld = last_lane_def.setdefault(v, {})
             lu = last_lane_uses.setdefault(v, {})
             seen_waw: set[int] = set()
@@ -1138,20 +1136,9 @@ def schedule_pre_ra_function(mf: MachineFunction) -> bool:
         start = 0
         has_phi_prefix = False
         _bb_has_dep = any(_is_dep_store(m) for m in bb.instrs)
-        while start < len(bb.instrs) and (
-            bb.instrs[start].opcode == "PHI"
-            or (
-                not _bb_has_dep
-                and (
-                    bb.instrs[start].opcode in _PINNED_START_OPS
-                    or (
-                        bb.instrs[start].opcode == "COPY"
-                        and len(bb.instrs[start].uses) == 1
-                        and bb.instrs[start].uses[0].kind == "physreg"
-                    )
-                )
-            )
-        ):
+        # v141: Only PHI instructions are pinned at region start; non-PHI ops
+        # (including physreg COPYs and VARYING_MODE_UPDATE) participate in scheduling.
+        while start < len(bb.instrs) and bb.instrs[start].opcode == "PHI":
             if bb.instrs[start].opcode == "PHI":
                 has_phi_prefix = True
             start += 1

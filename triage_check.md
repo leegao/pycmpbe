@@ -1,17 +1,18 @@
 # LIR Early-Exit Divergence Triage (`sweep-200`)
 
-**Total:** 100 | **Runnable:** 100 | **LIR Exact:** 10/100 (10.0%) | **Diffs:** 90 | **Errors:** 0 | **Elapsed:** 193.35s
+**Total:** 100 | **Runnable:** 100 | **LIR Exact:** 10/100 (10.0%) | **Diffs:** 90 | **Errors:** 0 | **Elapsed:** 189.92s
 
 ## First-Divergence Clusters
 
 | Count | Pass (occ) | Signature | Example Shaders |
 | ---: | :--- | :--- | :--- |
-| 15 | `MachineScheduler` (occ=1) | `operand-diff(nnan)` | `d021cfe321515b685122`, `d0fb34a5c15f3160138c`, `d3b66d87e23643b24c3c` |
+| 14 | `MachineScheduler` (occ=1) | `operand-diff(nnan)` | `d021cfe321515b685122`, `d0fb34a5c15f3160138c`, `d4834f07f807b98087dd` |
 | 9 | `MachineScheduler` (occ=1) | `operand-diff(MOV_IMM_i32)` | `d1295a471a5f54c6fd48`, `d2557752eca9c972cf5e`, `d3b3de2cfce30e5a7eea` |
 | 4 | `RegisterCoalescer` (occ=1) | `operand-diff(MOV_IMM_i32)` | `d3e7ef59deb977ccbd6c`, `d4ff409e73047d5c3a20`, `d7d2e24f9273a77896e2` |
 | 3 | `MachineScheduler` (occ=1) | `op-mismatch(LD_PKA_i128 vs nnan)` | `d2195b26a9d5b48b5d85`, `d977c205ebb3d7ba7de3`, `d98ec91cbe451460f744` |
 | 3 | `MachineScheduler` (occ=1) | `op-mismatch(MOV_IMM_i32 vs nnan)` | `d3fcab049d73374cf7b7`, `d8143fc32e3799f0af16`, `da019aec06f0dd062a9f` |
 | 2 | `MachineScheduler` (occ=1) | `line-diff(%8:gpregs = RSHIFT_AND_i32 % vs VARYING_MODE_UPDATE implicit)` | `d114e15c6a32af13c654`, `d7cb057049e3c236bef3` |
+| 2 | `MachineScheduler` (occ=1) | `op-mismatch(CSEL_f32 vs nnan)` | `d3b66d87e23643b24c3c`, `ddf8f19c87b32a9e0f3d` |
 | 2 | `MachineScheduler` (occ=1) | `op-mismatch(LD_VAR_FLAT_IMM_W_f32 vs nnan)` | `d0e74f88005266d62845`, `d38d2dc2f91acf4a2ad3` |
 | 2 | `MachineScheduler` (occ=1) | `op-mismatch(MOV_IMM_i32 vs LEA_ATTR_IMM)` | `d37114312c21d28b4565`, `da91e6b05b31dbd8ad5d` |
 | 2 | `MachineScheduler` (occ=1) | `op-mismatch(nnan vs LD_PKA_i128)` | `d52c8ad5025c1e8477a1`, `d98e1f47fa6b987da933` |
@@ -24,7 +25,6 @@
 | 1 | `MachineCSE` (occ=2) | `line-diff(BRANCH %74:gpregs, 0, %bb.14 vs %288:gpregs = nnan nsz FMA_f)` | `d59ce6746a6e08360aa1` |
 | 1 | `MachineScheduler` (occ=1) | `op-mismatch(CSEL_f32 vs FMUL_f32)` | `d338ddafb18151e6eb6d` |
 | 1 | `MachineScheduler` (occ=1) | `op-mismatch(CSEL_f32 vs LD_PKA_i128)` | `d5acb972ed425d0a1a15` |
-| 1 | `MachineScheduler` (occ=1) | `op-mismatch(CSEL_f32 vs nnan)` | `ddf8f19c87b32a9e0f3d` |
 | 1 | `MachineScheduler` (occ=1) | `op-mismatch(CSEL_f32 vs nuw)` | `d425b9ec2df4bf20a682` |
 | 1 | `MachineScheduler` (occ=1) | `op-mismatch(CSEL_u32 vs FADD_f32)` | `da937411abad2c649265` |
 | 1 | `MachineScheduler` (occ=1) | `op-mismatch(IADD_u32 vs MOV_IMM_i32)` | `d9793c43f9f3f91b989c` |
