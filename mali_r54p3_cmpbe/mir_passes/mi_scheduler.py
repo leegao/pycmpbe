@@ -759,6 +759,9 @@ def _schedule_region_pre_ra(
     instr_phys = [_instr_phys_defs_uses(mi) for mi in instrs]
 
     last_lane_def: dict[int, dict[int, int]] = {}
+    last_undef_def: dict[int, int] = {}
+    last_non_undef_def: dict[int, int] = {}
+    output_waw_edges: set[tuple[int, int]] = set()
     last_lane_uses: dict[int, dict[int, list[int]]] = {}
     last_gp_def: dict[int, int] = {}
     last_gp_uses: dict[int, list[int]] = {}
@@ -794,6 +797,19 @@ def _schedule_region_pre_ra(
                 m ^= lsb
 
         for v, mask, _is_undef in vdefs:
+            # Non-undef partial subreg defs read-modify-write the superreg
+            # initialized by the undef root def (LLVM addVRegDefDeps).
+            if _is_undef:
+                last_undef_def[v] = i
+            elif v in last_undef_def and last_undef_def[v] != i:
+                add_edge(last_undef_def[v], i, 1)
+                # Chain subsequent non-undef partial defs as SDep::Output
+                # (height lat=1 without data-stall in bot_ready_cyc).
+                prev_nu = last_non_undef_def.get(v)
+                if prev_nu is not None and prev_nu != i:
+                    add_edge(prev_nu, i, 1)
+                    output_waw_edges.add((prev_nu, i))
+                last_non_undef_def[v] = i
             ld = last_lane_def.setdefault(v, {})
             lu = last_lane_uses.setdefault(v, {})
             seen_waw: set[int] = set()
@@ -1045,7 +1061,7 @@ def _schedule_region_pre_ra(
         if instrs[best].opcode not in _TRANSIENT_SCHED_OPS:
             curr_cycle += 1
         for p, lat in preds[best].items():
-            ready_at = cyc_before + lat
+            ready_at = cyc_before + (0 if (p, best) in output_waw_edges else lat)
             if ready_at > bot_ready_cyc[p]:
                 bot_ready_cyc[p] = ready_at
             rem_succs[p] -= 1
