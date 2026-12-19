@@ -44,7 +44,8 @@ PyLLVMStatus buildMachineFunction(const PyLLVMFunction &fn,
                                   ValhallTargetMachine &TM,
                                   llvm::MachineFunction &MF,
                                   BuiltMFMapping &mapping,
-                                  std::string &err_msg);
+                                  std::string &err_msg,
+                                  bool preserve_ssa = false);
 
 // Exports the (possibly reordered) MachineFunction into PyLLVMSchedResult (ABI v1 path).
 PyLLVMStatus exportSchedResult(const PyLLVMFunction &fn,

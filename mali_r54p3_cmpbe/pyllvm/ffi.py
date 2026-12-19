@@ -14,6 +14,12 @@ from typing import Optional
 
 PYLLVM_ABI_VERSION = 2
 
+PYLLVM_PASS_DETECT_DEAD_LANES = 1
+PYLLVM_PASS_PROCESS_IMPLICIT_DEFS = 2
+PYLLVM_PASS_UNREACHABLE_MBB_ELIM = 3
+PYLLVM_PASS_PHI_ELIMINATION = 4
+PYLLVM_PASS_TWO_ADDRESS_INSTRUCTION = 5
+
 _REPO_ROOT = Path(__file__).resolve().parents[2]
 _CMAKE_SO_PATH = _REPO_ROOT / "build" / "libpyllvm15.so"
 _LEGACY_CPP_SO_PATH = Path(__file__).resolve().parent / "cpp" / "libpyllvm15.so"
@@ -378,6 +384,14 @@ def load_lib(so_path: Optional[Path] = None) -> ctypes.CDLL:
         ctypes.POINTER(ctypes.c_void_p),
     ]
     lib.pyllvm_run_regalloc.restype = ctypes.c_int
+
+    lib.pyllvm_run_codegen_pass.argtypes = [
+        ctypes.POINTER(C_PyLLVMFunction),
+        ctypes.c_uint32,
+        ctypes.POINTER(C_PyLLVMMIRResult),
+        ctypes.POINTER(ctypes.c_void_p),
+    ]
+    lib.pyllvm_run_codegen_pass.restype = ctypes.c_int
 
     lib.pyllvm_free_sched_result.argtypes = [ctypes.POINTER(C_PyLLVMSchedResult)]
     lib.pyllvm_free_sched_result.restype = None

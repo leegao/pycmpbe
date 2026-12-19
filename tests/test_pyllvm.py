@@ -10,7 +10,7 @@ import unittest
 from unittest import mock
 
 from mali_r54p3_cmpbe.mir_passes.mi_scheduler import schedule_pre_ra_function
-from mali_r54p3_cmpbe.mir_passes.mir_ir import parse_mir
+from mali_r54p3_cmpbe.mir_passes.mir_ir import format_mir, parse_mir
 from mali_r54p3_cmpbe.pyllvm import (
     PYLLVM_ABI_VERSION,
     PyLLVMError,
@@ -559,13 +559,12 @@ class TestPyLLVMMilestoneCAndD(unittest.TestCase):
                 out_ra, changed_ra = run_ra_greedy(_SAMPLE_MIR)
                 self.assertTrue(changed_ra)
                 self.assertEqual(spy.call_count, 1)
-                self.assertIn("NoVRegs", parse_mir(out_ra).properties)
+                self.assertNotIn("NoVRegs", parse_mir(out_ra).properties)
                 out_vrw, changed_vrw = run_virt_reg_rewriter(out_ra)
-                self.assertFalse(changed_vrw)
-                self.assertEqual(out_vrw, out_ra)
+                self.assertTrue(changed_vrw)
+                self.assertNotIn("NoVRegs", parse_mir(out_vrw).properties)
                 out_ssc, changed_ssc = run_stack_slot_coloring(out_vrw)
-                self.assertFalse(changed_ssc)
-                self.assertEqual(out_ssc, out_ra)
+                self.assertIn("NoVRegs", parse_mir(out_ssc).properties)
 
         with mock.patch.dict(os.environ, {}, clear=False):
             os.environ.pop("PYCMPBE_USE_PYLLVM_RA", None)
@@ -575,6 +574,110 @@ class TestPyLLVMMilestoneCAndD(unittest.TestCase):
             ) as spy:
                 run_ra_greedy(_SAMPLE_MIR)
                 self.assertEqual(spy.call_count, 0)
+
+
+
+
+class TestPyLLVMMilestoneE(unittest.TestCase):
+    def setUp(self) -> None:
+        from mali_r54p3_cmpbe.pyllvm.ffi import load_lib
+        try:
+            load_lib()
+        except Exception:
+            self.skipTest("libpyllvm15.so not built")
+
+    def test_detect_dead_lanes_and_process_implicit_defs_exact(self) -> None:
+        from mali_r54p3_cmpbe.pyllvm.passes import (
+            run_detect_dead_lanes_llvm15,
+            run_process_implicit_defs_llvm15,
+        )
+
+        mir = (
+            "# Machine code for function __start: IsSSA, TracksLiveness\n"
+            "bb.0 (%ir-block.0):\n"
+            "  %0:gpregs = IMPLICIT_DEF\n"
+            "  %1:gpregs = MOV_IMM_i32 1065353216, 0, 0\n"
+            "  %2:gp64regs = REG_SEQUENCE %1:gpregs, %subreg.subreg_0, %0:gpregs, %subreg.subreg_1\n"
+            "  C_EOS implicit %2:gp64regs\n"
+            "# End machine code for function __start.\n"
+        )
+        mf1 = run_detect_dead_lanes_llvm15(parse_mir(mir), verify=True)
+        txt1 = format_mir(mf1)
+        self.assertIn("undef %0:gpregs", txt1)
+        mf2 = run_process_implicit_defs_llvm15(mf1, verify=True)
+        txt2 = format_mir(mf2)
+        self.assertNotIn("IMPLICIT_DEF", txt2)
+
+    def test_two_address_instruction_lowers_reg_sequence(self) -> None:
+        from mali_r54p3_cmpbe.pyllvm.passes import run_two_address_instruction_llvm15
+
+        mir = (
+            "# Machine code for function __start: NoPHIs, TracksLiveness\n"
+            "bb.0 (%ir-block.0):\n"
+            "  %0:gpregs = MOV_IMM_i32 1065353216, 0, 0\n"
+            "  %1:gpregs = MOV_IMM_i32 0, 0, 0\n"
+            "  %2:gp64regs = REG_SEQUENCE %0:gpregs, %subreg.subreg_0, %1:gpregs, %subreg.subreg_1\n"
+            "  C_EOS implicit %2:gp64regs\n"
+            "# End machine code for function __start.\n"
+        )
+        mf_out = run_two_address_instruction_llvm15(parse_mir(mir), verify=True)
+        txt = format_mir(mf_out)
+        self.assertIn("TiedOpsRewritten", mf_out.properties)
+        self.assertNotIn("REG_SEQUENCE", txt)
+        self.assertIn("undef %2.subreg_0:gp64regs = COPY %0:gpregs", txt)
+        self.assertIn("%2.subreg_1:gp64regs = COPY %1:gpregs", txt)
+
+    def test_phi_elimination_and_unreachable_mbb_verify(self) -> None:
+        from mali_r54p3_cmpbe.pyllvm.passes import (
+            run_phi_elimination_llvm15,
+            run_unreachable_mbb_elim_llvm15,
+        )
+
+        cache_dir = Path(__file__).resolve().parents[2] / "artifacts" / "oracle_cache"
+        matches = sorted(cache_dir.glob("0305e591a16351ab*_all_ValhallUnspiller.json"))
+        if not matches:
+            self.skipTest("Oracle cache shader 0305e591a16351ab not present")
+        dumps = json.loads(matches[0].read_text()).get("mir_dumps", [])
+        idx_u = next(i for i, d in enumerate(dumps) if d["pass_name"] == "UnreachableMachineBlockElim")
+        mf_u = run_unreachable_mbb_elim_llvm15(parse_mir(dumps[idx_u - 1]["body"]), verify=True)
+        self.assertGreater(len(mf_u.blocks), 1)
+        idx_p = next(i for i, d in enumerate(dumps) if d["pass_name"] == "PHIElimination")
+        mf_p = run_phi_elimination_llvm15(parse_mir(dumps[idx_p - 1]["body"]), verify=True)
+        self.assertIn("NoPHIs", mf_p.properties)
+        self.assertNotIn("= PHI ", format_mir(mf_p))
+
+    def test_regalloc_livein_natural_sort_and_lane_masks(self) -> None:
+        from mali_r54p3_cmpbe.pyllvm.passes import run_regalloc_llvm15
+
+        mir = (
+            "# Machine code for function __start: NoPHIs, TracksLiveness, TiedOpsRewritten\n"
+            "Function Live Ins: $r60 in %0\n"
+            "bb.0 (%ir-block.0):\n"
+            "  successors: %bb.1(0x80000000); %bb.1(100.00%)\n"
+            "  liveins: $r60\n"
+            "  %0:gpregs = COPY $r60\n"
+            "  %1:gpregs = MOV_IMM_i32 1065353216, 0, 0\n"
+            "  undef %2.subreg_0:gp64regs = COPY %1:gpregs\n"
+            "bb.1 (%ir-block.1):\n"
+            "; predecessors: %bb.0\n"
+            "  %3:gpregs = FADD_f32 %0:gpregs, 0, %2.subreg_0:gp64regs, 0, 0\n"
+            "  C_EOS implicit %3:gpregs\n"
+            "# End machine code for function __start.\n"
+        )
+        mf_out = run_regalloc_llvm15(parse_mir(mir), verify=True)
+        bb1_liveins = mf_out.blocks[1].liveins
+        self.assertTrue(any(":0x" in li for li in bb1_liveins), f"Expected lane mask in {bb1_liveins}")
+        # Natural sort check: numeric index ordering within same register prefix
+        by_pfx: dict[str, list[int]] = {}
+        for li in bb1_liveins:
+            name = li.split(":", 1)[0].lstrip("$")
+            i = 0
+            while i < len(name) and not name[i].isdigit():
+                i += 1
+            if i < len(name) and name[i:].isdigit():
+                by_pfx.setdefault(name[:i], []).append(int(name[i:]))
+        for nums in by_pfx.values():
+            self.assertEqual(nums, sorted(nums))
 
 
 if __name__ == "__main__":

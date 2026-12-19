@@ -11,6 +11,11 @@ from mali_r54p3_cmpbe.pyllvm.ffi import (
     C_PyLLVMMIRResult,
     C_PyLLVMSchedResult,
     PYLLVM_OK,
+    PYLLVM_PASS_DETECT_DEAD_LANES,
+    PYLLVM_PASS_PHI_ELIMINATION,
+    PYLLVM_PASS_PROCESS_IMPLICIT_DEFS,
+    PYLLVM_PASS_TWO_ADDRESS_INSTRUCTION,
+    PYLLVM_PASS_UNREACHABLE_MBB_ELIM,
     PyLLVMError,
     _consume_err,
     load_lib,
@@ -199,13 +204,103 @@ def run_regalloc_llvm15(
         if rc != PYLLVM_OK:
             raise PyLLVMError(rc, _consume_err(lib, err))
         mf_out = decode_machine_function(mf, encoded, res)
+        # VirtRegRewriter strips virtual-register bindings (` in %N`) from Function Live Ins.
+        if mf_out.live_ins:
+            mf_out.live_ins = [
+                (li[0], None) if isinstance(li, tuple) else (li.split(" in ", 1)[0].strip() if " in " in li else li)
+                for li in mf_out.live_ins
+            ]
+        # LLVM TableGen assigns MCRegister IDs in alphabetical-prefix, numeric-index
+        # order (e.g., $h123 < $q2 < $r7 < $r60), so sortUniqueLiveIns sorts naturally.
+        def _livein_sort_key(entry: str) -> tuple[str, int, str]:
+            name = entry.split(":", 1)[0].lstrip("$")
+            i = 0
+            while i < len(name) and not name[i].isdigit():
+                i += 1
+            pfx = name[:i]
+            num = int(name[i:]) if i < len(name) and name[i:].isdigit() else -1
+            return (pfx, num, name)
+
+        for bb in mf_out.blocks:
+            if bb.liveins:
+                bb.liveins = sorted(bb.liveins, key=_livein_sort_key)
+        # VirtRegRewriter adds TracksDebugUserValues and StackSlotColoring finalizes NoVRegs.
         props = [prop.strip() for prop in mf_out.properties.split(",") if prop.strip()]
         if "NoVRegs" not in props:
             if "TracksLiveness" in props:
                 props.insert(props.index("TracksLiveness") + 1, "NoVRegs")
             else:
                 props.append("NoVRegs")
-            mf_out.properties = ", ".join(props)
+        if "TracksDebugUserValues" not in props:
+            props.append("TracksDebugUserValues")
+        mf_out.properties = ", ".join(props)
         return mf_out
     finally:
         lib.pyllvm_free_mir_result(ctypes.byref(res))
+
+
+def _run_codegen_pass_llvm15(
+    mf: MachineFunction, pass_id: int, *, verify: bool = False
+) -> MachineFunction:
+    lib = load_lib()
+    encoded = encode_machine_function(mf, rp_limit=128, verify=verify)
+    res = C_PyLLVMMIRResult()
+    err = ctypes.c_void_p(0)
+    try:
+        rc = lib.pyllvm_run_codegen_pass(
+            ctypes.byref(encoded.c_func),
+            ctypes.c_uint32(pass_id),
+            ctypes.byref(res),
+            ctypes.byref(err),
+        )
+        if rc != PYLLVM_OK:
+            raise PyLLVMError(rc, _consume_err(lib, err))
+        return decode_machine_function(mf, encoded, res)
+    finally:
+        lib.pyllvm_free_mir_result(ctypes.byref(res))
+
+
+def run_detect_dead_lanes_llvm15(
+    mf: MachineFunction, *, verify: bool = False
+) -> MachineFunction:
+    """Run upstream LLVM 15 DetectDeadLanes pass on ``mf``."""
+    return _run_codegen_pass_llvm15(mf, PYLLVM_PASS_DETECT_DEAD_LANES, verify=verify)
+
+
+def run_process_implicit_defs_llvm15(
+    mf: MachineFunction, *, verify: bool = False
+) -> MachineFunction:
+    """Run upstream LLVM 15 ProcessImplicitDefs pass on ``mf``."""
+    return _run_codegen_pass_llvm15(mf, PYLLVM_PASS_PROCESS_IMPLICIT_DEFS, verify=verify)
+
+
+def run_unreachable_mbb_elim_llvm15(
+    mf: MachineFunction, *, verify: bool = False
+) -> MachineFunction:
+    """Run upstream LLVM 15 UnreachableMachineBlockElim pass on ``mf``."""
+    return _run_codegen_pass_llvm15(mf, PYLLVM_PASS_UNREACHABLE_MBB_ELIM, verify=verify)
+
+
+def run_phi_elimination_llvm15(
+    mf: MachineFunction, *, verify: bool = False
+) -> MachineFunction:
+    """Run upstream LLVM 15 PHIElimination pass on ``mf``."""
+    mf_out = _run_codegen_pass_llvm15(mf, PYLLVM_PASS_PHI_ELIMINATION, verify=verify)
+    props = [prop.strip() for prop in mf_out.properties.split(",") if prop.strip()]
+    props = [prop for prop in props if prop != "IsSSA"]
+    if "NoPHIs" not in props:
+        props.insert(0, "NoPHIs")
+    mf_out.properties = ", ".join(props)
+    return mf_out
+
+
+def run_two_address_instruction_llvm15(
+    mf: MachineFunction, *, verify: bool = False
+) -> MachineFunction:
+    """Run upstream LLVM 15 TwoAddressInstructionPass on ``mf``."""
+    mf_out = _run_codegen_pass_llvm15(mf, PYLLVM_PASS_TWO_ADDRESS_INSTRUCTION, verify=verify)
+    props = [prop.strip() for prop in mf_out.properties.split(",") if prop.strip()]
+    if "TiedOpsRewritten" not in props:
+        props.append("TiedOpsRewritten")
+    mf_out.properties = ", ".join(props)
+    return mf_out

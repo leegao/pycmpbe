@@ -1631,6 +1631,14 @@ def _compute_post_sched_slots(mf: MachineFunction, pre_sched_slot: dict[int, int
 def run_detect_dead_lanes(mir_text: str) -> tuple[str, bool]:
     """`DetectDeadLanes` (`0x26b8c40`): mark `IMPLICIT_DEF`-defined REG_SEQUENCE lanes as `undef`."""
     mf = parse_mir(mir_text)
+    if os.environ.get("PYCMPBE_USE_PYLLVM_PRE_RA_CLEANUP", "1").strip().lower() not in ("0", "false", "no", "off"):
+        try:
+            from mali_r54p3_cmpbe.pyllvm.passes import run_detect_dead_lanes_llvm15
+            mf_out = run_detect_dead_lanes_llvm15(mf)
+            out_text = format_mir(mf_out)
+            return out_text, (out_text != mir_text)
+        except Exception:
+            pass
     imp_vregs: set[int] = set()
     for bb in mf.blocks:
         for mi in bb.instrs:
@@ -1652,6 +1660,14 @@ def run_detect_dead_lanes(mir_text: str) -> tuple[str, bool]:
 def run_process_implicit_defs(mir_text: str) -> tuple[str, bool]:
     """`ProcessImplicitDefs` (`0x2810240`): erase `IMPLICIT_DEF` instructions whose uses are all `undef`."""
     mf = parse_mir(mir_text)
+    if os.environ.get("PYCMPBE_USE_PYLLVM_PRE_RA_CLEANUP", "1").strip().lower() not in ("0", "false", "no", "off"):
+        try:
+            from mali_r54p3_cmpbe.pyllvm.passes import run_process_implicit_defs_llvm15
+            mf_out = run_process_implicit_defs_llvm15(mf)
+            out_text = format_mir(mf_out)
+            return out_text, (out_text != mir_text)
+        except Exception:
+            pass
     live_uses: set[int] = set()
     for bb in mf.blocks:
         for mi in bb.instrs:
@@ -1741,6 +1757,17 @@ def run_two_address_instruction_pass(mir_text: str) -> tuple[str, bool]:
     mf = parse_mir(mir_text)
     if "TiedOpsRewritten" in mf.properties:
         return mir_text, False
+    if os.environ.get("PYCMPBE_USE_PYLLVM_PRE_RA_CLEANUP", "1").strip().lower() not in ("0", "false", "no", "off"):
+        try:
+            from mali_r54p3_cmpbe.pyllvm.passes import run_two_address_instruction_llvm15
+            mf_out = run_two_address_instruction_llvm15(mf)
+            out_text = format_mir(mf_out)
+            prev_phi = _PHI_COPY_COUNT_CACHE.get(hash(mir_text))
+            if prev_phi is not None:
+                _PHI_COPY_COUNT_CACHE[hash(out_text)] = prev_phi
+            return out_text, (out_text != mir_text)
+        except Exception:
+            pass
     changed = False
     for bb in mf.blocks:
         new_ins: list[MachineInstr] = []
@@ -5133,7 +5160,17 @@ def run_ra_greedy(mir_text: str) -> tuple[str, bool]:
         from mali_r54p3_cmpbe.pyllvm.passes import run_regalloc_llvm15
         verify = os.environ.get("PYCMPBE_PYLLVM_VERIFY", "1") != "0"
         mf_out = run_regalloc_llvm15(mf, verify=verify)
-        return format_mir(mf_out), True
+        # Emit VirtRegRewriter view (without NoVRegs) on run_virt_reg_rewriter, then
+        # StackSlotColoring view (with NoVRegs) on run_stack_slot_coloring.
+        if "TracksDebugUserValues" not in mf.properties:
+            mf.properties = (
+                f"{mf.properties}, TracksDebugUserValues"
+                if mf.properties
+                else "TracksDebugUserValues"
+            )
+        ra_out = format_mir(mf)
+        _RAGREEDY_STATE_CACHE[hash(ra_out)] = ("__PYLLVM_RA__", mf_out)
+        return ra_out, True
     h_in = hash(mir_text)
     state = _run_greedy_ra_core(
         mf,
@@ -5160,6 +5197,12 @@ def run_virt_reg_rewriter(mir_text: str) -> tuple[str, bool]:
     if "NoVRegs" in mf.properties:
         return mir_text, False
     state = _RAGREEDY_STATE_CACHE.pop(hash(mir_text), None)
+    if isinstance(state, tuple) and len(state) == 2 and state[0] == "__PYLLVM_RA__":
+        mf_pyllvm = state[1]
+        # VirtRegRewriter output does not yet have NoVRegs (added by StackSlotColoring).
+        props = [p.strip() for p in mf_pyllvm.properties.split(",") if p.strip() and p.strip() != "NoVRegs"]
+        mf_pyllvm.properties = ", ".join(props)
+        return format_mir(mf_pyllvm), True
     if state is None:
         state = _run_greedy_ra_core(mf, run_phi_elim=False, run_sched=False)
     vreg_to_phys, spilled_vregs, reg_seqs, coalesced_reg_seqs, implicit_defs = state

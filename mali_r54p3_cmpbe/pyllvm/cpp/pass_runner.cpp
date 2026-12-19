@@ -996,12 +996,14 @@ enum class RunMode {
   RegisterCoalescer,
   RenameIndependentSubregs,
   RegAlloc,
+  CodeGenPass,
 };
 
 struct PassSharedState {
   const PyLLVMFunction *fn = nullptr;
   ValhallTargetMachine *TM = nullptr;
   RunMode mode = RunMode::RoundTrip;
+  uint32_t codegen_pass_id = 0;
 
   BuiltMFMapping mapping;
   PyLLVMStatus status = PYLLVM_OK;
@@ -1027,8 +1029,15 @@ public:
   }
 
   bool runOnMachineFunction(MachineFunction &MF) override {
+    bool preserve_ssa =
+        (State->mode == RunMode::CodeGenPass &&
+         (State->codegen_pass_id == PYLLVM_PASS_DETECT_DEAD_LANES ||
+          State->codegen_pass_id == PYLLVM_PASS_PROCESS_IMPLICIT_DEFS ||
+          State->codegen_pass_id == PYLLVM_PASS_UNREACHABLE_MBB_ELIM ||
+          State->codegen_pass_id == PYLLVM_PASS_PHI_ELIMINATION));
     State->status = buildMachineFunction(*State->fn, *State->TM, MF,
-                                         State->mapping, State->err_msg);
+                                         State->mapping, State->err_msg,
+                                         preserve_ssa);
     if (State->status != PYLLVM_OK && MF.empty()) {
       // Prevent downstream MachineDominatorTree / LiveIntervals from dereferencing
       // an empty MachineFunction before PyLLVMExecutePass aborts on State->status.
@@ -1080,7 +1089,8 @@ public:
     if (State->mode == RunMode::ExportRoundTrip ||
         State->mode == RunMode::RegisterCoalescer ||
         State->mode == RunMode::RenameIndependentSubregs ||
-        State->mode == RunMode::RegAlloc) {
+        State->mode == RunMode::RegAlloc ||
+        State->mode == RunMode::CodeGenPass) {
       if (State->fn->verify && !MF.verify(this, "pyllvm MachineVerifier", /*AbortOnError=*/false)) {
         State->status = PYLLVM_ERR_VERIFIER;
         State->err_msg = "MachineVerifier failed after pass execution";
@@ -1249,7 +1259,8 @@ PyLLVMStatus runPipeline(const PyLLVMFunction *fn,
                          PyLLVMSchedResult *sched_out,
                          PyLLVMLiveInfoResult *live_out,
                          PyLLVMMIRResult *mir_out,
-                         char **err_out) {
+                         char **err_out,
+                         uint32_t codegen_pass_id = 0) {
   if (!fn) {
     setErr(err_out, "PyLLVMFunction pointer is null");
     return PYLLVM_ERR_INVALID_INPUT;
@@ -1266,7 +1277,8 @@ PyLLVMStatus runPipeline(const PyLLVMFunction *fn,
 
   LLVMContext Ctx;
   Module Mod("pyllvm_module", Ctx);
-  ValhallTargetMachine TM(fn->rp_limit ? fn->rp_limit : 128);
+  const bool enable_alloc_prio = (fn->shader_stage == 0);
+  ValhallTargetMachine TM(fn->rp_limit ? fn->rp_limit : 128, enable_alloc_prio);
   Mod.setDataLayout(TM.createDataLayout());
 
   FunctionType *FTy = FunctionType::get(Type::getVoidTy(Ctx), false);
@@ -1278,6 +1290,7 @@ PyLLVMStatus runPipeline(const PyLLVMFunction *fn,
   State.fn = fn;
   State.TM = &TM;
   State.mode = mode;
+  State.codegen_pass_id = codegen_pass_id;
   State.sched_out = sched_out;
   State.live_out = live_out;
   State.mir_out = mir_out;
@@ -1308,6 +1321,30 @@ PyLLVMStatus runPipeline(const PyLLVMFunction *fn,
     PM.add(createVirtRegRewriter(/*ClearVirtRegs=*/true));
     const PassInfo *SSC = PassRegistry::getPassRegistry()->getPassInfo(&StackSlotColoringID);
     if (SSC) PM.add(SSC->createPass());
+  } else if (mode == RunMode::CodeGenPass) {
+    const void *pid = nullptr;
+    const char *pname = "unknown";
+    switch (codegen_pass_id) {
+      case PYLLVM_PASS_DETECT_DEAD_LANES:
+        pid = &DetectDeadLanesID; pname = "DetectDeadLanes"; break;
+      case PYLLVM_PASS_PROCESS_IMPLICIT_DEFS:
+        pid = &ProcessImplicitDefsID; pname = "ProcessImplicitDefs"; break;
+      case PYLLVM_PASS_UNREACHABLE_MBB_ELIM:
+        pid = &UnreachableMachineBlockElimID; pname = "UnreachableMachineBlockElim"; break;
+      case PYLLVM_PASS_PHI_ELIMINATION:
+        pid = &PHIEliminationID; pname = "PHIElimination"; break;
+      case PYLLVM_PASS_TWO_ADDRESS_INSTRUCTION:
+        pid = &TwoAddressInstructionPassID; pname = "TwoAddressInstructionPass"; break;
+      default:
+        setErr(err_out, "Unknown PyLLVMCodeGenPass ID");
+        return PYLLVM_ERR_INVALID_INPUT;
+    }
+    const PassInfo *PI = PassRegistry::getPassRegistry()->getPassInfo(pid);
+    if (!PI) {
+      setErr(err_out, std::string("LLVM pass not registered: ") + pname);
+      return PYLLVM_ERR_INTERNAL;
+    }
+    PM.add(PI->createPass());
   }
   PM.add(new PyLLVMExecutePass(&State));
   PM.run(Mod);
@@ -1432,6 +1469,18 @@ int pyllvm_run_regalloc(const PyLLVMFunction *fn,
   }
   return pyllvm::runPipeline(fn, pyllvm::RunMode::RegAlloc, nullptr,
                              nullptr, out, err_out);
+}
+
+int pyllvm_run_codegen_pass(const PyLLVMFunction *fn,
+                            uint32_t pass_id,
+                            PyLLVMMIRResult *out,
+                            char **err_out) {
+  if (!out) {
+    pyllvm::setErr(err_out, "PyLLVMMIRResult out pointer is null");
+    return PYLLVM_ERR_INVALID_INPUT;
+  }
+  return pyllvm::runPipeline(fn, pyllvm::RunMode::CodeGenPass, nullptr,
+                             nullptr, out, err_out, pass_id);
 }
 
 void pyllvm_free_sched_result(PyLLVMSchedResult *res) {

@@ -52,7 +52,8 @@ PyLLVMStatus buildMachineFunction(const PyLLVMFunction &fn,
                                   ValhallTargetMachine &TM,
                                   MachineFunction &MF,
                                   BuiltMFMapping &mapping,
-                                  std::string &err_msg) {
+                                  std::string &err_msg,
+                                  bool preserve_ssa) {
   if (!fn.blocks && fn.num_blocks > 0) {
     err_msg = "PyLLVMFunction.blocks is null with num_blocks > 0";
     return PYLLVM_ERR_INVALID_INPUT;
@@ -282,8 +283,21 @@ PyLLVMStatus buildMachineFunction(const PyLLVMFunction &fn,
           }
           case PYLLVM_OP_RAW:
           default: {
+            const char *raw_name = op.name ? op.name : "";
+            bool is_generic_subreg_op =
+                (llvm_op == TargetOpcode::REG_SEQUENCE ||
+                 llvm_op == TargetOpcode::INSERT_SUBREG ||
+                 llvm_op == TargetOpcode::EXTRACT_SUBREG ||
+                 llvm_op == TargetOpcode::SUBREG_TO_REG);
+            if (is_generic_subreg_op && std::strncmp(raw_name, "%subreg.", 8) == 0) {
+              unsigned sidx = TRI->lookupSubReg(raw_name + 8);
+              if (sidx != 0) {
+                MIB.addImm(static_cast<int64_t>(sidx));
+                break;
+              }
+            }
             int raw_idx = static_cast<int>(mapping.raw_texts.size());
-            mapping.raw_texts.emplace_back(op.name ? op.name : "");
+            mapping.raw_texts.emplace_back(raw_name);
             MIB.addTargetIndex(raw_idx);
             break;
           }
@@ -373,9 +387,11 @@ PyLLVMStatus buildMachineFunction(const PyLLVMFunction &fn,
   if (!has_phi) {
     MF.getProperties().set(MachineFunctionProperties::Property::NoPHIs);
   }
-  MF.getProperties().set(MachineFunctionProperties::Property::IsSSA);
-  // Post-PHIElimination / TwoAddress MIR is no longer SSA; clear IsSSA
-  MF.getProperties().reset(MachineFunctionProperties::Property::IsSSA);
+  if (preserve_ssa) {
+    MF.getProperties().set(MachineFunctionProperties::Property::IsSSA);
+  } else {
+    MF.getProperties().reset(MachineFunctionProperties::Property::IsSSA);
+  }
   MRI.freezeReservedRegs(MF);
 
   return PYLLVM_OK;
@@ -603,6 +619,12 @@ PyLLVMStatus exportMachineFunction(const PyLLVMFunction &fn,
     for (const auto &LI : MBB.liveins()) {
       std::string pname = TRI->getPhysRegName(LI.PhysReg);
       if (!pname.empty()) {
+        if (!LI.LaneMask.all()) {
+          char lbuf[32];
+          std::snprintf(lbuf, sizeof(lbuf), ":0x%016llX",
+                        static_cast<unsigned long long>(LI.LaneMask.getAsInteger()));
+          pname += lbuf;
+        }
         liveins_tmp.push_back(arena.add(pname));
       }
     }
@@ -667,8 +689,25 @@ PyLLVMStatus exportMachineFunction(const PyLLVMFunction &fn,
             ot.name_off = arena.add(pname);
           }
         } else if (MO.isImm()) {
-          ot.kind = PYLLVM_OP_IMM;
-          ot.val = MO.getImm();
+          unsigned mi_op = MI.getOpcode();
+          bool is_subreg_imm =
+              (mi_op == TargetOpcode::REG_SEQUENCE && oi >= 2 && (oi % 2) == 0) ||
+              (mi_op == TargetOpcode::INSERT_SUBREG && oi == 3) ||
+              (mi_op == TargetOpcode::EXTRACT_SUBREG && oi == 2) ||
+              (mi_op == TargetOpcode::SUBREG_TO_REG && oi == 3);
+          if (is_subreg_imm) {
+            const char *srname = TRI->getSubRegName(static_cast<unsigned>(MO.getImm()));
+            if (srname && srname[0] != '\0') {
+              ot.kind = PYLLVM_OP_RAW;
+              ot.name_off = arena.add(std::string("%subreg.") + srname);
+            } else {
+              ot.kind = PYLLVM_OP_IMM;
+              ot.val = MO.getImm();
+            }
+          } else {
+            ot.kind = PYLLVM_OP_IMM;
+            ot.val = MO.getImm();
+          }
         } else if (MO.isMBB()) {
           ot.kind = PYLLVM_OP_MBB;
           auto mit = mbb_ids.find(MO.getMBB());

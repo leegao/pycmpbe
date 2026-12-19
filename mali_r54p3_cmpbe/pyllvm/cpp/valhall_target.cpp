@@ -133,7 +133,7 @@ struct ValhallRegTables {
     return id;
   }
 
-  ValhallRegTables() {
+  explicit ValhallRegTables(bool enable_alloc_prio) {
     // 0-offset sentinel in diff_lists (empty list)
     diff_lists.push_back(0);
     reg_unit_lane_masks.push_back(LaneBitmask::getNone());
@@ -239,12 +239,9 @@ struct ValhallRegTables {
       }
       auto bankOf = [](unsigned start_h, unsigned width_h) -> unsigned {
         unsigned end_h = start_h + width_h;
-        if (end_h <= 32) return 0;                  // purely in r0..r15
-        if (start_h >= 96 && end_h <= 120) return 1; // purely in r48..r59
-        if (start_h >= 32 && end_h <= 96) return 2;  // purely in r16..r47
-        if (start_h < 32) return 2;                  // straddles r15/r16
-        if (start_h < 96) return 2;                  // straddles r47/r48
-        return 3;                                    // touches r60..r63
+        if (end_h <= 32) return 0;                   // purely in r0..r15
+        if (start_h >= 96 && end_h <= 128) return 1; // purely in r48..r63 (Order[1] @ 0x48d0a0)
+        return 2;                                    // r16..r47 or straddling banks
       };
       for (unsigned rc = 0; rc < RC_COUNT; ++rc) {
         bool is_q = (rc == RC_gp128regs);
@@ -463,7 +460,7 @@ struct ValhallRegTables {
           static_cast<uint16_t>(rc_bitsets[i].size()),
           static_cast<uint16_t>(sp.id),
           sp.bits,
-          /*CopyCost=*/1,
+          /*CopyCost=*/static_cast<int8_t>((sp.bits + 31u) / 32u),
           /*Allocatable=*/true,
       });
 
@@ -543,7 +540,10 @@ struct ValhallRegTables {
           rc_subclass_masks[i].data(),
           rc_super_indices[i].data(),
           LaneBitmask(lmask),
-          /*AllocationPriority=*/0,
+          /*AllocationPriority=*/static_cast<uint8_t>(
+              enable_alloc_prio
+                  ? (sp.bits <= 16 ? 1u : sp.bits <= 32 ? 2u : sp.bits <= 48 ? 3u : (2u + sp.bits / 32u))
+                  : 0u),
           /*TSFlags=*/0,
           /*HasDisjunctSubRegs=*/(sp.halfregs > 1),
           /*CoveredBySubRegs=*/(sp.halfregs > 1),
@@ -581,9 +581,10 @@ struct ValhallRegTables {
 const int ValhallRegTables::kPSetGP16[2] = {0, -1};
 const int ValhallRegTables::kPSetEmpty[1] = {-1};
 
-const ValhallRegTables &getRegTables() {
-  static const ValhallRegTables tables;
-  return tables;
+const ValhallRegTables &getRegTables(bool enable_alloc_prio = false) {
+  static const ValhallRegTables tables_no_prio(false);
+  static const ValhallRegTables tables_with_prio(true);
+  return enable_alloc_prio ? tables_with_prio : tables_no_prio;
 }
 
 // Dummy LLVM Target instance for LLVMTargetMachine constructor
@@ -643,17 +644,18 @@ const SubtargetSubTypeKV *getValhallSubTypeKV() {
 // ValhallRegisterInfo
 // ============================================================================
 
-ValhallRegisterInfo::ValhallRegisterInfo(unsigned rp_limit)
-    : TargetRegisterInfo(&getRegTables().tri_desc,
-                         getRegTables().rc_ptrs.data(),
-                         getRegTables().rc_ptrs.data() + RC_COUNT,
-                         getRegTables().sri_names.data(),
-                         getRegTables().sri_lane_masks.data(),
+ValhallRegisterInfo::ValhallRegisterInfo(unsigned rp_limit, bool enable_alloc_prio)
+    : TargetRegisterInfo(&getRegTables(enable_alloc_prio).tri_desc,
+                         getRegTables(enable_alloc_prio).rc_ptrs.data(),
+                         getRegTables(enable_alloc_prio).rc_ptrs.data() + RC_COUNT,
+                         getRegTables(enable_alloc_prio).sri_names.data(),
+                         getRegTables(enable_alloc_prio).sri_lane_masks.data(),
                          LaneBitmask(0xFFFFULL),
-                         getRegTables().rc_infos.data(),
+                         getRegTables(enable_alloc_prio).rc_infos.data(),
                          /*Mode=*/0),
-      rp_limit_(rp_limit ? rp_limit : 128) {
-  const auto &T = getRegTables();
+      rp_limit_(rp_limit ? rp_limit : 128),
+      enable_alloc_prio_(enable_alloc_prio) {
+  const auto &T = getRegTables(enable_alloc_prio_);
   InitMCRegisterInfo(T.reg_descs.data(),
                      T.total_regs,
                      /*RA=*/0,
@@ -675,21 +677,21 @@ ValhallRegisterInfo::ValhallRegisterInfo(unsigned rp_limit)
 const TargetRegisterClass *
 ValhallRegisterInfo::lookupRegClass(const char *name) const {
   if (!name) return nullptr;
-  const auto &m = getRegTables().name_to_rc;
+  const auto &m = getRegTables(enable_alloc_prio_).name_to_rc;
   auto it = m.find(name);
   return (it != m.end()) ? it->second : nullptr;
 }
 
 unsigned ValhallRegisterInfo::lookupSubReg(const char *name) const {
   if (!name || name[0] == '\0') return NoSubReg;
-  const auto &m = getRegTables().name_to_subreg;
+  const auto &m = getRegTables(enable_alloc_prio_).name_to_subreg;
   auto it = m.find(name);
   return (it != m.end()) ? it->second : ~0u;
 }
 
 MCRegister ValhallRegisterInfo::lookupPhysReg(const char *name) const {
   if (!name || name[0] == '\0') return MCRegister();
-  const auto &m = getRegTables().name_to_physreg;
+  const auto &m = getRegTables(enable_alloc_prio_).name_to_physreg;
   auto it = m.find(name);
   return (it != m.end()) ? MCRegister(it->second) : MCRegister();
 }
@@ -707,13 +709,13 @@ const char *ValhallRegisterInfo::getRegClassName(
 
 const char *ValhallRegisterInfo::getSubRegName(unsigned Idx) const {
   if (Idx == NoSubReg || Idx >= SubReg_COUNT) return "";
-  return getRegTables().sri_names[Idx - 1];
+  return getRegTables(enable_alloc_prio_).sri_names[Idx - 1];
 }
 
 const TargetRegisterClass *
 ValhallRegisterInfo::getRegClassForSubReg(unsigned Idx) const {
   if (Idx == NoSubReg || Idx >= SubReg_COUNT) return nullptr;
-  const auto &T = getRegTables();
+  const auto &T = getRegTables(enable_alloc_prio_);
   switch (T.sri_widths[Idx]) {
     case 1:  return T.rc_ptrs[RC_gp16regs];
     case 2:  return T.rc_ptrs[RC_gpregs];
@@ -732,7 +734,7 @@ ValhallRegisterInfo::getRegClassForSubReg(unsigned Idx) const {
 const TargetRegisterClass *
 ValhallRegisterInfo::getMinimalRegClassForPhysReg(MCRegister Reg) const {
   if (!Reg.isValid()) return nullptr;
-  const auto &T = getRegTables();
+  const auto &T = getRegTables(enable_alloc_prio_);
   static const ValhallRCId kOrder[] = {
       RC_gp16regs, RC_gpregs, RC_gp48regs, RC_gp64regs, RC_gp96regs,
       RC_gp128regs, RC_gp160regs, RC_gp192regs, RC_gp224regs, RC_gp256regs};
@@ -763,7 +765,7 @@ ValhallRegisterInfo::getCallPreservedMask(const MachineFunction &,
 }
 
 const uint32_t *ValhallRegisterInfo::getNoPreservedMask() const {
-  static std::vector<uint32_t> mask((getRegTables().total_regs + 31) / 32, 0);
+  static std::vector<uint32_t> mask((getRegTables(enable_alloc_prio_).total_regs + 31) / 32, 0);
   return mask.data();
 }
 
@@ -776,7 +778,7 @@ ArrayRef<const char *> ValhallRegisterInfo::getRegMaskNames() const {
 }
 
 BitVector ValhallRegisterInfo::getReservedRegs(const MachineFunction &) const {
-  const auto &T = getRegTables();
+  const auto &T = getRegTables(enable_alloc_prio_);
   BitVector reserved(T.total_regs, false);
   for (unsigned r = T.first_reserved_reg; r < T.total_regs; ++r) {
     reserved.set(r);
@@ -785,13 +787,13 @@ BitVector ValhallRegisterInfo::getReservedRegs(const MachineFunction &) const {
 }
 
 bool ValhallRegisterInfo::isConstantPhysReg(MCRegister PhysReg) const {
-  const auto &T = getRegTables();
+  const auto &T = getRegTables(enable_alloc_prio_);
   return PhysReg.id() >= T.first_reserved_reg && PhysReg.id() < T.hidden_frame_reg;
 }
 
 const RegClassWeight &
 ValhallRegisterInfo::getRegClassWeight(const TargetRegisterClass *RC) const {
-  return getRegTables().rc_weights[RC->getID()];
+  return getRegTables(enable_alloc_prio_).rc_weights[RC->getID()];
 }
 
 unsigned ValhallRegisterInfo::getRegUnitWeight(unsigned RegUnit) const {
@@ -818,7 +820,7 @@ const int *ValhallRegisterInfo::getRegUnitPressureSets(unsigned RegUnit) const {
 }
 
 Register ValhallRegisterInfo::getFrameRegister(const MachineFunction &) const {
-  return Register(getRegTables().hidden_frame_reg);
+  return Register(getRegTables(enable_alloc_prio_).hidden_frame_reg);
 }
 
 void ValhallRegisterInfo::eliminateFrameIndex(MachineBasicBlock::iterator, int,
@@ -827,7 +829,7 @@ void ValhallRegisterInfo::eliminateFrameIndex(MachineBasicBlock::iterator, int,
 LaneBitmask ValhallRegisterInfo::composeSubRegIndexLaneMaskImpl(
     unsigned IdxA, LaneBitmask Mask) const {
   if (IdxA == NoSubReg || IdxA >= SubReg_COUNT) return Mask;
-  const auto &T = getRegTables();
+  const auto &T = getRegTables(enable_alloc_prio_);
   unsigned shift = T.sri_shifts[IdxA];
   LaneBitmask sub_mask = T.sri_lane_masks[IdxA];
   return LaneBitmask(Mask.getAsInteger() << shift) & sub_mask;
@@ -836,7 +838,7 @@ LaneBitmask ValhallRegisterInfo::composeSubRegIndexLaneMaskImpl(
 LaneBitmask ValhallRegisterInfo::reverseComposeSubRegIndexLaneMaskImpl(
     unsigned IdxA, LaneBitmask Mask) const {
   if (IdxA == NoSubReg || IdxA >= SubReg_COUNT) return Mask;
-  const auto &T = getRegTables();
+  const auto &T = getRegTables(enable_alloc_prio_);
   unsigned shift = T.sri_shifts[IdxA];
   LaneBitmask sub_mask = T.sri_lane_masks[IdxA];
   return LaneBitmask((Mask & sub_mask).getAsInteger() >> shift);
@@ -847,7 +849,7 @@ unsigned ValhallRegisterInfo::composeSubRegIndicesImpl(unsigned IdxA,
   if (IdxA == NoSubReg) return IdxB;
   if (IdxB == NoSubReg) return IdxA;
   if (IdxA >= SubReg_COUNT || IdxB >= SubReg_COUNT) return NoSubReg;
-  const auto &T = getRegTables();
+  const auto &T = getRegTables(enable_alloc_prio_);
   unsigned shift = T.sri_shifts[IdxA] + T.sri_shifts[IdxB];
   unsigned width = T.sri_widths[IdxB];
   for (unsigned idx = 1; idx < SubReg_COUNT; ++idx) {
@@ -863,10 +865,10 @@ const TargetRegisterClass *ValhallRegisterInfo::getLargestLegalSuperClass(
   if (!RC) return nullptr;
   unsigned id = RC->getID();
   if (id == RC_gp16loregs || id == RC_gp16hiregs || id == RC_gp16even32regs) {
-    return getRegTables().rc_ptrs[RC_gp16regs];
+    return getRegTables(enable_alloc_prio_).rc_ptrs[RC_gp16regs];
   }
   if (id == RC_gploregs || id == RC_gphiregs) {
-    return getRegTables().rc_ptrs[RC_gpregs];
+    return getRegTables(enable_alloc_prio_).rc_ptrs[RC_gpregs];
   }
   return RC;
 }
@@ -876,7 +878,7 @@ ValhallRegisterInfo::getSubClassWithSubReg(const TargetRegisterClass *RC,
                                            unsigned Idx) const {
   if (!RC || Idx == NoSubReg) return RC;
   if (Idx >= SubReg_COUNT) return nullptr;
-  const auto &T = getRegTables();
+  const auto &T = getRegTables(enable_alloc_prio_);
   // Multi-word subregisters (>32-bit, i.e. width_h > 2) only exist at even
   // 32-bit word offsets (shift_h % 4 == 0) because all Valhall multi-word
   // physical tuples ($d, $p, $q, ...) are 64-bit-pair aligned. Rejecting
@@ -1300,20 +1302,22 @@ ValhallTargetLowering::ValhallTargetLowering(const TargetMachine &TM,
   // Register legal scalar types so GenericScheduler::initPolicy (0x27cdb10)
   // computes ShouldTrackPressure = (NumRegionInstrs > getNumAllocatableRegs(i32) / 2),
   // matching libGLES_mali.so (64 GP32 regs / 2 = 32 instructions).
-  addRegisterClass(MVT::i32, getRegTables().rc_ptrs[RC_gpregs]);
-  addRegisterClass(MVT::i64, getRegTables().rc_ptrs[RC_gp64regs]);
-  addRegisterClass(MVT::f16, getRegTables().rc_ptrs[RC_gp16regs]);
-  addRegisterClass(MVT::f32, getRegTables().rc_ptrs[RC_gpregs]);
-  addRegisterClass(MVT::f64, getRegTables().rc_ptrs[RC_gp64regs]);
+  const auto &T = getRegTables(TRI->getEnableAllocPrio());
+  addRegisterClass(MVT::i32, T.rc_ptrs[RC_gpregs]);
+  addRegisterClass(MVT::i64, T.rc_ptrs[RC_gp64regs]);
+  addRegisterClass(MVT::f16, T.rc_ptrs[RC_gp16regs]);
+  addRegisterClass(MVT::f32, T.rc_ptrs[RC_gpregs]);
+  addRegisterClass(MVT::f64, T.rc_ptrs[RC_gp64regs]);
   computeRegisterProperties(TRI);
 }
 
-ValhallSubtarget::ValhallSubtarget(const Triple &TT, const TargetMachine &TM, unsigned rp_limit)
+ValhallSubtarget::ValhallSubtarget(const Triple &TT, const TargetMachine &TM,
+                                   unsigned rp_limit, bool enable_alloc_prio)
     : TargetSubtargetInfo(TT, "valhall", "valhall", "",
                           ArrayRef<SubtargetFeatureKV>(),
                           ArrayRef<SubtargetSubTypeKV>(getValhallSubTypeKV(), 1),
                           nullptr, nullptr, nullptr, kValhallStages, nullptr, nullptr),
-      TRI_(rp_limit),
+      TRI_(rp_limit, enable_alloc_prio),
       TII_(),
       TFL_(),
       TLI_(TM, &TRI_),
@@ -1334,7 +1338,7 @@ public:
   ValhallMCAsmInfo() : MCAsmInfo() {}
 };
 
-ValhallTargetMachine::ValhallTargetMachine(unsigned rp_limit)
+ValhallTargetMachine::ValhallTargetMachine(unsigned rp_limit, bool enable_alloc_prio)
     : LLVMTargetMachine(getValhallLLVMTarget(),
                         kValhallDataLayout,
                         Triple("aarch64-unknown-unknown"),
@@ -1344,7 +1348,7 @@ ValhallTargetMachine::ValhallTargetMachine(unsigned rp_limit)
                         Reloc::Static,
                         CodeModel::Small,
                         CodeGenOpt::Default),
-      Subtarget_(Triple("aarch64-unknown-unknown"), *this, rp_limit) {
+      Subtarget_(Triple("aarch64-unknown-unknown"), *this, rp_limit, enable_alloc_prio) {
   AsmInfo = std::make_unique<ValhallMCAsmInfo>();
   // Borrow MC base pointers from Subtarget_ (released in ~ValhallTargetMachine
   // because MCRegisterInfo/MCInstrInfo/MCSubtargetInfo lack virtual dtors).

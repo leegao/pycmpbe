@@ -248,9 +248,22 @@ int pyllvm_run_rename_independent_subregs(const PyLLVMFunction *fn,
                                           PyLLVMMIRResult *out,
                                           char **err_out);
 
+typedef enum PyLLVMCodeGenPass {
+  PYLLVM_PASS_DETECT_DEAD_LANES = 1,
+  PYLLVM_PASS_PROCESS_IMPLICIT_DEFS = 2,
+  PYLLVM_PASS_UNREACHABLE_MBB_ELIM = 3,
+  PYLLVM_PASS_PHI_ELIMINATION = 4,
+  PYLLVM_PASS_TWO_ADDRESS_INSTRUCTION = 5,
+} PyLLVMCodeGenPass;
+
 int pyllvm_run_regalloc(const PyLLVMFunction *fn,
                         PyLLVMMIRResult *out,
                         char **err_out);
+
+int pyllvm_run_codegen_pass(const PyLLVMFunction *fn,
+                            uint32_t pass_id,
+                            PyLLVMMIRResult *out,
+                            char **err_out);
 
 void pyllvm_free_sched_result(PyLLVMSchedResult *res);
 void pyllvm_free_live_result(PyLLVMLiveInfoResult *res);

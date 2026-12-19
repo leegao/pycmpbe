@@ -66,7 +66,7 @@ enum ValhallSubRegIdx : uint16_t {
 
 class ValhallRegisterInfo final : public llvm::TargetRegisterInfo {
 public:
-  explicit ValhallRegisterInfo(unsigned rp_limit = 128);
+  explicit ValhallRegisterInfo(unsigned rp_limit = 128, bool enable_alloc_prio = false);
 
   const llvm::TargetRegisterClass *lookupRegClass(const char *name) const;
   unsigned lookupSubReg(const char *name) const;
@@ -81,6 +81,7 @@ public:
 
   void setRPLimit(unsigned limit) { rp_limit_ = limit ? limit : 128; }
   unsigned getRPLimit() const { return rp_limit_; }
+  bool getEnableAllocPrio() const { return enable_alloc_prio_; }
 
   // Pure virtuals & key hooks on TargetRegisterInfo
   const llvm::MCPhysReg *getCalleeSavedRegs(const llvm::MachineFunction *MF) const override;
@@ -130,6 +131,7 @@ public:
 
 private:
   unsigned rp_limit_;
+  bool enable_alloc_prio_;
 };
 
 struct ValhallOpcodeMeta {
@@ -212,7 +214,7 @@ public:
 
 class ValhallSubtarget final : public llvm::TargetSubtargetInfo {
 public:
-  ValhallSubtarget(const llvm::Triple &TT, const llvm::TargetMachine &TM, unsigned rp_limit = 128);
+  ValhallSubtarget(const llvm::Triple &TT, const llvm::TargetMachine &TM, unsigned rp_limit = 128, bool enable_alloc_prio = false);
 
   const ValhallRegisterInfo *getRegisterInfo() const override { return &TRI_; }
   ValhallRegisterInfo *getMutableRegisterInfo() { return &TRI_; }
@@ -237,7 +239,7 @@ private:
 
 class ValhallTargetMachine final : public llvm::LLVMTargetMachine {
 public:
-  explicit ValhallTargetMachine(unsigned rp_limit = 128);
+  explicit ValhallTargetMachine(unsigned rp_limit = 128, bool enable_alloc_prio = false);
   ~ValhallTargetMachine() override;
 
   const llvm::TargetSubtargetInfo *
