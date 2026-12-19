@@ -95,15 +95,21 @@ jobs:
         # Copy all static (.a) archives from /usr/lib/llvm-15/lib if requested.
         if [ "${{ inputs.include_static_libs }}" = "true" ]; then
           find /usr/lib/llvm-15/lib -maxdepth 1 -name '*.a' \
-            -exec cp -a {} "${DEST}/lib/" \;
+            | sort \
+            | while read -r src; do
+                [ -e "${src}" ] || continue
+                cp -L "${src}" "${DEST}/lib/$(basename "${src}")"
+              done
         fi
 
         # Copy headers and CMake package configs if requested.
+        # Use -rL because Debian symlinks /usr/lib/llvm-15/include/{llvm,llvm-c}
+        # to ../../../include/llvm-15/{llvm,llvm-c}.
         if [ "${{ inputs.include_headers }}" = "true" ]; then
           mkdir -p "${DEST}/include"
-          cp -a /usr/lib/llvm-15/include/. "${DEST}/include/"
+          cp -rL /usr/lib/llvm-15/include/. "${DEST}/include/"
           if [ -d /usr/lib/llvm-15/lib/cmake ]; then
-            cp -a /usr/lib/llvm-15/lib/cmake "${DEST}/lib/cmake"
+            cp -rL /usr/lib/llvm-15/lib/cmake "${DEST}/lib/cmake"
           fi
         fi
 
@@ -240,6 +246,11 @@ jobs:
       shell: bash
       run: |
         set -euo pipefail
+        if find stage -xtype l | grep -q .; then
+          echo "ERROR: Dangling symlinks found in stage/:" >&2
+          find stage -xtype l -ls >&2
+          exit 1
+        fi
         find stage -exec touch {} +
         tar -cf - -C stage . | xz -9 -T0 -c > pycmpbe-bookworm-llvm15-libs.tar.xz
         ls -lh pycmpbe-bookworm-llvm15-libs.tar.xz
