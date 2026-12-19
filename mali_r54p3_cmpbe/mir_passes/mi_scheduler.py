@@ -439,6 +439,8 @@ def _subreg_lane_mask(subreg: str | None) -> int:
         return mask
     if subreg.startswith("subreg_h") and subreg[8:].isdigit():
         return 1 << int(subreg[8:])
+    if subreg.startswith("halfreg_") and subreg[8:].isdigit():
+        return 1 << int(subreg[8:])
     return _FULL_LANE_MASK
 
 
@@ -472,15 +474,17 @@ def _is_msg_pass_op(opcode: str) -> bool:
     return opcode.startswith(_MSG_PASS_PREFIXES)
 
 
-def _sched_edge_latency(mi: MachineInstr, is_data: bool = True) -> int:
-    """Valhall pre-RA edge latency (MCSchedModel @ 0x302ff50, InstrStages @ 0x510000)."""
+def _sched_edge_latency(mi: MachineInstr, is_data: bool = True, is_fragment: bool = True) -> int:
+    """Valhall pre-RA edge latency (MCSchedModel @ 0x302ff50, init @ 0x1f9e1c0)."""
     op = mi.opcode
     if op.startswith("TEX_SINGLE"):
         return 5
-    # Global/shared LOAD_ uses latency 4 (matches Valhall cs_barrier and improves sweep-200);
-    # LD_ATTR_ stays at 1 because >= 2 regresses 60-88 sweep-200 blocks (v134/v135 ablation).
+    # ValhallPreRASchedulingStrategy::initialize (0x1f9e1c0): base opcode 0x99
+    # overrides outgoing edge latency to VALHALL_PRESCHED_LOAD_LATENCY (5) for
+    # non-fragment/compute shaders, while fragment shaders (stage == 3) keep
+    # MCSchedModel::LoadLatency (1).
     if op.startswith("LOAD_"):
-        return 4
+        return 1 if is_fragment else VALHALL_PRESCHED_LOAD_LATENCY
     if op.startswith(("LD_BUFFER_", "LD_ATTR_", "LD_TILE_")):
         return 1
     if op.startswith("LD_VAR_"):
@@ -721,6 +725,7 @@ def _schedule_region_pre_ra(
     has_jump_local: bool = False,
     live_out_vregs: set[int] | None = None,
     vreg_h: dict[int, int] | None = None,
+    is_fragment: bool = True,
 ) -> list[MachineInstr]:
     """Schedule a single non-terminator MBB region bottom-up.
 
@@ -794,7 +799,7 @@ def _schedule_region_pre_ra(
                 for bit, p in ld.items():
                     if (use_mask & (1 << bit)) and p not in seen_p:
                         seen_p.add(p)
-                        add_edge(p, i, _sched_edge_latency(instrs[p], True))
+                        add_edge(p, i, _sched_edge_latency(instrs[p], True, is_fragment))
                         if (p, v) not in seen_dp:
                             seen_dp.add((p, v))
                             data_preds[i].append((p, v))
@@ -838,7 +843,7 @@ def _schedule_region_pre_ra(
         for h in gp_u:
             if h in last_gp_def:
                 p = last_gp_def[h]
-                add_edge(p, i, _sched_edge_latency(instrs[p], True))
+                add_edge(p, i, _sched_edge_latency(instrs[p], True, is_fragment))
             last_gp_uses.setdefault(h, []).append(i)
         for h in gp_d:
             if h in last_gp_def:
@@ -852,7 +857,7 @@ def _schedule_region_pre_ra(
         for s in sp_u:
             if s in last_sp_def:
                 p = last_sp_def[s]
-                add_edge(p, i, _sched_edge_latency(instrs[p], True))
+                add_edge(p, i, _sched_edge_latency(instrs[p], True, is_fragment))
             last_sp_uses.setdefault(s, []).append(i)
         for s in sp_d:
             if s in last_sp_def:
@@ -904,7 +909,7 @@ def _schedule_region_pre_ra(
         ld = last_lane_def.get(v)
         if ld:
             for p in set(ld.values()):
-                add_edge(p, n, _sched_edge_latency(instrs[p], True))
+                add_edge(p, n, _sched_edge_latency(instrs[p], True, is_fragment))
 
     depth = [0] * n
     for i in range(n):
@@ -918,6 +923,32 @@ def _schedule_region_pre_ra(
     n_cl = _apply_valhall_cluster_dag_mutation(
         instrs, succs, preds, data_preds, depth, vreg_weights, ratio_thresh=0.1
     )
+    # Upstream LLVM CopyConstrain::apply (MachineScheduler.cpp):
+    # For each vreg-to-vreg COPY `dst = COPY src`, if `dst` has WAR use(s) before
+    # the COPY and `src` is defined by `src_def` in the same region, add a
+    # zero-latency order edge `dst_use -> src_def` (when acyclic) so `src` is
+    # defined after `dst`'s last use and `dst`/`src` can coalesce.
+    for i, mi in enumerate(instrs):
+        if mi.opcode != "COPY" or len(mi.defs) != 1 or len(mi.uses) < 1:
+            continue
+        d0, u0 = mi.defs[0], mi.uses[0]
+        if d0.kind != "vreg" or u0.kind != "vreg" or d0.vreg is None or u0.vreg is None:
+            continue
+        if d0.subreg or u0.subreg or d0.vreg == u0.vreg:
+            continue
+        src_defs = [p for p, pv in data_preds[i] if pv == u0.vreg]
+        if len(src_defs) != 1:
+            continue
+        src_def = src_defs[0]
+        for p in list(preds[i].keys()):
+            if p == src_def:
+                continue
+            _, p_uses = instr_vu[p]
+            if d0.vreg in p_uses:
+                if src_def not in succs[p] and not _has_dag_path(succs, src_def, p):
+                    succs[p][src_def] = 0
+                    preds[src_def][p] = 0
+                    n_cl += 1
     if n_cl > 0:
         indeg = [len(preds[i]) for i in range(n)]
         q = [i for i in range(n) if indeg[i] == 0]
@@ -1009,7 +1040,9 @@ def _schedule_region_pre_ra(
             subdag_size[i] = len(seen)
 
     rem_succs = [len(succs[i]) for i in range(n)]
-    bot_ready_cyc = [0] * n
+    # ScheduleDAGMI::initQueues releases ExitSU predecessors with their ExitSU
+    # edge latency before scheduling starts (upstream LLVM ScheduleDAGMI.cpp).
+    bot_ready_cyc = [exit_edge_lat[i] if exit_edge_lat[i] > 0 else 0 for i in range(n)]
     ready_q = [i for i in range(n) if rem_succs[i] == 0]
     curr_cycle = 0
     bias_cache = [_bias_phys_reg(mi, at_top=False) for mi in instrs]
@@ -1064,8 +1097,11 @@ def _schedule_region_pre_ra(
         cyc_before = curr_cycle
         if instrs[best].opcode not in _TRANSIENT_SCHED_OPS:
             curr_cycle += 1
+        # ScheduleDAGMI::releasePred propagates max(CurrCycle, SU->BotReadyCycle) +
+        # PredEdge.getLatency() (including SDep::Output latency = 1 for in-order targets).
+        base_cyc = cyc_before if cyc_before >= bot_ready_cyc[best] else bot_ready_cyc[best]
         for p, lat in preds[best].items():
-            ready_at = cyc_before + (0 if (p, best) in output_waw_edges else lat)
+            ready_at = base_cyc + lat
             if ready_at > bot_ready_cyc[p]:
                 bot_ready_cyc[p] = ready_at
             rem_succs[p] -= 1
@@ -1123,10 +1159,23 @@ def _compute_mbb_live_outs(mf: MachineFunction) -> list[set[int]]:
     return live_out
 
 
+def _is_fragment_mf(mf: MachineFunction) -> bool:
+    """Detect fragment shader MIR via fragment-only opcodes or physical inputs."""
+    for bb in mf.blocks:
+        for mi in bb.instrs:
+            if mi.opcode.startswith(("BLEND_FRAG_TERM", "LD_VAR_", "ATEST", "PSEUDO_ATEST", "DISCARD_", "ZS_EMIT", "VARYING_MODE_UPDATE", "ST_CVT_CO_")):
+                return True
+            for u in mi.uses:
+                if u.text in ("$sample", "$blenddescriptor0", "$atestdatumw0", "$hiddenreg"):
+                    return True
+    return False
+
+
 def schedule_pre_ra_function(mf: MachineFunction) -> bool:
     """Run Valhall pre-RA MI list scheduling across all basic blocks of `mf`."""
     live_outs = _compute_mbb_live_outs(mf)
     vreg_h = {v_id: _RC_HALFREG_WEIGHT.get(rc, 2) for v_id, rc in mf.vreg_classes.items()}
+    is_fragment = _is_fragment_mf(mf)
     changed = False
     for bi, bb in enumerate(mf.blocks):
         if len(bb.instrs) <= 2:
@@ -1165,6 +1214,7 @@ def schedule_pre_ra_function(mf: MachineFunction) -> bool:
                 has_jump_local=has_jump_local,
                 live_out_vregs=live_outs[bi],
                 vreg_h=vreg_h,
+                is_fragment=is_fragment,
             )
             if new_region != region:
                 bb.instrs[start:end] = new_region
