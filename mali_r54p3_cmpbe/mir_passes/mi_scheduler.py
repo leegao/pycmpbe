@@ -758,9 +758,18 @@ def _schedule_region_pre_ra(
     instr_vu = [_instr_vreg_defs_uses(mi) for mi in instrs]
     instr_phys = [_instr_phys_defs_uses(mi) for mi in instrs]
 
+    # GenericScheduler::initPolicy (0x27cdb10) + ScheduleDAGMILive::schedule (0x27ca090):
+    # ShouldTrackPressure = (NumRegs >> 1) < NumRegionInstrs, where gp16regs has
+    # 64 allocatable half-regs in 32-GP-reg min mode -> track_lane_masks = (n > 32).
+    # When TrackLaneMasks is False (n <= 32), addVRegDefDeps/addVRegUseDeps treat
+    # every vreg operand as LaneBitmask::getAll(), emitting SDep::Output (lat=1 via
+    # TargetSchedModel::computeOutputLatency 0x288b570) across disjoint partial defs.
+    # When TrackLaneMasks is True (n > 32), disjoint subreg lanes do not alias, and
+    # undef defs widen DefMask to ALL to clear prior lane uses.
+    track_lane_masks = n > 32
+    ALL_LANE_MASK = 0xFFFF
+
     last_lane_def: dict[int, dict[int, int]] = {}
-    last_undef_def: dict[int, int] = {}
-    last_non_undef_def: dict[int, int] = {}
     output_waw_edges: set[tuple[int, int]] = set()
     last_lane_uses: dict[int, dict[int, list[int]]] = {}
     last_gp_def: dict[int, int] = {}
@@ -778,18 +787,19 @@ def _schedule_region_pre_ra(
 
         seen_dp: set[tuple[int, int]] = set()
         for v, mask in vuses:
+            use_mask = mask if track_lane_masks else ALL_LANE_MASK
             ld = last_lane_def.get(v)
             if ld:
                 seen_p: set[int] = set()
                 for bit, p in ld.items():
-                    if (mask & (1 << bit)) and p not in seen_p:
+                    if (use_mask & (1 << bit)) and p not in seen_p:
                         seen_p.add(p)
                         add_edge(p, i, _sched_edge_latency(instrs[p], True))
                         if (p, v) not in seen_dp:
                             seen_dp.add((p, v))
                             data_preds[i].append((p, v))
             lu = last_lane_uses.setdefault(v, {})
-            m = mask
+            m = use_mask
             while m:
                 lsb = m & -m
                 bit = lsb.bit_length() - 1
@@ -797,24 +807,16 @@ def _schedule_region_pre_ra(
                 m ^= lsb
 
         for v, mask, _is_undef in vdefs:
-            # Non-undef partial subreg defs read-modify-write the superreg
-            # initialized by the undef root def (LLVM addVRegDefDeps).
-            if _is_undef:
-                last_undef_def[v] = i
-            elif v in last_undef_def and last_undef_def[v] != i:
-                add_edge(last_undef_def[v], i, 1)
-                # Chain subsequent non-undef partial defs as SDep::Output
-                # (height lat=1 without data-stall in bot_ready_cyc).
-                prev_nu = last_non_undef_def.get(v)
-                if prev_nu is not None and prev_nu != i:
-                    add_edge(prev_nu, i, 1)
-                    output_waw_edges.add((prev_nu, i))
-                last_non_undef_def[v] = i
+            def_mask = (
+                (ALL_LANE_MASK if _is_undef else mask)
+                if track_lane_masks
+                else ALL_LANE_MASK
+            )
             ld = last_lane_def.setdefault(v, {})
             lu = last_lane_uses.setdefault(v, {})
             seen_waw: set[int] = set()
             seen_war: set[int] = set()
-            m = mask
+            m = def_mask
             while m:
                 lsb = m & -m
                 bit = lsb.bit_length() - 1
@@ -822,8 +824,10 @@ def _schedule_region_pre_ra(
                     p = ld[bit]
                     if p != i and p not in seen_waw:
                         seen_waw.add(p)
-                        wlat = 0 if instrs[p].opcode in _TRANSIENT_SCHED_OPS else 1
-                        add_edge(p, i, wlat)
+                        # TargetSchedModel::computeOutputLatency (0x288b570) returns 1 for
+                        # in-order targets (MicroOpBufferSize == 0), even for COPY.
+                        add_edge(p, i, 1)
+                        output_waw_edges.add((p, i))
                 if bit in lu:
                     for u in lu[bit]:
                         if u != i and u not in seen_war:
@@ -1055,9 +1059,11 @@ def _schedule_region_pre_ra(
                     best = u
         ready_q.remove(best)
         result_rev.append(best)
+        # SchedBoundary::bumpNode for buffered targets (isUnbuffered == false,
+        # see generic_sched_tryCandidate_pdg.c line 233): do not jump CurrCycle
+        # forward to bot_ready_cyc[best]; only advance CurrCycle by 1 per
+        # non-transient instruction (IssueWidth == 1).
         cyc_before = curr_cycle
-        if bot_ready_cyc[best] > curr_cycle:
-            curr_cycle = bot_ready_cyc[best]
         if instrs[best].opcode not in _TRANSIENT_SCHED_OPS:
             curr_cycle += 1
         for p, lat in preds[best].items():
@@ -1093,7 +1099,7 @@ def _compute_mbb_live_outs(mf: MachineFunction) -> list[set[int]]:
                     use_b[bi].add(v)
             for d in mi.defs:
                 v = _extract_vreg(d.text)
-                if v is not None and not d.subreg:
+                if v is not None and (not d.subreg or d.is_undef):
                     seen_def.add(v)
                     def_b[bi].add(v)
         for s_raw in bb.successors:
