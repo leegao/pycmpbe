@@ -372,6 +372,13 @@ def load_lib(so_path: Optional[Path] = None) -> ctypes.CDLL:
     ]
     lib.pyllvm_run_rename_independent_subregs.restype = ctypes.c_int
 
+    lib.pyllvm_run_regalloc.argtypes = [
+        ctypes.POINTER(C_PyLLVMFunction),
+        ctypes.POINTER(C_PyLLVMMIRResult),
+        ctypes.POINTER(ctypes.c_void_p),
+    ]
+    lib.pyllvm_run_regalloc.restype = ctypes.c_int
+
     lib.pyllvm_free_sched_result.argtypes = [ctypes.POINTER(C_PyLLVMSchedResult)]
     lib.pyllvm_free_sched_result.restype = None
 

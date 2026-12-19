@@ -248,6 +248,10 @@ int pyllvm_run_rename_independent_subregs(const PyLLVMFunction *fn,
                                           PyLLVMMIRResult *out,
                                           char **err_out);
 
+int pyllvm_run_regalloc(const PyLLVMFunction *fn,
+                        PyLLVMMIRResult *out,
+                        char **err_out);
+
 void pyllvm_free_sched_result(PyLLVMSchedResult *res);
 void pyllvm_free_live_result(PyLLVMLiveInfoResult *res);
 void pyllvm_free_mir_result(PyLLVMMIRResult *res);

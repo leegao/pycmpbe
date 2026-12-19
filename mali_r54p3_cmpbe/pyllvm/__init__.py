@@ -17,6 +17,7 @@ from mali_r54p3_cmpbe.pyllvm.passes import (
     run_machine_scheduler_llvm15,
     run_register_coalescer_llvm15,
     run_rename_independent_subregs_llvm15,
+    run_regalloc_llvm15,
 )
 
 __all__ = [
@@ -34,4 +35,5 @@ __all__ = [
     "run_machine_scheduler_llvm15",
     "run_register_coalescer_llvm15",
     "run_rename_independent_subregs_llvm15",
+    "run_regalloc_llvm15",
 ]

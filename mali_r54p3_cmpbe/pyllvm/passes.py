@@ -182,3 +182,30 @@ def run_rename_independent_subregs_llvm15(
         return decode_machine_function(mf, encoded, res)
     finally:
         lib.pyllvm_free_mir_result(ctypes.byref(res))
+
+
+def run_regalloc_llvm15(
+    mf: MachineFunction, *, verify: bool = False, rp_limit: int = 128
+) -> MachineFunction:
+    """Run upstream LLVM 15 RAGreedy + VirtRegRewriter + StackSlotColoring on ``mf``."""
+    lib = load_lib()
+    encoded = encode_machine_function(mf, rp_limit=rp_limit, verify=verify)
+    res = C_PyLLVMMIRResult()
+    err = ctypes.c_void_p(0)
+    try:
+        rc = lib.pyllvm_run_regalloc(
+            ctypes.byref(encoded.c_func), ctypes.byref(res), ctypes.byref(err)
+        )
+        if rc != PYLLVM_OK:
+            raise PyLLVMError(rc, _consume_err(lib, err))
+        mf_out = decode_machine_function(mf, encoded, res)
+        props = [prop.strip() for prop in mf_out.properties.split(",") if prop.strip()]
+        if "NoVRegs" not in props:
+            if "TracksLiveness" in props:
+                props.insert(props.index("TracksLiveness") + 1, "NoVRegs")
+            else:
+                props.append("NoVRegs")
+            mf_out.properties = ", ".join(props)
+        return mf_out
+    finally:
+        lib.pyllvm_free_mir_result(ctypes.byref(res))

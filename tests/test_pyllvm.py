@@ -390,8 +390,6 @@ bb.0 (%ir-block.0):
         with self.assertRaises(PyLLVMError):
             run_machine_scheduler_llvm15(mf_bad)
 
-if __name__ == "__main__":
-    unittest.main()
 
 
 class TestPyLLVMAbiV2AndMilestoneC(unittest.TestCase):
@@ -468,3 +466,116 @@ bb.0:
         mf = parse_mir(self.SIMPLE_COPY_MIR)
         mf_out = run_rename_independent_subregs_llvm15(mf, verify=True)
         self.assertEqual(len(mf_out.blocks), 1)
+
+
+class TestPyLLVMMilestoneCAndD(unittest.TestCase):
+    """Tests for Milestone C RC parity floor and Milestone D RAGreedy/VirtRegRewriter/StackSlotColoring."""
+
+    def test_register_coalescer_20shader_parity_floor(self) -> None:
+        """Verify 100% exact BB parity for pyllvm RegisterCoalescer on a 20-shader oracle cache slice."""
+        from mali_r54p3_cmpbe.pyllvm.passes import run_register_coalescer_llvm15
+
+        cache_dir = Path(__file__).resolve().parents[2] / "artifacts" / "oracle_cache"
+        files = sorted(glob.glob(str(cache_dir / "*_all_ValhallUnspiller.json")))[:20]
+        if not files:
+            self.skipTest("Warm oracle cache not present")
+        tot_bb = 0
+        exact_bb = 0
+        for fp in files:
+            dumps = json.loads(Path(fp).read_text()).get("mir_dumps", [])
+            pre = post = None
+            for i, d in enumerate(dumps):
+                if d.get("pass_name") == "RegisterCoalescer" and i > 0:
+                    pre, post = dumps[i - 1]["body"], d["body"]
+                    break
+            if pre is None or post is None:
+                continue
+            mf_out = run_register_coalescer_llvm15(parse_mir(pre), verify=True)
+            mf_or = parse_mir(post)
+            for bb_p, bb_o in zip(mf_out.blocks, mf_or.blocks):
+                tot_bb += 1
+                if [m.format().strip() for m in bb_p.instrs] == [m.format().strip() for m in bb_o.instrs]:
+                    exact_bb += 1
+        self.assertGreater(tot_bb, 0)
+        self.assertEqual(
+            exact_bb,
+            tot_bb,
+            f"pyllvm RegisterCoalescer parity regressed: {exact_bb}/{tot_bb}",
+        )
+
+    def test_post_ra_stack_slot_coloring_roundtrip_verify(self) -> None:
+        """D.0: post-RA StackSlotColoring MIR round-trips through LLVM 15 MachineVerifier."""
+        from mali_r54p3_cmpbe.pyllvm.passes import export_roundtrip_mir_llvm15
+
+        cache_dir = Path(__file__).resolve().parents[2] / "artifacts" / "oracle_cache"
+        files = sorted(glob.glob(str(cache_dir / "*_all_ValhallUnspiller.json")))[:10]
+        if not files:
+            self.skipTest("Warm oracle cache not present")
+        checked = 0
+        for fp in files:
+            dumps = {d["pass_name"]: d["body"] for d in json.loads(Path(fp).read_text()).get("mir_dumps", [])}
+            if "StackSlotColoring" not in dumps:
+                continue
+            mf = parse_mir(dumps["StackSlotColoring"])
+            mf_rt = export_roundtrip_mir_llvm15(mf, verify=True)
+            self.assertEqual(len(mf_rt.blocks), len(mf.blocks))
+            self.assertIn("NoVRegs", mf_rt.properties)
+            checked += 1
+        self.assertGreater(checked, 0)
+
+    def test_regalloc_llvm15_spill_and_subreg_verify(self) -> None:
+        """D.2: run_regalloc_llvm15 passes MachineVerifier on spilling + odd-subreg-split oracle shaders."""
+        from mali_r54p3_cmpbe.pyllvm.passes import run_regalloc_llvm15
+
+        cache_dir = Path(__file__).resolve().parents[2] / "artifacts" / "oracle_cache"
+        # b0494a09def3fcc9 exercises 128-bit spill alignment (align=16) and odd-word subreg_1/subreg_2 splitting
+        matches = sorted(cache_dir.glob("b0494a09def3fcc9*_all_ValhallUnspiller.json"))
+        if not matches:
+            self.skipTest("Oracle cache shader b0494a09def3fcc9 not present")
+        dumps = {d["pass_name"]: d["body"] for d in json.loads(matches[0].read_text()).get("mir_dumps", [])}
+        mf_in = parse_mir(dumps["MachineScheduler"])
+        mf_out = run_regalloc_llvm15(mf_in, verify=True)
+        self.assertIn("NoVRegs", mf_out.properties)
+        live_slots = [fo for fo in mf_out.frame_objects if not getattr(fo, "is_dead", False) and fo.size > 0]
+        self.assertGreater(len(live_slots), 0)
+        for fo in live_slots:
+            self.assertIn(fo.align, (2, 4, 8, 16))
+            self.assertIn(fo.size, (2, 4, 8, 12, 16, 24, 32))
+
+    def test_opt_in_pyllvm_ra_toggle(self) -> None:
+        """PYCMPBE_USE_PYLLVM_RA=1 routes run_ra_greedy to pyllvm and downstream passes pass through."""
+        from mali_r54p3_cmpbe.mir_passes.post_ra_passes import (
+            run_ra_greedy,
+            run_virt_reg_rewriter,
+            run_stack_slot_coloring,
+        )
+        from mali_r54p3_cmpbe.pyllvm.passes import run_regalloc_llvm15
+
+        with mock.patch.dict(os.environ, {"PYCMPBE_USE_PYLLVM_RA": "1"}):
+            with mock.patch(
+                "mali_r54p3_cmpbe.pyllvm.passes.run_regalloc_llvm15",
+                wraps=run_regalloc_llvm15,
+            ) as spy:
+                out_ra, changed_ra = run_ra_greedy(_SAMPLE_MIR)
+                self.assertTrue(changed_ra)
+                self.assertEqual(spy.call_count, 1)
+                self.assertIn("NoVRegs", parse_mir(out_ra).properties)
+                out_vrw, changed_vrw = run_virt_reg_rewriter(out_ra)
+                self.assertFalse(changed_vrw)
+                self.assertEqual(out_vrw, out_ra)
+                out_ssc, changed_ssc = run_stack_slot_coloring(out_vrw)
+                self.assertFalse(changed_ssc)
+                self.assertEqual(out_ssc, out_ra)
+
+        with mock.patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("PYCMPBE_USE_PYLLVM_RA", None)
+            with mock.patch(
+                "mali_r54p3_cmpbe.pyllvm.passes.run_regalloc_llvm15",
+                wraps=run_regalloc_llvm15,
+            ) as spy:
+                run_ra_greedy(_SAMPLE_MIR)
+                self.assertEqual(spy.call_count, 0)
+
+
+if __name__ == "__main__":
+    unittest.main()

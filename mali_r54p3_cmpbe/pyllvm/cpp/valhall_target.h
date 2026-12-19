@@ -25,19 +25,22 @@ constexpr unsigned kNumGP32Regs  = 64;
 
 // Static register class IDs (matches Valhall RegClassInfo @ 0x48b0dc + lo/hi).
 enum ValhallRCId : uint16_t {
-  RC_gp16regs   = 0,
-  RC_gp16loregs = 1,
-  RC_gp16hiregs = 2,
-  RC_gpregs     = 3,
-  RC_gp48regs   = 4,
-  RC_gp64regs   = 5,
-  RC_gp96regs   = 6,
-  RC_gp128regs  = 7,
-  RC_gp160regs  = 8,
-  RC_gp192regs  = 9,
-  RC_gp224regs  = 10,
-  RC_gp256regs  = 11,
-  RC_COUNT      = 12,
+  RC_gp16regs       = 0,
+  RC_gp16loregs     = 1,
+  RC_gp16hiregs     = 2,
+  RC_gp16even32regs = 3,
+  RC_gpregs         = 4,
+  RC_gploregs       = 5,
+  RC_gphiregs       = 6,
+  RC_gp48regs       = 7,
+  RC_gp64regs       = 8,
+  RC_gp96regs       = 9,
+  RC_gp128regs      = 10,
+  RC_gp160regs      = 11,
+  RC_gp192regs      = 12,
+  RC_gp224regs      = 13,
+  RC_gp256regs      = 14,
+  RC_COUNT          = 15,
 };
 
 // Subregister indices (1-based; 0 = NoSubRegister).
@@ -161,10 +164,35 @@ public:
       const llvm::MachineInstr &MIa,
       const llvm::MachineInstr &MIb) const override;
 
+  unsigned isLoadFromStackSlot(const llvm::MachineInstr &MI,
+                               int &FrameIndex) const override;
+  unsigned isStoreToStackSlot(const llvm::MachineInstr &MI,
+                              int &FrameIndex) const override;
+  void copyPhysReg(llvm::MachineBasicBlock &MBB,
+                   llvm::MachineBasicBlock::iterator MI,
+                   const llvm::DebugLoc &DL,
+                   llvm::MCRegister DestReg, llvm::MCRegister SrcReg,
+                   bool KillSrc) const override;
+  void storeRegToStackSlot(llvm::MachineBasicBlock &MBB,
+                           llvm::MachineBasicBlock::iterator MI,
+                           llvm::Register SrcReg, bool isKill, int FrameIndex,
+                           const llvm::TargetRegisterClass *RC,
+                           const llvm::TargetRegisterInfo *TRI) const override;
+  void loadRegFromStackSlot(llvm::MachineBasicBlock &MBB,
+                            llvm::MachineBasicBlock::iterator MI,
+                            llvm::Register DestReg, int FrameIndex,
+                            const llvm::TargetRegisterClass *RC,
+                            const llvm::TargetRegisterInfo *TRI) const override;
+
 private:
   std::vector<llvm::MCInstrDesc> desc_table_;
   std::vector<llvm::MCOperandInfo> op_info_pool_;
   std::unordered_map<unsigned, ValhallOpcodeMeta> meta_;
+  // Pre-registered spill load/store opcodes indexed by byte size (2,4,8,12,16,20,24,28,32)
+  std::unordered_map<unsigned, unsigned> spill_load_by_bytes_;
+  std::unordered_map<unsigned, unsigned> spill_store_by_bytes_;
+  std::unordered_map<unsigned, unsigned> spill_load_op_to_bytes_;
+  std::unordered_map<unsigned, unsigned> spill_store_op_to_bytes_;
 };
 
 class ValhallFrameLowering final : public llvm::TargetFrameLowering {

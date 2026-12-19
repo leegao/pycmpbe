@@ -73,6 +73,17 @@ void ensureLLVMPassesInitialized() {
     initializeLiveIntervalsPass(PR);
     initializeRegisterCoalescerPass(PR);
     initializeRenameIndependentSubregsPass(PR);
+    initializeRAGreedyPass(PR);
+    initializeVirtRegMapPass(PR);
+    initializeVirtRegRewriterPass(PR);
+    initializeStackSlotColoringPass(PR);
+    initializeLiveStacksPass(PR);
+    initializeLiveRegMatrixPass(PR);
+    initializeEdgeBundlesPass(PR);
+    initializeSpillPlacementPass(PR);
+    initializeLiveDebugVariablesPass(PR);
+    initializeMachineBlockFrequencyInfoPass(PR);
+    initializeMachineOptimizationRemarkEmitterPassPass(PR);
     initializeAAResultsWrapperPassPass(PR);
   });
 }
@@ -984,6 +995,7 @@ enum class RunMode {
   MachineScheduler,
   RegisterCoalescer,
   RenameIndependentSubregs,
+  RegAlloc,
 };
 
 struct PassSharedState {
@@ -1067,7 +1079,8 @@ public:
 
     if (State->mode == RunMode::ExportRoundTrip ||
         State->mode == RunMode::RegisterCoalescer ||
-        State->mode == RunMode::RenameIndependentSubregs) {
+        State->mode == RunMode::RenameIndependentSubregs ||
+        State->mode == RunMode::RegAlloc) {
       if (State->fn->verify && !MF.verify(this, "pyllvm MachineVerifier", /*AbortOnError=*/false)) {
         State->status = PYLLVM_ERR_VERIFIER;
         State->err_msg = "MachineVerifier failed after pass execution";
@@ -1290,6 +1303,11 @@ PyLLVMStatus runPipeline(const PyLLVMFunction *fn,
       return PYLLVM_ERR_INTERNAL;
     }
     PM.add(PI->createPass());
+  } else if (mode == RunMode::RegAlloc) {
+    PM.add(createGreedyRegisterAllocator());
+    PM.add(createVirtRegRewriter(/*ClearVirtRegs=*/true));
+    const PassInfo *SSC = PassRegistry::getPassRegistry()->getPassInfo(&StackSlotColoringID);
+    if (SSC) PM.add(SSC->createPass());
   }
   PM.add(new PyLLVMExecutePass(&State));
   PM.run(Mod);
@@ -1402,6 +1420,17 @@ int pyllvm_run_rename_independent_subregs(const PyLLVMFunction *fn,
     return PYLLVM_ERR_INVALID_INPUT;
   }
   return pyllvm::runPipeline(fn, pyllvm::RunMode::RenameIndependentSubregs, nullptr,
+                             nullptr, out, err_out);
+}
+
+int pyllvm_run_regalloc(const PyLLVMFunction *fn,
+                        PyLLVMMIRResult *out,
+                        char **err_out) {
+  if (!out) {
+    pyllvm::setErr(err_out, "PyLLVMMIRResult out pointer is null");
+    return PYLLVM_ERR_INVALID_INPUT;
+  }
+  return pyllvm::runPipeline(fn, pyllvm::RunMode::RegAlloc, nullptr,
                              nullptr, out, err_out);
 }
 

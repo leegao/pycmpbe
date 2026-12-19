@@ -2935,12 +2935,47 @@ def _run_register_coalescer_stage3(mf: MachineFunction) -> bool:
 
 def run_register_coalescer(mir_text: str) -> tuple[str, bool]:
     """`RegisterCoalescer` (`0x2835460`): coalesce live-in physreg COPYs into subreg COPYs and fold PHI copies."""
-    if os.environ.get("PYCMPBE_USE_PYLLVM_RC", "0") == "1":
+    if os.environ.get("PYCMPBE_USE_PYLLVM_RC", "1") != "0":
         from mali_r54p3_cmpbe.pyllvm.passes import run_register_coalescer_llvm15
         mf = parse_mir(mir_text)
         verify = os.environ.get("PYCMPBE_PYLLVM_VERIFY", "0") == "1"
         mf_out = run_register_coalescer_llvm15(mf, verify=verify)
         out = format_mir(mf_out)
+        # Preserve pre-erasure SlotIndexes (16 per MI, +16 per MBB boundary)
+        # so downstream legacy RAGreedy sees the exact SlotIndex holes left by
+        # coalesced/erased COPYs.
+        _surviving_slots: list[int] = []
+        _rc_s = 0
+        for _bi, _bb_in in enumerate(mf.blocks):
+            if _bi > 0:
+                _rc_s += 16
+            _in_instrs = _bb_in.instrs
+            _in_slots = []
+            for _mi_in in _in_instrs:
+                _in_slots.append(_rc_s)
+                _rc_s += 16
+            if _bi >= len(mf_out.blocks):
+                continue
+            _out_instrs = mf_out.blocks[_bi].instrs
+            _j = 0
+            _last_s = (_in_slots[0] - 16) if _in_slots else (_rc_s - 16)
+            for _mi_o in _out_instrs:
+                _matched = None
+                for _k in range(_j, len(_in_instrs)):
+                    if _in_instrs[_k].opcode == _mi_o.opcode:
+                        _matched = _k
+                        break
+                if _matched is not None:
+                    _s_val = _in_slots[_matched]
+                    _j = _matched + 1
+                elif _j < len(_in_instrs):
+                    _s_val = _in_slots[_j]
+                    _j += 1
+                else:
+                    _s_val = _last_s + 16
+                _surviving_slots.append(_s_val)
+                _last_s = _s_val
+        _COALESCED_SLOT_CACHE[hash(out)] = _surviving_slots
         prev_phi = _PHI_COPY_COUNT_CACHE.get(hash(mir_text))
         if prev_phi is not None:
             _PHI_COPY_COUNT_CACHE[hash(out)] = prev_phi
@@ -3658,12 +3693,18 @@ def run_register_coalescer(mir_text: str) -> tuple[str, bool]:
 
 def run_rename_independent_subregs(mir_text: str) -> tuple[str, bool]:
     """`RenameIndependentSubregs` (`0x283e720`): pass-through when subregs are already independent."""
-    if os.environ.get("PYCMPBE_USE_PYLLVM_RIS", "0") == "1":
+    if os.environ.get("PYCMPBE_USE_PYLLVM_RIS", "1") != "0":
         from mali_r54p3_cmpbe.pyllvm.passes import run_rename_independent_subregs_llvm15
         mf = parse_mir(mir_text)
         verify = os.environ.get("PYCMPBE_PYLLVM_VERIFY", "0") == "1"
         mf_out = run_rename_independent_subregs_llvm15(mf, verify=verify)
         out = format_mir(mf_out)
+        _prev_slots = _COALESCED_SLOT_CACHE.get(hash(mir_text))
+        if _prev_slots is not None:
+            _COALESCED_SLOT_CACHE[hash(out)] = _prev_slots
+        _prev_phi = _PHI_COPY_COUNT_CACHE.get(hash(mir_text))
+        if _prev_phi is not None:
+            _PHI_COPY_COUNT_CACHE[hash(out)] = _prev_phi
         return out, (out != mir_text)
     return mir_text, False
 
@@ -5078,10 +5119,21 @@ def _rewrite_virt_regs_on_mf(
 
 
 def run_ra_greedy(mir_text: str) -> tuple[str, bool]:
-    """`RAGreedy` (`0x281e560`): greedy register allocation + InlineSpiller (keeps vregs until VirtRegRewriter)."""
+    """`RAGreedy` (`0x281e560`): greedy register allocation + InlineSpiller (keeps vregs until VirtRegRewriter).
+
+    When ``PYCMPBE_USE_PYLLVM_RA=1`` is set, delegates the combined LLVM 15
+    ``RAGreedy`` + ``VirtRegRewriter`` + ``StackSlotColoring`` pipeline to
+    ``pyllvm`` (which sets ``NoVRegs`` so downstream ``run_virt_reg_rewriter``
+    and ``run_stack_slot_coloring`` pass through cleanly to ``ValhallUnspiller``).
+    """
     mf = parse_mir(mir_text)
     if "NoVRegs" in mf.properties:
         return mir_text, False
+    if os.environ.get("PYCMPBE_USE_PYLLVM_RA", "0") == "1":
+        from mali_r54p3_cmpbe.pyllvm.passes import run_regalloc_llvm15
+        verify = os.environ.get("PYCMPBE_PYLLVM_VERIFY", "1") != "0"
+        mf_out = run_regalloc_llvm15(mf, verify=verify)
+        return format_mir(mf_out), True
     h_in = hash(mir_text)
     state = _run_greedy_ra_core(
         mf,
