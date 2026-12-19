@@ -39,6 +39,17 @@ jobs:
       - name: Install test dependencies
         run: pip install pyelftools capstone
 
+      - name: Install LLVM 15 and CMake
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends llvm-15 llvm-15-dev cmake build-essential
+
+      - name: Build libpyllvm15.so
+        run: |
+          cmake -B build -DLLVM15_DIR=/usr/lib/llvm-15
+          cmake --build build -j"$(nproc)"
+          ls -la build/libpyllvm15.so
+
       - name: Run unit tests
         id: unittests
         run: |
