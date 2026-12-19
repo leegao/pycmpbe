@@ -1,0 +1,212 @@
+#ifndef PYLLVM_VALHALL_TARGET_H
+#define PYLLVM_VALHALL_TARGET_H
+
+#include "pyllvm_c_api.h"
+
+#include "llvm/CodeGen/TargetFrameLowering.h"
+#include "llvm/CodeGen/TargetInstrInfo.h"
+#include "llvm/CodeGen/TargetLowering.h"
+#include "llvm/CodeGen/TargetRegisterInfo.h"
+#include "llvm/CodeGen/TargetSubtargetInfo.h"
+#include "llvm/MC/MCSchedule.h"
+#include "llvm/Target/TargetMachine.h"
+
+#include <cstdint>
+#include <memory>
+#include <string>
+#include <unordered_map>
+#include <vector>
+
+namespace pyllvm {
+
+// Number of allocatable 16-bit half-register units ($h0..$h127).
+constexpr unsigned kNumGP16Units = 128;
+constexpr unsigned kNumGP32Regs  = 64;
+
+// Static register class IDs (matches Valhall RegClassInfo @ 0x48b0dc + lo/hi).
+enum ValhallRCId : uint16_t {
+  RC_gp16regs   = 0,
+  RC_gp16loregs = 1,
+  RC_gp16hiregs = 2,
+  RC_gpregs     = 3,
+  RC_gp48regs   = 4,
+  RC_gp64regs   = 5,
+  RC_gp96regs   = 6,
+  RC_gp128regs  = 7,
+  RC_gp160regs  = 8,
+  RC_gp192regs  = 9,
+  RC_gp224regs  = 10,
+  RC_gp256regs  = 11,
+  RC_COUNT      = 12,
+};
+
+// Subregister indices (1-based; 0 = NoSubRegister).
+enum ValhallSubRegIdx : uint16_t {
+  NoSubReg = 0,
+  // 16-bit halfreg_0 .. halfreg_15 => 1 .. 16
+  SubReg_halfreg_0 = 1,
+  SubReg_halfreg_15 = 16,
+  // 32-bit subreg_0 .. subreg_7 => 17 .. 24
+  SubReg_subreg_0 = 17,
+  SubReg_subreg_7 = 24,
+  // 64-bit contiguous pairs: subreg_01 .. subreg_67 => 25 .. 31
+  SubReg_subreg_01 = 25,
+  SubReg_subreg_67 = 31,
+  // 96-bit contiguous triples: subreg_012 .. subreg_456 => 32 .. 36
+  SubReg_subreg_012 = 32,
+  SubReg_subreg_456 = 36,
+  // 128-bit contiguous quads: subreg_0123 .. subreg_4567 => 37 .. 41
+  SubReg_subreg_0123 = 37,
+  SubReg_subreg_4567 = 41,
+  SubReg_COUNT = 42,
+};
+
+class ValhallRegisterInfo final : public llvm::TargetRegisterInfo {
+public:
+  explicit ValhallRegisterInfo(unsigned rp_limit = 128);
+
+  const llvm::TargetRegisterClass *lookupRegClass(const char *name) const;
+  unsigned lookupSubReg(const char *name) const;
+  llvm::MCRegister lookupPhysReg(const char *name) const;
+  unsigned getRegClassHalfregWeight(const llvm::TargetRegisterClass *RC) const;
+
+  void setRPLimit(unsigned limit) { rp_limit_ = limit ? limit : 128; }
+  unsigned getRPLimit() const { return rp_limit_; }
+
+  // Pure virtuals & key hooks on TargetRegisterInfo
+  const llvm::MCPhysReg *getCalleeSavedRegs(const llvm::MachineFunction *MF) const override;
+  const uint32_t *getCallPreservedMask(const llvm::MachineFunction &MF,
+                                       llvm::CallingConv::ID CC) const override;
+  const uint32_t *getNoPreservedMask() const override;
+  llvm::ArrayRef<const uint32_t *> getRegMasks() const override;
+  llvm::ArrayRef<const char *> getRegMaskNames() const override;
+
+  llvm::BitVector getReservedRegs(const llvm::MachineFunction &MF) const override;
+  bool isConstantPhysReg(llvm::MCRegister PhysReg) const override;
+
+  const llvm::RegClassWeight &
+  getRegClassWeight(const llvm::TargetRegisterClass *RC) const override;
+  unsigned getRegUnitWeight(unsigned RegUnit) const override;
+  unsigned getNumRegPressureSets() const override { return 1; }
+  const char *getRegPressureSetName(unsigned Idx) const override;
+  unsigned getRegPressureSetLimit(const llvm::MachineFunction &MF,
+                                  unsigned Idx) const override;
+  const int *
+  getRegClassPressureSets(const llvm::TargetRegisterClass *RC) const override;
+  const int *getRegUnitPressureSets(unsigned RegUnit) const override;
+
+  llvm::Register getFrameRegister(const llvm::MachineFunction &MF) const override;
+
+  void eliminateFrameIndex(llvm::MachineBasicBlock::iterator MI, int SPAdj,
+                           unsigned FIOperandNum,
+                           llvm::RegScavenger *RS = nullptr) const override;
+
+  llvm::LaneBitmask
+  composeSubRegIndexLaneMaskImpl(unsigned IdxA,
+                                 llvm::LaneBitmask Mask) const override;
+  llvm::LaneBitmask
+  reverseComposeSubRegIndexLaneMaskImpl(unsigned IdxA,
+                                        llvm::LaneBitmask Mask) const override;
+  const llvm::TargetRegisterClass *
+  getSubClassWithSubReg(const llvm::TargetRegisterClass *RC,
+                        unsigned Idx) const override;
+  const llvm::TargetRegisterClass *
+  getCommonSubClass(const llvm::TargetRegisterClass *A,
+                    const llvm::TargetRegisterClass *B) const;
+
+private:
+  unsigned rp_limit_;
+};
+
+struct ValhallOpcodeMeta {
+  std::string name;
+  uint32_t flags = 0;
+  int32_t latency = 1;
+};
+
+class ValhallInstrInfo final : public llvm::TargetInstrInfo {
+public:
+  ValhallInstrInfo();
+
+  // Populate dynamic target opcodes for a function invocation.
+  // Returns mapped LLVM opcode ID for each PyLLVMOpcodeDesc.
+  std::vector<unsigned>
+  registerOpcodes(const PyLLVMOpcodeDesc *descs, uint32_t count);
+
+  const ValhallOpcodeMeta *getOpcodeMeta(unsigned llvm_opcode) const;
+  int32_t getValhallLatency(unsigned llvm_opcode) const;
+
+  bool isSchedulingBoundary(const llvm::MachineInstr &MI,
+                            const llvm::MachineBasicBlock *MBB,
+                            const llvm::MachineFunction &MF) const override;
+
+  unsigned getInstrLatency(const llvm::InstrItineraryData *ItinData,
+                           const llvm::MachineInstr &MI,
+                           unsigned *PredCost = nullptr) const override;
+
+private:
+  std::vector<llvm::MCInstrDesc> desc_table_;
+  std::vector<llvm::MCOperandInfo> op_info_pool_;
+  std::unordered_map<unsigned, ValhallOpcodeMeta> meta_;
+};
+
+class ValhallFrameLowering final : public llvm::TargetFrameLowering {
+public:
+  ValhallFrameLowering()
+      : llvm::TargetFrameLowering(StackGrowsDown, llvm::Align(4), 0) {}
+  void emitPrologue(llvm::MachineFunction &, llvm::MachineBasicBlock &) const override {}
+  void emitEpilogue(llvm::MachineFunction &, llvm::MachineBasicBlock &) const override {}
+  bool hasFP(const llvm::MachineFunction &) const override { return false; }
+};
+
+class ValhallTargetLowering final : public llvm::TargetLowering {
+public:
+  explicit ValhallTargetLowering(const llvm::TargetMachine &TM)
+      : llvm::TargetLowering(TM) {}
+};
+
+class ValhallSubtarget final : public llvm::TargetSubtargetInfo {
+public:
+  ValhallSubtarget(const llvm::Triple &TT, const llvm::TargetMachine &TM, unsigned rp_limit = 128);
+
+  const ValhallRegisterInfo *getRegisterInfo() const override { return &TRI_; }
+  ValhallRegisterInfo *getMutableRegisterInfo() { return &TRI_; }
+  const ValhallInstrInfo *getInstrInfo() const override { return &TII_; }
+  ValhallInstrInfo *getMutableInstrInfo() { return &TII_; }
+  const ValhallFrameLowering *getFrameLowering() const override { return &TFL_; }
+  const ValhallTargetLowering *getTargetLowering() const override { return &TLI_; }
+
+  bool enableMachineScheduler() const override { return true; }
+  bool enableSubRegLiveness() const override { return true; }
+
+  void overrideSchedPolicy(llvm::MachineSchedPolicy &Policy,
+                           unsigned NumRegionInstrs) const override;
+
+private:
+  ValhallRegisterInfo TRI_;
+  ValhallInstrInfo TII_;
+  ValhallFrameLowering TFL_;
+  ValhallTargetLowering TLI_;
+  llvm::MCSchedModel SchedModel_;
+};
+
+class ValhallTargetMachine final : public llvm::LLVMTargetMachine {
+public:
+  explicit ValhallTargetMachine(unsigned rp_limit = 128);
+  ~ValhallTargetMachine() override;
+
+  const llvm::TargetSubtargetInfo *
+  getSubtargetImpl(const llvm::Function &F) const override {
+    return &Subtarget_;
+  }
+
+  ValhallSubtarget &getValhallSubtarget() { return Subtarget_; }
+  const ValhallSubtarget &getValhallSubtarget() const { return Subtarget_; }
+
+private:
+  ValhallSubtarget Subtarget_;
+};
+
+}  // namespace pyllvm
+
+#endif /* PYLLVM_VALHALL_TARGET_H */

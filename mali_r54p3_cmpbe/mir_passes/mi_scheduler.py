@@ -1173,6 +1173,10 @@ def _is_fragment_mf(mf: MachineFunction) -> bool:
 
 def schedule_pre_ra_function(mf: MachineFunction) -> bool:
     """Run Valhall pre-RA MI list scheduling across all basic blocks of `mf`."""
+    import os
+    if os.environ.get("PYCMPBE_USE_PYLLVM_SCHED") == "1":
+        from mali_r54p3_cmpbe.pyllvm import run_machine_scheduler_llvm15
+        return run_machine_scheduler_llvm15(mf).changed
     live_outs = _compute_mbb_live_outs(mf)
     vreg_h = {v_id: _RC_HALFREG_WEIGHT.get(rc, 2) for v_id, rc in mf.vreg_classes.items()}
     is_fragment = _is_fragment_mf(mf)

@@ -1,0 +1,178 @@
+#ifndef PYLLVM_C_API_H
+#define PYLLVM_C_API_H
+
+#include <stdint.h>
+#include <stddef.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+#define PYLLVM_ABI_VERSION 1u
+
+typedef enum PyLLVMStatus {
+  PYLLVM_OK                  = 0,
+  PYLLVM_ERR_INVALID_INPUT   = 1,
+  PYLLVM_ERR_UNKNOWN_REGCLASS = 2,
+  PYLLVM_ERR_UNKNOWN_SUBREG  = 3,
+  PYLLVM_ERR_UNKNOWN_PHYSREG = 4,
+  PYLLVM_ERR_INTERNAL        = 5,
+} PyLLVMStatus;
+
+typedef enum PyLLVMOperandKind {
+  PYLLVM_OP_VREG    = 0,
+  PYLLVM_OP_PHYSREG = 1,
+  PYLLVM_OP_IMM     = 2,
+  PYLLVM_OP_MBB     = 3,
+  PYLLVM_OP_RAW     = 4,
+} PyLLVMOperandKind;
+
+enum PyLLVMOperandFlags {
+  PYLLVM_MOF_DEF           = 1u << 0,
+  PYLLVM_MOF_IMPLICIT      = 1u << 1,
+  PYLLVM_MOF_KILL          = 1u << 2,
+  PYLLVM_MOF_DEAD          = 1u << 3,
+  PYLLVM_MOF_UNDEF         = 1u << 4,
+  PYLLVM_MOF_EARLY_CLOBBER = 1u << 5,
+  PYLLVM_MOF_RENAMABLE     = 1u << 6,
+  PYLLVM_MOF_IMPLICIT_DEF  = 1u << 7,
+};
+
+enum PyLLVMOpcodeFlags {
+  PYLLVM_OPF_MAY_LOAD        = 1u << 0,
+  PYLLVM_OPF_MAY_STORE       = 1u << 1,
+  PYLLVM_OPF_SIDE_EFFECTS    = 1u << 2,
+  PYLLVM_OPF_TERMINATOR      = 1u << 3,
+  PYLLVM_OPF_BRANCH          = 1u << 4,
+  PYLLVM_OPF_RETURN          = 1u << 5,
+  PYLLVM_OPF_BARRIER         = 1u << 6,
+  PYLLVM_OPF_CONVERGENT      = 1u << 7,
+  PYLLVM_OPF_CHECK_EARLY     = 1u << 8,
+  PYLLVM_OPF_TEX_EARLY       = 1u << 9,
+  PYLLVM_OPF_DISCARD         = 1u << 10,
+  PYLLVM_OPF_IS_COPY         = 1u << 11,
+  PYLLVM_OPF_IS_PHI          = 1u << 12,
+  PYLLVM_OPF_IS_IMPLICIT_DEF = 1u << 13,
+  PYLLVM_OPF_IS_KILL         = 1u << 14,
+  PYLLVM_OPF_IS_REG_SEQ      = 1u << 15,
+  PYLLVM_OPF_IS_TEX_OR_LD    = 1u << 16,
+  PYLLVM_OPF_IS_MSG_PASS     = 1u << 17,
+};
+
+typedef struct PyLLVMOpcodeDesc {
+  const char *name;
+  uint32_t num_defs;
+  uint32_t flags;
+  int32_t  latency;
+} PyLLVMOpcodeDesc;
+
+typedef struct PyLLVMVRegDecl {
+  uint32_t mir_vreg_id;
+  const char *reg_class;
+} PyLLVMVRegDecl;
+
+typedef struct PyLLVMOperand {
+  uint32_t kind;
+  uint32_t flags;
+  int64_t  val;
+  const char *name;
+  const char *subreg;
+} PyLLVMOperand;
+
+typedef struct PyLLVMInstr {
+  uint32_t orig_index;
+  uint32_t opcode_idx;
+  uint32_t op_offset;
+  uint32_t num_operands;
+  uint32_t mem_addrspace;  /* 0xFFFFFFFFu if none */
+  uint32_t mem_flags;      /* 1=load, 2=store, 4=volatile, 8=invariant */
+} PyLLVMInstr;
+
+typedef struct PyLLVMBlock {
+  uint32_t mbb_id;
+  uint32_t instr_offset;
+  uint32_t num_instrs;
+  uint32_t succ_offset;
+  uint32_t num_succs;
+  uint32_t livein_offset;
+  uint32_t num_liveins;
+} PyLLVMBlock;
+
+typedef struct PyLLVMFunction {
+  const char *name;
+  uint32_t shader_stage;   /* 0=unknown, 1=vertex, 2=fragment, 3=compute */
+  uint32_t rp_limit;       /* GP16Regs limit (default 128) */
+  uint32_t enable_tex_sched;
+  uint32_t enable_tex_early;
+
+  const PyLLVMOpcodeDesc *opcodes;   uint32_t num_opcodes;
+  const PyLLVMVRegDecl   *vregs;     uint32_t num_vregs;
+  const PyLLVMOperand    *operands;  uint32_t num_operands;
+  const PyLLVMInstr      *instrs;    uint32_t num_instrs;
+  const PyLLVMBlock      *blocks;    uint32_t num_blocks;
+  const uint32_t         *succs;     uint32_t num_succs;
+  const char *const      *liveins;   uint32_t num_liveins;
+} PyLLVMFunction;
+
+typedef struct PyLLVMBlockResult {
+  uint32_t mbb_id;
+  uint32_t instr_offset;
+  uint32_t num_instrs;
+  uint32_t max_gp16_pressure;
+} PyLLVMBlockResult;
+
+typedef struct PyLLVMSchedResult {
+  uint32_t num_blocks;
+  uint32_t total_instrs;
+  PyLLVMBlockResult *blocks;
+  uint32_t *ordered_orig_indices;
+  uint32_t *updated_op_flags;  /* parallel to input operands[] */
+  uint32_t num_operands;
+} PyLLVMSchedResult;
+
+typedef struct PyLLVMVRegLiveInfo {
+  uint32_t mir_vreg_id;
+  uint32_t num_segments;
+  uint32_t num_subranges;
+  uint64_t combined_lane_mask;
+  uint32_t start_slot;
+  uint32_t end_slot;
+} PyLLVMVRegLiveInfo;
+
+typedef struct PyLLVMLiveInfoResult {
+  uint32_t num_vregs;
+  PyLLVMVRegLiveInfo *vregs;
+  uint32_t num_blocks;
+  uint32_t *block_max_gp16_pressure;
+} PyLLVMLiveInfoResult;
+
+uint32_t pyllvm_abi_version(void);
+const char *pyllvm_llvm_version(void);
+
+int pyllvm_query_reg_info(const char *reg_class,
+                          const char *subreg,
+                          uint32_t *out_weight,
+                          uint64_t *out_lane_mask,
+                          char **err_out);
+
+int pyllvm_roundtrip_mir(const PyLLVMFunction *fn,
+                         PyLLVMSchedResult *out,
+                         char **err_out);
+
+int pyllvm_run_live_intervals(const PyLLVMFunction *fn,
+                              PyLLVMLiveInfoResult *out,
+                              char **err_out);
+
+int pyllvm_run_machine_scheduler(const PyLLVMFunction *fn,
+                                 PyLLVMSchedResult *out,
+                                 char **err_out);
+
+void pyllvm_free_sched_result(PyLLVMSchedResult *res);
+void pyllvm_free_live_result(PyLLVMLiveInfoResult *res);
+void pyllvm_free_string(char *s);
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif /* PYLLVM_C_API_H */

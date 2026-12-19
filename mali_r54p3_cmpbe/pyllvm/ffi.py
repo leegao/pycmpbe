@@ -1,0 +1,291 @@
+"""Low-level ctypes binding to libpyllvm15.so (upstream LLVM 15.0.6 CodeGen).
+
+Always assumes LLVM 15 is present and built at
+``mali_r54p3_cmpbe/pyllvm/cpp/libpyllvm15.so`` linked against
+``third_party/prebuilts/llvm-15/lib/libLLVM-15.so``. Fails early and loudly
+if the library is missing or the ABI version mismatches.
+"""
+
+from __future__ import annotations
+
+import ctypes
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Optional
+
+PYLLVM_ABI_VERSION = 1
+DEFAULT_SO_PATH = Path(__file__).resolve().parent / "cpp" / "libpyllvm15.so"
+
+# Status codes
+PYLLVM_OK = 0
+PYLLVM_ERR_INVALID_INPUT = 1
+PYLLVM_ERR_UNKNOWN_REGCLASS = 2
+PYLLVM_ERR_UNKNOWN_SUBREG = 3
+PYLLVM_ERR_UNKNOWN_PHYSREG = 4
+PYLLVM_ERR_INTERNAL = 5
+
+# Operand kinds
+PYLLVM_OP_VREG = 0
+PYLLVM_OP_PHYSREG = 1
+PYLLVM_OP_IMM = 2
+PYLLVM_OP_MBB = 3
+PYLLVM_OP_RAW = 4
+
+# Operand flags
+PYLLVM_MOF_DEF = 1 << 0
+PYLLVM_MOF_IMPLICIT = 1 << 1
+PYLLVM_MOF_KILL = 1 << 2
+PYLLVM_MOF_DEAD = 1 << 3
+PYLLVM_MOF_UNDEF = 1 << 4
+PYLLVM_MOF_EARLY_CLOBBER = 1 << 5
+PYLLVM_MOF_RENAMABLE = 1 << 6
+PYLLVM_MOF_IMPLICIT_DEF = 1 << 7
+
+# Opcode flags
+PYLLVM_OPF_MAY_LOAD = 1 << 0
+PYLLVM_OPF_MAY_STORE = 1 << 1
+PYLLVM_OPF_SIDE_EFFECTS = 1 << 2
+PYLLVM_OPF_TERMINATOR = 1 << 3
+PYLLVM_OPF_BRANCH = 1 << 4
+PYLLVM_OPF_RETURN = 1 << 5
+PYLLVM_OPF_BARRIER = 1 << 6
+PYLLVM_OPF_CONVERGENT = 1 << 7
+PYLLVM_OPF_CHECK_EARLY = 1 << 8
+PYLLVM_OPF_TEX_EARLY = 1 << 9
+PYLLVM_OPF_DISCARD = 1 << 10
+PYLLVM_OPF_IS_COPY = 1 << 11
+PYLLVM_OPF_IS_PHI = 1 << 12
+PYLLVM_OPF_IS_IMPLICIT_DEF = 1 << 13
+PYLLVM_OPF_IS_KILL = 1 << 14
+PYLLVM_OPF_IS_REG_SEQ = 1 << 15
+PYLLVM_OPF_IS_TEX_OR_LD = 1 << 16
+PYLLVM_OPF_IS_MSG_PASS = 1 << 17
+
+
+class PyLLVMError(RuntimeError):
+    """Raised whenever libpyllvm15.so reports an error or invariant violation."""
+
+    def __init__(self, status: int, message: str):
+        super().__init__(f"[pyllvm status={status}] {message}")
+        self.status = status
+        self.detail = message
+
+
+class C_PyLLVMOpcodeDesc(ctypes.Structure):
+    _fields_ = [
+        ("name", ctypes.c_char_p),
+        ("num_defs", ctypes.c_uint32),
+        ("flags", ctypes.c_uint32),
+        ("latency", ctypes.c_int32),
+    ]
+
+
+class C_PyLLVMVRegDecl(ctypes.Structure):
+    _fields_ = [
+        ("mir_vreg_id", ctypes.c_uint32),
+        ("reg_class", ctypes.c_char_p),
+    ]
+
+
+class C_PyLLVMOperand(ctypes.Structure):
+    _fields_ = [
+        ("kind", ctypes.c_uint32),
+        ("flags", ctypes.c_uint32),
+        ("val", ctypes.c_int64),
+        ("name", ctypes.c_char_p),
+        ("subreg", ctypes.c_char_p),
+    ]
+
+
+class C_PyLLVMInstr(ctypes.Structure):
+    _fields_ = [
+        ("orig_index", ctypes.c_uint32),
+        ("opcode_idx", ctypes.c_uint32),
+        ("op_offset", ctypes.c_uint32),
+        ("num_operands", ctypes.c_uint32),
+        ("mem_addrspace", ctypes.c_uint32),
+        ("mem_flags", ctypes.c_uint32),
+    ]
+
+
+class C_PyLLVMBlock(ctypes.Structure):
+    _fields_ = [
+        ("mbb_id", ctypes.c_uint32),
+        ("instr_offset", ctypes.c_uint32),
+        ("num_instrs", ctypes.c_uint32),
+        ("succ_offset", ctypes.c_uint32),
+        ("num_succs", ctypes.c_uint32),
+        ("livein_offset", ctypes.c_uint32),
+        ("num_liveins", ctypes.c_uint32),
+    ]
+
+
+class C_PyLLVMFunction(ctypes.Structure):
+    _fields_ = [
+        ("name", ctypes.c_char_p),
+        ("shader_stage", ctypes.c_uint32),
+        ("rp_limit", ctypes.c_uint32),
+        ("enable_tex_sched", ctypes.c_uint32),
+        ("enable_tex_early", ctypes.c_uint32),
+        ("opcodes", ctypes.POINTER(C_PyLLVMOpcodeDesc)),
+        ("num_opcodes", ctypes.c_uint32),
+        ("vregs", ctypes.POINTER(C_PyLLVMVRegDecl)),
+        ("num_vregs", ctypes.c_uint32),
+        ("operands", ctypes.POINTER(C_PyLLVMOperand)),
+        ("num_operands", ctypes.c_uint32),
+        ("instrs", ctypes.POINTER(C_PyLLVMInstr)),
+        ("num_instrs", ctypes.c_uint32),
+        ("blocks", ctypes.POINTER(C_PyLLVMBlock)),
+        ("num_blocks", ctypes.c_uint32),
+        ("succs", ctypes.POINTER(ctypes.c_uint32)),
+        ("num_succs", ctypes.c_uint32),
+        ("liveins", ctypes.POINTER(ctypes.c_char_p)),
+        ("num_liveins", ctypes.c_uint32),
+    ]
+
+
+class C_PyLLVMBlockResult(ctypes.Structure):
+    _fields_ = [
+        ("mbb_id", ctypes.c_uint32),
+        ("instr_offset", ctypes.c_uint32),
+        ("num_instrs", ctypes.c_uint32),
+        ("max_gp16_pressure", ctypes.c_uint32),
+    ]
+
+
+class C_PyLLVMSchedResult(ctypes.Structure):
+    _fields_ = [
+        ("num_blocks", ctypes.c_uint32),
+        ("total_instrs", ctypes.c_uint32),
+        ("blocks", ctypes.POINTER(C_PyLLVMBlockResult)),
+        ("ordered_orig_indices", ctypes.POINTER(ctypes.c_uint32)),
+        ("updated_op_flags", ctypes.POINTER(ctypes.c_uint32)),
+        ("num_operands", ctypes.c_uint32),
+    ]
+
+
+class C_PyLLVMVRegLiveInfo(ctypes.Structure):
+    _fields_ = [
+        ("mir_vreg_id", ctypes.c_uint32),
+        ("num_segments", ctypes.c_uint32),
+        ("num_subranges", ctypes.c_uint32),
+        ("combined_lane_mask", ctypes.c_uint64),
+        ("start_slot", ctypes.c_uint32),
+        ("end_slot", ctypes.c_uint32),
+    ]
+
+
+class C_PyLLVMLiveInfoResult(ctypes.Structure):
+    _fields_ = [
+        ("num_vregs", ctypes.c_uint32),
+        ("vregs", ctypes.POINTER(C_PyLLVMVRegLiveInfo)),
+        ("num_blocks", ctypes.c_uint32),
+        ("block_max_gp16_pressure", ctypes.POINTER(ctypes.c_uint32)),
+    ]
+
+
+_LIB: Optional[ctypes.CDLL] = None
+
+
+def load_lib(so_path: Path = DEFAULT_SO_PATH) -> ctypes.CDLL:
+    """Load libpyllvm15.so and verify ABI compatibility; fail loudly if missing."""
+    global _LIB
+    if _LIB is not None and so_path == DEFAULT_SO_PATH:
+        return _LIB
+
+    if not so_path.exists():
+        raise PyLLVMError(
+            PYLLVM_ERR_INTERNAL,
+            f"libpyllvm15.so not found at {so_path}. "
+            f"Build it with `make -C {so_path.parent}`.",
+        )
+
+    lib = ctypes.CDLL(str(so_path))
+
+    lib.pyllvm_abi_version.argtypes = []
+    lib.pyllvm_abi_version.restype = ctypes.c_uint32
+
+    lib.pyllvm_llvm_version.argtypes = []
+    lib.pyllvm_llvm_version.restype = ctypes.c_char_p
+
+    lib.pyllvm_query_reg_info.argtypes = [
+        ctypes.c_char_p,
+        ctypes.c_char_p,
+        ctypes.POINTER(ctypes.c_uint32),
+        ctypes.POINTER(ctypes.c_uint64),
+        ctypes.POINTER(ctypes.c_void_p),
+    ]
+    lib.pyllvm_query_reg_info.restype = ctypes.c_int
+
+    lib.pyllvm_roundtrip_mir.argtypes = [
+        ctypes.POINTER(C_PyLLVMFunction),
+        ctypes.POINTER(C_PyLLVMSchedResult),
+        ctypes.POINTER(ctypes.c_void_p),
+    ]
+    lib.pyllvm_roundtrip_mir.restype = ctypes.c_int
+
+    lib.pyllvm_run_live_intervals.argtypes = [
+        ctypes.POINTER(C_PyLLVMFunction),
+        ctypes.POINTER(C_PyLLVMLiveInfoResult),
+        ctypes.POINTER(ctypes.c_void_p),
+    ]
+    lib.pyllvm_run_live_intervals.restype = ctypes.c_int
+
+    lib.pyllvm_run_machine_scheduler.argtypes = [
+        ctypes.POINTER(C_PyLLVMFunction),
+        ctypes.POINTER(C_PyLLVMSchedResult),
+        ctypes.POINTER(ctypes.c_void_p),
+    ]
+    lib.pyllvm_run_machine_scheduler.restype = ctypes.c_int
+
+    lib.pyllvm_free_sched_result.argtypes = [ctypes.POINTER(C_PyLLVMSchedResult)]
+    lib.pyllvm_free_sched_result.restype = None
+
+    lib.pyllvm_free_live_result.argtypes = [ctypes.POINTER(C_PyLLVMLiveInfoResult)]
+    lib.pyllvm_free_live_result.restype = None
+
+    lib.pyllvm_free_string.argtypes = [ctypes.c_void_p]
+    lib.pyllvm_free_string.restype = None
+
+    abi = int(lib.pyllvm_abi_version())
+    if abi != PYLLVM_ABI_VERSION:
+        raise PyLLVMError(
+            PYLLVM_ERR_INTERNAL,
+            f"ABI mismatch: Python expects {PYLLVM_ABI_VERSION}, libpyllvm15.so has {abi}",
+        )
+
+    if so_path == DEFAULT_SO_PATH:
+        _LIB = lib
+    return lib
+
+
+def _consume_err(lib: ctypes.CDLL, err_ptr: ctypes.c_void_p) -> str:
+    if not err_ptr.value:
+        return "unknown pyllvm error"
+    try:
+        return ctypes.cast(err_ptr, ctypes.c_char_p).value.decode("utf-8", "replace")
+    finally:
+        lib.pyllvm_free_string(err_ptr)
+
+
+def llvm_version() -> str:
+    lib = load_lib()
+    return lib.pyllvm_llvm_version().decode("utf-8")
+
+
+def query_reg_info(reg_class: str, subreg: str = "") -> tuple[int, int]:
+    """Query (halfreg_weight, clipped_lane_mask) directly from LLVM 15 ValhallRegisterInfo."""
+    lib = load_lib()
+    w = ctypes.c_uint32(0)
+    m = ctypes.c_uint64(0)
+    err = ctypes.c_void_p(0)
+    rc = lib.pyllvm_query_reg_info(
+        reg_class.encode("utf-8"),
+        subreg.encode("utf-8") if subreg else None,
+        ctypes.byref(w),
+        ctypes.byref(m),
+        ctypes.byref(err),
+    )
+    if rc != PYLLVM_OK:
+        raise PyLLVMError(rc, _consume_err(lib, err))
+    return int(w.value), int(m.value)
