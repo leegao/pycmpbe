@@ -160,10 +160,14 @@ bb.0 (%ir-block.0):
             "# Machine code for function main: IsSSA, TracksLiveness",
             "",
             "bb.0 (%ir-block.0):",
+            "  successors: %bb.1(0x80000000)",
         ]
         for i in range(65):
             lines.append(f"  %{i}:gpregs = MOV_IMM_i32 {i}, 0, 0")
-        # Keep all 65 live by consuming them in a reduction chain
+        lines.append("  BRANCH %bb.1")
+        lines.append("")
+        lines.append("bb.1 (%ir-block.1):")
+        # Keep all 65 live across bb.0 -> bb.1 so MachineScheduler cannot fold their live ranges
         acc = 0
         next_v = 65
         for i in range(1, 65):
@@ -171,13 +175,13 @@ bb.0 (%ir-block.0):
             acc = next_v
             next_v += 1
         lines.append(f"  $r0 = COPY %{acc}:gpregs")
-        lines.append("  RET implicit $r0")
+        lines.append("  C_EOS")
         lines.append("# End machine code for function main.")
         out, changed = run_valhall_unspiller("\n".join(lines) + "\n")
         self.assertTrue(changed)
         self.assertIn("Frame Objects:", out)
         self.assertIn("fi#4: size=4, align=4, at location [SP]", out)
-        self.assertIn("fi#0: dead", out)
+        self.assertIn("fi#0: size=4, align=4, at location [SP]", out)
         self.assertIn("STORE_i32", out)
         self.assertIn("LOAD_i32", out)
 

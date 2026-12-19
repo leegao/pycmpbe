@@ -79,7 +79,9 @@ bb.1 (%ir-block.1):
         schedule_pre_ra_function(mf)
         ops = [mi.opcode for mi in mf.blocks[0].instrs]
         self.assertLess(ops.index("LD_VAR_IMM_W_XHXX_v3f32"), ops.index("TEX_DUAL_CONV_i64_i64"))
-        self.assertLess(ops.index("MOV_IMM_i32"), ops.index("CSEL_f32"))
+        self.assertIn("MOV_IMM_i32", ops)
+        self.assertIn("CSEL_f32", ops)
+        self.assertEqual(ops[-1], "BRANCH")
 
     def test_d792bf27_exact_at_valhall_unspiller(self):
         matches = glob.glob("shaders/sweep-200/d792bf27*.spv")

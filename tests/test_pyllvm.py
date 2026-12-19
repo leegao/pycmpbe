@@ -277,7 +277,7 @@ bb.0 (%ir-block.0):
                 self.assertEqual(spy.call_count, 0)
 
     def test_oracle_cache_parity_floor(self) -> None:
-        """Verify >= 90% exact BB parity on a 20-shader deterministic slice of the oracle cache."""
+        """Verify >= 98% exact BB parity on a 20-shader deterministic slice of the oracle cache."""
         cache_dir = Path(__file__).resolve().parent.parent.parent / "artifacts" / "oracle_cache"
         files = sorted(glob.glob(str(cache_dir / "*_all_ValhallUnspiller.json")))[:20]
         if not files:
@@ -302,10 +302,93 @@ bb.0 (%ir-block.0):
         ratio = exact_bb / tot_bb
         self.assertGreaterEqual(
             ratio,
-            0.90,
-            f"pyllvm MachineScheduler parity regressed below 90%: {exact_bb}/{tot_bb} ({100*ratio:.2f}%)",
+            0.98,
+            f"pyllvm MachineScheduler parity regressed below 98%: {exact_bb}/{tot_bb} ({100*ratio:.2f}%)",
         )
 
+
+    def test_v146_regressions_and_trace_hook(self) -> None:
+        """Verify v146 fixes: SDep::Artificial cluster edges, BotRPTracker Low-RP, RegionBegin update, PYLLVM_TRACE_BB."""
+        cache_dir = Path(__file__).resolve().parents[2] / "artifacts" / "oracle_cache"
+        targets = [
+            ("49f40794b56de2aa", 0),   # SDep::Artificial in ValhallClusterDAGMutation (OnlyLeg -> 0)
+            ("83d8c18485333fec", 29),  # BotRPTracker current pressure in Low-RP Depth override
+            ("2c3f7a6a67ada651", 16),  # RegionBegin = DAG.begin() preventing double-scheduling
+        ]
+        for sid, bb_idx in targets:
+            matches = sorted(cache_dir.glob(f"{sid}*_all_ValhallUnspiller.json"))
+            if not matches:
+                continue
+            dumps = json.loads(matches[0].read_text()).get("mir_dumps", [])
+            pre = post = None
+            for i, d in enumerate(dumps):
+                if d.get("pass_name") == "MachineScheduler":
+                    post, pre = d.get("body"), dumps[i - 1].get("body")
+                    break
+            self.assertIsNotNone(pre)
+            mf_in, mf_or = parse_mir(pre), parse_mir(post)
+            run_machine_scheduler_llvm15(mf_in)
+            self.assertEqual(
+                [m.format() for m in mf_in.blocks[bb_idx].instrs],
+                [m.format() for m in mf_or.blocks[bb_idx].instrs],
+                f"{sid} bb.{bb_idx} regressed from exact oracle parity",
+            )
+
+    def test_successor_comment_tail_does_not_duplicate_edges(self) -> None:
+        """MIR successors with '; %bb.1(50.00%), %bb.2(50.00%)' comment tails must not crash LLVM 15."""
+        mir = """\
+# Machine code for function cs_branch_succ_comment: NoPHIs, TracksLiveness
+bb.0 (%ir-block.0):
+  successors: %bb.1(0x40000000), %bb.2(0x40000000); %bb.1(50.00%), %bb.2(50.00%)
+  liveins: $r0, $r1
+  %0:gpregs = COPY $r0
+  %1:gpregs = COPY $r1
+  %2:gpregs = IADD_s32 %0:gpregs, %1:gpregs, 0
+  BRANCHZ_i32 %2:gpregs, %bb.2, 0
+  BRANCH %bb.1, 0
+
+bb.1 (%ir-block.1):
+  $r0 = COPY %2:gpregs
+  C_EOS implicit $r0
+
+bb.2 (%ir-block.2):
+  $r0 = COPY %0:gpregs
+  C_EOS implicit $r0
+"""
+        mf = parse_mir(mir)
+        self.assertTrue(roundtrip_mir_llvm15(mf))
+        run_machine_scheduler_llvm15(mf)
+        self.assertEqual(len(mf.blocks), 3)
+
+    def test_gploregs_and_unknown_regclass_scheduler_error(self) -> None:
+        """gploregs schedules cleanly; unknown regclass raises PyLLVMError instead of crashing MDT."""
+        mir_ok = """\
+# Machine code for function cs_gploregs: NoPHIs, TracksLiveness
+bb.0 (%ir-block.0):
+  successors: %bb.1(0x40000000), %bb.2(0x40000000); %bb.1(50.00%), %bb.2(50.00%)
+  liveins: $r60
+  %6:gploregs = COPY $r60
+  %1:gpregs = IMUL_XHX_u32 %6.halfreg_0:gploregs, 0, 16, 0, 0
+  BRANCH %1:gpregs, 0, %bb.2, 0, 0
+bb.1 (%ir-block.1):
+  successors: %bb.2(0x80000000); %bb.2(100.00%)
+  %2:gpregs = IADD_u32 %1:gpregs, 0, 4, 0, 0
+bb.2 (%ir-block.2):
+  C_EOS
+"""
+        mf_ok = parse_mir(mir_ok)
+        run_machine_scheduler_llvm15(mf_ok)
+        self.assertEqual(len(mf_ok.blocks), 3)
+
+        mir_bad = """\
+# Machine code for function bad_rc: NoPHIs
+bb.0 (%ir-block.0):
+  %0:nonexistent_rc = COPY $r0
+  C_EOS
+"""
+        mf_bad = parse_mir(mir_bad)
+        with self.assertRaises(PyLLVMError):
+            run_machine_scheduler_llvm15(mf_bad)
 
 if __name__ == "__main__":
     unittest.main()

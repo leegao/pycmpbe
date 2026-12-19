@@ -4,6 +4,8 @@
 #include "llvm/CodeGen/MachineBasicBlock.h"
 #include "llvm/CodeGen/MachineInstrBuilder.h"
 #include "llvm/CodeGen/MachineMemOperand.h"
+#include "llvm/IR/MDBuilder.h"
+#include "llvm/IR/Metadata.h"
 #include "llvm/CodeGen/MachineRegisterInfo.h"
 #include "llvm/IR/BasicBlock.h"
 #include "llvm/IR/Function.h"
@@ -115,7 +117,9 @@ PyLLVMStatus buildMachineFunction(const PyLLVMFunction &fn,
         err_msg = os.str();
         return PYLLVM_ERR_INVALID_INPUT;
       }
-      MBB->addSuccessor(it->second);
+      if (!MBB->isSuccessor(it->second)) {
+        MBB->addSuccessor(it->second);
+      }
     }
 
     if (blk.livein_offset + blk.num_liveins > fn.num_liveins) {
@@ -139,6 +143,10 @@ PyLLVMStatus buildMachineFunction(const PyLLVMFunction &fn,
   }
 
   // 4) Emit MachineInstrs
+  MDNode *tbaa_root = nullptr;
+  MDNode *alias_domain = nullptr;
+  std::unordered_map<uint32_t, MDNode *> tbaa_tags;
+  std::unordered_map<uint32_t, MDNode *> alias_scope_lists;
   bool has_phi = false;
   for (uint32_t bi = 0; bi < fn.num_blocks; ++bi) {
     const PyLLVMBlock &blk = fn.blocks[bi];
@@ -248,8 +256,39 @@ PyLLVMStatus buildMachineFunction(const PyLLVMFunction &fn,
         if (ins.mem_flags & 8u) mf |= MachineMemOperand::MOInvariant;
         unsigned as = (ins.mem_addrspace == 0xFFFFFFFFu) ? 0u : ins.mem_addrspace;
         MachinePointerInfo MPI(as);
+        AAMDNodes AAInfo;
+        if (ins.mem_tbaa_id != 0 || ins.mem_alias_scope_id != 0 || ins.mem_noalias_id != 0) {
+          LLVMContext &LLVMCtx = MF.getFunction().getContext();
+          MDBuilder MDB(LLVMCtx);
+          if (ins.mem_tbaa_id != 0) {
+            if (!tbaa_root) tbaa_root = MDB.createTBAARoot("MaliTBAA");
+            auto &tag = tbaa_tags[ins.mem_tbaa_id];
+            if (!tag) {
+              std::string name = "tbaa_" + std::to_string(ins.mem_tbaa_id - 1);
+              MDNode *scalar = MDB.createTBAAScalarTypeNode(name, tbaa_root);
+              tag = MDB.createTBAAStructTagNode(scalar, scalar, 0);
+            }
+            AAInfo.TBAA = tag;
+          }
+          if (ins.mem_alias_scope_id != 0 || ins.mem_noalias_id != 0) {
+            if (!alias_domain) alias_domain = MDB.createAnonymousAliasScopeDomain("MaliAliasDomain");
+            auto get_scope_list = [&](uint32_t sid) -> MDNode * {
+              auto &lst = alias_scope_lists[sid];
+              if (!lst) {
+                std::string sname = "scope_" + std::to_string(sid - 1);
+                MDNode *sc = MDB.createAnonymousAliasScope(alias_domain, sname);
+                lst = MDNode::get(LLVMCtx, {sc});
+              }
+              return lst;
+            };
+            if (ins.mem_alias_scope_id != 0)
+              AAInfo.Scope = get_scope_list(ins.mem_alias_scope_id);
+            if (ins.mem_noalias_id != 0)
+              AAInfo.NoAlias = get_scope_list(ins.mem_noalias_id);
+          }
+        }
         MachineMemOperand *MMO =
-            MF.getMachineMemOperand(MPI, mf, MemoryLocation::UnknownSize, Align(4));
+            MF.getMachineMemOperand(MPI, mf, MemoryLocation::UnknownSize, Align(4), AAInfo);
         MIB.addMemOperand(MMO);
       }
 

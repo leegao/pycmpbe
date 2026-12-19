@@ -144,6 +144,10 @@ public:
                            const llvm::MachineInstr &MI,
                            unsigned *PredCost = nullptr) const override;
 
+  bool areMemAccessesTriviallyDisjoint(
+      const llvm::MachineInstr &MIa,
+      const llvm::MachineInstr &MIb) const override;
+
 private:
   std::vector<llvm::MCInstrDesc> desc_table_;
   std::vector<llvm::MCOperandInfo> op_info_pool_;

@@ -1,19 +1,36 @@
 """Low-level ctypes binding to libpyllvm15.so (upstream LLVM 15.0.6 CodeGen).
 
-Always assumes LLVM 15 is present and built at
-``mali_r54p3_cmpbe/pyllvm/cpp/libpyllvm15.so`` linked against
-``third_party/prebuilts/llvm-15/lib/libLLVM-15.so``. Fails early and loudly
-if the library is missing or the ABI version mismatches.
+Always assumes LLVM 15 is present and built into ``build/libpyllvm15.so`` (via
+CMake) linked against ``third_party/prebuilts/llvm-15/lib/libLLVM-15.so``.
+Fails early and loudly if the library is missing or the ABI version mismatches.
 """
 
 from __future__ import annotations
 
 import ctypes
+import os
 from pathlib import Path
 from typing import Optional
 
 PYLLVM_ABI_VERSION = 1
-DEFAULT_SO_PATH = Path(__file__).resolve().parent / "cpp" / "libpyllvm15.so"
+
+_REPO_ROOT = Path(__file__).resolve().parents[2]
+_CMAKE_SO_PATH = _REPO_ROOT / "build" / "libpyllvm15.so"
+_LEGACY_CPP_SO_PATH = Path(__file__).resolve().parent / "cpp" / "libpyllvm15.so"
+
+
+def _resolve_default_so_path() -> Path:
+    env_override = os.environ.get("PYLLVM_SO_PATH")
+    if env_override:
+        return Path(env_override)
+    if _CMAKE_SO_PATH.exists():
+        return _CMAKE_SO_PATH
+    if _LEGACY_CPP_SO_PATH.exists():
+        return _LEGACY_CPP_SO_PATH
+    return _CMAKE_SO_PATH
+
+
+DEFAULT_SO_PATH = _resolve_default_so_path()
 
 # Status codes
 PYLLVM_OK = 0
@@ -111,6 +128,9 @@ class C_PyLLVMInstr(ctypes.Structure):
         ("num_operands", ctypes.c_uint32),
         ("mem_addrspace", ctypes.c_uint32),
         ("mem_flags", ctypes.c_uint32),
+        ("mem_tbaa_id", ctypes.c_uint32),
+        ("mem_alias_scope_id", ctypes.c_uint32),
+        ("mem_noalias_id", ctypes.c_uint32),
     ]
 
 
@@ -193,20 +213,22 @@ class C_PyLLVMLiveInfoResult(ctypes.Structure):
 _LIB: Optional[ctypes.CDLL] = None
 
 
-def load_lib(so_path: Path = DEFAULT_SO_PATH) -> ctypes.CDLL:
+def load_lib(so_path: Optional[Path] = None) -> ctypes.CDLL:
     """Load libpyllvm15.so and verify ABI compatibility; fail loudly if missing."""
     global _LIB
-    if _LIB is not None and so_path == DEFAULT_SO_PATH:
+    use_default = so_path is None
+    resolved = _resolve_default_so_path() if use_default else so_path
+    if _LIB is not None and use_default:
         return _LIB
 
-    if not so_path.exists():
+    if not resolved.exists():
         raise PyLLVMError(
             PYLLVM_ERR_INTERNAL,
-            f"libpyllvm15.so not found at {so_path}. "
-            f"Build it with `make -C {so_path.parent}`.",
+            f"libpyllvm15.so not found at {resolved}. "
+            f"Build it with `cmake -B build && cmake --build build -j2`.",
         )
 
-    lib = ctypes.CDLL(str(so_path))
+    lib = ctypes.CDLL(str(resolved))
 
     lib.pyllvm_abi_version.argtypes = []
     lib.pyllvm_abi_version.restype = ctypes.c_uint32
@@ -260,7 +282,7 @@ def load_lib(so_path: Path = DEFAULT_SO_PATH) -> ctypes.CDLL:
             f"ABI mismatch: Python expects {PYLLVM_ABI_VERSION}, libpyllvm15.so has {abi}",
         )
 
-    if so_path == DEFAULT_SO_PATH:
+    if use_default:
         _LIB = lib
     return lib
 

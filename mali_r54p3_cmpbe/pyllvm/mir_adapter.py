@@ -51,6 +51,9 @@ from mali_r54p3_cmpbe.pyllvm.ffi import (
 from mali_r54p3_cmpbe.pyllvm.valhall_mcid import VALHALL_MCID_FLAGS
 
 _RE_ADDRSPACE = re.compile(r"addrspace\s+(\d+)")
+_RE_TBAA = re.compile(r"!tbaa\s+!(\d+)")
+_RE_ALIAS_SCOPE = re.compile(r"!alias\.scope\s+!(\d+)")
+_RE_NOALIAS = re.compile(r"!noalias\s+!(\d+)")
 _RE_MBB_ID = re.compile(r"%bb\.(\d+)")
 _RE_TIED_VREG = re.compile(r"^%(\d+)(?:\.([A-Za-z0-9_]+))?(?::([A-Za-z0-9_]+))?\(tied-def \d+\)$")
 _RE_TIED_PHYS = re.compile(r"^(\$[A-Za-z0-9_]+)\(tied-def \d+\)$")
@@ -138,13 +141,15 @@ def _pack_operand_flags(op: MachineOperand) -> int:
     return f
 
 
-def _extract_mem_info(mi: MachineInstr) -> tuple[int, int]:
-    """Return (addrspace_or_0xFFFFFFFF, mem_flags) from mi.mem_operands."""
+def _extract_mem_info(mi: MachineInstr) -> tuple[int, int, int, int, int]:
+    """Return (addrspace_or_0xFFFFFFFF, mem_flags, tbaa_id, alias_scope_id, noalias_id)."""
     if not mi.mem_operands:
-        return 0xFFFFFFFF, 0
+        return 0xFFFFFFFF, 0, 0, 0, 0
     as_val = 0xFFFFFFFF
     mf = 0
-    # mi.mem_operands may be a single string or a list of strings
+    tbaa_id = 0
+    alias_scope_id = 0
+    noalias_id = 0
     items = [mi.mem_operands] if isinstance(mi.mem_operands, str) else mi.mem_operands
     for txt in items:
         if "load" in txt:
@@ -158,7 +163,16 @@ def _extract_mem_info(mi: MachineInstr) -> tuple[int, int]:
         m = _RE_ADDRSPACE.search(txt)
         if m:
             as_val = int(m.group(1))
-    return as_val, mf
+        mt = _RE_TBAA.search(txt)
+        if mt:
+            tbaa_id = int(mt.group(1)) + 1
+        ms = _RE_ALIAS_SCOPE.search(txt)
+        if ms:
+            alias_scope_id = int(ms.group(1)) + 1
+        mn = _RE_NOALIAS.search(txt)
+        if mn:
+            noalias_id = int(mn.group(1)) + 1
+    return as_val, mf, tbaa_id, alias_scope_id, noalias_id
 
 
 def _detect_shader_stage(mf: MachineFunction) -> int:
@@ -166,12 +180,16 @@ def _detect_shader_stage(mf: MachineFunction) -> int:
         for mi in bb.instrs:
             if mi.opcode.startswith((
                 "BLEND_FRAG_TERM", "LD_VAR_", "ATEST", "PSEUDO_ATEST",
-                "DISCARD_", "ZS_EMIT", "VARYING_MODE_UPDATE", "ST_CVT_CO_",
+                "DISCARD_", "ZS_EMIT", "VARYING_MODE_UPDATE",
             )):
                 return 2
             for u in mi.uses:
                 if u.text in ("$sample", "$blenddescriptor0", "$atestdatumw0", "$hiddenreg"):
                     return 2
+    for bb in mf.blocks:
+        for mi in bb.instrs:
+            if mi.opcode.startswith(("LD_ATTR_", "LEA_ATTR_", "ST_CVT_CO_")):
+                return 1
     name = (mf.name or "").lower()
     if "frag" in name or "fs" in name:
         return 2
@@ -249,16 +267,25 @@ def encode_machine_function(
         succ_off = len(flat_succs)
         livein_off = len(flat_liveins)
 
+        seen_succs: set[int] = set()
         for succ_id in bb.successors:
             sid = None
+            hit_comment = False
             if isinstance(succ_id, int):
                 sid = succ_id
             else:
-                m = _RE_MBB_ID.search(str(succ_id))
+                raw_s = str(succ_id)
+                if ";" in raw_s:
+                    raw_s = raw_s.split(";", 1)[0]
+                    hit_comment = True
+                m = _RE_MBB_ID.search(raw_s)
                 if m:
                     sid = int(m.group(1))
-            if sid is not None and sid in valid_mbb_ids:
+            if sid is not None and sid in valid_mbb_ids and sid not in seen_succs:
+                seen_succs.add(sid)
                 flat_succs.append(sid)
+            if hit_comment:
+                break
 
         for li in bb.liveins:
             reg_name = li.split(":", 1)[0].strip()
@@ -342,7 +369,7 @@ def encode_machine_function(
                         )
                 flat_operands_c.append(c_op)
 
-            as_val, mem_flags = _extract_mem_info(mi)
+            as_val, mem_flags, tbaa_id, scope_id, noalias_id = _extract_mem_info(mi)
             orig_id = next_orig_idx
             next_orig_idx += 1
             orig_to_instr[orig_id] = mi
@@ -354,6 +381,9 @@ def encode_machine_function(
                     num_operands=len(all_ops),
                     mem_addrspace=as_val,
                     mem_flags=mem_flags,
+                    mem_tbaa_id=tbaa_id,
+                    mem_alias_scope_id=scope_id,
+                    mem_noalias_id=noalias_id,
                 )
             )
 

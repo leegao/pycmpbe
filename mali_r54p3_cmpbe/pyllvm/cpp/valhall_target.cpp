@@ -363,6 +363,11 @@ struct ValhallRegTables {
       rc_weights[i] = {sp.halfregs, kNumGP16Units};
       name_to_rc[sp.name] = &target_classes[i];
     }
+    // 32-bit GP sub-register-class aliases (all have identical 2-halfreg GP16 weight)
+    name_to_rc["gp32regs"] = rc_ptrs[RC_gpregs];
+    name_to_rc["gploregs"] = rc_ptrs[RC_gpregs];
+    name_to_rc["gphiregs"] = rc_ptrs[RC_gpregs];
+    name_to_rc["gp16even32regs"] = rc_ptrs[RC_gpregs];
   }
 };
 
@@ -751,6 +756,23 @@ unsigned ValhallInstrInfo::getInstrLatency(const InstrItineraryData *,
 // ============================================================================
 // ValhallSubtarget & ValhallTargetMachine
 // ============================================================================
+
+bool ValhallInstrInfo::areMemAccessesTriviallyDisjoint(
+    const MachineInstr &MIa, const MachineInstr &MIb) const {
+  if (!MIa.hasOneMemOperand() || !MIb.hasOneMemOperand()) return false;
+  const MachineMemOperand *MMOa = *MIa.memoperands_begin();
+  const MachineMemOperand *MMOb = *MIb.memoperands_begin();
+  // Grounded in ValhallInstrInfo::areMemAccessesDisjoint (0x1efe010):
+  // invariant loads are always disjoint from other accesses.
+  if (MMOa->isInvariant() || MMOb->isInvariant()) return true;
+  const AAMDNodes AAa = MMOa->getAAInfo();
+  const AAMDNodes AAb = MMOb->getAAInfo();
+  if (AAa.TBAA && AAb.TBAA && AAa.TBAA != AAb.TBAA) return true;
+  if (MMOa->getAddrSpace() != MMOb->getAddrSpace() &&
+      MMOa->getAddrSpace() != 0 && MMOb->getAddrSpace() != 0)
+    return true;
+  return false;
+}
 
 ValhallTargetLowering::ValhallTargetLowering(const TargetMachine &TM,
                                              const ValhallRegisterInfo *TRI)

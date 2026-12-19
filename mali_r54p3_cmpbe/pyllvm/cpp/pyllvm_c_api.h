@@ -91,8 +91,11 @@ typedef struct PyLLVMInstr {
   uint32_t opcode_idx;
   uint32_t op_offset;
   uint32_t num_operands;
-  uint32_t mem_addrspace;  /* 0xFFFFFFFFu if none */
-  uint32_t mem_flags;      /* 1=load, 2=store, 4=volatile, 8=invariant */
+  uint32_t mem_addrspace;       /* 0xFFFFFFFFu if none */
+  uint32_t mem_flags;           /* 1=load, 2=store, 4=volatile, 8=invariant */
+  uint32_t mem_tbaa_id;         /* 0 if none, else !tbaa !N (N+1 encoded) */
+  uint32_t mem_alias_scope_id;  /* 0 if none, else !alias.scope !N (N+1 encoded) */
+  uint32_t mem_noalias_id;      /* 0 if none, else !noalias !N (N+1 encoded) */
 } PyLLVMInstr;
 
 typedef struct PyLLVMBlock {

@@ -3,6 +3,9 @@
 #include "valhall_target.h"
 
 #include "llvm/Analysis/AliasAnalysis.h"
+#include "llvm/Analysis/BasicAliasAnalysis.h"
+#include "llvm/Analysis/ScopedNoAliasAA.h"
+#include "llvm/Analysis/TypeBasedAliasAnalysis.h"
 #include "llvm/CodeGen/LiveIntervals.h"
 #include "llvm/CodeGen/MachineDominators.h"
 #include "llvm/CodeGen/MachineFunctionPass.h"
@@ -58,6 +61,10 @@ void ensureLLVMPassesInitialized() {
     llvm::sys::PrintStackTraceOnErrorSignal("pyllvm");
     PassRegistry &PR = *PassRegistry::getPassRegistry();
     initializeCore(PR);
+    initializeTypeBasedAAWrapperPassPass(PR);
+    initializeScopedNoAliasAAWrapperPassPass(PR);
+    initializeBasicAAWrapperPassPass(PR);
+    initializeAAResultsWrapperPassPass(PR);
     initializeCodeGen(PR);
     initializeMachineDominatorTreePass(PR);
     initializeMachineLoopInfoPass(PR);
@@ -270,7 +277,7 @@ public:
           }
         }
         for (SUnit *S : a_succs) {
-          if (!DAG->addEdge(S, SDep(B, SDep::Cluster))) {
+          if (!DAG->addEdge(S, SDep(B, SDep::Artificial))) {
             ok = false;
             break;
           }
@@ -466,8 +473,15 @@ public:
     SubDAGSize_.clear();
     TexSchedEnabled_ = false;
     EnableTexEarly_ = true;
-
+    TraceThisBB_ = false;
     if (N == 0) return;
+    const MachineBasicBlock *MBB =
+        dag->SUnits[0].getInstr() ? dag->SUnits[0].getInstr()->getParent() : nullptr;
+    if (const char *env = std::getenv("PYLLVM_TRACE_BB")) {
+      if (env[0] == '*' || (MBB && std::atoi(env) == MBB->getNumber())) {
+        TraceThisBB_ = true;
+      }
+    }
 
     // 1. Latency overrides (ValhallPreRASchedulingStrategy::initialize 0x1f9e1c0):
     //    - TEX_SINGLE* -> 5 cycles
@@ -479,7 +493,7 @@ public:
       unsigned override_lat = 0;
       if (m->flags & PYLLVM_OPF_TEX_SINGLE) {
         override_lat = kValhallTexSingleLatency;
-      } else if ((m->flags & PYLLVM_OPF_BASE_LOAD) && ShaderStage_ != 2) {
+      } else if ((m->flags & PYLLVM_OPF_BASE_LOAD) && ShaderStage_ != 1 && ShaderStage_ != 2) {
         override_lat = kValhallLoadLatency;
       }
       if (override_lat == 0) continue;
@@ -571,6 +585,47 @@ public:
         SubDAGSize_[E->NodeNum] = cnt;
       }
     }
+
+    if (TraceThisBB_) {
+      unsigned max_rp = 0;
+      if (auto *LiveDAG = static_cast<ScheduleDAGMILive *>(dag)) {
+        const auto &RP = LiveDAG->getRegPressure();
+        if (!RP.MaxSetPressure.empty()) max_rp = RP.MaxSetPressure[0];
+      }
+      unsigned lim = VTRI_->getRegPressureSetLimit(dag->MF, 0);
+      fprintf(stderr,
+              "[PYLLVM_TRACE] bb.%d N=%u max_rp=%u rp_limit=%u stage=%u "
+              "tex=%d early_tex=%d track=%d\n",
+              MBB ? MBB->getNumber() : -1, N, max_rp, lim,
+              ShaderStage_, (int)TexSchedEnabled_, (int)EnableTexEarly_,
+              (int)DAG->isTrackingPressure());
+    }
+  }
+
+  SUnit *pickNode(bool &IsTopNode) override {
+    if (!TraceThisBB_) return GenericScheduler::pickNode(IsTopNode);
+    std::string avail;
+    for (SUnit *SU : Bot.Available) {
+      if (!avail.empty()) avail += ",";
+      avail += std::to_string(SU->NodeNum);
+    }
+    SUnit *Picked = GenericScheduler::pickNode(IsTopNode);
+    if (Picked && Picked->getInstr()) {
+      const auto *m = VTII_->getOpcodeMeta(Picked->getInstr()->getOpcode());
+      const char *op = m ? m->name.c_str() : "?";
+      unsigned id = Picked->NodeNum;
+      unsigned tr = id < TexSchedRank_.size() ? TexSchedRank_[id] : 0;
+      fprintf(stderr,
+              "[PYLLVM_TRACE] pick SU(%u) %s reason=%d cyc=%u ready=%u "
+              "d=%u h=%u exc=%d crit=%d curr=%d texR=%u early=%d avail=[%s]\n",
+              id, op, (int)BotCand.Reason, Bot.getCurrCycle(),
+              Picked->BotReadyCycle, Picked->getDepth(), Picked->getHeight(),
+              BotCand.RPDelta.Excess.isValid() ? BotCand.RPDelta.Excess.getUnitInc() : 0,
+              BotCand.RPDelta.CriticalMax.isValid() ? BotCand.RPDelta.CriticalMax.getUnitInc() : 0,
+              BotCand.RPDelta.CurrentMax.isValid() ? BotCand.RPDelta.CurrentMax.getUnitInc() : 0,
+              tr, (int)isCheckEarly(Picked), avail.c_str());
+    }
+    return Picked;
   }
 
 protected:
@@ -677,7 +732,7 @@ protected:
     if (Zone && DAG->isTrackingPressure() && Cand.RPDelta.CriticalMax.isValid()) {
       unsigned pset_id = Cand.RPDelta.CriticalMax.getPSet();
       unsigned limit = VTRI_->getRegPressureSetLimit(DAG->MF, pset_id);
-      const auto &curr_p = DAG->getRegPressure().MaxSetPressure;
+      const auto &curr_p = DAG->getBotRPTracker().getRegSetPressureAtPos();
       unsigned curr_val = (pset_id < curr_p.size()) ? curr_p[pset_id] : 0;
       if (static_cast<float>(curr_val) <= kValhallLowRPFactor * static_cast<float>(limit) &&
           Cand.RPDelta.CriticalMax.getUnitInc() > 0) {
@@ -869,6 +924,7 @@ private:
   uint32_t ShaderStage_;
   bool TexSchedEnabled_ = false;
   bool EnableTexEarly_ = true;
+  bool TraceThisBB_ = false;
   std::vector<uint32_t> TexSchedRank_;
   std::vector<uint32_t> DiscardRank_;
   std::vector<uint32_t> SubDAGSize_;
@@ -954,6 +1010,11 @@ public:
   bool runOnMachineFunction(MachineFunction &MF) override {
     State->status = buildMachineFunction(*State->fn, *State->TM, MF,
                                          State->mapping, State->err_msg);
+    if (State->status != PYLLVM_OK && MF.empty()) {
+      // Prevent downstream MachineDominatorTree / LiveIntervals from dereferencing
+      // an empty MachineFunction before PyLLVMExecutePass aborts on State->status.
+      MF.push_back(MF.CreateMachineBasicBlock(nullptr));
+    }
     return true;
   }
 };
@@ -976,6 +1037,7 @@ public:
       AU.addRequired<MachineLoopInfo>();
       AU.addRequired<SlotIndexes>();
       AU.addRequired<LiveIntervals>();
+      AU.addRequired<AAResultsWrapperPass>();
     }
     MachineFunctionPass::getAnalysisUsage(AU);
   }
@@ -1048,6 +1110,7 @@ public:
     Ctx.MLI = &MLI;
     Ctx.MDT = &MDT;
     Ctx.LIS = &LIS;
+    Ctx.AA = &getAnalysis<AAResultsWrapperPass>().getAAResults();
     Ctx.RegClassInfo->runOnMachineFunction(MF);
 
     const auto &ST = State->TM->getValhallSubtarget();
@@ -1115,6 +1178,7 @@ public:
           }
           DAG.enterRegion(&MBB, RegionBegin, RegionEnd, NumRegionInstrs);
           DAG.schedule();
+          RegionBegin = DAG.begin();
           const auto &RP = DAG.getRegPressure();
           if (!RP.MaxSetPressure.empty()) {
             max_rp = std::max(max_rp, RP.MaxSetPressure[0]);
@@ -1153,6 +1217,8 @@ PyLLVMStatus runPipeline(const PyLLVMFunction *fn,
     if (live_out) std::memset(live_out, 0, sizeof(*live_out));
     return PYLLVM_OK;
   }
+  static std::mutex g_pipeline_mutex;
+  std::lock_guard<std::mutex> pipeline_lock(g_pipeline_mutex);
   ensureLLVMPassesInitialized();
 
   LLVMContext Ctx;
@@ -1173,6 +1239,10 @@ PyLLVMStatus runPipeline(const PyLLVMFunction *fn,
   State.live_out = live_out;
 
   legacy::PassManager PM;
+  PM.add(createTypeBasedAAWrapperPass());
+  PM.add(createScopedNoAliasAAWrapperPass());
+  PM.add(createBasicAAWrapperPass());
+  PM.add(createAAResultsWrapperPass());
   PM.add(new MachineModuleInfoWrapperPass(&TM));
   PM.add(new PyLLVMPopulatePass(&State));
   PM.add(new PyLLVMExecutePass(&State));
