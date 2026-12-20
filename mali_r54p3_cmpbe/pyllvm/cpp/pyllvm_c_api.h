@@ -8,7 +8,7 @@
 extern "C" {
 #endif
 
-#define PYLLVM_ABI_VERSION 3u
+#define PYLLVM_ABI_VERSION 4u
 
 typedef enum PyLLVMStatus {
   PYLLVM_OK                   = 0,
@@ -138,6 +138,7 @@ typedef struct PyLLVMFunction {
   const PyLLVMInstr       *instrs;        uint32_t num_instrs;
   const PyLLVMBlock       *blocks;        uint32_t num_blocks;
   const uint32_t          *succs;         uint32_t num_succs;
+  const uint32_t          *succ_probs;    /* optional, parallel to succs (0 = unspecified) */
   const char *const       *liveins;       uint32_t num_liveins;
   const PyLLVMFrameObject *frame_objects; uint32_t num_frame_objects;
 } PyLLVMFunction;
@@ -214,6 +215,7 @@ typedef struct PyLLVMMIRResult {
   PyLLVMExportInstr   *instrs;        uint32_t num_instrs;
   PyLLVMExportBlock   *blocks;        uint32_t num_blocks;
   uint32_t            *succs;         uint32_t num_succs;
+  uint32_t            *succ_probs;    /* parallel to succs: raw BranchProbability numerator */
   const char         **liveins;       uint32_t num_liveins;
 } PyLLVMMIRResult;
 
@@ -266,6 +268,7 @@ typedef enum PyLLVMCodeGenPass {
   PYLLVM_PASS_PEEPHOLE_OPT            = 13,
   PYLLVM_PASS_EARLY_TAIL_DUPLICATE    = 14,
   PYLLVM_PASS_MACHINE_BLOCK_PLACEMENT = 15,
+  PYLLVM_PASS_POST_MACHINE_SCHEDULER  = 16,
 } PyLLVMCodeGenPass;
 
 int pyllvm_run_regalloc(const PyLLVMFunction *fn,
@@ -276,6 +279,13 @@ int pyllvm_run_codegen_pass(const PyLLVMFunction *fn,
                             uint32_t pass_id,
                             PyLLVMMIRResult *out,
                             char **err_out);
+
+/* Run the full LLVM 15 pass pipeline #35 (DetectDeadLanes) through #46
+ * (StackSlotColoring) in a single legacy::PassManager without per-pass FFI
+ * round-trips. Input must be SSA MIR (right before DetectDeadLanes). */
+int pyllvm_run_pipeline_35_to_46(const PyLLVMFunction *fn,
+                                 PyLLVMMIRResult *out,
+                                 char **err_out);
 
 void pyllvm_free_sched_result(PyLLVMSchedResult *res);
 void pyllvm_free_live_result(PyLLVMLiveInfoResult *res);

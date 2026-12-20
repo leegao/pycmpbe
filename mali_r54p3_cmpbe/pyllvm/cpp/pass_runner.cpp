@@ -18,6 +18,7 @@
 #include "llvm/CodeGen/ScheduleDAGMutation.h"
 #include "llvm/CodeGen/SlotIndexes.h"
 #include "llvm/CodeGen/TargetOpcodes.h"
+#include "llvm/CodeGen/TargetPassConfig.h"
 #include "llvm/Config/llvm-config.h"
 #include "llvm/IR/Function.h"
 #include "llvm/IR/LLVMContext.h"
@@ -254,6 +255,24 @@ public:
             vit->second != my_cid) {
           clusters[vit->second].valid = false;
         }
+      }
+    }
+
+    // Also invalidate clusters whose predecessor vregs have uses outside the
+    // cluster (e.g., live-out to another basic block or another region), since
+    // clustering cannot free a vreg that remains live after the cluster.
+    for (Cluster &cl : clusters) {
+      if (!cl.valid || cl.sus.size() < 2) continue;
+      std::unordered_set<const MachineInstr *> cl_mis;
+      for (SUnit *SU : cl.sus) cl_mis.insert(SU->getInstr());
+      for (Register PR : cl.preds) {
+        for (const MachineInstr &UseMI : MRI.use_nodbg_instructions(PR)) {
+          if (cl_mis.find(&UseMI) == cl_mis.end()) {
+            cl.valid = false;
+            break;
+          }
+        }
+        if (!cl.valid) break;
       }
     }
 
@@ -1008,6 +1027,7 @@ enum class RunMode {
   RenameIndependentSubregs,
   RegAlloc,
   CodeGenPass,
+  Pipeline35To46,
 };
 
 struct PassSharedState {
@@ -1041,8 +1061,10 @@ public:
 
   bool runOnMachineFunction(MachineFunction &MF) override {
     bool preserve_ssa =
+        (State->mode == RunMode::Pipeline35To46) ||
         (State->mode == RunMode::CodeGenPass &&
-         State->codegen_pass_id != PYLLVM_PASS_TWO_ADDRESS_INSTRUCTION);
+         State->codegen_pass_id != PYLLVM_PASS_TWO_ADDRESS_INSTRUCTION &&
+         State->codegen_pass_id != PYLLVM_PASS_POST_MACHINE_SCHEDULER);
     State->status = buildMachineFunction(*State->fn, *State->TM, MF,
                                          State->mapping, State->err_msg,
                                          preserve_ssa);
@@ -1055,6 +1077,146 @@ public:
   }
 };
 char PyLLVMPopulatePass::ID = 0;
+
+
+static void runValhallScheduleOnMF(MachineFunction &MF,
+                                   PassSharedState &State,
+                                   LiveIntervals &LIS,
+                                   MachineDominatorTree &MDT,
+                                   MachineLoopInfo &MLI,
+                                   AAResults &AA,
+                                   RegisterClassInfo &RCI,
+                                   std::vector<uint32_t> *block_max_rp_out) {
+  MachineSchedContext Ctx;
+  Ctx.MF = &MF;
+  Ctx.MLI = &MLI;
+  Ctx.MDT = &MDT;
+  Ctx.LIS = &LIS;
+  Ctx.AA = &AA;
+  Ctx.RegClassInfo->runOnMachineFunction(MF);
+
+  const auto &ST = State.TM->getValhallSubtarget();
+  const auto *TII = ST.getInstrInfo();
+  const auto *TRI = ST.getRegisterInfo();
+  const unsigned saved_rp_limit = TRI->getRPLimit();
+
+  auto Strategy = std::make_unique<ValhallPreRASchedulingStrategy>(
+      &Ctx, TII, TRI, State.fn->shader_stage);
+
+  ScheduleDAGMILive DAG(&Ctx, std::move(Strategy));
+  DAG.addMutation(std::make_unique<ValhallClusterDAGMutation>(TII, TRI));
+  DAG.addMutation(std::make_unique<ValhallCallConvClusterDAGMutation>());
+  DAG.addMutation(std::make_unique<ValhallVectorLoadOrderDAGMutation>(TII));
+  DAG.addMutation(createCopyConstrainDAGMutation(TII, TRI));
+
+  if (block_max_rp_out) block_max_rp_out->reserve(MF.size());
+
+  for (MachineBasicBlock &MBB : MF) {
+    if (MBB.empty()) {
+      if (block_max_rp_out) block_max_rp_out->push_back(0u);
+      continue;
+    }
+
+    DAG.startBlock(&MBB);
+    uint32_t max_rp = 0;
+
+    MachineBasicBlock::iterator RegionEnd = MBB.end();
+    while (RegionEnd != MBB.begin()) {
+      auto I = RegionEnd;
+      while (I != MBB.begin()) {
+        --I;
+        if (!I->isDebugInstr() && !TII->isSchedulingBoundary(*I, &MBB, MF)) {
+          ++I;
+          break;
+        }
+        RegionEnd = I;
+      }
+      if (RegionEnd == MBB.begin()) break;
+
+      MachineBasicBlock::iterator RegionBegin = RegionEnd;
+      unsigned NumRegionInstrs = 0;
+      while (RegionBegin != MBB.begin()) {
+        --RegionBegin;
+        if (TII->isSchedulingBoundary(*RegionBegin, &MBB, MF)) {
+          ++RegionBegin;
+          break;
+        }
+        if (!RegionBegin->isDebugInstr()) ++NumRegionInstrs;
+      }
+
+      if (NumRegionInstrs > 1) {
+        if (State.fn->rp_limit == 0) {
+          uint32_t reg_rp = computeRegionMaxGP16Pressure(
+              MBB, RegionBegin, RegionEnd, LIS, *Ctx.RegClassInfo);
+          unsigned target_lim = (reg_rp >= 124u) ? 128u : 64u;
+          if (target_lim != TRI->getRPLimit()) {
+            const_cast<ValhallRegisterInfo *>(TRI)->setRPLimit(target_lim);
+            *Ctx.RegClassInfo = RegisterClassInfo();
+            Ctx.RegClassInfo->runOnMachineFunction(MF);
+          }
+        }
+        DAG.enterRegion(&MBB, RegionBegin, RegionEnd, NumRegionInstrs);
+        DAG.schedule();
+        RegionBegin = DAG.begin();
+        const auto &RP = DAG.getRegPressure();
+        if (!RP.MaxSetPressure.empty()) {
+          max_rp = std::max(max_rp, RP.MaxSetPressure[0]);
+        }
+        DAG.exitRegion();
+      }
+      RegionEnd = RegionBegin;
+    }
+
+    DAG.finishBlock();
+    if (block_max_rp_out) {
+      if (max_rp == 0) {
+        max_rp = computeBlockMaxGP16Pressure(MBB, LIS, RCI);
+      }
+      block_max_rp_out->push_back(max_rp);
+    }
+  }
+  if (TRI->getRPLimit() != saved_rp_limit) {
+    const_cast<ValhallRegisterInfo *>(TRI)->setRPLimit(saved_rp_limit);
+  }
+}
+
+class PyLLVMValhallSchedPass final : public MachineFunctionPass {
+public:
+  static char ID;
+  PassSharedState *State = nullptr;
+
+  explicit PyLLVMValhallSchedPass(PassSharedState *S = nullptr)
+      : MachineFunctionPass(ID), State(S) {}
+
+  StringRef getPassName() const override { return "PyLLVM Valhall MachineScheduler"; }
+
+  void getAnalysisUsage(AnalysisUsage &AU) const override {
+    AU.setPreservesCFG();
+    AU.addRequired<MachineDominatorTree>();
+    AU.addPreserved<MachineDominatorTree>();
+    AU.addRequired<MachineLoopInfo>();
+    AU.addPreserved<MachineLoopInfo>();
+    AU.addRequired<SlotIndexes>();
+    AU.addPreserved<SlotIndexes>();
+    AU.addRequired<LiveIntervals>();
+    AU.addPreserved<LiveIntervals>();
+    AU.addRequired<AAResultsWrapperPass>();
+    MachineFunctionPass::getAnalysisUsage(AU);
+  }
+
+  bool runOnMachineFunction(MachineFunction &MF) override {
+    if (!State || State->status != PYLLVM_OK) return false;
+    auto &LIS = getAnalysis<LiveIntervals>();
+    auto &MDT = getAnalysis<MachineDominatorTree>();
+    auto &MLI = getAnalysis<MachineLoopInfo>();
+    auto &AA = getAnalysis<AAResultsWrapperPass>().getAAResults();
+    RegisterClassInfo RCI;
+    RCI.runOnMachineFunction(MF);
+    runValhallScheduleOnMF(MF, *State, LIS, MDT, MLI, AA, RCI, nullptr);
+    return true;
+  }
+};
+char PyLLVMValhallSchedPass::ID = 0;
 
 class PyLLVMExecutePass final : public MachineFunctionPass {
 public:
@@ -1098,7 +1260,8 @@ public:
         State->mode == RunMode::RegisterCoalescer ||
         State->mode == RunMode::RenameIndependentSubregs ||
         State->mode == RunMode::RegAlloc ||
-        State->mode == RunMode::CodeGenPass) {
+        State->mode == RunMode::CodeGenPass ||
+        State->mode == RunMode::Pipeline35To46) {
       if (State->fn->verify && !MF.verify(this, "pyllvm MachineVerifier", /*AbortOnError=*/false)) {
         State->status = PYLLVM_ERR_VERIFIER;
         State->err_msg = "MachineVerifier failed after pass execution";
@@ -1106,6 +1269,7 @@ public:
       }
       bool mutated = (State->mode != RunMode::ExportRoundTrip);
       bool use_llvm_mbb_nums =
+          (State->mode == RunMode::Pipeline35To46) ||
           (State->mode == RunMode::CodeGenPass &&
            State->codegen_pass_id == PYLLVM_PASS_UNREACHABLE_MBB_ELIM);
       State->status = exportMachineFunction(*State->fn, MF, *State->TM,
@@ -1168,95 +1332,10 @@ public:
 
     // RunMode::MachineScheduler: Real upstream ScheduleDAGMILive +
     // ValhallPreRASchedulingStrategy + exact 4 Valhall DAG mutations in 0x1f59ff0 order!
-    MachineSchedContext Ctx;
-    Ctx.MF = &MF;
-    Ctx.MLI = &MLI;
-    Ctx.MDT = &MDT;
-    Ctx.LIS = &LIS;
-    Ctx.AA = &getAnalysis<AAResultsWrapperPass>().getAAResults();
-    Ctx.RegClassInfo->runOnMachineFunction(MF);
-
-    const auto &ST = State->TM->getValhallSubtarget();
-    const auto *TII = ST.getInstrInfo();
-    const auto *TRI = ST.getRegisterInfo();
-
-    auto Strategy = std::make_unique<ValhallPreRASchedulingStrategy>(
-        &Ctx, TII, TRI, State->fn->shader_stage);
-
-    ScheduleDAGMILive DAG(&Ctx, std::move(Strategy));
-    DAG.addMutation(std::make_unique<ValhallClusterDAGMutation>(TII, TRI));
-    DAG.addMutation(std::make_unique<ValhallCallConvClusterDAGMutation>());
-    DAG.addMutation(std::make_unique<ValhallVectorLoadOrderDAGMutation>(TII));
-    DAG.addMutation(createCopyConstrainDAGMutation(TII, TRI));
-
     std::vector<uint32_t> block_max_rp;
-    block_max_rp.reserve(MF.size());
-
-    for (MachineBasicBlock &MBB : MF) {
-      if (MBB.empty()) {
-        block_max_rp.push_back(0u);
-        continue;
-      }
-
-      DAG.startBlock(&MBB);
-      uint32_t max_rp = 0;
-
-      // Mirror upstream MachineSchedulerBase::scheduleRegions
-      MachineBasicBlock::iterator RegionEnd = MBB.end();
-      while (RegionEnd != MBB.begin()) {
-        // Skip trailing scheduling boundaries (terminators/barriers/debug)
-        auto I = RegionEnd;
-        while (I != MBB.begin()) {
-          --I;
-          if (!I->isDebugInstr() && !TII->isSchedulingBoundary(*I, &MBB, MF)) {
-            ++I;
-            break;
-          }
-          RegionEnd = I;
-        }
-        if (RegionEnd == MBB.begin()) break;
-
-        // Walk backward to find the start of this scheduling region
-        MachineBasicBlock::iterator RegionBegin = RegionEnd;
-        unsigned NumRegionInstrs = 0;
-        while (RegionBegin != MBB.begin()) {
-          --RegionBegin;
-          if (TII->isSchedulingBoundary(*RegionBegin, &MBB, MF)) {
-            ++RegionBegin;
-            break;
-          }
-          if (!RegionBegin->isDebugInstr()) ++NumRegionInstrs;
-        }
-
-        if (NumRegionInstrs > 1) {
-          if (State->fn->rp_limit == 0) {
-            uint32_t reg_rp = computeRegionMaxGP16Pressure(
-                MBB, RegionBegin, RegionEnd, LIS, *Ctx.RegClassInfo);
-            unsigned target_lim = (reg_rp >= 124u) ? 128u : 64u;
-            if (target_lim != TRI->getRPLimit()) {
-              const_cast<ValhallRegisterInfo *>(TRI)->setRPLimit(target_lim);
-              *Ctx.RegClassInfo = RegisterClassInfo();
-              Ctx.RegClassInfo->runOnMachineFunction(MF);
-            }
-          }
-          DAG.enterRegion(&MBB, RegionBegin, RegionEnd, NumRegionInstrs);
-          DAG.schedule();
-          RegionBegin = DAG.begin();
-          const auto &RP = DAG.getRegPressure();
-          if (!RP.MaxSetPressure.empty()) {
-            max_rp = std::max(max_rp, RP.MaxSetPressure[0]);
-          }
-          DAG.exitRegion();
-        }
-        RegionEnd = RegionBegin;
-      }
-
-      DAG.finishBlock();
-      if (max_rp == 0) {
-        max_rp = computeBlockMaxGP16Pressure(MBB, LIS, RCI);
-      }
-      block_max_rp.push_back(max_rp);
-    }
+    runValhallScheduleOnMF(MF, *State, LIS, MDT, MLI,
+                           getAnalysis<AAResultsWrapperPass>().getAAResults(),
+                           RCI, &block_max_rp);
 
     State->status = exportSchedResult(*State->fn, MF, State->mapping,
                                       block_max_rp, *State->sched_out,
@@ -1312,6 +1391,7 @@ PyLLVMStatus runPipeline(const PyLLVMFunction *fn,
   PM.add(createScopedNoAliasAAWrapperPass());
   PM.add(createBasicAAWrapperPass());
   PM.add(createAAResultsWrapperPass());
+  PM.add(new TargetPassConfig(TM, PM));
   PM.add(new MachineModuleInfoWrapperPass(&TM));
   PM.add(new PyLLVMPopulatePass(&State));
   if (mode == RunMode::RegisterCoalescer) {
@@ -1367,6 +1447,8 @@ PyLLVMStatus runPipeline(const PyLLVMFunction *fn,
         pid = &EarlyTailDuplicateID; pname = "EarlyTailDuplicate"; break;
       case PYLLVM_PASS_MACHINE_BLOCK_PLACEMENT:
         pid = &MachineBlockPlacementID; pname = "MachineBlockPlacement"; break;
+      case PYLLVM_PASS_POST_MACHINE_SCHEDULER:
+        pid = &PostMachineSchedulerID; pname = "PostMachineScheduler"; break;
       default:
         setErr(err_out, "Unknown PyLLVMCodeGenPass ID");
         return PYLLVM_ERR_INVALID_INPUT;
@@ -1377,6 +1459,28 @@ PyLLVMStatus runPipeline(const PyLLVMFunction *fn,
       return PYLLVM_ERR_INTERNAL;
     }
     PM.add(PI->createPass());
+  } else if (mode == RunMode::Pipeline35To46) {
+    auto addRegistered = [&](const void *id, const char *name) -> bool {
+      const PassInfo *PI = PassRegistry::getPassRegistry()->getPassInfo(id);
+      if (!PI) {
+        setErr(err_out, std::string("LLVM pass not registered: ") + name);
+        return false;
+      }
+      PM.add(PI->createPass());
+      return true;
+    };
+    if (!addRegistered(&DetectDeadLanesID, "DetectDeadLanes")) return PYLLVM_ERR_INTERNAL;
+    if (!addRegistered(&ProcessImplicitDefsID, "ProcessImplicitDefs")) return PYLLVM_ERR_INTERNAL;
+    if (!addRegistered(&UnreachableMachineBlockElimID, "UnreachableMachineBlockElim")) return PYLLVM_ERR_INTERNAL;
+    if (!addRegistered(&PHIEliminationID, "PHIElimination")) return PYLLVM_ERR_INTERNAL;
+    if (!addRegistered(&TwoAddressInstructionPassID, "TwoAddressInstructionPass")) return PYLLVM_ERR_INTERNAL;
+    if (!addRegistered(&RegisterCoalescerID, "RegisterCoalescer")) return PYLLVM_ERR_INTERNAL;
+    if (!addRegistered(&RenameIndependentSubregsID, "RenameIndependentSubregs")) return PYLLVM_ERR_INTERNAL;
+    PM.add(new PyLLVMValhallSchedPass(&State));
+    PM.add(createGreedyRegisterAllocator());
+    PM.add(createVirtRegRewriter(/*ClearVirtRegs=*/true));
+    const PassInfo *SSC = PassRegistry::getPassRegistry()->getPassInfo(&StackSlotColoringID);
+    if (SSC) PM.add(SSC->createPass());
   }
   PM.add(new PyLLVMExecutePass(&State));
   PM.run(Mod);
@@ -1515,6 +1619,17 @@ int pyllvm_run_codegen_pass(const PyLLVMFunction *fn,
                              nullptr, out, err_out, pass_id);
 }
 
+int pyllvm_run_pipeline_35_to_46(const PyLLVMFunction *fn,
+                                 PyLLVMMIRResult *out,
+                                 char **err_out) {
+  if (!out) {
+    pyllvm::setErr(err_out, "PyLLVMMIRResult out pointer is null");
+    return PYLLVM_ERR_INVALID_INPUT;
+  }
+  return pyllvm::runPipeline(fn, pyllvm::RunMode::Pipeline35To46, nullptr,
+                             nullptr, out, err_out);
+}
+
 void pyllvm_free_sched_result(PyLLVMSchedResult *res) {
   if (!res) return;
   std::free(res->blocks);
@@ -1539,6 +1654,7 @@ void pyllvm_free_mir_result(PyLLVMMIRResult *res) {
   std::free(res->instrs);
   std::free(res->blocks);
   std::free(res->succs);
+  std::free(res->succ_probs);
   std::free(res->liveins);
   std::memset(res, 0, sizeof(*res));
 }

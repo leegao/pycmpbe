@@ -12,7 +12,7 @@ import os
 from pathlib import Path
 from typing import Optional
 
-PYLLVM_ABI_VERSION = 3
+PYLLVM_ABI_VERSION = 4
 
 PYLLVM_PASS_DETECT_DEAD_LANES = 1
 PYLLVM_PASS_PROCESS_IMPLICIT_DEFS = 2
@@ -29,6 +29,7 @@ PYLLVM_PASS_MACHINE_SINKING = 12
 PYLLVM_PASS_PEEPHOLE_OPT = 13
 PYLLVM_PASS_EARLY_TAIL_DUPLICATE = 14
 PYLLVM_PASS_MACHINE_BLOCK_PLACEMENT = 15
+PYLLVM_PASS_POST_MACHINE_SCHEDULER = 16
 
 _REPO_ROOT = Path(__file__).resolve().parents[2]
 _CMAKE_SO_PATH = _REPO_ROOT / "build" / "libpyllvm15.so"
@@ -200,6 +201,7 @@ class C_PyLLVMFunction(ctypes.Structure):
         ("num_blocks", ctypes.c_uint32),
         ("succs", ctypes.POINTER(ctypes.c_uint32)),
         ("num_succs", ctypes.c_uint32),
+        ("succ_probs", ctypes.POINTER(ctypes.c_uint32)),
         ("liveins", ctypes.POINTER(ctypes.c_char_p)),
         ("num_liveins", ctypes.c_uint32),
         ("frame_objects", ctypes.POINTER(C_PyLLVMFrameObject)),
@@ -299,6 +301,7 @@ class C_PyLLVMMIRResult(ctypes.Structure):
         ("num_blocks", ctypes.c_uint32),
         ("succs", ctypes.POINTER(ctypes.c_uint32)),
         ("num_succs", ctypes.c_uint32),
+        ("succ_probs", ctypes.POINTER(ctypes.c_uint32)),
         ("liveins", ctypes.POINTER(ctypes.c_char_p)),
         ("num_liveins", ctypes.c_uint32),
     ]
@@ -404,6 +407,13 @@ def load_lib(so_path: Optional[Path] = None) -> ctypes.CDLL:
         ctypes.POINTER(ctypes.c_void_p),
     ]
     lib.pyllvm_run_codegen_pass.restype = ctypes.c_int
+
+    lib.pyllvm_run_pipeline_35_to_46.argtypes = [
+        ctypes.POINTER(C_PyLLVMFunction),
+        ctypes.POINTER(C_PyLLVMMIRResult),
+        ctypes.POINTER(ctypes.c_void_p),
+    ]
+    lib.pyllvm_run_pipeline_35_to_46.restype = ctypes.c_int
 
     lib.pyllvm_free_sched_result.argtypes = [ctypes.POINTER(C_PyLLVMSchedResult)]
     lib.pyllvm_free_sched_result.restype = None

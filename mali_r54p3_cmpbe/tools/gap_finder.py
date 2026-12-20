@@ -618,6 +618,157 @@ def detect_unhooked_passes(
     return anomalies
 
 
+
+
+@dataclass
+class ReplayShaderOutcome:
+    cache_file: str
+    exact: bool
+    oracle_changed: bool
+    py_changed: bool
+    first_diff_pass: Optional[str]
+    diff_signature: str
+    error: Optional[str] = None
+
+
+@dataclass
+class ReplayReport:
+    start_pass: str
+    stop_pass: str
+    cache_dir: str
+    total: int
+    exact: int
+    oracle_changed: int
+    errors: int
+    elapsed_sec: float
+    clusters: dict[tuple[str, str], list[str]] = field(default_factory=dict)
+    outcomes: list[ReplayShaderOutcome] = field(default_factory=list)
+
+
+def replay_mir_from_cache(
+    start_pass: str,
+    *,
+    stop_pass: Optional[str] = None,
+    cache_dir: str = "../artifacts/oracle_cache",
+    limit: int = 0,
+) -> ReplayReport:
+    """Replay pycmpbe MIR pass(es) from cached oracle MIR snapshots without re-running LIR/NewPM.
+
+    Starts from the cached oracle snapshot immediately preceding `start_pass`,
+    executes the registered MIR pass(es) from `start_pass` through `stop_pass`
+    (default: single-pass replay of `start_pass`), and compares normalized MIR
+    against the cached oracle output for `stop_pass`.
+    """
+    from mali_r54p3_cmpbe.cli import normalize_mir_body
+    from mali_r54p3_cmpbe.mir_passes.pipeline import VALHALL_MIR_PASS_REGISTRY
+
+    target_stop = stop_pass or start_pass
+    cache_files = sorted(glob.glob(os.path.join(cache_dir, "*.json")))
+    if limit > 0:
+        cache_files = cache_files[:limit]
+
+    t0 = time.perf_counter()
+    outcomes: list[ReplayShaderOutcome] = []
+    clusters: dict[tuple[str, str], list[str]] = defaultdict(list)
+    n_exact = n_ora_chg = n_err = 0
+
+    for fp in cache_files:
+        with open(fp, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        mir_dumps = data.get("mir_dumps") or []
+        names = [m.get("pass_name") for m in mir_dumps]
+        if start_pass not in names or target_stop not in names:
+            continue
+        i_start = names.index(start_pass)
+        i_stop = names.index(target_stop, i_start)
+        if i_start == 0:
+            continue
+        in_body = mir_dumps[i_start - 1].get("body", "")
+        ora_stop_body = mir_dumps[i_stop].get("body", "")
+        ora_changed = normalize_mir_body(ora_stop_body) != normalize_mir_body(in_body)
+        if ora_changed:
+            n_ora_chg += 1
+
+        cur_body = in_body
+        first_diff_pass: Optional[str] = None
+        diff_sig = "exact"
+        err_msg: Optional[str] = None
+        try:
+            for idx in range(i_start, i_stop + 1):
+                pname = names[idx]
+                fn = VALHALL_MIR_PASS_REGISTRY.get(pname)
+                if fn is None:
+                    raise KeyError(f"Unregistered MIR pass: {pname}")
+                cur_body, _ = fn(cur_body)
+                if first_diff_pass is None:
+                    ora_mid = mir_dumps[idx].get("body", "")
+                    py_norm = normalize_mir_body(cur_body)
+                    ora_norm = normalize_mir_body(ora_mid)
+                    if py_norm != ora_norm:
+                        first_diff_pass = pname
+                        diff_sig = classify_diff_signature("\n".join(py_norm), "\n".join(ora_norm))
+        except Exception as exc:
+            n_err += 1
+            err_msg = str(exc)
+            first_diff_pass = first_diff_pass or start_pass
+            diff_sig = f"exception({type(exc).__name__})"
+
+        py_changed = normalize_mir_body(cur_body) != normalize_mir_body(in_body)
+        is_exact = (err_msg is None) and (
+            normalize_mir_body(cur_body) == normalize_mir_body(ora_stop_body)
+        )
+        if is_exact:
+            n_exact += 1
+        else:
+            clusters[(first_diff_pass or target_stop, diff_sig)].append(os.path.basename(fp))
+        outcomes.append(
+            ReplayShaderOutcome(
+                cache_file=os.path.basename(fp),
+                exact=is_exact,
+                oracle_changed=ora_changed,
+                py_changed=py_changed,
+                first_diff_pass=first_diff_pass,
+                diff_signature=diff_sig,
+                error=err_msg,
+            )
+        )
+
+    return ReplayReport(
+        start_pass=start_pass,
+        stop_pass=target_stop,
+        cache_dir=cache_dir,
+        total=len(outcomes),
+        exact=n_exact,
+        oracle_changed=n_ora_chg,
+        errors=n_err,
+        elapsed_sec=time.perf_counter() - t0,
+        clusters=dict(clusters),
+        outcomes=outcomes,
+    )
+
+
+def format_replay_markdown(rep: ReplayReport) -> str:
+    """Format a `ReplayReport` as a compact Markdown summary."""
+    lines = [
+        f"# MIR Cache Replay: `{rep.start_pass}` -> `{rep.stop_pass}`",
+        "",
+        f"- **Cache Dir:** `{rep.cache_dir}`",
+        f"- **Shaders Replayed:** {rep.total} (`oracle_changed={rep.oracle_changed}`)",
+        f"- **Bit-Exact:** {rep.exact}/{rep.total} (`errors={rep.errors}`)",
+        f"- **Elapsed:** {rep.elapsed_sec:.2f}s",
+        "",
+    ]
+    if rep.clusters:
+        lines.append("## Divergence Clusters")
+        lines.append("")
+        lines.append("| First-Diff Pass | Signature | Count | Sample |")
+        lines.append("| :--- | :--- | ---: | :--- |")
+        for (pname, sig), files in sorted(rep.clusters.items(), key=lambda kv: -len(kv[1])):
+            lines.append(f"| `{pname}` | `{sig}` | {len(files)} | `{files[0][:16]}` |")
+        lines.append("")
+    return "\n".join(lines)
+
+
 def main(argv: Optional[list[str]] = None) -> int:
     parser = argparse.ArgumentParser(description="Early-exit LIR triage & unhooked-pass detector.")
     parser.add_argument("--corpus", default="sweep-200", help="Shader directory under shaders/")
@@ -628,8 +779,23 @@ def main(argv: Optional[list[str]] = None) -> int:
     parser.add_argument("--workers", type=int, default=0, help="Worker processes (0 = auto os.cpu_count())")
     parser.add_argument("--timeout", type=int, default=15, help="Per-shader timeout in seconds")
     parser.add_argument("--unhooked", default=None, help="Single SPIR-V file to check for unhooked NewPM passes")
+    parser.add_argument("--replay-from", default=None, help="Replay MIR pass(es) from cached oracle dumps starting at this pass")
     parser.add_argument("--out", default=None, help="Write Markdown report to this path")
     args = parser.parse_args(argv)
+
+    if args.replay_from:
+        cdir = args.cache_dir or "../artifacts/oracle_cache"
+        stop_p = None if args.stop_at == "vectorizer" else args.stop_at
+        rep = replay_mir_from_cache(args.replay_from, stop_pass=stop_p, cache_dir=cdir, limit=args.limit)
+        md = format_replay_markdown(rep)
+        if args.out:
+            os.makedirs(os.path.dirname(os.path.abspath(args.out)), exist_ok=True)
+            with open(args.out, "w", encoding="utf-8") as f:
+                f.write(md)
+            print(f"Wrote replay report to {args.out}")
+        else:
+            print(md)
+        return 0
 
     if args.unhooked:
         anomalies = detect_unhooked_passes(args.unhooked)

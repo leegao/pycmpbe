@@ -1145,6 +1145,33 @@ ValhallInstrInfo::registerOpcodes(const PyLLVMOpcodeDesc *descs,
     spill_store_op_to_bytes_[sop] = sp.bytes;
   }
 
+  // Ensure Valhall branch opcodes exist so analyzeBranch/insertBranch can emit
+  // JUMP_LOCAL / BRANCH / BRANCH_HX even if not present in the input shader.
+  auto ensureBranchOp = [&](const char *opname, bool is_uncond) -> unsigned {
+    auto it = name_to_op.find(opname);
+    if (it != name_to_op.end()) return it->second;
+    unsigned llvm_op = static_cast<unsigned>(desc_table_.size());
+    MCInstrDesc d{};
+    d.Opcode = static_cast<unsigned short>(llvm_op);
+    d.SchedClass = 2;
+    d.NumDefs = 0;
+    d.NumOperands = 0;
+    d.OpInfo = nullptr;
+    uint64_t f = (1ULL << MCID::Variadic) | (1ULL << MCID::Terminator) |
+                 (1ULL << MCID::Branch);
+    if (is_uncond) f |= (1ULL << MCID::Barrier);
+    d.Flags = f;
+    desc_table_.push_back(d);
+    uint32_t pf = PYLLVM_OPF_TERMINATOR | PYLLVM_OPF_BRANCH |
+                  (is_uncond ? static_cast<uint32_t>(PYLLVM_OPF_BARRIER) : 0u);
+    meta_[llvm_op] = ValhallOpcodeMeta{std::string(opname), pf, 1};
+    name_to_op[opname] = llvm_op;
+    return llvm_op;
+  };
+  jump_local_op_ = ensureBranchOp("JUMP_LOCAL", /*is_uncond=*/true);
+  branch_op_     = ensureBranchOp("BRANCH",     /*is_uncond=*/false);
+  branch_hx_op_  = ensureBranchOp("BRANCH_HX",  /*is_uncond=*/false);
+
   InitMCInstrInfo(desc_table_.data(), nullptr, nullptr, nullptr, nullptr,
                   static_cast<unsigned>(desc_table_.size()));
   return mapped;
@@ -1317,6 +1344,161 @@ void ValhallInstrInfo::loadRegFromStackSlot(MachineBasicBlock &MBB,
       .addImm(0)
       .addImm(0)
       .addMemOperand(MMO);
+}
+
+bool ValhallInstrInfo::analyzeBranch(MachineBasicBlock &MBB,
+                                     MachineBasicBlock *&TBB,
+                                     MachineBasicBlock *&FBB,
+                                     SmallVectorImpl<MachineOperand> &Cond,
+                                     bool AllowModify) const {
+  TBB = nullptr;
+  FBB = nullptr;
+  Cond.clear();
+
+  auto isUncondBranch = [&](const MachineInstr &MI) {
+    return MI.getOpcode() == jump_local_op_ && MI.getNumOperands() >= 5 &&
+           MI.getOperand(2).isMBB();
+  };
+  auto isCondBranch = [&](const MachineInstr &MI) {
+    return (MI.getOpcode() == branch_op_ || MI.getOpcode() == branch_hx_op_) &&
+           MI.getNumOperands() >= 5 && MI.getOperand(0).isReg() &&
+           MI.getOperand(2).isMBB() && MI.getOperand(4).isImm();
+  };
+
+  // Start from the bottom of the block and work up, examining the terminator
+  // instructions (mirrors standard LLVM target analyzeBranch).
+  MachineBasicBlock::iterator I = MBB.end();
+  MachineBasicBlock::iterator UnCondBrIter = MBB.end();
+  while (I != MBB.begin()) {
+    --I;
+    if (I->isDebugInstr()) continue;
+    if (!isUnpredicatedTerminator(*I)) break;
+
+    if (isUncondBranch(*I)) {
+      if (AllowModify) {
+        // Delete any unreachable instructions after an unconditional branch.
+        auto Next = std::next(I);
+        while (Next != MBB.end()) {
+          auto Cur = Next++;
+          if (!Cur->isDebugInstr()) Cur->eraseFromParent();
+        }
+        Cond.clear();
+        FBB = nullptr;
+
+        // Delete fallthrough unconditional branch to the layout successor.
+        if (MBB.isLayoutSuccessor(I->getOperand(2).getMBB())) {
+          TBB = nullptr;
+          I->eraseFromParent();
+          I = MBB.end();
+          UnCondBrIter = MBB.end();
+          continue;
+        }
+      }
+      TBB = I->getOperand(2).getMBB();
+      UnCondBrIter = I;
+      continue;
+    }
+
+    if (isCondBranch(*I)) {
+      if (!Cond.empty()) {
+        // Multiple conditional branches in one block: not analyzable.
+        return true;
+      }
+      // If we already saw an unconditional branch below, it becomes FBB.
+      FBB = TBB;
+      TBB = I->getOperand(2).getMBB();
+      Cond.push_back(MachineOperand::CreateImm(I->getOpcode()));
+      Cond.push_back(I->getOperand(0));
+      Cond.push_back(I->getOperand(1));
+      Cond.push_back(I->getOperand(3));
+      Cond.push_back(I->getOperand(4));
+      continue;
+    }
+
+    // Any other terminator (C_EOS, BLEND_FRAG_TERM_*, indirect branch, etc.).
+    return true;
+  }
+
+  // If AllowModify and we have a conditional branch followed by an unconditional
+  // branch whose target equals the conditional target, fold into a single
+  // unconditional branch.
+  if (AllowModify && !Cond.empty() && UnCondBrIter != MBB.end() && TBB == FBB) {
+    // Keep it simple and conservative: return false as-is; LLVM callers handle it.
+  }
+  return false;
+}
+
+unsigned ValhallInstrInfo::removeBranch(MachineBasicBlock &MBB,
+                                        int *BytesRemoved) const {
+  unsigned Count = 0;
+  MachineBasicBlock::iterator I = MBB.end();
+  while (I != MBB.begin()) {
+    --I;
+    if (I->isDebugInstr()) continue;
+    unsigned Op = I->getOpcode();
+    if (Op != jump_local_op_ && Op != branch_op_ && Op != branch_hx_op_) break;
+    I->eraseFromParent();
+    I = MBB.end();
+    ++Count;
+  }
+  if (BytesRemoved) *BytesRemoved = static_cast<int>(Count * 8);
+  return Count;
+}
+
+unsigned ValhallInstrInfo::insertBranch(MachineBasicBlock &MBB,
+                                        MachineBasicBlock *TBB,
+                                        MachineBasicBlock *FBB,
+                                        ArrayRef<MachineOperand> Cond,
+                                        const DebugLoc &DL,
+                                        int *BytesAdded) const {
+  unsigned Count = 0;
+  if (Cond.empty()) {
+    if (TBB) {
+      BuildMI(&MBB, DL, get(jump_local_op_))
+          .addImm(-1)
+          .addImm(0)
+          .addMBB(TBB)
+          .addImm(0)
+          .addImm(0);
+      ++Count;
+    }
+  } else {
+    assert(Cond.size() == 5 && "Unexpected Valhall branch condition tuple");
+    unsigned BrOp = static_cast<unsigned>(Cond[0].getImm());
+    BuildMI(&MBB, DL, get(BrOp))
+        .add(Cond[1])
+        .add(Cond[2])
+        .addMBB(TBB)
+        .add(Cond[3])
+        .add(Cond[4]);
+    ++Count;
+    if (FBB) {
+      BuildMI(&MBB, DL, get(jump_local_op_))
+          .addImm(-1)
+          .addImm(0)
+          .addMBB(FBB)
+          .addImm(0)
+          .addImm(0);
+      ++Count;
+    }
+  }
+  if (BytesAdded) *BytesAdded = static_cast<int>(Count * 8);
+  return Count;
+}
+
+bool ValhallInstrInfo::reverseBranchCondition(
+    SmallVectorImpl<MachineOperand> &Cond) const {
+  if (Cond.size() != 5 || !Cond[4].isImm()) return true;
+  int64_t mod = Cond[4].getImm();
+  if (mod == 0) {
+    Cond[4].setImm(237569);
+    return false;
+  }
+  if (mod == 237569) {
+    Cond[4].setImm(0);
+    return false;
+  }
+  return true;
 }
 
 ValhallTargetLowering::ValhallTargetLowering(const TargetMachine &TM,

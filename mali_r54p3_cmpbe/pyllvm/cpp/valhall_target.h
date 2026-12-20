@@ -191,6 +191,22 @@ public:
                             const llvm::TargetRegisterClass *RC,
                             const llvm::TargetRegisterInfo *TRI) const override;
 
+  bool analyzeBranch(llvm::MachineBasicBlock &MBB,
+                     llvm::MachineBasicBlock *&TBB,
+                     llvm::MachineBasicBlock *&FBB,
+                     llvm::SmallVectorImpl<llvm::MachineOperand> &Cond,
+                     bool AllowModify = false) const override;
+  unsigned removeBranch(llvm::MachineBasicBlock &MBB,
+                        int *BytesRemoved = nullptr) const override;
+  unsigned insertBranch(llvm::MachineBasicBlock &MBB,
+                        llvm::MachineBasicBlock *TBB,
+                        llvm::MachineBasicBlock *FBB,
+                        llvm::ArrayRef<llvm::MachineOperand> Cond,
+                        const llvm::DebugLoc &DL,
+                        int *BytesAdded = nullptr) const override;
+  bool reverseBranchCondition(
+      llvm::SmallVectorImpl<llvm::MachineOperand> &Cond) const override;
+
 private:
   std::vector<llvm::MCInstrDesc> desc_table_;
   std::vector<llvm::MCOperandInfo> op_info_pool_;
@@ -201,6 +217,10 @@ private:
   std::unordered_map<unsigned, unsigned> spill_load_op_to_bytes_;
   std::unordered_map<unsigned, unsigned> spill_store_op_to_bytes_;
   std::unordered_map<const llvm::MachineInstr *, unsigned> mi_addrspace_;
+  // Pre-registered Valhall branch opcodes for analyzeBranch/insertBranch/removeBranch.
+  unsigned jump_local_op_ = 0;
+  unsigned branch_op_ = 0;
+  unsigned branch_hx_op_ = 0;
 };
 
 class ValhallFrameLowering final : public llvm::TargetFrameLowering {
@@ -230,6 +250,7 @@ public:
   const ValhallTargetLowering *getTargetLowering() const override { return &TLI_; }
 
   bool enableMachineScheduler() const override { return true; }
+  bool enablePostRAScheduler() const override { return true; }
   bool enableSubRegLiveness() const override { return true; }
   bool useAA() const override { return true; }
 

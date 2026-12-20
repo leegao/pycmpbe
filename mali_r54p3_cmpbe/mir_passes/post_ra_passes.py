@@ -5413,10 +5413,21 @@ def _instr_use_halves(mi: MachineInstr) -> set[int]:
 
 
 def run_post_machine_scheduler(mir_text: str) -> tuple[str, bool]:
-    """`PostMachineScheduler` (`0x27d1690`): post-RA latency-hiding load hoist & anti-dep renaming."""
+    """`PostMachineScheduler` (`0x27d1690`): post-RA latency-hiding load hoist & anti-dep renaming.
+
+    Set `PYCMPBE_USE_PYLLVM_POSTRA_SCHED=1` to run upstream LLVM 15
+    `PostMachineScheduler` via pyllvm (experimental opt-in; Mali overrides
+    `createPostMachineScheduler` at `0x1f84c80` and uses `$threadlocalpointer*`).
+    """
     mf = parse_mir(mir_text)
     if "NoVRegs" not in mf.properties:
         return mir_text, False
+    if os.environ.get("PYCMPBE_USE_PYLLVM_POSTRA_SCHED", "0") == "1":
+        from mali_r54p3_cmpbe.pyllvm.passes import run_post_machine_scheduler_llvm15
+        verify = os.environ.get("PYCMPBE_PYLLVM_VERIFY", "1") != "0"
+        mf_out = run_post_machine_scheduler_llvm15(mf, verify=verify)
+        after = format_mir(mf_out)
+        return after, (after != mir_text)
     before = format_mir(mf)
     schedule_post_ra_and_rename(mf)
     after = format_mir(mf)

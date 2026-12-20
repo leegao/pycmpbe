@@ -2051,9 +2051,20 @@ def run_finalize_isel(mir_text: str) -> tuple[str, bool]:
 
 
 def run_machine_block_placement(mir_text: str) -> tuple[str, bool]:
-    """`MachineBlockPlacement` (`0x2708ee0`): early pre-RA block layout."""
+    """`MachineBlockPlacement` (`0x2708ee0`): early pre-RA block layout.
+
+    Set `PYCMPBE_USE_PYLLVM_MBP=1` to delegate to LLVM 15 `MachineBlockPlacement`
+    via pyllvm (98/100 on oracle cache; opt-in while 2 loop-rotation diffs remain).
+    """
     mf = parse_mir(mir_text)
     _restore_next_vreg(mir_text, mf)
+    if os.environ.get("PYCMPBE_USE_PYLLVM_MBP", "0") == "1":
+        from mali_r54p3_cmpbe.pyllvm.passes import run_machine_block_placement_llvm15
+        verify = os.environ.get("PYCMPBE_PYLLVM_VERIFY", "1") != "0"
+        mf_out = run_machine_block_placement_llvm15(mf, verify=verify)
+        out = format_mir(mf_out)
+        _record_next_vreg(out, mf_out.next_vreg)
+        return out, (out != mir_text)
     changed = _machine_block_placement(mf)
     out = format_mir(mf) if changed else mir_text
     _record_next_vreg(out, mf.next_vreg)
@@ -2151,9 +2162,21 @@ def run_machine_cse(mir_text: str) -> tuple[str, bool]:
 
 
 def run_peephole_optimizer(mir_text: str) -> tuple[str, bool]:
-    """`PeepholeOptimizer` (`0x28061c0`): INSERT_SUBREG / REG_SEQUENCE peephole rewrites."""
+    """`PeepholeOptimizer` (`0x28061c0`): INSERT_SUBREG / REG_SEQUENCE peephole rewrites.
+
+    Delegates to LLVM 15 `PeepholeOptimizer` via pyllvm by default (100/100 on
+    oracle cache, 24/24 golden). Set `PYCMPBE_USE_PYLLVM_PEEPHOLE=0` to use the
+    legacy Python fallback.
+    """
     mf = parse_mir(mir_text)
     _restore_next_vreg(mir_text, mf)
+    if os.environ.get("PYCMPBE_USE_PYLLVM_PEEPHOLE", "1") != "0":
+        from mali_r54p3_cmpbe.pyllvm.passes import run_peephole_opt_llvm15
+        verify = os.environ.get("PYCMPBE_PYLLVM_VERIFY", "1") != "0"
+        mf_out = run_peephole_opt_llvm15(mf, verify=verify)
+        out = format_mir(mf_out)
+        _record_next_vreg(out, mf_out.next_vreg)
+        return out, (out != mir_text)
     c1 = _machine_cse_imm0_regseq(mf)
     c2 = _peephole_insert_subreg_rewriter(mf)
     changed = c1 or c2
@@ -2919,9 +2942,21 @@ def _machine_sink(mf: MachineFunction) -> bool:
 
 
 def run_machine_sinking(mir_text: str) -> tuple[str, bool]:
-    """`MachineSinking` (`0x27e07b0`): sink pure instructions into single-use dominated blocks."""
+    """`MachineSinking` (`0x27e07b0`): sink pure instructions into single-use dominated blocks.
+
+    Delegates to LLVM 15 `MachineSinking` via pyllvm by default (100/100 strict
+    on oracle cache, 24/24 golden, beating legacy Python's 98/100). Set
+    `PYCMPBE_USE_PYLLVM_MSINK=0` to use the legacy Python fallback.
+    """
     mf = parse_mir(mir_text)
     _restore_next_vreg(mir_text, mf)
+    if os.environ.get("PYCMPBE_USE_PYLLVM_MSINK", "1") != "0":
+        from mali_r54p3_cmpbe.pyllvm.passes import run_machine_sinking_llvm15
+        verify = os.environ.get("PYCMPBE_PYLLVM_VERIFY", "1") != "0"
+        mf_out = run_machine_sinking_llvm15(mf, verify=verify)
+        out = format_mir(mf_out)
+        _record_next_vreg(out, mf_out.next_vreg)
+        return out, (out != mir_text)
     changed = _machine_sink(mf)
     out = format_mir(mf) if changed else mir_text
     _record_next_vreg(out, mf.next_vreg)

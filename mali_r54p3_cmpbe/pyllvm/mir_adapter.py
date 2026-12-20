@@ -63,6 +63,7 @@ _RE_TBAA = re.compile(r"!tbaa\s+!(\d+)")
 _RE_ALIAS_SCOPE = re.compile(r"!alias\.scope\s+!(\d+)")
 _RE_NOALIAS = re.compile(r"!noalias\s+!(\d+)")
 _RE_MBB_ID = re.compile(r"%bb\.(\d+)")
+_RE_SUCC_PROB = re.compile(r"\(0x([0-9a-fA-F]+)\)")
 _RE_STACK_FI = re.compile(r"^%stack\.(-?\d+)$")
 _RE_TIED_VREG = re.compile(
     r"^(?:(killed|undef|early-clobber|dead|implicit|implicit-def)\s+)*"
@@ -298,6 +299,7 @@ def encode_machine_function(
     flat_instrs_c: list[C_PyLLVMInstr] = []
     flat_blocks_c: list[C_PyLLVMBlock] = []
     flat_succs: list[int] = []
+    flat_succ_probs: list[int] = []
     flat_liveins: list[bytes] = []
     orig_to_instr: dict[int, MachineInstr] = {}
     orig_blocks_by_id: dict[int, MachineBasicBlock] = {bb.mbb_id: bb for bb in mf.blocks}
@@ -312,6 +314,7 @@ def encode_machine_function(
         seen_succs: set[int] = set()
         for succ_id in bb.successors:
             sid = None
+            prob = 0
             hit_comment = False
             if isinstance(succ_id, int):
                 sid = succ_id
@@ -323,9 +326,13 @@ def encode_machine_function(
                 m = _RE_MBB_ID.search(raw_s)
                 if m:
                     sid = int(m.group(1))
+                    mp = _RE_SUCC_PROB.search(raw_s)
+                    if mp:
+                        prob = int(mp.group(1), 16)
             if sid is not None and sid in valid_mbb_ids and sid not in seen_succs:
                 seen_succs.add(sid)
                 flat_succs.append(sid)
+                flat_succ_probs.append(prob)
             if hit_comment:
                 break
 
@@ -502,9 +509,10 @@ def encode_machine_function(
     instrs_arr = (C_PyLLVMInstr * max(len(flat_instrs_c), 1))(*flat_instrs_c)
     blocks_arr = (C_PyLLVMBlock * max(len(flat_blocks_c), 1))(*flat_blocks_c)
     succs_arr = (ctypes.c_uint32 * max(len(flat_succs), 1))(*flat_succs)
+    succ_probs_arr = (ctypes.c_uint32 * max(len(flat_succ_probs), 1))(*flat_succ_probs)
     liveins_arr = (ctypes.c_char_p * max(len(flat_liveins), 1))(*flat_liveins)
 
-    keepalive.extend([opcodes_arr, operands_arr, instrs_arr, blocks_arr, succs_arr, liveins_arr])
+    keepalive.extend([opcodes_arr, operands_arr, instrs_arr, blocks_arr, succs_arr, succ_probs_arr, liveins_arr])
 
     c_fn = C_PyLLVMFunction(
         name=cstr(mf.name or "shader"),
@@ -526,6 +534,7 @@ def encode_machine_function(
         num_blocks=len(flat_blocks_c),
         succs=succs_arr,
         num_succs=len(flat_succs),
+        succ_probs=succ_probs_arr,
         liveins=liveins_arr,
         num_liveins=len(flat_liveins),
         frame_objects=fo_arr,
@@ -679,7 +688,23 @@ def decode_machine_function(
             else:
                 succs = list(orig_bb.successors)
         else:
-            succs = [f"%bb.{sid}" for sid in exported_succ_ids]
+            exported_probs = [
+                int(res.succ_probs[cb.succ_offset + si]) if res.succ_probs else 0
+                for si in range(cb.num_succs)
+            ]
+            if exported_succ_ids and any(p != 0 for p in exported_probs):
+                entries = [
+                    f"%bb.{sid}(0x{prob:08x})"
+                    for sid, prob in zip(exported_succ_ids, exported_probs)
+                ]
+                pcts = [
+                    f"%bb.{sid}({prob / 0x80000000 * 100.0:.2f}%)"
+                    for sid, prob in zip(exported_succ_ids, exported_probs)
+                ]
+                entries[-1] = f"{entries[-1]}; {', '.join(pcts)}"
+                succs = entries
+            else:
+                succs = [f"%bb.{sid}" for sid in exported_succ_ids]
         # Preserve original livein lane-mask annotations where register name matches
         orig_livein_map: dict[str, str] = {}
         if orig_bb is not None:
@@ -858,8 +883,15 @@ def decode_machine_function(
                         pred_map[sid].append(p_str)
     for b in blocks:
         computed = pred_map[b.mbb_id]
-        if set(computed) != set(b.predecessors):
-            b.predecessors = computed
+        comp_set = set(computed)
+        if comp_set != set(b.predecessors):
+            # Preserve surviving predecessor order and append newly added
+            # predecessors at the end (matching LLVM's MBB::removePredecessor +
+            # MBB::addPredecessor during SplitCriticalEdge).
+            orig_set = set(b.predecessors)
+            surviving = [p for p in b.predecessors if p in comp_set]
+            added = [p for p in computed if p not in orig_set]
+            b.predecessors = surviving + added
 
     next_vreg = max(vreg_classes.keys(), default=-1) + 1
     return MachineFunction(

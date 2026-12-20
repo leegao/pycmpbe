@@ -430,8 +430,8 @@ bb.0:
         from mali_r54p3_cmpbe.pyllvm.passes import export_roundtrip_mir_llvm15
         from mali_r54p3_cmpbe.pyllvm.ffi import PYLLVM_ABI_VERSION, load_lib
 
-        self.assertEqual(PYLLVM_ABI_VERSION, 3)
-        self.assertEqual(load_lib().pyllvm_abi_version(), 3)
+        self.assertEqual(PYLLVM_ABI_VERSION, 4)
+        self.assertEqual(load_lib().pyllvm_abi_version(), 4)
         mf = parse_mir(self.SIMPLE_COPY_MIR)
         self.assertEqual(len(mf.blocks), 1)
         mf2 = export_roundtrip_mir_llvm15(mf, verify=True)
@@ -746,6 +746,139 @@ class TestPyLLVMMilestoneF(unittest.TestCase):
         txt = format_mir(out)
         self.assertIn("$blenddescriptor0w0", txt)
         self.assertIn("$samplew0", txt)
+
+
+    def test_abi_v4_branch_probabilities_roundtrip(self) -> None:
+        from mali_r54p3_cmpbe.pyllvm.passes import run_peephole_opt_llvm15
+
+        mir = (
+            "# Machine code for function __start: IsSSA, TracksLiveness\n"
+            "bb.0 (%ir-block.0):\n"
+            "  successors: %bb.1(0x40000000), %bb.2(0x40000000); %bb.1(50.00%), %bb.2(50.00%)\n"
+            "  %0:gpregs = MOV_IMM_i32 1, 0, 0\n"
+            "  BRANCH %bb.1, %0:gpregs, 0, 0, 0\n"
+            "  JUMP_LOCAL -1, 0, %bb.2, 0, 0\n"
+            "bb.1 (%ir-block.1):\n"
+            "; predecessors: %bb.0\n"
+            "  C_EOS implicit %0:gpregs\n"
+            "bb.2 (%ir-block.2):\n"
+            "; predecessors: %bb.0\n"
+            "  C_EOS\n"
+            "# End machine code for function __start.\n"
+        )
+        out = run_peephole_opt_llvm15(parse_mir(mir), verify=True)
+        txt = format_mir(out)
+        self.assertIn("%bb.1(0x40000000)", txt)
+        self.assertIn("%bb.2(0x40000000)", txt)
+
+    def test_machine_sinking_and_block_placement_cfg_hooks(self) -> None:
+        from mali_r54p3_cmpbe.pyllvm.passes import (
+            run_machine_sinking_llvm15,
+            run_machine_block_placement_llvm15,
+        )
+
+        mir = (
+            "# Machine code for function __start: IsSSA, TracksLiveness\n"
+            "bb.0 (%ir-block.0):\n"
+            "  successors: %bb.1(0x40000000), %bb.2(0x40000000); %bb.1(50.00%), %bb.2(50.00%)\n"
+            "  %0:gpregs = MOV_IMM_i32 1, 0, 0\n"
+            "  %1:gpregs = MOV_IMM_i32 77, 0, 0\n"
+            "  %2:gpregs = IADD_u32 %1:gpregs, 0, %0:gpregs, 0, 0\n"
+            "  BRANCH %bb.1, %0:gpregs, 0, 0, 0\n"
+            "  JUMP_LOCAL -1, 0, %bb.2, 0, 0\n"
+            "bb.1 (%ir-block.1):\n"
+            "; predecessors: %bb.0\n"
+            "  C_EOS implicit %2:gpregs\n"
+            "bb.2 (%ir-block.2):\n"
+            "; predecessors: %bb.0\n"
+            "  C_EOS\n"
+            "# End machine code for function __start.\n"
+        )
+        mf_sink = run_machine_sinking_llvm15(parse_mir(mir), verify=True)
+        sink_txt = format_mir(mf_sink)
+        # %2 = IADD_u32 should be sunk into bb.1 (single use dominated by bb.0)
+        bb1_part = sink_txt.split("\nbb.1")[1].split("\nbb.2")[0]
+        self.assertIn("IADD_u32", bb1_part)
+        # MachineBlockPlacement must run cleanly with TargetPassConfig (no SIGABRT)
+        mf_mbp = run_machine_block_placement_llvm15(mf_sink, verify=True)
+        self.assertIn("C_EOS", format_mir(mf_mbp))
+
+    def test_post_machine_scheduler_runs_post_ra(self) -> None:
+        from mali_r54p3_cmpbe.pyllvm.passes import run_post_machine_scheduler_llvm15
+
+        mir = (
+            "# Machine code for function __start: NoPHIs, TracksLiveness, NoVRegs, TiedOpsRewritten\n"
+            "bb.0 (%ir-block.0):\n"
+            "  liveins: $r0, $r1\n"
+            "  renamable $r2 = IADD_u32 killed renamable $r0, 0, killed renamable $r1, 0, 0\n"
+            "  C_EOS implicit killed $r2\n"
+            "# End machine code for function __start.\n"
+        )
+        out = run_post_machine_scheduler_llvm15(parse_mir(mir), verify=True)
+        txt = format_mir(out)
+        self.assertIn("IADD_u32", txt)
+        self.assertIn("C_EOS", txt)
+
+    def test_single_pass_manager_pipeline_35_to_46(self) -> None:
+        from mali_r54p3_cmpbe.pyllvm.passes import run_pipeline_35_to_46_llvm15
+
+        mir = (
+            "# Machine code for function __start: IsSSA, TracksLiveness\n"
+            "Function Live Ins: $r0 in %0, $r1 in %1\n"
+            "bb.0 (%ir-block.0):\n"
+            "  liveins: $r0, $r1\n"
+            "  %0:gpregs = COPY $r0\n"
+            "  %1:gpregs = COPY $r1\n"
+            "  %2:gpregs = IADD_u32 %0:gpregs, 0, %1:gpregs, 0, 0\n"
+            "  C_EOS implicit %2:gpregs\n"
+            "# End machine code for function __start.\n"
+        )
+        out = run_pipeline_35_to_46_llvm15(parse_mir(mir), verify=False)
+        txt = format_mir(out)
+        self.assertIn("NoVRegs", out.properties)
+        self.assertIn("NoPHIs", out.properties)
+        self.assertIn("TiedOpsRewritten", out.properties)
+        self.assertNotIn(" in %", txt)
+        self.assertIn("IADD_u32", txt)
+        self.assertNotIn("%2", txt)
+
+    def test_gap_finder_replay_from_cache(self) -> None:
+        import json
+        import tempfile
+        from mali_r54p3_cmpbe.tools.gap_finder import replay_mir_from_cache, format_replay_markdown
+
+        mir_in = (
+            "# Machine code for function __start: IsSSA, TracksLiveness\n"
+            "bb.0 (%ir-block.0):\n"
+            "  %0:gpregs = MOV_IMM_i32 7, 0, 0\n"
+            "  %1:gpregs = MOV_IMM_i32 99, 0, 0\n"
+            "  C_EOS implicit %0:gpregs\n"
+            "# End machine code for function __start.\n"
+        )
+        mir_out = (
+            "# Machine code for function __start: IsSSA, TracksLiveness\n"
+            "bb.0 (%ir-block.0):\n"
+            "  %0:gpregs = MOV_IMM_i32 7, 0, 0\n"
+            "  C_EOS implicit %0:gpregs\n"
+            "# End machine code for function __start.\n"
+        )
+        with tempfile.TemporaryDirectory() as td:
+            with open(os.path.join(td, "sample_all_ValhallUnspiller.json"), "w") as f:
+                json.dump(
+                    {
+                        "mir_dumps": [
+                            {"pass_name": "BeforePass", "body": mir_in},
+                            {"pass_name": "DeadMachineInstructionElim", "body": mir_out},
+                        ]
+                    },
+                    f,
+                )
+            rep = replay_mir_from_cache("DeadMachineInstructionElim", cache_dir=td)
+            self.assertEqual(rep.total, 1)
+            self.assertEqual(rep.exact, 1)
+            self.assertEqual(rep.errors, 0)
+            md = format_replay_markdown(rep)
+            self.assertIn("1/1", md)
 
 
 if __name__ == "__main__":

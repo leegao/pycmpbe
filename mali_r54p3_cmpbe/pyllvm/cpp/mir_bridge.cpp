@@ -2,6 +2,7 @@
 
 #include "llvm/Analysis/MemoryLocation.h"
 #include "llvm/CodeGen/MachineBasicBlock.h"
+#include "llvm/Support/BranchProbability.h"
 #include "llvm/CodeGen/MachineFrameInfo.h"
 #include "llvm/CodeGen/MachineInstrBuilder.h"
 #include "llvm/CodeGen/MachineMemOperand.h"
@@ -141,7 +142,12 @@ PyLLVMStatus buildMachineFunction(const PyLLVMFunction &fn,
         return PYLLVM_ERR_INVALID_INPUT;
       }
       if (!MBB->isSuccessor(it->second)) {
-        MBB->addSuccessor(it->second);
+        uint32_t raw_prob = fn.succ_probs ? fn.succ_probs[blk.succ_offset + si] : 0u;
+        if (raw_prob != 0u) {
+          MBB->addSuccessor(it->second, BranchProbability::getRaw(raw_prob));
+        } else {
+          MBB->addSuccessor(it->second);
+        }
       }
     }
 
@@ -632,6 +638,7 @@ PyLLVMStatus exportMachineFunction(const PyLLVMFunction &fn,
   std::vector<InstrTmp> instrs_tmp;
   std::vector<PyLLVMExportBlock> blocks_tmp;
   std::vector<uint32_t> succs_tmp;
+  std::vector<uint32_t> succ_probs_tmp;
   std::vector<size_t> liveins_tmp;
 
   for (const MachineBasicBlock &MBB : MF) {
@@ -645,10 +652,12 @@ PyLLVMStatus exportMachineFunction(const PyLLVMFunction &fn,
     eb.succ_offset = static_cast<uint32_t>(succs_tmp.size());
     eb.livein_offset = static_cast<uint32_t>(liveins_tmp.size());
 
-    for (const MachineBasicBlock *Succ : MBB.successors()) {
-      auto sit = mbb_ids.find(Succ);
+    for (auto SI = MBB.succ_begin(), SE = MBB.succ_end(); SI != SE; ++SI) {
+      auto sit = mbb_ids.find(*SI);
       if (sit != mbb_ids.end()) {
         succs_tmp.push_back(sit->second);
+        BranchProbability BP = MBB.getSuccProbability(SI);
+        succ_probs_tmp.push_back(BP.isUnknown() ? 0u : BP.getNumerator());
       }
     }
     for (const auto &LI : MBB.liveins()) {
@@ -801,11 +810,13 @@ PyLLVMStatus exportMachineFunction(const PyLLVMFunction &fn,
       std::calloc(std::max<size_t>(blocks_tmp.size(), 1), sizeof(PyLLVMExportBlock)));
   out.succs = static_cast<uint32_t *>(
       std::calloc(std::max<size_t>(succs_tmp.size(), 1), sizeof(uint32_t)));
+  out.succ_probs = static_cast<uint32_t *>(
+      std::calloc(std::max<size_t>(succ_probs_tmp.size(), 1), sizeof(uint32_t)));
   out.liveins = static_cast<const char **>(
       std::calloc(std::max<size_t>(liveins_tmp.size(), 1), sizeof(const char *)));
 
   if (!out.string_arena || !out.frame_objects || !out.vregs || !out.operands ||
-      !out.instrs || !out.blocks || !out.succs || !out.liveins) {
+      !out.instrs || !out.blocks || !out.succs || !out.succ_probs || !out.liveins) {
     pyllvm_free_mir_result(&out);
     err_msg = "Out of memory allocating PyLLVMMIRResult";
     return PYLLVM_ERR_INTERNAL;
@@ -845,6 +856,7 @@ PyLLVMStatus exportMachineFunction(const PyLLVMFunction &fn,
   }
   for (size_t i = 0; i < succs_tmp.size(); ++i) {
     out.succs[i] = succs_tmp[i];
+    out.succ_probs[i] = succ_probs_tmp[i];
   }
   for (size_t i = 0; i < liveins_tmp.size(); ++i) {
     out.liveins[i] = strPtr(liveins_tmp[i]);

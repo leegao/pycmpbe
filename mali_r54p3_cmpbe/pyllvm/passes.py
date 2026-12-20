@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import ctypes
+import re
 from dataclasses import dataclass
 
 from mali_r54p3_cmpbe.mir_passes.mir_ir import MachineFunction
@@ -23,6 +24,7 @@ from mali_r54p3_cmpbe.pyllvm.ffi import (
     PYLLVM_PASS_MACHINE_SINKING,
     PYLLVM_PASS_OPTIMIZE_PHIS,
     PYLLVM_PASS_PEEPHOLE_OPT,
+    PYLLVM_PASS_POST_MACHINE_SCHEDULER,
     PYLLVM_PASS_STACK_COLORING,
     PYLLVM_PASS_TWO_ADDRESS_INSTRUCTION,
     PYLLVM_PASS_UNREACHABLE_MBB_ELIM,
@@ -241,9 +243,12 @@ def run_regalloc_llvm15(
                 props.insert(props.index("TracksLiveness") + 1, "NoVRegs")
             else:
                 props.append("NoVRegs")
+        if "TiedOpsRewritten" not in props:
+            props.append("TiedOpsRewritten")
         if "TracksDebugUserValues" not in props:
             props.append("TracksDebugUserValues")
         mf_out.properties = ", ".join(props)
+        mf_out.live_ins = [(li[0], None) if isinstance(li, tuple) else re.sub(r"\s+in\s+%\d+$", "", li) for li in mf_out.live_ins]
         return mf_out
     finally:
         lib.pyllvm_free_mir_result(ctypes.byref(res))
@@ -364,3 +369,57 @@ def run_early_tail_duplicate_llvm15(mf: MachineFunction, *, verify: bool = False
 def run_machine_block_placement_llvm15(mf: MachineFunction, *, verify: bool = False) -> MachineFunction:
     """Run upstream LLVM 15 MachineBlockPlacement on ``mf``."""
     return _run_codegen_pass_llvm15(mf, PYLLVM_PASS_MACHINE_BLOCK_PLACEMENT, verify=verify)
+
+
+def run_post_machine_scheduler_llvm15(
+    mf: MachineFunction, *, verify: bool = False
+) -> MachineFunction:
+    """Run upstream LLVM 15 PostMachineScheduler on post-RA ``mf``."""
+    return _run_codegen_pass_llvm15(mf, PYLLVM_PASS_POST_MACHINE_SCHEDULER, verify=verify)
+
+
+def run_pipeline_35_to_46_llvm15(
+    mf: MachineFunction,
+    *,
+    rp_limit: int = 0,
+    verify: bool = False,
+) -> MachineFunction:
+    """Run passes #35 (DetectDeadLanes) through #46 (StackSlotColoring) in a single
+    LLVM 15 `legacy::PassManager` without per-pass FFI round-trips.
+
+    Input `mf` must be SSA MIR (the state immediately before `DetectDeadLanes`).
+    Returns the post-`StackSlotColoring` `MachineFunction` with physical registers.
+    """
+    lib = load_lib()
+    encoded = encode_machine_function(
+        mf, rp_limit=rp_limit, verify=verify
+    )
+    res = C_PyLLVMMIRResult()
+    err = ctypes.c_void_p(0)
+    try:
+        rc = lib.pyllvm_run_pipeline_35_to_46(
+            ctypes.byref(encoded.c_func),
+            ctypes.byref(res),
+            ctypes.byref(err),
+        )
+        if rc != PYLLVM_OK:
+            raise PyLLVMError(rc, _consume_err(lib, err))
+        mf_out = decode_machine_function(mf, encoded, res)
+        props = [p.strip() for p in mf_out.properties.split(",") if p.strip()]
+        props = [p for p in props if p != "IsSSA"]
+        if "NoPHIs" not in props:
+            props.insert(0, "NoPHIs")
+        if "NoVRegs" not in props:
+            if "TracksLiveness" in props:
+                props.insert(props.index("TracksLiveness") + 1, "NoVRegs")
+            else:
+                props.append("NoVRegs")
+        if "TiedOpsRewritten" not in props:
+            props.append("TiedOpsRewritten")
+        if "TracksDebugUserValues" not in props:
+            props.append("TracksDebugUserValues")
+        mf_out.properties = ", ".join(props)
+        mf_out.live_ins = [(li[0], None) if isinstance(li, tuple) else re.sub(r"\s+in\s+%\d+$", "", li) for li in mf_out.live_ins]
+        return mf_out
+    finally:
+        lib.pyllvm_free_mir_result(ctypes.byref(res))
