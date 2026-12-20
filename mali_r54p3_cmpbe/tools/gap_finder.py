@@ -447,6 +447,7 @@ class CorpusTriageReport:
     corpus: str
     elapsed_sec: float
     results: list[TriageResult] = field(default_factory=list)
+    stop_at: str = "vectorizer"
 
 
 def _triage_worker(
@@ -496,6 +497,7 @@ def triage_corpus(
         corpus=corpus_label,
         elapsed_sec=round(time.time() - t0, 2),
         results=results,
+        stop_at=stop_at,
     )
 
 
@@ -508,9 +510,9 @@ def format_triage_markdown(report: CorpusTriageReport) -> str:
     diffs = [r for r in report.results if not r.exact and not r.error]
 
     lines = [
-        f"# LIR Early-Exit Divergence Triage (`{report.corpus}`)",
+        f"# Early-Exit Divergence Triage (`{report.corpus}`, stop-at `{report.stop_at}`)",
         "",
-        f"**Total:** {total} | **Runnable:** {runnable} | **LIR Exact:** {len(exact)}/{max(runnable,1)} ({100.0*len(exact)/max(runnable,1):.1f}%) | **Diffs:** {len(diffs)} | **Errors:** {len(errors)} | **Elapsed:** {report.elapsed_sec:.2f}s",
+        f"**Total:** {total} | **Runnable:** {runnable} | **Exact (`{report.stop_at}`):** {len(exact)}/{max(runnable,1)} ({100.0*len(exact)/max(runnable,1):.1f}%) | **Diffs:** {len(diffs)} | **Errors:** {len(errors)} | **Elapsed:** {report.elapsed_sec:.2f}s",
         "",
         "## First-Divergence Clusters",
         "",
@@ -694,12 +696,30 @@ def replay_mir_from_cache(
         diff_sig = "exact"
         err_msg: Optional[str] = None
         try:
+            from mali_r54p3_cmpbe.mir_passes.pipeline import _VREG_ID_RE
+            from mali_r54p3_cmpbe.mir_passes.pre_ra_passes import run_early_tail_duplicate
+            from mali_r54p3_cmpbe.mir_passes.post_ra_passes import run_phi_elimination
+            vreg_hwm = -1
+            for m_v in _VREG_ID_RE.finditer(cur_body):
+                vid = int(m_v.group(1))
+                if vid > vreg_hwm:
+                    vreg_hwm = vid
             for idx in range(i_start, i_stop + 1):
                 pname = names[idx]
-                fn = VALHALL_MIR_PASS_REGISTRY.get(pname)
-                if fn is None:
-                    raise KeyError(f"Unregistered MIR pass: {pname}")
-                cur_body, _ = fn(cur_body)
+                occ = mir_dumps[idx].get("occurrence", 1)
+                if pname == "TailDuplicateBase" and occ <= 2:
+                    cur_body, _ = run_early_tail_duplicate(cur_body)
+                elif pname == "PHIElimination":
+                    cur_body, _ = run_phi_elimination(cur_body, min_next_vreg=vreg_hwm + 1)
+                else:
+                    fn = VALHALL_MIR_PASS_REGISTRY.get(pname)
+                    if fn is None:
+                        raise KeyError(f"Unregistered MIR pass: {pname}")
+                    cur_body, _ = fn(cur_body)
+                for m_v in _VREG_ID_RE.finditer(cur_body):
+                    vid = int(m_v.group(1))
+                    if vid > vreg_hwm:
+                        vreg_hwm = vid
                 if first_diff_pass is None:
                     ora_mid = mir_dumps[idx].get("body", "")
                     py_norm = normalize_mir_body(cur_body)

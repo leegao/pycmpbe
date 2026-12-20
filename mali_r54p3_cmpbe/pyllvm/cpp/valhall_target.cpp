@@ -342,7 +342,19 @@ struct ValhallRegTables {
     for (unsigned i = 0; i < 32; ++i)  addReserved("uq" + std::to_string(i));
 
     addReserved("threadlocalpointer");
+    addReserved("threadlocalpointerw0");
+    addReserved("threadlocalpointerw1");
+    addReserved("threadlocalpointerh0");
+    addReserved("threadlocalpointerh1");
+    addReserved("threadlocalpointerh2");
+    addReserved("threadlocalpointerh3");
     addReserved("workgrouplocalpointer");
+    addReserved("workgrouplocalpointerw0");
+    addReserved("workgrouplocalpointerw1");
+    addReserved("workgrouplocalpointerh0");
+    addReserved("workgrouplocalpointerh1");
+    addReserved("workgrouplocalpointerh2");
+    addReserved("workgrouplocalpointerh3");
     addReserved("wls_base");
     addReserved("fau_zero");
     for (unsigned i = 0; i < 16; ++i) {

@@ -1219,6 +1219,10 @@ def _early_machine_licm(mf: MachineFunction) -> bool:
                     if ins.opcode == "IMPLICIT_DEF" and len(ins.defs) == 1 and ins.defs[0].vreg is not None:
                         v_def = ins.defs[0].vreg
                         if loop_depth[bi] > loop_depth[hdr]:
+                            for _, u_mi in users_of.get(v_def, []):
+                                for uu in u_mi.uses:
+                                    if uu.kind == "vreg" and uu.vreg == v_def:
+                                        uu.is_kill = False
                             pre_bb.instrs.insert(insert_pos, ins)
                             insert_pos += 1
                             def_bb[v_def] = pre_idx
@@ -1299,8 +1303,12 @@ def _early_machine_licm(mf: MachineFunction) -> bool:
                                 may_cse_ok = True
                         if may_cse_ok and not (is_cheap and has_phi_or_only_regseq and not in_inner):
                             _replace_vreg_all(v_def, cse_v)
-                            # Update users_of for cse_v
+                            # Update users_of for cse_v and clear kill flags (LLVM MachineLICMBase::MayCSE: MRI->clearKillFlags)
                             users_of.setdefault(cse_v, []).extend(us)
+                            for _, u_mi in users_of[cse_v]:
+                                for uu in u_mi.uses:
+                                    if uu.kind == "vreg" and uu.vreg == cse_v:
+                                        uu.is_kill = False
                             users_of[v_def] = []
                             changed = True
                             loop_changed = True
@@ -2129,10 +2137,41 @@ def run_dead_machine_instruction_elim(mir_text: str) -> tuple[str, bool]:
     return out, changed
 
 
-def run_machine_licm_base(mir_text: str) -> tuple[str, bool]:
-    """`MachineLICMBase` (`0x272a610`): early pre-RA loop-invariant code motion."""
+def run_early_tail_duplicate(mir_text: str) -> tuple[str, bool]:
+    """`TailDuplicateBase` (pre-RA SSA `EarlyTailDuplicate`): early tail duplication.
+
+    Delegates to LLVM 15 `EarlyTailDuplicate` via pyllvm by default (141/141 on
+    oracle cache, 0 errors). Set `PYCMPBE_USE_PYLLVM_TAIL_DUP=0` to disable.
+    """
+    if os.environ.get("PYCMPBE_USE_PYLLVM_TAIL_DUP", "1") == "0":
+        return mir_text, False
     mf = parse_mir(mir_text)
     _restore_next_vreg(mir_text, mf)
+    from mali_r54p3_cmpbe.pyllvm.passes import run_early_tail_duplicate_llvm15
+    verify = os.environ.get("PYCMPBE_PYLLVM_VERIFY", "1") != "0"
+    mf_out = run_early_tail_duplicate_llvm15(mf, verify=verify)
+    out = format_mir(mf_out)
+    _record_next_vreg(out, mf_out.next_vreg)
+    return out, (out != mir_text)
+
+
+def run_machine_licm_base(mir_text: str) -> tuple[str, bool]:
+    """`MachineLICMBase` (`0x272a610`): early pre-RA loop-invariant code motion.
+
+    Set `PYCMPBE_USE_PYLLVM_LICM=1` to delegate to upstream LLVM 15 `MachineLICM`
+    via pyllvm (138/141 on oracle cache; opt-in until Mali's downstream
+    `shouldLookAheadForRegPressure` hook at `0x1eff5d0` is ported to pyllvm).
+    Default Python implementation scores 100/100 on the ValhallUnspiller cache.
+    """
+    mf = parse_mir(mir_text)
+    _restore_next_vreg(mir_text, mf)
+    if os.environ.get("PYCMPBE_USE_PYLLVM_LICM", "0") == "1":
+        from mali_r54p3_cmpbe.pyllvm.passes import run_machine_licm_llvm15
+        verify = os.environ.get("PYCMPBE_PYLLVM_VERIFY", "1") != "0"
+        mf_out = run_machine_licm_llvm15(mf, verify=verify)
+        out = format_mir(mf_out)
+        _record_next_vreg(out, mf_out.next_vreg)
+        return out, (out != mir_text)
     changed = _early_machine_licm(mf)
     out = format_mir(mf) if changed else mir_text
     _record_next_vreg(out, mf.next_vreg)

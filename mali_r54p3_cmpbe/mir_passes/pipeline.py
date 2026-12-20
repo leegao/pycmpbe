@@ -37,6 +37,7 @@ from mali_r54p3_cmpbe.mir_passes.pre_ra_passes import (
     run_finalize_isel,
     run_machine_block_placement,
     run_machine_cse,
+    run_early_tail_duplicate,
     run_machine_licm_base,
     run_machine_sinking,
     run_mali_pre_regalloc,
@@ -276,6 +277,8 @@ def run_mir_pipeline(
             cur, changed = run_valhall_small_constant_propagation(cur, bundled=True)
         elif pname == "ValhallFinalize" and not has_post_sched:
             cur, changed = run_valhall_finalize(cur, bundled=True)
+        elif pname == "TailDuplicateBase" and occ <= 2:
+            cur, changed = run_early_tail_duplicate(cur)
         elif pname == "PHIElimination":
             cur, changed = run_phi_elimination(cur, min_next_vreg=vreg_hwm + 1)
         else:

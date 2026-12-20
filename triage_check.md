@@ -1,6 +1,6 @@
-# LIR Early-Exit Divergence Triage (`sweep-200`)
+# Early-Exit Divergence Triage (`sweep-200`, stop-at `ValhallUnspiller`)
 
-**Total:** 100 | **Runnable:** 99 | **LIR Exact:** 16/99 (16.2%) | **Diffs:** 83 | **Errors:** 1 | **Elapsed:** 149.39s
+**Total:** 100 | **Runnable:** 100 | **Exact (`ValhallUnspiller`):** 16/100 (16.0%) | **Diffs:** 84 | **Errors:** 0 | **Elapsed:** 134.37s
 
 ## First-Divergence Clusters
 
@@ -22,6 +22,7 @@
 | 2 | `RAGreedy` (occ=1) | `line-diff(Function Live Ins: $h123 in  vs Frame Objects:)` | `d8dc896d356ab0b979c3`, `dbac90337112bccea125` |
 | 2 | `VirtRegRewriter` (occ=1) | `operand-diff(IADD_u32)` | `d03a8d734aacb72cc79e`, `dcf460352fb36d09f137` |
 | 2 | `VirtRegRewriter` (occ=1) | `operand-diff(LD_VAR_IMM_W_XHXX_v2f32)` | `d425b9ec2df4bf20a682`, `d99fb7cce6a94aba6531` |
+| 1 | `FinalizeISel` (occ=1) | `line-diff(ATOM_i32 %59:gpregs, 0, kill vs ATOM_i32 %59:gpregs, 0, %444)` | `db67dc3b33a7b26113be` |
 | 1 | `GVNPass` (occ=2) | `line-diff(br i1 %8, label %1940, label vs br i1 %8, label %1939, label)` | `d7d2b692f1100b1f5558` |
 | 1 | `IndVarSimplifyPass` (occ=1) | `line-diff(br i1 %10, label %957, label vs br i1 %10, label %953, label)` | `df11858037b5515813ea` |
 | 1 | `IndVarSimplifyPass` (occ=1) | `op-mismatch(call vs fmul)` | `d78314fe884a13099fd0` |
@@ -56,9 +57,4 @@
 | `ValhallDAGToDAGISel` (occ=1) | 1 |
 | `MachineCSE` (occ=2) | 1 |
 | `GVNPass` (occ=2) | 1 |
-
-## Error Breakdown
-
-| Count | Error Signature | Example Shaders |
-| ---: | :--- | :--- |
-| 1 | `[pyllvm status=N] MachineVerifier failed after pass execution` | `db67dc3b33a7b26113be` |
+| `FinalizeISel` (occ=1) | 1 |

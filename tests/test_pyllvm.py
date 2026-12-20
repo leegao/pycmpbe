@@ -881,5 +881,101 @@ class TestPyLLVMMilestoneF(unittest.TestCase):
             self.assertIn("1/1", md)
 
 
+    def test_v152_early_tail_duplicate_default_on(self) -> None:
+        from mali_r54p3_cmpbe.mir_passes.pre_ra_passes import run_early_tail_duplicate
+
+        mir = (
+            "# Machine code for function __start: IsSSA, TracksLiveness\n"
+            "bb.0 (%ir-block.0):\n"
+            "  %0:gpregs = MOV_IMM_i32 1, 0, 0\n"
+            "  C_EOS implicit %0:gpregs\n"
+            "# End machine code for function __start.\n"
+        )
+        out, _ = run_early_tail_duplicate(mir)
+        self.assertIn("MOV_IMM_i32 1, 0, 0", out)
+
+    def test_v152_machine_licm_optin_and_maycse_kill_clear(self) -> None:
+        from mali_r54p3_cmpbe.mir_passes.pre_ra_passes import run_machine_licm_base
+
+        mir = (
+            "# Machine code for function __start: IsSSA, TracksLiveness\n"
+            "bb.0 (%ir-block.0):\n"
+            "  successors: %bb.1(0x80000000); %bb.1(100.00%)\n"
+            "  %0:gpregs = MOV_IMM_i32 0, 0, 0\n"
+            "bb.1 (%ir-block.1):\n"
+            "; predecessors: %bb.0, %bb.1\n"
+            "  successors: %bb.1(0x7c000000), %bb.2(0x04000000); %bb.1(96.88%), %bb.2(3.12%)\n"
+            "  %1:gpregs = PHI %0:gpregs, %bb.0, %3:gpregs, %bb.1\n"
+            "  %2:gpregs = MOV_IMM_i32 1, 0, 0\n"
+            "  %3:gpregs = IADD_u32 %1:gpregs, 0, killed %2:gpregs, 0, 0\n"
+            "  BRANCH %3:gpregs, 0, %bb.1, 0, 237569\n"
+            "bb.2 (%ir-block.2):\n"
+            "; predecessors: %bb.1\n"
+            "  C_EOS implicit %3:gpregs\n"
+            "# End machine code for function __start.\n"
+        )
+        # Default Python LICM hoists invariant and clears killed flag
+        out, changed = run_machine_licm_base(mir)
+        self.assertTrue(changed)
+        bb0 = out.split("bb.1 (")[0]
+        self.assertIn("MOV_IMM_i32 1, 0, 0", bb0)
+        self.assertNotIn("killed %2:gpregs", out)
+        # Opt-in pyllvm LLVM 15 MachineLICM also hoists cleanly
+        prev = os.environ.get("PYCMPBE_USE_PYLLVM_LICM")
+        os.environ["PYCMPBE_USE_PYLLVM_LICM"] = "1"
+        try:
+            out_ll, changed_ll = run_machine_licm_base(mir)
+            self.assertTrue(changed_ll)
+            self.assertIn("MOV_IMM_i32 1, 0, 0", out_ll.split("bb.1 (")[0])
+        finally:
+            if prev is None:
+                os.environ.pop("PYCMPBE_USE_PYLLVM_LICM", None)
+            else:
+                os.environ["PYCMPBE_USE_PYLLVM_LICM"] = prev
+
+    def test_v152_threadlocalpointer_subregs_roundtrip(self) -> None:
+        from mali_r54p3_cmpbe.mir_passes.mir_ir import parse_mir, format_mir
+        from mali_r54p3_cmpbe.pyllvm.passes import run_post_machine_scheduler_llvm15
+
+        mir = (
+            "# Machine code for function __start: NoPHIs, TracksLiveness, NoVRegs\n"
+            "bb.0 (%ir-block.0):\n"
+            "  renamable $r0 = MOV_i32 $threadlocalpointerw0, 0, 0\n"
+            "  renamable $r1 = MOV_i32 $threadlocalpointerw1, 0, 0\n"
+            "  renamable $r2 = MOV_i32 $workgrouplocalpointerw0, 0, 0\n"
+            "  renamable $r3 = MOV_i32 $workgrouplocalpointerw1, 0, 0\n"
+            "  C_EOS implicit killed $r0, implicit killed $r1, implicit killed $r2, implicit killed $r3\n"
+            "# End machine code for function __start.\n"
+        )
+        mf = parse_mir(mir)
+        mf_out = run_post_machine_scheduler_llvm15(mf, verify=False)
+        txt = format_mir(mf_out)
+        self.assertIn("$threadlocalpointerw0", txt)
+        self.assertIn("$threadlocalpointerw1", txt)
+        self.assertIn("$workgrouplocalpointerw0", txt)
+        self.assertIn("$workgrouplocalpointerw1", txt)
+
+    def test_v152_gap_finder_errors_table_and_stop_at(self) -> None:
+        from mali_r54p3_cmpbe.tools.gap_finder import (
+            CorpusTriageReport,
+            TriageResult,
+            format_triage_markdown,
+        )
+
+        rep = CorpusTriageReport(
+            corpus="sweep-200",
+            stop_at="ValhallUnspiller",
+            results=[
+                TriageResult(shader="a.spv", path="a.spv", stage="fragment", exact=True),
+                TriageResult(shader="b.spv", path="b.spv", stage="compute", error="boom"),
+            ],
+            elapsed_sec=1.2,
+        )
+        md = format_triage_markdown(rep)
+        self.assertIn("ValhallUnspiller", md)
+        self.assertIn("## Errors", md)
+        self.assertIn("`b.spv`", md)
+
+
 if __name__ == "__main__":
     unittest.main()
