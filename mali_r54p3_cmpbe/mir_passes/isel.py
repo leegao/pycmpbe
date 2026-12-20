@@ -2550,9 +2550,8 @@ class ValhallDAGToDAGISel:
             if inst.mem_type in _VEC_LOAD_SPEC:
                 ld_op, ld_rc, ld_sz, nat_align = _VEC_LOAD_SPEC[inst.mem_type]
                 al_eff = f", align {inst.mem_align}" if (inst.mem_align and inst.mem_align != nat_align) else ""
-                # Oracle omits `invariant` on sub-naturally aligned s96 vector loads (e.g. align 4)
-                inv_eff = "" if (ld_sz == "s96" and inst.mem_align and inst.mem_align < nat_align) else inv_prefix
-                mem = f"({inv_eff}load ({ld_sz}) from {ir_ref}{al_eff}{as_str})"
+                md_str_vec = self._extract_mem_alias_md(inst.raw_rhs)
+                mem = f"({inv_prefix}load ({ld_sz}) from {ir_ref}{al_eff}{md_str_vec}{as_str})"
                 v_out = self.mf.new_vreg(ld_rc)
                 self._emit(
                     mbb,

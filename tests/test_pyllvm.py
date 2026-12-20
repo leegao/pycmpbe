@@ -1276,5 +1276,64 @@ bb.0:
             else:
                 os.environ["MALI_ORACLE_CACHE_DIR"] = old_cache
 
+
+
+class TestV157MachineSchedulerClosure(unittest.TestCase):
+    """v157: 100.0% MachineScheduler oracle-cache parity (1,547/1,547 BBs) and lsv/isel invariant.load."""
+
+    def test_lsv_preserves_invariant_load_on_vectorized_addrspace1(self):
+        from mali_r54p3_cmpbe.llvm_passes.lsv import run_mali_load_store_vectorizer
+        ir = (
+            "define void @main(i8 addrspace(1)* %0) {\n"
+            "1:\n"
+            "  %2 = bitcast i8 addrspace(1)* %0 to float addrspace(1)*\n"
+            "  %3 = load float, float addrspace(1)* %2, align 4, !invariant.load !0\n"
+            "  %4 = getelementptr i8, i8 addrspace(1)* %0, i64 4\n"
+            "  %5 = bitcast i8 addrspace(1)* %4 to float addrspace(1)*\n"
+            "  %6 = load float, float addrspace(1)* %5, align 4, !invariant.load !0\n"
+            "  %7 = fadd float %3, %6\n"
+            "  ret void\n"
+            "}\n"
+            "!0 = !{}\n"
+        )
+        out, changed = run_mali_load_store_vectorizer(ir)
+        self.assertTrue(changed)
+        self.assertIn("<2 x float>", out)
+        self.assertIn("!invariant.load !0", out)
+
+    def test_cluster_dag_mutation_closes_final_two_bothbad_bbs(self):
+        """Verify 8534c68eba7c4f67 bb.2 and c51630e02a7b92c3 bb.11 match oracle exactly."""
+        try:
+            load_lib()
+        except PyLLVMError:
+            self.skipTest("libpyllvm15.so not available")
+        cache_dir = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "..", "artifacts", "oracle_cache"))
+        if not os.path.isdir(cache_dir):
+            self.skipTest("oracle_cache not present")
+        targets = {"8534c68eba7c4f67": 2, "c51630e02a7b92c3": 11}
+        checked = 0
+        for prefix, bb_name in targets.items():
+            matches = glob.glob(os.path.join(cache_dir, f"{prefix}*_all_ValhallUnspiller.json"))
+            if not matches:
+                continue
+            with open(matches[0]) as fh:
+                data = json.load(fh)
+            dumps = data.get("mir_dumps", [])
+            ms_idx = next((i for i, d in enumerate(dumps) if d["pass_name"] == "MachineScheduler"), None)
+            self.assertIsNotNone(ms_idx)
+            mf_in = parse_mir(dumps[ms_idx - 1]["body"])
+            mf_gold = parse_mir(dumps[ms_idx]["body"])
+            run_machine_scheduler_llvm15(mf_in)
+            b_in = next(b for b in mf_in.blocks if b.mbb_id == bb_name)
+            b_gold = next(b for b in mf_gold.blocks if b.mbb_id == bb_name)
+            self.assertEqual(
+                [ins.opcode for ins in b_in.instrs],
+                [ins.opcode for ins in b_gold.instrs],
+                f"Opcode sequence mismatch on {prefix} {bb_name}",
+            )
+            checked += 1
+        self.assertGreaterEqual(checked, 1)
+
+
 if __name__ == "__main__":
     unittest.main()

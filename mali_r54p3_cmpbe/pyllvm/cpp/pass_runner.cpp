@@ -129,8 +129,12 @@ public:
       if (SU.isBoundaryNode()) continue;
       MachineInstr *MI = SU.getInstr();
       if (!MI) continue;
-      const auto *m = VTII_->getOpcodeMeta(MI->getOpcode());
-      bool is_msg = (m && (m->flags & PYLLVM_OPF_IS_MSG_PASS)) || MI->mayStore();
+      // Match libGLES_mali.so ValhallClusterDAGMutation::apply (0x1f80124..0x1f801a4):
+      // Seed backward cone from stores, side-effecting ops (BLEND/ATEST/DISCARD/BARRIER),
+      // and physreg-def COPYs (0x1f80154..0x1f80174); do NOT seed from pure loads/TEX.
+      bool is_msg = MI->mayStore() || MI->hasUnmodeledSideEffects() ||
+                    (MI->isCopy() && MI->getNumOperands() > 0 &&
+                     MI->getOperand(0).isReg() && MI->getOperand(0).getReg().isPhysical());
       if (!is_msg) continue;
 
       has_msg = true;
@@ -144,6 +148,9 @@ public:
         while (!stack.empty()) {
           SUnit *U = stack.pop_back_val();
           for (const SDep &P : U->Preds) {
+            // Match libGLES_mali.so 0x1f80e50..0x1f80e5c: skip SDep::Order edges
+            // when building the backward cone of message-passing / store ops.
+            if (P.getKind() == SDep::Order) continue;
             SUnit *PSU = P.getSUnit();
             if (PSU && !PSU->isBoundaryNode() && PSU->NodeNum < N &&
                 !cone[PSU->NodeNum]) {
@@ -180,58 +187,85 @@ public:
     std::vector<Cluster> clusters;
     std::unordered_map<unsigned, int> vreg_to_cluster;
 
-    for (SUnit &SU : DAG->SUnits) {
-      if (SU.isBoundaryNode() || !cone[SU.NodeNum]) continue;
-      MachineInstr *MI = SU.getInstr();
-      if (!MI || MI->getNumExplicitDefs() != 1) continue;
-      const MachineOperand &Def0 = MI->getOperand(0);
-      if (!Def0.isReg() || !Def0.isDef() || !Def0.getReg().isVirtual()) continue;
-      if (!MRI.hasOneDef(Def0.getReg())) continue;
-
-      if (SU.Preds.empty() || SU.Preds.size() > 3) continue;
-
-      // All predecessors must be Data dependencies on virtual registers
-      SmallVector<Register, 3> dp_regs;
-      bool all_data = true;
+    auto poisonPredVRegs = [&](const SUnit &SU) {
       for (const SDep &P : SU.Preds) {
-        if (P.getKind() != SDep::Data || !Register(P.getReg()).isVirtual()) {
-          all_data = false;
-          break;
+        if (P.getKind() != SDep::Data) continue;
+        Register PR = P.getReg();
+        auto vit = vreg_to_cluster.find(PR.id());
+        if (vit != vreg_to_cluster.end() && vit->second >= 0) {
+          clusters[vit->second].valid = false;
         }
-        dp_regs.push_back(P.getReg());
+        vreg_to_cluster[PR.id()] = -1;
       }
-      if (!all_data) continue;
+    };
 
+    for (SUnit &SU : DAG->SUnits) {
+      if (SU.isBoundaryNode()) continue;
+      bool eligible = cone[SU.NodeNum];
+      MachineInstr *MI = SU.getInstr();
+      if (eligible) {
+        if (!MI || MI->getNumExplicitDefs() != 1) {
+          eligible = false;
+        } else {
+          const MachineOperand &Def0 = MI->getOperand(0);
+          if (!Def0.isReg() || !Def0.isDef() || !Def0.getReg().isVirtual() ||
+              !MRI.hasOneDef(Def0.getReg())) {
+            eligible = false;
+          }
+        }
+      }
+
+      SmallVector<Register, 3> dp_regs;
       int state = 0;
       int cid = -1;
-      bool ok = true;
-      for (Register PR : dp_regs) {
-        auto it = vreg_to_cluster.find(PR.id());
-        if (it == vreg_to_cluster.end()) {
-          if (state == 0) state = 1;
-          else if (state != 1) { ok = false; break; }
+      if (eligible) {
+        if (SU.Preds.empty() || SU.Preds.size() > 3) {
+          eligible = false;
         } else {
-          int ec = it->second;
-          if (ec == -1) { ok = false; break; }
-          if (state == 0) { state = 2; cid = ec; }
-          else if (state != 2 || cid != ec) { ok = false; break; }
+          for (const SDep &P : SU.Preds) {
+            if (P.getKind() != SDep::Data || !P.getSUnit() ||
+                P.getSUnit()->isBoundaryNode() ||
+                !Register(P.getReg()).isVirtual()) {
+              eligible = false;
+              break;
+            }
+            Register PR = P.getReg();
+            auto it = vreg_to_cluster.find(PR.id());
+            if (it == vreg_to_cluster.end()) {
+              if (state == 0) state = 1;
+              else if (state != 1) { eligible = false; break; }
+            } else {
+              int ec = it->second;
+              if (ec == -1) { eligible = false; break; }
+              if (state == 0) { state = 2; cid = ec; }
+              else if (state != 2 || cid != ec) { eligible = false; break; }
+            }
+            dp_regs.push_back(PR);
+          }
         }
       }
-      if (!ok) continue;
+
+      if (eligible && state == 2 && clusters[cid].sus.size() >= 4) {
+        eligible = false;
+      }
+
+      if (!eligible) {
+        poisonPredVRegs(SU);
+        continue;
+      }
 
       if (state == 1) {
         cid = static_cast<int>(clusters.size());
         clusters.emplace_back();
-      } else if (clusters[cid].sus.size() >= 4) {
-        continue;
       }
 
       Cluster &cl = clusters[cid];
       cl.sus.push_back(&SU);
+      if (!dp_regs.empty()) {
+        cl.preds.push_back(dp_regs[0]);
+      }
       for (Register PR : dp_regs) {
-        if (cl.pred_set.insert(PR.id()).second) {
-          cl.preds.push_back(PR);
-        }
+        cl.pred_set.insert(PR.id());
         vreg_to_cluster[PR.id()] = cid;
       }
     }
@@ -266,7 +300,8 @@ public:
       if (!cl.valid || cl.sus.size() < 2) continue;
       std::unordered_set<const MachineInstr *> cl_mis;
       for (SUnit *SU : cl.sus) cl_mis.insert(SU->getInstr());
-      for (Register PR : cl.preds) {
+      for (unsigned pr_id : cl.pred_set) {
+        Register PR(pr_id);
         for (const MachineInstr &UseMI : MRI.use_nodbg_instructions(PR)) {
           if (cl_mis.find(&UseMI) == cl_mis.end()) {
             cl.valid = false;
