@@ -43,6 +43,7 @@ endif()
 add_library(pyllvm15 SHARED
     "${PYLLVM_CPP_DIR}/valhall_target.cpp"
     "${PYLLVM_CPP_DIR}/mir_bridge.cpp"
+    "${PYLLVM_CPP_DIR}/valhall_ragreedy.cpp"
     "${PYLLVM_CPP_DIR}/pass_runner.cpp"
 )
 

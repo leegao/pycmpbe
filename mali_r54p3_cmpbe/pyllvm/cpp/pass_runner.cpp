@@ -1,5 +1,6 @@
 #include "mir_bridge.h"
 #include "pyllvm_c_api.h"
+#include "valhall_ragreedy.h"
 #include "valhall_target.h"
 
 #include "llvm/Analysis/AliasAnalysis.h"
@@ -1043,6 +1044,7 @@ struct PassSharedState {
   PyLLVMSchedResult *sched_out = nullptr;
   PyLLVMLiveInfoResult *live_out = nullptr;
   PyLLVMMIRResult *mir_out = nullptr;
+  bool needs_split_fallback = false;
 };
 
 class PyLLVMPopulatePass final : public MachineFunctionPass {
@@ -1242,7 +1244,7 @@ public:
   }
 
   bool runOnMachineFunction(MachineFunction &MF) override {
-    if (State->status != PYLLVM_OK) return false;
+    if (State->status != PYLLVM_OK || State->needs_split_fallback) return false;
 
     if (State->mode == RunMode::RoundTrip) {
       if (State->fn->verify && !MF.verify(this, "pyllvm MachineVerifier", /*AbortOnError=*/false)) {
@@ -1366,55 +1368,71 @@ PyLLVMStatus runPipeline(const PyLLVMFunction *fn,
   std::lock_guard<std::mutex> pipeline_lock(g_pipeline_mutex);
   ensureLLVMPassesInitialized();
 
-  LLVMContext Ctx;
-  Module Mod("pyllvm_module", Ctx);
-  const bool enable_alloc_prio = (fn->shader_stage == 0);
-  const bool reserve_mid_bank = (mode == RunMode::RegAlloc && fn->rp_limit > 0 && fn->rp_limit <= 64);
-  ValhallTargetMachine TM(fn->rp_limit ? fn->rp_limit : 128, enable_alloc_prio, reserve_mid_bank);
-  Mod.setDataLayout(TM.createDataLayout());
+    const bool use_valhall_ra =
+      (mode == RunMode::RegAlloc || mode == RunMode::Pipeline35To46) &&
+      (std::getenv("PYLLVM_VALHALL_RAGREEDY") != nullptr &&
+       std::getenv("PYLLVM_VALHALL_RAGREEDY")[0] == '1');
+  const int max_attempts = use_valhall_ra ? 2 : 1;
 
-  FunctionType *FTy = FunctionType::get(Type::getVoidTy(Ctx), false);
-  Function *F = Function::Create(FTy, Function::ExternalLinkage,
-                                 fn->name ? fn->name : "shader", &Mod);
-  BasicBlock::Create(Ctx, "entry", F);
+  for (int attempt = 0; attempt < max_attempts; ++attempt) {
+    const bool force_stock_ra = (attempt > 0);
+    LLVMContext Ctx;
+    Module Mod("pyllvm_module", Ctx);
+    const bool enable_alloc_prio = use_valhall_ra ? (fn->shader_stage != 2 && fn->shader_stage != 3) : (fn->shader_stage == 0);
+    const bool lock_32reg_mode =
+        (mode == RunMode::RegAlloc && fn->rp_limit > 0 && fn->rp_limit <= 64);
+    const bool reserve_mid_bank = ((!use_valhall_ra || force_stock_ra) && lock_32reg_mode);
+    ValhallTargetMachine TM(fn->rp_limit ? fn->rp_limit : 128, enable_alloc_prio, reserve_mid_bank);
+    Mod.setDataLayout(TM.createDataLayout());
 
-  PassSharedState State;
-  State.fn = fn;
-  State.TM = &TM;
-  State.mode = mode;
-  State.codegen_pass_id = codegen_pass_id;
-  State.sched_out = sched_out;
-  State.live_out = live_out;
-  State.mir_out = mir_out;
+    FunctionType *FTy = FunctionType::get(Type::getVoidTy(Ctx), false);
+    Function *F = Function::Create(FTy, Function::ExternalLinkage,
+                                   fn->name ? fn->name : "shader", &Mod);
+    BasicBlock::Create(Ctx, "entry", F);
 
-  legacy::PassManager PM;
-  PM.add(createTypeBasedAAWrapperPass());
-  PM.add(createScopedNoAliasAAWrapperPass());
-  PM.add(createBasicAAWrapperPass());
-  PM.add(createAAResultsWrapperPass());
-  PM.add(new TargetPassConfig(TM, PM));
-  PM.add(new MachineModuleInfoWrapperPass(&TM));
-  PM.add(new PyLLVMPopulatePass(&State));
-  if (mode == RunMode::RegisterCoalescer) {
-    const PassInfo *PI = PassRegistry::getPassRegistry()->getPassInfo(&RegisterCoalescerID);
-    if (!PI) {
-      setErr(err_out, "LLVM RegisterCoalescer pass not registered");
-      return PYLLVM_ERR_INTERNAL;
-    }
-    PM.add(PI->createPass());
-  } else if (mode == RunMode::RenameIndependentSubregs) {
-    const PassInfo *PI = PassRegistry::getPassRegistry()->getPassInfo(&RenameIndependentSubregsID);
-    if (!PI) {
-      setErr(err_out, "LLVM RenameIndependentSubregs pass not registered");
-      return PYLLVM_ERR_INTERNAL;
-    }
-    PM.add(PI->createPass());
-  } else if (mode == RunMode::RegAlloc) {
-    PM.add(createGreedyRegisterAllocator());
-    PM.add(createVirtRegRewriter(/*ClearVirtRegs=*/true));
-    const PassInfo *SSC = PassRegistry::getPassRegistry()->getPassInfo(&StackSlotColoringID);
-    if (SSC) PM.add(SSC->createPass());
-  } else if (mode == RunMode::CodeGenPass) {
+    PassSharedState State;
+    State.fn = fn;
+    State.TM = &TM;
+    State.mode = mode;
+    State.codegen_pass_id = codegen_pass_id;
+    State.sched_out = sched_out;
+    State.live_out = live_out;
+    State.mir_out = mir_out;
+
+    legacy::PassManager PM;
+    PM.add(createTypeBasedAAWrapperPass());
+    PM.add(createScopedNoAliasAAWrapperPass());
+    PM.add(createBasicAAWrapperPass());
+    PM.add(createAAResultsWrapperPass());
+    PM.add(new TargetPassConfig(TM, PM));
+    PM.add(new MachineModuleInfoWrapperPass(&TM));
+    PM.add(new PyLLVMPopulatePass(&State));
+    if (mode == RunMode::RegisterCoalescer) {
+      const PassInfo *PI = PassRegistry::getPassRegistry()->getPassInfo(&RegisterCoalescerID);
+      if (!PI) {
+        setErr(err_out, "LLVM RegisterCoalescer pass not registered");
+        return PYLLVM_ERR_INTERNAL;
+      }
+      PM.add(PI->createPass());
+    } else if (mode == RunMode::RenameIndependentSubregs) {
+      const PassInfo *PI = PassRegistry::getPassRegistry()->getPassInfo(&RenameIndependentSubregsID);
+      if (!PI) {
+        setErr(err_out, "LLVM RenameIndependentSubregs pass not registered");
+        return PYLLVM_ERR_INTERNAL;
+      }
+      PM.add(PI->createPass());
+    } else if (mode == RunMode::RegAlloc) {
+      if (use_valhall_ra && !force_stock_ra) {
+        PM.add(createValhallRAGreedyPass(/*start_in_32reg_mode=*/true,
+                                         /*allow_mode_escalation=*/!lock_32reg_mode,
+                                         &State.needs_split_fallback));
+      } else {
+        PM.add(createGreedyRegisterAllocator());
+      }
+      PM.add(createVirtRegRewriter(/*ClearVirtRegs=*/true));
+      const PassInfo *SSC = PassRegistry::getPassRegistry()->getPassInfo(&StackSlotColoringID);
+      if (SSC) PM.add(SSC->createPass());
+    } else if (mode == RunMode::CodeGenPass) {
     const void *pid = nullptr;
     const char *pname = "unknown";
     switch (codegen_pass_id) {
@@ -1484,7 +1502,13 @@ PyLLVMStatus runPipeline(const PyLLVMFunction *fn,
     if (!addRegistered(&RegisterCoalescerID, "RegisterCoalescer")) return PYLLVM_ERR_INTERNAL;
     if (!addRegistered(&RenameIndependentSubregsID, "RenameIndependentSubregs")) return PYLLVM_ERR_INTERNAL;
     PM.add(new PyLLVMValhallSchedPass(&State));
-    PM.add(createGreedyRegisterAllocator());
+    if (use_valhall_ra && !force_stock_ra) {
+      PM.add(createValhallRAGreedyPass(/*start_in_32reg_mode=*/true,
+                                       /*allow_mode_escalation=*/true,
+                                       &State.needs_split_fallback));
+    } else {
+      PM.add(createGreedyRegisterAllocator());
+    }
     PM.add(createVirtRegRewriter(/*ClearVirtRegs=*/true));
     const PassInfo *SSC = PassRegistry::getPassRegistry()->getPassInfo(&StackSlotColoringID);
     if (SSC) PM.add(SSC->createPass());
@@ -1492,11 +1516,16 @@ PyLLVMStatus runPipeline(const PyLLVMFunction *fn,
   PM.add(new PyLLVMExecutePass(&State));
   PM.run(Mod);
 
+  if (State.needs_split_fallback && attempt + 1 < max_attempts) {
+    continue;
+  }
   if (State.status != PYLLVM_OK) {
     setErr(err_out, State.err_msg.empty() ? "pyllvm pass execution failed"
                                           : State.err_msg);
   }
   return State.status;
+  }
+  return PYLLVM_ERR_INTERNAL;
 }
 
 }  // namespace

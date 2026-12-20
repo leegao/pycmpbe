@@ -82,6 +82,9 @@ public:
   void setRPLimit(unsigned limit) { rp_limit_ = limit ? limit : 128; }
   unsigned getRPLimit() const { return rp_limit_; }
   bool getEnableAllocPrio() const { return enable_alloc_prio_; }
+  unsigned getNumRegsToCoverRegFile(const llvm::TargetRegisterClass *RC) const;
+  bool isMidBankReg(llvm::MCRegister PhysReg) const;
+  bool isEvenQuadReg(llvm::MCRegister PhysReg) const;
 
   // Pure virtuals & key hooks on TargetRegisterInfo
   const llvm::MCPhysReg *getCalleeSavedRegs(const llvm::MachineFunction *MF) const override;

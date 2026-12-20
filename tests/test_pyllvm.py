@@ -1082,5 +1082,37 @@ entry:
         order = [b.mbb_id for b in parse_mir(out).blocks]
         self.assertLess(order.index(1), order.index(3), f"Loop header bb.1 must precede latch bb.3, got {order}")
 
+    def test_valhall_ragreedy_opt_in_clean_allocation(self):
+        """Opt-in ValhallRAGreedyPass (PYLLVM_VALHALL_RAGREEDY=1) allocates cleanly and verifies."""
+        import os
+        from mali_r54p3_cmpbe.mir import parse_mir
+        from mali_r54p3_cmpbe.pyllvm.passes import run_regalloc_llvm15
+
+        mir_text = """# Machine code for function test_vra: IsSSA, TracksLiveness
+Function Live Ins: $h123 in %0
+
+bb.0:
+  liveins: $h123
+  %0:gp16hiregs = COPY $h123
+  %1:gp128regs = LD_VAR_IMM_W_XHXX_v4f32 %0:gp16hiregs, 0, 0, 0, 11, 0, 39668370202628, implicit $hiddenreg
+  %2:gp128regs = LD_VAR_IMM_W_XHXX_v4f32 %0:gp16hiregs, 0, 1, 0, 11, 0, 39668370202628, implicit $hiddenreg
+  %3:gpregs = nnan nsz FMUL_f32 %1.subreg_0:gp128regs, 0, %2.subreg_0:gp128regs, 0, 0
+  $r0 = COPY %3:gpregs
+"""
+        mf = parse_mir(mir_text)
+        old = os.environ.get("PYLLVM_VALHALL_RAGREEDY")
+        os.environ["PYLLVM_VALHALL_RAGREEDY"] = "1"
+        try:
+            out = run_regalloc_llvm15(mf, verify=True, rp_limit=128)
+        finally:
+            if old is None:
+                os.environ.pop("PYLLVM_VALHALL_RAGREEDY", None)
+            else:
+                os.environ["PYLLVM_VALHALL_RAGREEDY"] = old
+        rendered = out.format()
+        self.assertIn("NoVRegs", out.properties)
+        self.assertIn("$q0", rendered)
+        self.assertIn("$q2", rendered)
+
 if __name__ == "__main__":
     unittest.main()

@@ -74,6 +74,8 @@ struct ValhallRegTables {
 
   unsigned first_reserved_reg = 0;
   std::vector<uint16_t> mid_bank_regs;  // Bank 2 GP regs overlapping r16..r47 (h32..h95)
+  std::vector<uint8_t> is_mid_bank;     // O(1) lookup by physreg ID
+  std::vector<uint8_t> is_even_quad;    // O(1) lookup for 4-word-aligned gp128regs
   unsigned first_reserved_unit = kNumGP16Units;
   unsigned total_regs = 0;
   unsigned total_units = 0;
@@ -381,6 +383,16 @@ struct ValhallRegTables {
     addReserved("atestdatumw0");
 
     total_regs = static_cast<unsigned>(reg_descs.size());
+    is_mid_bank.assign(total_regs, 0);
+    for (uint16_t r : mid_bank_regs) {
+      if (r < total_regs) is_mid_bank[r] = 1;
+    }
+    is_even_quad.assign(total_regs, 0);
+    for (const auto &sp : gp_spans) {
+      if (sp.width_h == 8 && ((sp.start_h / 4u) & 1u) == 0 && sp.reg_id < total_regs) {
+        is_even_quad[sp.reg_id] = 1;
+      }
+    }
     total_units = static_cast<unsigned>(reg_unit_roots.size());
 
     in_allocatable_class = std::make_unique<bool[]>(total_regs);
@@ -801,6 +813,30 @@ ArrayRef<const uint32_t *> ValhallRegisterInfo::getRegMasks() const {
 
 ArrayRef<const char *> ValhallRegisterInfo::getRegMaskNames() const {
   return None;
+}
+
+unsigned ValhallRegisterInfo::getNumRegsToCoverRegFile(
+    const TargetRegisterClass *RC) const {
+  if (!RC) return 0;
+  unsigned n = RC->getNumRegs();
+  // Mali 0x1ff2680: gp128regs returns (RegsSize >> 1) + 1 = 16; all others
+  // return static MC->RegsSize (never shrunk in 32-reg mode).
+  if (RC->getID() == RC_gp128regs) {
+    return (n >> 1) + 1u;
+  }
+  return n;
+}
+
+bool ValhallRegisterInfo::isMidBankReg(MCRegister PhysReg) const {
+  const auto &T = getRegTables(enable_alloc_prio_);
+  unsigned id = PhysReg.id();
+  return id < T.is_mid_bank.size() && T.is_mid_bank[id] != 0;
+}
+
+bool ValhallRegisterInfo::isEvenQuadReg(MCRegister PhysReg) const {
+  const auto &T = getRegTables(enable_alloc_prio_);
+  unsigned id = PhysReg.id();
+  return id < T.is_even_quad.size() && T.is_even_quad[id] != 0;
 }
 
 BitVector ValhallRegisterInfo::getReservedRegs(const MachineFunction &) const {
