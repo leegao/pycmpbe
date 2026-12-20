@@ -228,6 +228,7 @@ def run_mir_pipeline(
     snapshots: list[MIRSnapshot] = []
     occ_counts: dict[str, int] = {}
     vreg_hwm = -1
+    pre_35_mir: Optional[str] = None
 
     stop_name: Optional[str] = None
     stop_occ: Optional[int] = None
@@ -279,8 +280,13 @@ def run_mir_pipeline(
             cur, changed = run_valhall_finalize(cur, bundled=True)
         elif pname == "TailDuplicateBase" and occ <= 2:
             cur, changed = run_early_tail_duplicate(cur)
+        elif pname == "DetectDeadLanes":
+            pre_35_mir = cur
+            cur, changed = fn(cur)
         elif pname == "PHIElimination":
             cur, changed = run_phi_elimination(cur, min_next_vreg=vreg_hwm + 1)
+        elif pname == "RAGreedy":
+            cur, changed = run_ra_greedy(cur, pre_35_mir=pre_35_mir)
         else:
             cur, changed = fn(cur)
         for m_v in _VREG_ID_RE.finditer(cur):

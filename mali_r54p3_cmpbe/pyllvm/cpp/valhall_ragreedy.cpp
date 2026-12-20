@@ -306,10 +306,10 @@ private:
           }
         }
 
-        // Prevent eviction cascades (livelock) for non-hint evictions.
+        // Prevent eviction cascades (livelock), including hint-vs-hint cycles.
         unsigned IntfCascade = Cascade_[Intf->reg().virtRegIndex()];
         if (Cascade && IntfCascade >= Cascade) {
-          if (!IsHint) return false;
+          return false;
         }
 
         if (VRM_->hasPreferredPhys(Intf->reg())) {
@@ -321,11 +321,10 @@ private:
     }
 
     if (IsHint) {
-      // Hint eviction: allowed only if we break at most 0 existing preferred
-      // hints and every interfering vreg has strictly lower weight (or equal
-      // weight when it doesn't have a preferred physreg).
+      // Hint eviction: allowed only if we break 0 existing preferred hints
+      // and every interfering vreg has strictly lower spill weight.
       if (Cost.BrokenHints > 0) return false;
-      if (Cost.MaxWeight > VirtReg.weight()) return false;
+      if (Cost.MaxWeight >= VirtReg.weight()) return false;
     }
 
     MaxCost = Cost;

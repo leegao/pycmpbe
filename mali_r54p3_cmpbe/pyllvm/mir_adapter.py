@@ -716,6 +716,14 @@ def decode_machine_function(
         for li in range(cb.num_liveins):
             rname = _decode_cstr(res.liveins[cb.livein_offset + li])
             liveins.append(orig_livein_map.get(rname, rname))
+        if len(liveins) > 1 and res.num_vregs == 0:
+            def _livein_sort_key(tok: str) -> tuple[str, int, str]:
+                base = tok.split(":", 1)[0].strip()
+                m = re.match(r"^\$([a-zA-Z]+)(\d+)(.*)$", base)
+                if m:
+                    return (m.group(1), int(m.group(2)), m.group(3))
+                return (base, 0, "")
+            liveins.sort(key=_livein_sort_key)
 
         instrs: list[MachineInstr] = []
         for ii in range(cb.num_instrs):

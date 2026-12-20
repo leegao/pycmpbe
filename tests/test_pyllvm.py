@@ -1114,5 +1114,78 @@ bb.0:
         self.assertIn("$q0", rendered)
         self.assertIn("$q2", rendered)
 
+
+    def test_v155_valhall_ragreedy_default_on(self):
+        """ValhallRAGreedyPass is enabled by default without PYLLVM_VALHALL_RAGREEDY=1."""
+        import os
+        from mali_r54p3_cmpbe.mir import parse_mir
+        from mali_r54p3_cmpbe.pyllvm.passes import run_regalloc_llvm15
+
+        mir_text = """# Machine code for function test_vra_default: IsSSA, TracksLiveness
+Function Live Ins: $h123 in %0
+
+bb.0:
+  liveins: $h123
+  %0:gp16hiregs = COPY $h123
+  %1:gp128regs = LD_VAR_IMM_W_XHXX_v4f32 %0:gp16hiregs, 0, 0, 0, 11, 0, 39668370202628, implicit $hiddenreg
+  %2:gp128regs = LD_VAR_IMM_W_XHXX_v4f32 %0:gp16hiregs, 0, 1, 0, 11, 0, 39668370202628, implicit $hiddenreg
+  %3:gpregs = nnan nsz FMUL_f32 %1.subreg_0:gp128regs, 0, %2.subreg_0:gp128regs, 0, 0
+  $r0 = COPY %3:gpregs
+"""
+        mf = parse_mir(mir_text)
+        prev = os.environ.pop("PYLLVM_VALHALL_RAGREEDY", None)
+        try:
+            out = run_regalloc_llvm15(mf, verify=True, rp_limit=128)
+        finally:
+            if prev is not None:
+                os.environ["PYLLVM_VALHALL_RAGREEDY"] = prev
+        rendered = out.format()
+        self.assertIn("NoVRegs", out.properties)
+        self.assertIn("$q0", rendered)
+        self.assertIn("$q2", rendered)
+
+    def test_v155_post_ra_liveins_canonical_sort(self):
+        """Post-RA MIR output sorts liveins canonically by (prefix, int(index), suffix)."""
+        from mali_r54p3_cmpbe.mir import parse_mir
+        from mali_r54p3_cmpbe.pyllvm.passes import run_regalloc_llvm15
+
+        mir_text = """# Machine code for function test_liveins_sort: IsSSA, TracksLiveness
+Function Live Ins: $r10 in %0, $r2 in %1, $r0 in %2
+
+bb.0:
+  liveins: $r10, $r2, $r0
+  %0:gpregs = COPY $r10
+  %1:gpregs = COPY $r2
+  %2:gpregs = COPY $r0
+  %3:gpregs = IADD_i32 %0:gpregs, 0, %1:gpregs, 0, 0
+  %4:gpregs = IADD_i32 %3:gpregs, 0, %2:gpregs, 0, 0
+  $r0 = COPY %4:gpregs
+"""
+        mf = parse_mir(mir_text)
+        out = run_regalloc_llvm15(mf, verify=True, rp_limit=128)
+        self.assertEqual(out.blocks[0].liveins, ["$r0", "$r2", "$r10"])
+
+    def test_v155_pipeline35_slotindexes_tombstone(self):
+        """Pipeline35To46 preserves SlotIndexes across RegisterCoalescer -> VirtRegRewriter."""
+        from mali_r54p3_cmpbe.mir import parse_mir
+        from mali_r54p3_cmpbe.pyllvm.passes import run_pipeline_35_to_46_llvm15
+
+        mir_text = """# Machine code for function test_p35: IsSSA, TracksLiveness
+Function Live Ins: $h123 in %0
+
+bb.0:
+  liveins: $h123
+  %0:gp16hiregs = COPY $h123
+  %1:gpregs = MOV_IMM_i32 42, 0, 0
+  %2:gpregs = COPY %1:gpregs
+  $r0 = COPY %2:gpregs
+"""
+        mf = parse_mir(mir_text)
+        out = run_pipeline_35_to_46_llvm15(mf, verify=True)
+        rendered = out.format()
+        self.assertIn("NoVRegs", out.properties)
+        self.assertIn("MOV_IMM_i32 42", rendered)
+        self.assertNotIn("%1:", rendered)
+
 if __name__ == "__main__":
     unittest.main()

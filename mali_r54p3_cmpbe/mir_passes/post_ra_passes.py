@@ -5002,21 +5002,38 @@ def _rewrite_virt_regs_on_mf(
     _mark_killed_flags(mf, mark_implicits=False, super_reg_kill_barrier=True)
 
 
-def run_ra_greedy(mir_text: str) -> tuple[str, bool]:
+def run_ra_greedy(
+    mir_text: str,
+    *,
+    pre_35_mir: Optional[str] = None,
+) -> tuple[str, bool]:
     """`RAGreedy` (`0x281e560`): greedy register allocation + InlineSpiller (keeps vregs until VirtRegRewriter).
 
-    When ``PYCMPBE_USE_PYLLVM_RA=1`` is set, delegates the combined LLVM 15
-    ``RAGreedy`` + ``VirtRegRewriter`` + ``StackSlotColoring`` pipeline to
-    ``pyllvm`` (which sets ``NoVRegs`` so downstream ``run_virt_reg_rewriter``
-    and ``run_stack_slot_coloring`` pass through cleanly to ``ValhallUnspiller``).
+    When ``PYCMPBE_USE_PYLLVM_RA=1`` (default), delegates register allocation +
+    ``VirtRegRewriter`` + ``StackSlotColoring`` to ``pyllvm``. If ``pre_35_mir``
+    (the MIR snapshot immediately before ``DetectDeadLanes``) is provided and
+    ``PYCMPBE_USE_PYLLVM_PIPELINE35`` is not ``"0"``, runs the fused C++
+    ``Pipeline35To46`` so ``SlotIndexes`` tombstone gaps created by
+    ``RegisterCoalescer`` and ``MachineScheduler`` are preserved into
+    ``ValhallRAGreedyPass`` (matching ``libGLES_mali.so``'s ``IsLong`` queue
+    priority threshold).
     """
     mf = parse_mir(mir_text)
     if "NoVRegs" in mf.properties:
         return mir_text, False
     if os.environ.get("PYCMPBE_USE_PYLLVM_RA", "1") != "0":
-        from mali_r54p3_cmpbe.pyllvm.passes import run_regalloc_llvm15
+        from mali_r54p3_cmpbe.pyllvm.passes import (
+            run_pipeline_35_to_46_llvm15,
+            run_regalloc_llvm15,
+        )
         verify = os.environ.get("PYCMPBE_PYLLVM_VERIFY", "1") != "0"
-        mf_out = run_regalloc_llvm15(mf, verify=verify)
+        if (
+            pre_35_mir is not None
+            and os.environ.get("PYCMPBE_USE_PYLLVM_PIPELINE35", "1") != "0"
+        ):
+            mf_out = run_pipeline_35_to_46_llvm15(parse_mir(pre_35_mir), verify=verify)
+        else:
+            mf_out = run_regalloc_llvm15(mf, verify=verify)
         # Emit VirtRegRewriter view (without NoVRegs) on run_virt_reg_rewriter, then
         # StackSlotColoring view (with NoVRegs) on run_stack_slot_coloring.
         if "TracksDebugUserValues" not in mf.properties:

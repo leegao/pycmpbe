@@ -1368,17 +1368,17 @@ PyLLVMStatus runPipeline(const PyLLVMFunction *fn,
   std::lock_guard<std::mutex> pipeline_lock(g_pipeline_mutex);
   ensureLLVMPassesInitialized();
 
-    const bool use_valhall_ra =
+  const char *valhall_ra_env = std::getenv("PYLLVM_VALHALL_RAGREEDY");
+  const bool use_valhall_ra =
       (mode == RunMode::RegAlloc || mode == RunMode::Pipeline35To46) &&
-      (std::getenv("PYLLVM_VALHALL_RAGREEDY") != nullptr &&
-       std::getenv("PYLLVM_VALHALL_RAGREEDY")[0] == '1');
+      !(valhall_ra_env != nullptr && valhall_ra_env[0] == '0');
   const int max_attempts = use_valhall_ra ? 2 : 1;
 
   for (int attempt = 0; attempt < max_attempts; ++attempt) {
     const bool force_stock_ra = (attempt > 0);
     LLVMContext Ctx;
     Module Mod("pyllvm_module", Ctx);
-    const bool enable_alloc_prio = use_valhall_ra ? (fn->shader_stage != 2 && fn->shader_stage != 3) : (fn->shader_stage == 0);
+    const bool enable_alloc_prio = (fn->shader_stage == 0);
     const bool lock_32reg_mode =
         (mode == RunMode::RegAlloc && fn->rp_limit > 0 && fn->rp_limit <= 64);
     const bool reserve_mid_bank = ((!use_valhall_ra || force_stock_ra) && lock_32reg_mode);
