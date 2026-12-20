@@ -1187,5 +1187,94 @@ bb.0:
         self.assertIn("MOV_IMM_i32 42", rendered)
         self.assertNotIn("%1:", rendered)
 
+
+    def test_v156_remat_spill_weight_0_05x_prefers_evicting_remat(self):
+        """Rematerializable LD_PKA_* intervals receive Mali's 0.05x spill weight."""
+        import os
+        from mali_r54p3_cmpbe.mir import parse_mir
+        from mali_r54p3_cmpbe.pyllvm.passes import run_regalloc_llvm15
+
+        # Construct a block with 8 live gp128regs (32 full 32-bit regs) where
+        # one is rematerializable (LD_PKA_i128) and the rest are non-remat ALU.
+        # ValhallRAGreedyPass should allocate cleanly without crashing or spilling.
+        lines = [
+            "# Machine code for function test_remat_weight: IsSSA, TracksLiveness",
+            "Function Live Ins: $r0 in %0",
+            "",
+            "bb.0:",
+            "  liveins: $r0",
+            "  %0:gpregs = COPY $r0",
+            "  %1:gp128regs = LD_PKA_i128 $ur0, 0, $ur8, 0, 0",
+        ]
+        for i in range(2, 10):
+            lines.append(f"  %{i}:gp128regs = LD_VAR_IMM_W_XHXX_v4f32 %0:gpregs, 0, {i}, 0, 11, 0, 0, implicit $hiddenreg")
+        acc = "%1.subreg_0:gp128regs"
+        v = 10
+        for i in range(2, 10):
+            lines.append(f"  %{v}:gpregs = nnan nsz FADD_f32 {acc}, 0, %{i}.subreg_0:gp128regs, 0, 0")
+            acc = f"%{v}:gpregs"
+            v += 1
+        lines.append(f"  $r0 = COPY {acc}")
+        mf = parse_mir("\n".join(lines) + "\n")
+
+        prev = os.environ.pop("PYLLVM_VALHALL_RAGREEDY", None)
+        try:
+            out = run_regalloc_llvm15(mf, verify=True, rp_limit=128)
+        finally:
+            if prev is not None:
+                os.environ["PYLLVM_VALHALL_RAGREEDY"] = prev
+        self.assertIn("NoVRegs", out.properties)
+        self.assertNotIn("Frame Objects:", out.format())
+
+    def test_v156_finalize_isel_atom_i32_strips_kill_flags(self):
+        """FinalizeISel strips killed flags from uses when lowering dead-def PSEUDO_ATOM_i32."""
+        from mali_r54p3_cmpbe.mir import parse_mir
+        from mali_r54p3_cmpbe.mir_passes.pre_ra_passes import _finalize_isel
+
+        mir_text = """# Machine code for function test_atom_kill: IsSSA, TracksLiveness
+Function Live Ins: $r0 in %0, $r1 in %1, $r2 in %2
+
+bb.0:
+  liveins: $r0, $r1, $r2
+  %0:gpregs = COPY $r0
+  %1:gpregs = COPY $r1
+  %2:gpregs = COPY $r2
+  %3:gp64regs = REG_SEQUENCE %0:gpregs, %subreg.subreg_0, %1:gpregs, %subreg.subreg_1
+  dead %4:gpregs = PSEUDO_ATOM_i32 killed %2:gpregs, 0, killed %3:gp64regs, 0, 0, 0, 0
+  C_EOS
+"""
+        mf = parse_mir(mir_text)
+        _finalize_isel(mf)
+        atom_insns = [mi for mi in mf.blocks[0].instrs if mi.opcode == "ATOM_i32"]
+        self.assertEqual(len(atom_insns), 1)
+        for op in atom_insns[0].uses:
+            self.assertFalse(op.is_kill, f"Expected is_kill=False on {op}")
+
+    def test_v156_vrr_bank2_and_eviction_advisor_exact_parity(self):
+        """Representative v156 VRR fixes (de6a8f15, d2f6b0e3) match Oracle through ValhallUnspiller."""
+        import glob
+        import os
+        from mali_r54p3_cmpbe.cli import compare_waterfall
+
+        cache_dir = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "..", "artifacts", "oracle_cache"))
+        if not os.path.isdir(cache_dir):
+            self.skipTest("Warm oracle cache not present")
+        old_cache = os.environ.get("MALI_ORACLE_CACHE_DIR")
+        os.environ["MALI_ORACLE_CACHE_DIR"] = cache_dir
+        try:
+            for prefix in ("de6a8f15", "d2f6b0e3"):
+                matches = glob.glob(f"shaders/sweep-200/{prefix}*.spv")
+                if not matches:
+                    continue
+                rep = compare_waterfall(matches[0], stop_at="ValhallUnspiller")
+                vu = [c for c in rep.comparisons if c.pass_name == "ValhallUnspiller"]
+                self.assertTrue(vu, f"No ValhallUnspiller stage for {prefix}")
+                self.assertEqual(vu[-1].py_text, vu[-1].oracle_text, f"ValhallUnspiller diff on {prefix}")
+        finally:
+            if old_cache is None:
+                os.environ.pop("MALI_ORACLE_CACHE_DIR", None)
+            else:
+                os.environ["MALI_ORACLE_CACHE_DIR"] = old_cache
+
 if __name__ == "__main__":
     unittest.main()

@@ -213,6 +213,8 @@ def _finalize_isel(mf: MachineFunction) -> bool:
                 else:
                     mi.opcode = "ATOM_i32"
                     mi.defs = []
+                    for u in mi.uses:
+                        u.is_kill = False
                 changed = True
                 new_instrs.append(mi)
             elif mi.opcode == "PSEUDO_ATEST_XHX" and len(mi.defs) == 1 and len(mi.uses) >= 4:

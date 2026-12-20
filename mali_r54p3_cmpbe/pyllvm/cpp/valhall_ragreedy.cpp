@@ -98,6 +98,7 @@ public:
     MRI_ = &MF.getRegInfo();
     VTRI_ = static_cast<const ValhallRegisterInfo *>(
         MF.getSubtarget().getRegisterInfo());
+    TII_ = MF.getSubtarget().getInstrInfo();
     LIS_ = &getAnalysis<LiveIntervals>();
     Indexes_ = &getAnalysis<SlotIndexes>();
     VRM_ = &getAnalysis<VirtRegMap>();
@@ -112,11 +113,27 @@ public:
     VRAI.calculateSpillWeightsAndHints();
 
     const unsigned NumVRegs = MRI_->getNumVirtRegs();
+    // Mali VirtRegAuxInfo::weightCalcHelper (0x275daf0..0x275db20) replaces
+    // stock LLVM's 0.5f rematerializable spill-weight multiplier with 0.05f
+    // (0x3d4ccccd) whenever InlineSpiller::canRemat(LRE) is true. Adjust
+    // spillable rematerializable intervals from stock 0.5f to Mali's 0.05f.
+    for (unsigned i = 0; i < NumVRegs; ++i) {
+      Register Reg = Register::index2VirtReg(i);
+      if (MRI_->reg_nodbg_empty(Reg) || !LIS_->hasInterval(Reg)) continue;
+      LiveInterval &LI = LIS_->getInterval(Reg);
+      if (LI.empty() || !LI.isSpillable()) continue;
+      if (canRemat(LI)) {
+        LI.setWeight((LI.weight() / 0.5f) * 0.05f);
+      }
+    }
     Cascade_.assign(NumVRegs, 0u);
+    Stage_.assign(NumVRegs, RS_Assign);
     NextCascade_ = 1u;
     In32RegMode_ = StartIn32RegMode_;
-    TraceRA_ = (std::getenv("PYLLVM_TRACE_RA") != nullptr &&
-                std::getenv("PYLLVM_TRACE_RA")[0] == '1');
+    const char *trace_env = std::getenv("PYLLVM_TRACE_RA");
+    TraceRA_ = (trace_env != nullptr && trace_env[0] >= '1' && trace_env[0] <= '9')
+                   ? (trace_env[0] - '0')
+                   : 0;
     if (TraceRA_) {
       std::fprintf(stderr, "[ValhallRA] MF=%s NumVRegs=%u Start32=%d EnableAllocPrio=%d\n",
                    MF.getName().str().c_str(), NumVRegs, (int)StartIn32RegMode_,
@@ -168,14 +185,21 @@ public:
       }
       if (PhysReg) {
         if (TraceRA_) {
-          std::fprintf(stderr, "[ValhallRA] pop %%%u (%s) prio=0x%08x size=%u in1mbb=%d w=%.3f -> %s (mode32=%d ev=%zu)\n",
+          std::fprintf(stderr, "[ValhallRA] pop %%%u (%s) stg=%u prio=0x%08x size=%u in1mbb=%d w=%.6g -> %s (mode32=%d ev=%zu)\n",
                        Reg.virtRegIndex(),
                        VTRI_->getRegClassName(MRI_->getRegClass(Reg)),
+                       (unsigned)Stage_[Reg.virtRegIndex()],
                        Top.first, LI.getSize(), (int)(LIS_->intervalIsInOneMBB(LI) != nullptr),
                        LI.weight(), VTRI_->getName(PhysReg), (int)In32RegMode_,
                        NewVRegs.size());
         }
         Matrix_->assign(LI, PhysReg);
+      } else if (TraceRA_) {
+        std::fprintf(stderr, "[ValhallRA] defer %%%u (%s) -> stg=%u prio=0x%08x size=%u w=%.6g (mode32=%d)\n",
+                     Reg.virtRegIndex(),
+                     VTRI_->getRegClassName(MRI_->getRegClass(Reg)),
+                     (unsigned)Stage_[Reg.virtRegIndex()],
+                     Top.first, LI.getSize(), LI.weight(), (int)In32RegMode_);
       }
       for (Register NewReg : NewVRegs) {
         if (LIS_->hasInterval(NewReg)) {
@@ -215,8 +239,14 @@ private:
       Prio = Size + 0x20000000u;
     }
 
-    // Known preference bit: 0xC0000000 if VRM->hasKnownPreference, else 0x80000000.
-    Prio |= VRM_->hasKnownPreference(Reg) ? 0xC0000000u : 0x80000000u;
+    uint8_t Stg = Stage_[Reg.virtRegIndex()];
+    if (Stg >= RS_Split) {
+      // RS_Split / RS_Spill: lower tier (no 0x80000000 bit), ordered by Size.
+      Prio = Size;
+    } else {
+      // RS_Assign: known preference bit 0xC0000000 else 0x80000000.
+      Prio |= VRM_->hasKnownPreference(Reg) ? 0xC0000000u : 0x80000000u;
+    }
 
     Queue_.push({Prio, ~Reg.id()});
   }
@@ -280,14 +310,44 @@ private:
     return MCRegister();
   }
 
+  /// LLVM 15 RegAllocEvictionAdvisor::canReassign (0x27ff7c0):
+  /// Returns true if VirtReg has a free physical register other than PrevReg
+  /// in its Pass-1 allocation order.
+  bool canReassign(const LiveInterval &VirtReg, MCRegister PrevReg) const {
+    ValhallAllocationOrder AO =
+        buildAllocationOrder(VirtReg.reg(), /*UseDynamicOrder=*/true);
+    for (MCPhysReg H : AO.Hints) {
+      if (MCRegister(H) == PrevReg) continue;
+      if (Matrix_->checkInterference(VirtReg, H) == LiveRegMatrix::IK_Free) {
+        return true;
+      }
+    }
+    for (MCPhysReg R : AO.Order) {
+      if (AO.isHint(R)) continue;
+      if (MCRegister(R) == PrevReg) continue;
+      if (Matrix_->checkInterference(VirtReg, R) == LiveRegMatrix::IK_Free) {
+        return true;
+      }
+    }
+    return false;
+  }
+
   /// Check whether VirtReg can evict all interfering vregs on PhysReg under
-  /// LLVM 15's DefaultEvictionAdvisor cost model.
+  /// LLVM 15's DefaultEvictionAdvisor::canEvictInterferenceBasedOnCost
+  /// (verified against libGLES_mali.so @ 0x27fc3c0).
   bool canEvictInterferenceBasedOnCost(const LiveInterval &VirtReg,
                                        MCRegister PhysReg,
                                        bool IsHint,
                                        EvictionCost &MaxCost) const {
+    if (Matrix_->checkInterference(VirtReg, PhysReg) >
+        LiveRegMatrix::IK_VirtReg) {
+      return false;
+    }
+
     EvictionCost Cost;
+    bool IsLocal = VirtReg.empty() || LIS_->intervalIsInOneMBB(VirtReg);
     unsigned Cascade = Cascade_[VirtReg.reg().virtRegIndex()];
+    if (!Cascade) Cascade = NextCascade_;
 
     for (MCRegUnitIterator Units(PhysReg, VTRI_); Units.isValid(); ++Units) {
       LiveIntervalUnion::Query &Q = Matrix_->query(VirtReg, *Units);
@@ -296,63 +356,84 @@ private:
       for (const LiveInterval *Intf : llvm::reverse(Q.interferingVRegs())) {
         if (!Intf->isSpillable()) return false;
 
-        bool IsLocal = LIS_->intervalIsInOneMBB(*Intf);
-        if (Intf->weight() >= VirtReg.weight()) {
-          // Equal weight: only allow if Intf is local and VirtReg is global,
-          // or if VirtReg is a hint (handled below).
-          if (!IsHint && !(Intf->weight() == VirtReg.weight() &&
-                           IsLocal && !LIS_->intervalIsInOneMBB(VirtReg))) {
-            return false;
-          }
-        }
-
-        // Prevent eviction cascades (livelock), including hint-vs-hint cycles.
+        // Prevent eviction cascades (livelock); unspillable VirtReg can break
+        // cascades with a +10 BrokenHints penalty (0x27fc668..0x27fc7c4).
+        bool Forced = false;
         unsigned IntfCascade = Cascade_[Intf->reg().virtRegIndex()];
-        if (Cascade && IntfCascade >= Cascade) {
-          return false;
+        if (VirtReg.isSpillable()) {
+          if (IntfCascade >= Cascade) return false;
+        } else {
+          if (IntfCascade >= Cascade) {
+            Cost.BrokenHints += 10;
+          }
+          Forced = true;
         }
 
-        if (VRM_->hasPreferredPhys(Intf->reg())) {
+        bool IntfHasPref = VRM_->hasPreferredPhys(Intf->reg());
+        if (IntfHasPref) {
           Cost.BrokenHints += 1;
         }
         Cost.MaxWeight = std::max(Cost.MaxWeight, Intf->weight());
         if (!(Cost < MaxCost)) return false;
-      }
-    }
 
-    if (IsHint) {
-      // Hint eviction: allowed only if we break 0 existing preferred hints
-      // and every interfering vreg has strictly lower spill weight.
-      if (Cost.BrokenHints > 0) return false;
-      if (Cost.MaxWeight >= VirtReg.weight()) return false;
+        if (!Forced) {
+          // 0x27fc80c..0x27fc844: allow hint eviction of a non-preferred Intf
+          // regardless of weight; otherwise require strictly greater weight.
+          bool AllowHintEvict = IsHint && !IntfHasPref;
+          if (!AllowHintEvict && VirtReg.weight() <= Intf->weight()) {
+            return false;
+          }
+          // 0x27fc848..0x27fc888: EnableLocalReassign guard. Once we already
+          // have a candidate (!MaxCost.isMax()), do not let a local VirtReg
+          // evict another local Intf unless Intf can be freely reassigned.
+          if (IsLocal && !MaxCost.isMax() &&
+              LIS_->intervalIsInOneMBB(*Intf) &&
+              !canReassign(*Intf, PhysReg)) {
+            return false;
+          }
+        }
+      }
     }
 
     MaxCost = Cost;
     return true;
   }
 
-  /// Find best eviction candidate in AO (hints first, then non-hints).
+  /// Find best eviction candidate in AO (hints first, then non-hints),
+  /// matching DefaultEvictionAdvisor::tryFindEvictionCandidate (0x27fc8b0).
   MCRegister tryFindEvictionCandidate(const LiveInterval &VirtReg,
                                       const ValhallAllocationOrder &AO) const {
     MCRegister BestPhys;
     EvictionCost BestCost;
     BestCost.setMax();
 
-    auto consider = [&](MCPhysReg PhysReg, bool IsHint) {
+    auto consider = [&](MCPhysReg PhysReg, bool IsOrderHint) {
       if (Matrix_->checkRegMaskInterference(VirtReg, PhysReg)) return;
       if (Matrix_->checkRegUnitInterference(VirtReg, PhysReg)) return;
-      if (canEvictInterferenceBasedOnCost(VirtReg, PhysReg, IsHint, BestCost)) {
+      EvictionCost PrevBest = BestCost;
+      // 0x27fcabc: tryFindEvictionCandidate passes IsHint=false to
+      // canEvictInterferenceBasedOnCost; hints still get early-exit priority.
+      bool Ok = canEvictInterferenceBasedOnCost(
+          VirtReg, PhysReg, /*IsHint=*/false, BestCost);
+      if (TraceRA_ >= 2) {
+        std::fprintf(stderr, "  [evict-cand] %%%u (w=%.6g) -> %s hint=%d ok=%d cost=(%u,%.6g) prev=(%u,%.6g)\n",
+                     VirtReg.reg().virtRegIndex(), VirtReg.weight(),
+                     VTRI_->getName(PhysReg), (int)IsOrderHint, (int)Ok,
+                     BestCost.BrokenHints, BestCost.MaxWeight,
+                     PrevBest.BrokenHints, PrevBest.MaxWeight);
+      }
+      if (Ok) {
         BestPhys = MCRegister(PhysReg);
       }
     };
 
     for (MCPhysReg H : AO.Hints) {
-      consider(H, /*IsHint=*/true);
+      consider(H, /*IsOrderHint=*/true);
       if (BestPhys) return BestPhys;
     }
     for (MCPhysReg R : AO.Order) {
       if (AO.isHint(R)) continue;
-      consider(R, /*IsHint=*/false);
+      consider(R, /*IsOrderHint=*/false);
     }
     return BestPhys;
   }
@@ -413,9 +494,24 @@ private:
       return PhysReg;
     }
 
-    if (In32RegMode_ && AllowModeEscalation_) {
-      In32RegMode_ = false;
-      return selectOrSplit(VirtReg, NewVRegs);
+    // Mali RAGreedy::selectOrSplitImpl (0x280501c..0x2805268):
+    // In 32-reg mode, before escalating to 64-reg mode (increaseRegsMode),
+    // check InlineSpiller::canRemat(LRE). If VirtReg can be rematerialized
+    // at all its uses, do NOT escalate yet — defer to RS_Split so it can be
+    // rematerialized in 32-reg mode (or allocated in 64-reg mode if a later
+    // non-rematerializable vreg triggers escalation).
+    if (In32RegMode_ && AllowModeEscalation_ && VirtReg.isSpillable()) {
+      if (!canRemat(VirtReg)) {
+        In32RegMode_ = false;
+        return selectOrSplit(VirtReg, NewVRegs);
+      }
+    }
+
+    unsigned VIdx = VirtReg.reg().virtRegIndex();
+    if (Stage_[VIdx] < RS_Split) {
+      Stage_[VIdx] = RS_Split;
+      NewVRegs.push_back(VirtReg.reg());
+      return MCRegister();
     }
 
     if (OutNeedsSplitFallback_) {
@@ -424,15 +520,60 @@ private:
     return MCRegister();
   }
 
+  /// Approximate Mali InlineSpiller::canRemat (0x2810270):
+  /// Returns true if all VNI defs of VirtReg are trivially rematerializable
+  /// (MCID::Rematerializable and all non-constant register operands are live
+  /// at every use of VirtReg).
+  bool canRemat(const LiveInterval &VirtReg) const {
+    if (VirtReg.getNumValNums() != 1) return false;
+    const VNInfo *VNI = VirtReg.getValNumInfo(0);
+    if (!VNI || VNI->isPHIDef() || VNI->isUnused()) return false;
+    MachineInstr *DefMI = LIS_->getInstructionFromIndex(VNI->def);
+    if (!DefMI) return false;
+    if (!TII_->isTriviallyReMaterializable(*DefMI)) return false;
+
+    SmallVector<Register, 4> DefUses;
+    for (const MachineOperand &MO : DefMI->operands()) {
+      if (!MO.isReg() || !MO.readsReg() || MO.isUndef()) continue;
+      Register R = MO.getReg();
+      if (R.isPhysical()) {
+        if (!VTRI_->isConstantPhysReg(R.asMCReg())) return false;
+      } else if (R.isVirtual()) {
+        if (!LIS_->hasInterval(R)) return false;
+        DefUses.push_back(R);
+      }
+    }
+
+    if (!DefUses.empty()) {
+      for (const MachineInstr &UseMI : MRI_->use_nodbg_instructions(VirtReg.reg())) {
+        if (UseMI.isPHI()) return false;
+        SlotIndex UseIdx = LIS_->getInstructionIndex(UseMI);
+        for (Register UR : DefUses) {
+          if (!LIS_->getInterval(UR).liveAt(UseIdx)) return false;
+        }
+      }
+    }
+    return true;
+  }
+
+  enum RegStage : uint8_t {
+    RS_New = 0,
+    RS_Assign = 1,
+    RS_Split = 2,
+    RS_Split2 = 3,
+    RS_Spill = 4,
+  };
+
   bool StartIn32RegMode_ = true;
   bool AllowModeEscalation_ = true;
   bool *OutNeedsSplitFallback_ = nullptr;
   bool In32RegMode_ = true;
-  bool TraceRA_ = false;
+  int TraceRA_ = 0;
 
   MachineFunction *MF_ = nullptr;
   MachineRegisterInfo *MRI_ = nullptr;
   const ValhallRegisterInfo *VTRI_ = nullptr;
+  const TargetInstrInfo *TII_ = nullptr;
   LiveIntervals *LIS_ = nullptr;
   SlotIndexes *Indexes_ = nullptr;
   VirtRegMap *VRM_ = nullptr;
@@ -443,6 +584,7 @@ private:
 
   std::priority_queue<std::pair<uint32_t, uint32_t>> Queue_;
   std::vector<unsigned> Cascade_;
+  std::vector<uint8_t> Stage_;
   unsigned NextCascade_ = 1u;
 };
 
