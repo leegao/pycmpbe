@@ -1065,6 +1065,9 @@ class ValhallDAGToDAGISel:
     @staticmethod
     def _extract_mem_alias_md(raw_rhs: str) -> str:
         parts: list[str] = []
+        m_tb = re.search(r"!tbaa\s+(!\d+)", raw_rhs)
+        if m_tb:
+            parts.append(f", !tbaa {m_tb.group(1)}")
         m_as = re.search(r"!alias\.scope\s+(!\d+)", raw_rhs)
         if m_as:
             parts.append(f", !alias.scope {m_as.group(1)}")
@@ -1072,6 +1075,48 @@ class ValhallDAGToDAGISel:
         if m_na:
             parts.append(f", !noalias {m_na.group(1)}")
         return "".join(parts)
+
+    def _st_cvt_mem_operand(self, inst: LLInst, ptr_s: str, cvt_s: str) -> str:
+        """Build the MIR memoperand for ST_CVT_CO_* with per-attribute-slot TBAA.
+
+        In Mali's pipeline, MaliMemDeps attaches a distinct !tbaa tag per output
+        attribute slot so MachineScheduler's areMemAccessesTriviallyDisjoint can
+        reorder independent varying/attribute stores while preserving WAW order
+        for stores to the same (table, slot).
+        """
+        md = self._extract_mem_alias_md(inst.raw_rhs)
+        if "!tbaa" not in md:
+            # Trace cvt_s (typically `extractelement <3 x i32> %lea, i64 2`)
+            # or ptr_s (inttoptr -> bitcast -> insertelement -> extractelement)
+            # back to the defining llvm.bifrost.lea.attr.* intrinsic.
+            lea_inst = None
+            worklist = [s for s in (cvt_s, ptr_s) if s.startswith("%")]
+            visited: set[str] = set()
+            while worklist and lea_inst is None:
+                tok = worklist.pop(0)
+                if tok in visited:
+                    continue
+                visited.add(tok)
+                cur = self.fn.inst_by_lhs.get(tok)
+                if cur is None:
+                    continue
+                if cur.intrinsic and cur.intrinsic.startswith("llvm.bifrost.lea.attr."):
+                    lea_inst = cur
+                    break
+                if cur.opcode in ("extractelement", "extractvalue", "inttoptr", "bitcast", "insertelement"):
+                    for ref in re.findall(r"%\d+", cur.raw_rhs):
+                        if ref not in visited:
+                            worklist.append(ref)
+            if lea_inst is not None:
+                try:
+                    largs = _split_top_level_commas(lea_inst.args_str)
+                    _, la2 = _strip_type_prefix(largs[2])
+                    _, la3 = _strip_type_prefix(largs[3])
+                    slot_tag = 10000 + int(la3) * 256 + int(la2)
+                    md = f", !tbaa !{slot_tag}{md}"
+                except (ValueError, IndexError):
+                    pass
+        return f"(store (s8) into Dependency{md})"
 
     def _lower_gep(self, mbb: MachineBasicBlock, inst: LLInst) -> int:
         """Select `getelementptr` for addrspace(1) and addrspace(3) workgroup-local buffers."""
@@ -1802,7 +1847,7 @@ class ValhallDAGToDAGISel:
                     attr_op,
                     [_vreg_op(v_out, attr_rc, is_def=True)],
                     [_vreg_op(v0, "gpregs"), _imm_op(0), _vreg_op(v1, "gpregs"), _imm_op(0), _imm_op(int(a2)), _imm_op(0), _imm_op(int(a3)), _imm_op(0), _imm_op(attr_mod)],
-                    mem="(load (s8) from Dependency)",
+                    mem=f"(invariant load (s8) from Dependency{self._extract_mem_alias_md(inst.raw_rhs)})",
                 )
                 return v_out
 
@@ -5399,7 +5444,7 @@ class ValhallDAGToDAGISel:
                             "ST_CVT_CO_HXXX_i16",
                             [],
                             [_vreg_op(val_v, "gp16loregs"), _imm_op(0), _vreg_op(ptr_v, "gp64regs"), _imm_op(0), _imm_op(0), _imm_op(0), _vreg_op(cvt_v, "gpregs"), _imm_op(0), _imm_op(48859138)],
-                            mem="(store (s8) into Dependency)",
+                            mem=self._st_cvt_mem_operand(inst, ptr_s, cvt_s),
                         )
                     else:
                         if val_s == "zeroinitializer":
@@ -5446,7 +5491,7 @@ class ValhallDAGToDAGISel:
                             st_op,
                             [],
                             [_vreg_op(val_v, st_rc), _imm_op(0), _vreg_op(ptr_v, "gp64regs"), _imm_op(0), _imm_op(0), _imm_op(0), _vreg_op(cvt_v, "gpregs"), _imm_op(0), _imm_op(st_mod)],
-                            mem="(store (s8) into Dependency)",
+                            mem=self._st_cvt_mem_operand(inst, ptr_s, cvt_s),
                         )
                 elif inst.opcode == "call" and inst.intrinsic == "llvm.bifrost.blend.v4f32":
                     args = _split_top_level_commas(inst.args_str)

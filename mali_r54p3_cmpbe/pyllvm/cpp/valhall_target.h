@@ -66,7 +66,7 @@ enum ValhallSubRegIdx : uint16_t {
 
 class ValhallRegisterInfo final : public llvm::TargetRegisterInfo {
 public:
-  explicit ValhallRegisterInfo(unsigned rp_limit = 128, bool enable_alloc_prio = false);
+  explicit ValhallRegisterInfo(unsigned rp_limit = 128, bool enable_alloc_prio = false, bool reserve_mid_bank = false);
 
   const llvm::TargetRegisterClass *lookupRegClass(const char *name) const;
   unsigned lookupSubReg(const char *name) const;
@@ -132,6 +132,7 @@ public:
 private:
   unsigned rp_limit_;
   bool enable_alloc_prio_;
+  bool reserve_mid_bank_;
 };
 
 struct ValhallOpcodeMeta {
@@ -240,7 +241,7 @@ public:
 
 class ValhallSubtarget final : public llvm::TargetSubtargetInfo {
 public:
-  ValhallSubtarget(const llvm::Triple &TT, const llvm::TargetMachine &TM, unsigned rp_limit = 128, bool enable_alloc_prio = false);
+  ValhallSubtarget(const llvm::Triple &TT, const llvm::TargetMachine &TM, unsigned rp_limit = 128, bool enable_alloc_prio = false, bool reserve_mid_bank = false);
 
   const ValhallRegisterInfo *getRegisterInfo() const override { return &TRI_; }
   ValhallRegisterInfo *getMutableRegisterInfo() { return &TRI_; }
@@ -267,7 +268,7 @@ private:
 
 class ValhallTargetMachine final : public llvm::LLVMTargetMachine {
 public:
-  explicit ValhallTargetMachine(unsigned rp_limit = 128, bool enable_alloc_prio = false);
+  explicit ValhallTargetMachine(unsigned rp_limit = 128, bool enable_alloc_prio = false, bool reserve_mid_bank = false);
   ~ValhallTargetMachine() override;
 
   const llvm::TargetSubtargetInfo *

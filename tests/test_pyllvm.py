@@ -977,5 +977,110 @@ class TestPyLLVMMilestoneF(unittest.TestCase):
         self.assertIn("`b.spv`", md)
 
 
+    def test_v153_isel_ld_attr_invariant_and_st_cvt_per_slot_tbaa(self) -> None:
+        """LD_ATTR_IMM_CO_* emits invariant load; ST_CVT_CO_* emits per-slot !tbaa."""
+        from mali_r54p3_cmpbe.mir_passes.isel import run_valhall_dag_to_dag_isel
+
+        ll = """
+define void @__start() {
+entry:
+  %0 = add i32 1, 2
+  %1 = add i32 3, 4
+  %2 = call <4 x float> @llvm.bifrost.ld.attr.v4f32(i32 %0, i32 %1, i32 0, i32 1)
+  %3 = call <3 x i32> @llvm.bifrost.lea.attr.v3i32(i32 %0, i32 %1, i32 1, i32 0)
+  %4 = extractelement <3 x i32> %3, i64 0
+  %5 = extractelement <3 x i32> %3, i64 1
+  %6 = insertelement <2 x i32> undef, i32 %4, i64 0
+  %7 = insertelement <2 x i32> %6, i32 %5, i64 1
+  %8 = bitcast <2 x i32> %7 to i64
+  %9 = inttoptr i64 %8 to <4 x float> addrspace(9)*
+  %10 = extractelement <3 x i32> %3, i64 2
+  call void @llvm.bifrost.st.cvt.v4f32.p9v4f32(<4 x float> %2, <4 x float> addrspace(9)* %9, i32 %10)
+  %11 = call <3 x i32> @llvm.bifrost.lea.attr.v3i32(i32 %0, i32 %1, i32 2, i32 0)
+  %12 = extractelement <3 x i32> %11, i64 0
+  %13 = extractelement <3 x i32> %11, i64 1
+  %14 = insertelement <2 x i32> undef, i32 %12, i64 0
+  %15 = insertelement <2 x i32> %14, i32 %13, i64 1
+  %16 = bitcast <2 x i32> %15 to i64
+  %17 = inttoptr i64 %16 to <4 x float> addrspace(9)*
+  %18 = extractelement <3 x i32> %11, i64 2
+  call void @llvm.bifrost.st.cvt.v4f32.p9v4f32(<4 x float> %2, <4 x float> addrspace(9)* %17, i32 %18)
+  ret void
+}
+"""
+        mir, _ = run_valhall_dag_to_dag_isel(ll)
+        self.assertIn("LD_ATTR_IMM_CO_v4f32", mir)
+        self.assertIn("(invariant load (s8) from Dependency)", mir)
+        self.assertIn("!tbaa !10001", mir)
+        self.assertIn("!tbaa !10002", mir)
+
+    def test_v153_regalloc_32reg_reserves_bank2(self) -> None:
+        """32-reg mode (rp_limit=64) reserves Bank 2 ($r16..$r47) in getReservedRegs."""
+        import re
+        from mali_r54p3_cmpbe.mir_passes.mir_ir import format_mir, parse_mir
+        from mali_r54p3_cmpbe.pyllvm.passes import run_regalloc_llvm15
+
+        lines = [
+            "# Machine code for function __start: IsSSA, TracksLiveness",
+            "",
+            "bb.0:",
+        ]
+        for i in range(34):
+            lines.append(f"  %{i}:gpregs = MOV_IMM_i32 {i + 1}, 0, 0")
+        for i in range(33):
+            lines.append(f"  %{34 + i}:gpregs = IADD_u32 %{i}:gpregs, 0, %{i + 1}:gpregs, 0, 0")
+        lines.append("  C_EOS")
+        lines.append("# End machine code for function __start.")
+        mf = parse_mir("\n".join(lines) + "\n")
+        mf_out = run_regalloc_llvm15(mf, rp_limit=64, verify=False)
+        txt = format_mir(mf_out)
+        mid_re = re.compile(r"\$(?:r(?:1[6-9]|[23]\d|4[0-7])\b|h(?:3[2-9]|[4-8]\d|9[0-5])\b|d(?:[89]|1\d|2[0-3])\b|q(?:[89]|1\d|2[0-2])\b)")
+        self.assertIsNone(mid_re.search(txt), f"32-reg mode must not allocate Bank 2: {mid_re.findall(txt)}")
+
+    def test_v153_machine_block_placement_default_on_no_loop_rotation(self) -> None:
+        """MachineBlockPlacement defaults to pyllvm and keeps loop header before latch."""
+        import os
+        from mali_r54p3_cmpbe.mir_passes.mir_ir import parse_mir
+        from mali_r54p3_cmpbe.mir_passes.pre_ra_passes import run_machine_block_placement
+
+        mir = "\n".join([
+            "# Machine code for function __start: IsSSA, TracksLiveness",
+            "",
+            "bb.0:",
+            "  successors: %bb.1(0x80000000); %bb.1(100.00%)",
+            "  %0:gpregs = MOV_IMM_i32 0, 0, 0",
+            "  JUMP_LOCAL -1, 0, %bb.1, 0, 0",
+            "",
+            "bb.1:",
+            "  successors: %bb.2(0x40000000), %bb.3(0x40000000); %bb.2(50.00%), %bb.3(50.00%)",
+            "  %1:gpregs = PHI %0:gpregs, %bb.0, %3:gpregs, %bb.3",
+            "  BRANCH %1:gpregs, 0, %bb.2, 0, 0",
+            "  JUMP_LOCAL -1, 0, %bb.3, 0, 0",
+            "",
+            "bb.2:",
+            "  successors: %bb.3(0x80000000); %bb.3(100.00%)",
+            "  %2:gpregs = IADD_IMM_i32 %1:gpregs, 0, 1, 0",
+            "  JUMP_LOCAL -1, 0, %bb.3, 0, 0",
+            "",
+            "bb.3:",
+            "  successors: %bb.4(0x04000000), %bb.1(0x7c000000); %bb.4(3.12%), %bb.1(96.88%)",
+            "  %3:gpregs = PHI %1:gpregs, %bb.1, %2:gpregs, %bb.2",
+            "  BRANCH %3:gpregs, 0, %bb.4, 0, 0",
+            "  JUMP_LOCAL -1, 0, %bb.1, 0, 0",
+            "",
+            "bb.4:",
+            "  C_EOS",
+            "# End machine code for function __start.",
+            "",
+        ])
+        old = os.environ.pop("PYCMPBE_USE_PYLLVM_MBP", None)
+        try:
+            out, _ = run_machine_block_placement(mir)
+        finally:
+            if old is not None:
+                os.environ["PYCMPBE_USE_PYLLVM_MBP"] = old
+        order = [b.mbb_id for b in parse_mir(out).blocks]
+        self.assertLess(order.index(1), order.index(3), f"Loop header bb.1 must precede latch bb.3, got {order}")
+
 if __name__ == "__main__":
     unittest.main()

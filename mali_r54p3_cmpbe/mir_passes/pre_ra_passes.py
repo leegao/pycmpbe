@@ -2059,14 +2059,15 @@ def run_finalize_isel(mir_text: str) -> tuple[str, bool]:
 
 
 def run_machine_block_placement(mir_text: str) -> tuple[str, bool]:
-    """`MachineBlockPlacement` (`0x2708ee0`): early pre-RA block layout.
+    """`MachineBlockPlacement` (`0x2776a60`): early pre-RA block layout.
 
-    Set `PYCMPBE_USE_PYLLVM_MBP=1` to delegate to LLVM 15 `MachineBlockPlacement`
-    via pyllvm (98/100 on oracle cache; opt-in while 2 loop-rotation diffs remain).
+    Delegates to upstream LLVM 15 `MachineBlockPlacement` via pyllvm by default
+    (100/100 exact on oracle cache). Set `PYCMPBE_USE_PYLLVM_MBP=0` to fall back
+    to the legacy Python implementation.
     """
     mf = parse_mir(mir_text)
     _restore_next_vreg(mir_text, mf)
-    if os.environ.get("PYCMPBE_USE_PYLLVM_MBP", "0") == "1":
+    if os.environ.get("PYCMPBE_USE_PYLLVM_MBP", "1") != "0":
         from mali_r54p3_cmpbe.pyllvm.passes import run_machine_block_placement_llvm15
         verify = os.environ.get("PYCMPBE_PYLLVM_VERIFY", "1") != "0"
         mf_out = run_machine_block_placement_llvm15(mf, verify=verify)

@@ -73,6 +73,7 @@ struct ValhallRegTables {
   std::unordered_map<std::string, unsigned> name_to_subreg;
 
   unsigned first_reserved_reg = 0;
+  std::vector<uint16_t> mid_bank_regs;  // Bank 2 GP regs overlapping r16..r47 (h32..h95)
   unsigned first_reserved_unit = kNumGP16Units;
   unsigned total_regs = 0;
   unsigned total_units = 0;
@@ -221,6 +222,14 @@ struct ValhallRegTables {
     addWideTuple(RC_gp192regs, "s",   6);
     addWideTuple(RC_gp224regs, "sep", 7);
     addWideTuple(RC_gp256regs, "o",   8);
+
+    // Record Bank 2 GP registers (any GP reg overlapping $r16..$r47 = $h32..$h95)
+    // so 32-reg mode (ValhallRegisterInfo::getReservedRegs @ 0x1ff1810) reserves them.
+    for (const auto &sp : gp_spans) {
+      if (sp.start_h < 96 && sp.start_h + sp.width_h > 32) {
+        mid_bank_regs.push_back(static_cast<uint16_t>(sp.reg_id));
+      }
+    }
 
     // 7a) Order each GP register class's raw allocation order to match Valhall
     // hardware bank order:
@@ -660,7 +669,7 @@ const SubtargetSubTypeKV *getValhallSubTypeKV() {
 // ValhallRegisterInfo
 // ============================================================================
 
-ValhallRegisterInfo::ValhallRegisterInfo(unsigned rp_limit, bool enable_alloc_prio)
+ValhallRegisterInfo::ValhallRegisterInfo(unsigned rp_limit, bool enable_alloc_prio, bool reserve_mid_bank)
     : TargetRegisterInfo(&getRegTables(enable_alloc_prio).tri_desc,
                          getRegTables(enable_alloc_prio).rc_ptrs.data(),
                          getRegTables(enable_alloc_prio).rc_ptrs.data() + RC_COUNT,
@@ -670,7 +679,8 @@ ValhallRegisterInfo::ValhallRegisterInfo(unsigned rp_limit, bool enable_alloc_pr
                          getRegTables(enable_alloc_prio).rc_infos.data(),
                          /*Mode=*/0),
       rp_limit_(rp_limit ? rp_limit : 128),
-      enable_alloc_prio_(enable_alloc_prio) {
+      enable_alloc_prio_(enable_alloc_prio),
+      reserve_mid_bank_(reserve_mid_bank) {
   const auto &T = getRegTables(enable_alloc_prio_);
   InitMCRegisterInfo(T.reg_descs.data(),
                      T.total_regs,
@@ -798,6 +808,12 @@ BitVector ValhallRegisterInfo::getReservedRegs(const MachineFunction &) const {
   BitVector reserved(T.total_regs, false);
   for (unsigned r = T.first_reserved_reg; r < T.total_regs; ++r) {
     reserved.set(r);
+  }
+  // 32-reg mode (ValhallRegisterInfo::getReservedRegs @ 0x1ff1810): reserve Bank 2 ($r16..$r47).
+  if (reserve_mid_bank_) {
+    for (uint16_t r : T.mid_bank_regs) {
+      reserved.set(r);
+    }
   }
   return reserved;
 }
@@ -1529,12 +1545,13 @@ ValhallTargetLowering::ValhallTargetLowering(const TargetMachine &TM,
 }
 
 ValhallSubtarget::ValhallSubtarget(const Triple &TT, const TargetMachine &TM,
-                                   unsigned rp_limit, bool enable_alloc_prio)
+                                   unsigned rp_limit, bool enable_alloc_prio,
+                                   bool reserve_mid_bank)
     : TargetSubtargetInfo(TT, "valhall", "valhall", "",
                           ArrayRef<SubtargetFeatureKV>(),
                           ArrayRef<SubtargetSubTypeKV>(getValhallSubTypeKV(), 1),
                           nullptr, nullptr, nullptr, kValhallStages, nullptr, nullptr),
-      TRI_(rp_limit, enable_alloc_prio),
+      TRI_(rp_limit, enable_alloc_prio, reserve_mid_bank),
       TII_(),
       TFL_(),
       TLI_(TM, &TRI_),
@@ -1555,7 +1572,8 @@ public:
   ValhallMCAsmInfo() : MCAsmInfo() {}
 };
 
-ValhallTargetMachine::ValhallTargetMachine(unsigned rp_limit, bool enable_alloc_prio)
+ValhallTargetMachine::ValhallTargetMachine(unsigned rp_limit, bool enable_alloc_prio,
+                                           bool reserve_mid_bank)
     : LLVMTargetMachine(getValhallLLVMTarget(),
                         kValhallDataLayout,
                         Triple("aarch64-unknown-unknown"),
@@ -1565,7 +1583,7 @@ ValhallTargetMachine::ValhallTargetMachine(unsigned rp_limit, bool enable_alloc_
                         Reloc::Static,
                         CodeModel::Small,
                         CodeGenOpt::Default),
-      Subtarget_(Triple("aarch64-unknown-unknown"), *this, rp_limit, enable_alloc_prio) {
+      Subtarget_(Triple("aarch64-unknown-unknown"), *this, rp_limit, enable_alloc_prio, reserve_mid_bank) {
   AsmInfo = std::make_unique<ValhallMCAsmInfo>();
   // Borrow MC base pointers from Subtarget_ (released in ~ValhallTargetMachine
   // because MCRegisterInfo/MCInstrInfo/MCSubtargetInfo lack virtual dtors).

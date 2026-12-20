@@ -1369,7 +1369,8 @@ PyLLVMStatus runPipeline(const PyLLVMFunction *fn,
   LLVMContext Ctx;
   Module Mod("pyllvm_module", Ctx);
   const bool enable_alloc_prio = (fn->shader_stage == 0);
-  ValhallTargetMachine TM(fn->rp_limit ? fn->rp_limit : 128, enable_alloc_prio);
+  const bool reserve_mid_bank = (mode == RunMode::RegAlloc && fn->rp_limit > 0 && fn->rp_limit <= 64);
+  ValhallTargetMachine TM(fn->rp_limit ? fn->rp_limit : 128, enable_alloc_prio, reserve_mid_bank);
   Mod.setDataLayout(TM.createDataLayout());
 
   FunctionType *FTy = FunctionType::get(Type::getVoidTy(Ctx), false);
@@ -1446,6 +1447,12 @@ PyLLVMStatus runPipeline(const PyLLVMFunction *fn,
       case PYLLVM_PASS_EARLY_TAIL_DUPLICATE:
         pid = &EarlyTailDuplicateID; pname = "EarlyTailDuplicate"; break;
       case PYLLVM_PASS_MACHINE_BLOCK_PLACEMENT:
+        // Mali's early SSA MachineBlockPlacement does not rotate loop latches
+        // before loop headers (0/8 multi-block loops rotated across 100 cached
+        // shaders). Setting MinSize on the synthetic wrapper Function disables
+        // LLVM 15's speculative rotateLoop while keeping CFG chain layout and
+        // terminator rewriting intact (100/100 exact).
+        F->addFnAttr(Attribute::MinSize);
         pid = &MachineBlockPlacementID; pname = "MachineBlockPlacement"; break;
       case PYLLVM_PASS_POST_MACHINE_SCHEDULER:
         pid = &PostMachineSchedulerID; pname = "PostMachineScheduler"; break;
