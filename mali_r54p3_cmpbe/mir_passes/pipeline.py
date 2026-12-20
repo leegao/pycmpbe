@@ -31,6 +31,9 @@ from mali_r54p3_cmpbe.mir_passes.post_ra_passes import (
 )
 from mali_r54p3_cmpbe.mir_passes.pre_ra_passes import (
     run_dead_machine_instruction_elim,
+    run_local_stack_slot_pass,
+    run_optimize_phis,
+    run_stack_coloring,
     run_finalize_isel,
     run_machine_block_placement,
     run_machine_cse,
@@ -158,6 +161,9 @@ VALHALL_MIR_PASS_REGISTRY.update(
         "ValhallDAGToDAGISel": _isel_entry,
         "FinalizeISel": run_finalize_isel,
         "MachineBlockPlacement": run_machine_block_placement,
+        "OptimizePHIs": run_optimize_phis,
+        "StackColoring": run_stack_coloring,
+        "LocalStackSlotPass": run_local_stack_slot_pass,
         "DeadMachineInstructionElim": run_dead_machine_instruction_elim,
         "MachineLICMBase": run_machine_licm_base,
         "ValhallTruncateImmediates": run_valhall_truncate_immediates,

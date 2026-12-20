@@ -14,6 +14,16 @@ from mali_r54p3_cmpbe.pyllvm.ffi import (
     PYLLVM_PASS_DETECT_DEAD_LANES,
     PYLLVM_PASS_PHI_ELIMINATION,
     PYLLVM_PASS_PROCESS_IMPLICIT_DEFS,
+    PYLLVM_PASS_DEAD_MI_ELIM,
+    PYLLVM_PASS_EARLY_TAIL_DUPLICATE,
+    PYLLVM_PASS_LOCAL_STACK_SLOT,
+    PYLLVM_PASS_MACHINE_BLOCK_PLACEMENT,
+    PYLLVM_PASS_MACHINE_CSE,
+    PYLLVM_PASS_MACHINE_LICM,
+    PYLLVM_PASS_MACHINE_SINKING,
+    PYLLVM_PASS_OPTIMIZE_PHIS,
+    PYLLVM_PASS_PEEPHOLE_OPT,
+    PYLLVM_PASS_STACK_COLORING,
     PYLLVM_PASS_TWO_ADDRESS_INSTRUCTION,
     PYLLVM_PASS_UNREACHABLE_MBB_ELIM,
     PyLLVMError,
@@ -304,3 +314,53 @@ def run_two_address_instruction_llvm15(
         props.append("TiedOpsRewritten")
     mf_out.properties = ", ".join(props)
     return mf_out
+
+
+def run_optimize_phis_llvm15(mf: MachineFunction, *, verify: bool = False) -> MachineFunction:
+    """Run upstream LLVM 15 OptimizePHIs on ``mf``."""
+    return _run_codegen_pass_llvm15(mf, PYLLVM_PASS_OPTIMIZE_PHIS, verify=verify)
+
+
+def run_stack_coloring_llvm15(mf: MachineFunction, *, verify: bool = False) -> MachineFunction:
+    """Run upstream LLVM 15 StackColoring on ``mf``."""
+    return _run_codegen_pass_llvm15(mf, PYLLVM_PASS_STACK_COLORING, verify=verify)
+
+
+def run_local_stack_slot_llvm15(mf: MachineFunction, *, verify: bool = False) -> MachineFunction:
+    """Run upstream LLVM 15 LocalStackSlotAllocation on ``mf``."""
+    return _run_codegen_pass_llvm15(mf, PYLLVM_PASS_LOCAL_STACK_SLOT, verify=verify)
+
+
+def run_dead_mi_elim_llvm15(mf: MachineFunction, *, verify: bool = False) -> MachineFunction:
+    """Run upstream LLVM 15 DeadMachineInstructionElim on ``mf``."""
+    return _run_codegen_pass_llvm15(mf, PYLLVM_PASS_DEAD_MI_ELIM, verify=verify)
+
+
+def run_machine_licm_llvm15(mf: MachineFunction, *, verify: bool = False) -> MachineFunction:
+    """Run upstream LLVM 15 MachineLICM on ``mf``."""
+    return _run_codegen_pass_llvm15(mf, PYLLVM_PASS_MACHINE_LICM, verify=verify)
+
+
+def run_machine_cse_llvm15(mf: MachineFunction, *, verify: bool = False) -> MachineFunction:
+    """Run upstream LLVM 15 MachineCSE on ``mf``."""
+    return _run_codegen_pass_llvm15(mf, PYLLVM_PASS_MACHINE_CSE, verify=verify)
+
+
+def run_machine_sinking_llvm15(mf: MachineFunction, *, verify: bool = False) -> MachineFunction:
+    """Run upstream LLVM 15 MachineSinking on ``mf``."""
+    return _run_codegen_pass_llvm15(mf, PYLLVM_PASS_MACHINE_SINKING, verify=verify)
+
+
+def run_peephole_opt_llvm15(mf: MachineFunction, *, verify: bool = False) -> MachineFunction:
+    """Run upstream LLVM 15 PeepholeOptimizer on ``mf``."""
+    return _run_codegen_pass_llvm15(mf, PYLLVM_PASS_PEEPHOLE_OPT, verify=verify)
+
+
+def run_early_tail_duplicate_llvm15(mf: MachineFunction, *, verify: bool = False) -> MachineFunction:
+    """Run upstream LLVM 15 EarlyTailDuplicate on ``mf``."""
+    return _run_codegen_pass_llvm15(mf, PYLLVM_PASS_EARLY_TAIL_DUPLICATE, verify=verify)
+
+
+def run_machine_block_placement_llvm15(mf: MachineFunction, *, verify: bool = False) -> MachineFunction:
+    """Run upstream LLVM 15 MachineBlockPlacement on ``mf``."""
+    return _run_codegen_pass_llvm15(mf, PYLLVM_PASS_MACHINE_BLOCK_PLACEMENT, verify=verify)

@@ -8,6 +8,7 @@
 #include "llvm/CodeGen/MachineRegisterInfo.h"
 #include "llvm/IR/BasicBlock.h"
 #include "llvm/IR/Function.h"
+#include "llvm/IR/IRBuilder.h"
 #include "llvm/IR/MDBuilder.h"
 #include "llvm/IR/Metadata.h"
 #include "llvm/Support/Alignment.h"
@@ -88,7 +89,7 @@ PyLLVMStatus buildMachineFunction(const PyLLVMFunction &fn,
   }
 
   // 1) Create virtual registers with exact TargetRegisterClass
-  mapping.next_mir_vreg_id = 0;
+  mapping.next_mir_vreg_id = fn.next_vreg_id;
   for (uint32_t i = 0; i < fn.num_vregs; ++i) {
     const PyLLVMVRegDecl &vd = fn.vregs[i];
     const TargetRegisterClass *RC = TRI->lookupRegClass(vd.reg_class);
@@ -166,6 +167,10 @@ PyLLVMStatus buildMachineFunction(const PyLLVMFunction &fn,
 
   // 4) Emit MachineInstrs
   MDNode *tbaa_root = nullptr;
+  llvm::FunctionCallee opaque_ptr_fn;
+  llvm::IRBuilder<> *mem_ir_builder = nullptr;
+  std::unique_ptr<llvm::IRBuilder<>> mem_ir_builder_owner;
+  TII->clearInstrAddrSpaces();
   MDNode *alias_domain = nullptr;
   std::unordered_map<uint32_t, MDNode *> tbaa_tags;
   std::unordered_map<uint32_t, MDNode *> alias_scope_lists;
@@ -305,13 +310,15 @@ PyLLVMStatus buildMachineFunction(const PyLLVMFunction &fn,
       }
 
       MachineInstr *MI = MIB.getInstr();
-      for (const auto &tie : pending_ties) {
-        unsigned def_idx = tie.first;
-        unsigned use_idx = tie.second;
-        if (def_idx < MI->getNumOperands() && use_idx < MI->getNumOperands() &&
-            MI->getOperand(def_idx).isReg() && MI->getOperand(use_idx).isReg() &&
-            MI->getOperand(def_idx).isDef() && MI->getOperand(use_idx).isUse()) {
-          MI->tieOperands(def_idx, use_idx);
+      if (llvm_op != TargetOpcode::INSERT_SUBREG) {
+        for (const auto &tie : pending_ties) {
+          unsigned def_idx = tie.first;
+          unsigned use_idx = tie.second;
+          if (def_idx < MI->getNumOperands() && use_idx < MI->getNumOperands() &&
+              MI->getOperand(def_idx).isReg() && MI->getOperand(use_idx).isReg() &&
+              MI->getOperand(def_idx).isDef() && MI->getOperand(use_idx).isUse()) {
+            MI->tieOperands(def_idx, use_idx);
+          }
         }
       }
 
@@ -324,7 +331,22 @@ PyLLVMStatus buildMachineFunction(const PyLLVMFunction &fn,
         if (ins.mem_flags & 4u) mf |= MachineMemOperand::MOVolatile;
         if (ins.mem_flags & 8u) mf |= MachineMemOperand::MOInvariant;
         unsigned as = (ins.mem_addrspace == 0xFFFFFFFFu) ? 0u : ins.mem_addrspace;
-        MachinePointerInfo MPI(as);
+        if (!mem_ir_builder) {
+          llvm::Function &IRF = MF.getFunction();
+          llvm::Module *Mod = IRF.getParent();
+          llvm::LLVMContext &Ctx = Mod->getContext();
+          if (IRF.empty()) {
+            llvm::BasicBlock::Create(Ctx, "entry", &IRF);
+          }
+          mem_ir_builder_owner = std::make_unique<llvm::IRBuilder<>>(&IRF.getEntryBlock());
+          mem_ir_builder = mem_ir_builder_owner.get();
+          llvm::Type *i8p = llvm::Type::getInt8PtrTy(Ctx);
+          opaque_ptr_fn = Mod->getOrInsertFunction(
+              "pyllvm_opaque_ptr", llvm::FunctionType::get(i8p, false));
+        }
+        llvm::Value *ptr_val = mem_ir_builder->CreateCall(opaque_ptr_fn);
+        TII->setInstrAddrSpace(MI, as);
+        MachinePointerInfo MPI(ptr_val);
         AAMDNodes AAInfo;
         if (ins.mem_tbaa_id != 0 || ins.mem_alias_scope_id != 0 || ins.mem_noalias_id != 0) {
           LLVMContext &LLVMCtx = MF.getFunction().getContext();
@@ -502,7 +524,8 @@ PyLLVMStatus exportMachineFunction(const PyLLVMFunction &fn,
                                    const BuiltMFMapping &mapping,
                                    bool changed,
                                    PyLLVMMIRResult &out,
-                                   std::string &err_msg) {
+                                   std::string &err_msg,
+                                   bool use_llvm_mbb_numbers) {
   std::memset(&out, 0, sizeof(out));
   out.changed = changed ? 1u : 0u;
 
@@ -565,15 +588,23 @@ PyLLVMStatus exportMachineFunction(const PyLLVMFunction &fn,
     frame_objs.push_back(fo);
   }
 
-  // 3) Assign deterministic MBB IDs (preserve original IDs; assign new IDs to split blocks)
-  llvm::DenseMap<const MachineBasicBlock *, uint32_t> mbb_ids = mapping.mbb_to_id;
-  uint32_t next_mbb_id = 0;
-  for (const auto &kv : mbb_ids) {
-    if (kv.second >= next_mbb_id) next_mbb_id = kv.second + 1;
-  }
-  for (const MachineBasicBlock &MBB : MF) {
-    if (mbb_ids.find(&MBB) == mbb_ids.end()) {
-      mbb_ids[&MBB] = next_mbb_id++;
+  // 3) Assign deterministic MBB IDs (use LLVM MBB.getNumber() after RenumberBlocks,
+  //    otherwise preserve original IDs and assign sequential IDs to split blocks)
+  llvm::DenseMap<const MachineBasicBlock *, uint32_t> mbb_ids;
+  if (use_llvm_mbb_numbers) {
+    for (const MachineBasicBlock &MBB : MF) {
+      mbb_ids[&MBB] = static_cast<uint32_t>(MBB.getNumber());
+    }
+  } else {
+    mbb_ids = mapping.mbb_to_id;
+    uint32_t next_mbb_id = 0;
+    for (const auto &kv : mbb_ids) {
+      if (kv.second >= next_mbb_id) next_mbb_id = kv.second + 1;
+    }
+    for (const MachineBasicBlock &MBB : MF) {
+      if (mbb_ids.find(&MBB) == mbb_ids.end()) {
+        mbb_ids[&MBB] = next_mbb_id++;
+      }
     }
   }
 
@@ -606,6 +637,10 @@ PyLLVMStatus exportMachineFunction(const PyLLVMFunction &fn,
   for (const MachineBasicBlock &MBB : MF) {
     PyLLVMExportBlock eb{};
     eb.mbb_id = mbb_ids[&MBB];
+    auto orig_mit = mapping.mbb_to_id.find(&MBB);
+    eb.orig_mbb_id = (orig_mit != mapping.mbb_to_id.end())
+                         ? static_cast<int32_t>(orig_mit->second)
+                         : -1;
     eb.instr_offset = static_cast<uint32_t>(instrs_tmp.size());
     eb.succ_offset = static_cast<uint32_t>(succs_tmp.size());
     eb.livein_offset = static_cast<uint32_t>(liveins_tmp.size());
@@ -669,6 +704,8 @@ PyLLVMStatus exportMachineFunction(const PyLLVMFunction &fn,
           }
           if (MO.isUse() && MO.isTied()) {
             ot.tied_to = static_cast<int32_t>(MI.findTiedOperandIdx(oi));
+          } else if (MI.getOpcode() == TargetOpcode::INSERT_SUBREG && oi == 1 && MO.isUse()) {
+            ot.tied_to = 0;
           }
           if (r.isVirtual()) {
             ot.kind = PYLLVM_OP_VREG;

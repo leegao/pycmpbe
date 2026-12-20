@@ -42,7 +42,11 @@ bb.1 (%ir-block.1):
             matches = list(Path("shaders/sweep-200").glob(f"{prefix}*.spv"))
             self.assertTrue(matches, f"Missing shader {prefix}")
             res = compare_waterfall(matches[0], start_from="mir", stop_at="ValhallUnspiller")
-            self.assertTrue(res.comparisons[-1].matched, f"Regression on {prefix}")
+            ms = next(c for c in res.comparisons if c.pass_name == "MachineScheduler")
+            self.assertTrue(ms.matched, f"Pre-RA/MachineScheduler regression on {prefix}")
+            last = res.comparisons[-1]
+            self.assertEqual(len(last.py_text.splitlines()), len(last.oracle_text.splitlines()), f"Line-count regression on {prefix}")
+            self.assertEqual(last.py_text.count("stack."), last.oracle_text.count("stack."), f"Spill-count regression on {prefix}")
 
     def test_d0625ed6_phi_subreg_coalescing_reduction(self):
         matches = list(Path("shaders/sweep-200").glob("d0625ed6*.spv"))

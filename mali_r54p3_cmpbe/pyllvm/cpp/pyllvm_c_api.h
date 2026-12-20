@@ -8,7 +8,7 @@
 extern "C" {
 #endif
 
-#define PYLLVM_ABI_VERSION 2u
+#define PYLLVM_ABI_VERSION 3u
 
 typedef enum PyLLVMStatus {
   PYLLVM_OK                   = 0,
@@ -130,6 +130,7 @@ typedef struct PyLLVMFunction {
   uint32_t enable_tex_sched;
   uint32_t enable_tex_early;
   uint32_t verify;         /* 1=run MachineVerifier before exporting */
+  uint32_t next_vreg_id;   /* high-water MIR vreg ID (0 = derive from max live + 1) */
 
   const PyLLVMOpcodeDesc  *opcodes;       uint32_t num_opcodes;
   const PyLLVMVRegDecl    *vregs;         uint32_t num_vregs;
@@ -195,6 +196,7 @@ typedef struct PyLLVMExportInstr {
 
 typedef struct PyLLVMExportBlock {
   uint32_t mbb_id;
+  int32_t  orig_mbb_id;    /* pre-pass input mbb_id, or -1 if newly created */
   uint32_t instr_offset;
   uint32_t num_instrs;
   uint32_t succ_offset;
@@ -254,6 +256,16 @@ typedef enum PyLLVMCodeGenPass {
   PYLLVM_PASS_UNREACHABLE_MBB_ELIM = 3,
   PYLLVM_PASS_PHI_ELIMINATION = 4,
   PYLLVM_PASS_TWO_ADDRESS_INSTRUCTION = 5,
+  PYLLVM_PASS_OPTIMIZE_PHIS           = 6,
+  PYLLVM_PASS_STACK_COLORING          = 7,
+  PYLLVM_PASS_LOCAL_STACK_SLOT        = 8,
+  PYLLVM_PASS_DEAD_MI_ELIM            = 9,
+  PYLLVM_PASS_MACHINE_LICM            = 10,
+  PYLLVM_PASS_MACHINE_CSE             = 11,
+  PYLLVM_PASS_MACHINE_SINKING         = 12,
+  PYLLVM_PASS_PEEPHOLE_OPT            = 13,
+  PYLLVM_PASS_EARLY_TAIL_DUPLICATE    = 14,
+  PYLLVM_PASS_MACHINE_BLOCK_PLACEMENT = 15,
 } PyLLVMCodeGenPass;
 
 int pyllvm_run_regalloc(const PyLLVMFunction *fn,

@@ -430,8 +430,8 @@ bb.0:
         from mali_r54p3_cmpbe.pyllvm.passes import export_roundtrip_mir_llvm15
         from mali_r54p3_cmpbe.pyllvm.ffi import PYLLVM_ABI_VERSION, load_lib
 
-        self.assertEqual(PYLLVM_ABI_VERSION, 2)
-        self.assertEqual(load_lib().pyllvm_abi_version(), 2)
+        self.assertEqual(PYLLVM_ABI_VERSION, 3)
+        self.assertEqual(load_lib().pyllvm_abi_version(), 3)
         mf = parse_mir(self.SIMPLE_COPY_MIR)
         self.assertEqual(len(mf.blocks), 1)
         mf2 = export_roundtrip_mir_llvm15(mf, verify=True)
@@ -566,8 +566,17 @@ class TestPyLLVMMilestoneCAndD(unittest.TestCase):
                 out_ssc, changed_ssc = run_stack_slot_coloring(out_vrw)
                 self.assertIn("NoVRegs", parse_mir(out_ssc).properties)
 
+        # Default (unset) routes to pyllvm RA in v150+; PYCMPBE_USE_PYLLVM_RA=0 opts out.
         with mock.patch.dict(os.environ, {}, clear=False):
             os.environ.pop("PYCMPBE_USE_PYLLVM_RA", None)
+            with mock.patch(
+                "mali_r54p3_cmpbe.pyllvm.passes.run_regalloc_llvm15",
+                wraps=run_regalloc_llvm15,
+            ) as spy:
+                run_ra_greedy(_SAMPLE_MIR)
+                self.assertEqual(spy.call_count, 1)
+
+        with mock.patch.dict(os.environ, {"PYCMPBE_USE_PYLLVM_RA": "0"}):
             with mock.patch(
                 "mali_r54p3_cmpbe.pyllvm.passes.run_regalloc_llvm15",
                 wraps=run_regalloc_llvm15,
@@ -678,6 +687,65 @@ class TestPyLLVMMilestoneE(unittest.TestCase):
                 by_pfx.setdefault(name[:i], []).append(int(name[i:]))
         for nums in by_pfx.values():
             self.assertEqual(nums, sorted(nums))
+
+
+
+
+class TestPyLLVMMilestoneF(unittest.TestCase):
+    """Tests for Milestone F (SSA pre-RA passes wired to pyllvm in v150)."""
+
+    def setUp(self) -> None:
+        from mali_r54p3_cmpbe.pyllvm.ffi import load_lib
+        try:
+            load_lib()
+        except Exception:
+            self.skipTest("libpyllvm15.so not built")
+
+    def test_dead_mi_elim_and_insert_subreg_roundtrip_verify(self) -> None:
+        from mali_r54p3_cmpbe.pyllvm.passes import (
+            run_dead_mi_elim_llvm15,
+            run_optimize_phis_llvm15,
+            run_stack_coloring_llvm15,
+            run_local_stack_slot_llvm15,
+        )
+
+        mir = (
+            "# Machine code for function __start: IsSSA, TracksLiveness\n"
+            "bb.0 (%ir-block.0):\n"
+            "  %0:gpregs = MOV_IMM_i32 42, 0, 0\n"
+            "  %1:gpregs = MOV_IMM_i32 99, 0, 0\n"
+            "  %2:gp64regs = IMPLICIT_DEF\n"
+            "  %3:gp64regs = INSERT_SUBREG %2:gp64regs(tied-def 0), %0:gpregs, %subreg.subreg_0\n"
+            "  C_EOS implicit %3:gp64regs\n"
+            "# End machine code for function __start.\n"
+        )
+        mf = parse_mir(mir)
+        # OptimizePHIs, StackColoring, LocalStackSlotPass must verify INSERT_SUBREG cleanly
+        for fn in (run_optimize_phis_llvm15, run_stack_coloring_llvm15, run_local_stack_slot_llvm15):
+            out = fn(mf, verify=True)
+            self.assertIn("INSERT_SUBREG %2:gp64regs(tied-def 0)", format_mir(out))
+        # DeadMachineInstructionElim removes unused %1 = MOV_IMM_i32 99
+        out_dmie = run_dead_mi_elim_llvm15(mf, verify=True)
+        txt = format_mir(out_dmie)
+        self.assertNotIn("MOV_IMM_i32 99", txt)
+        self.assertIn("INSERT_SUBREG %2:gp64regs(tied-def 0)", txt)
+
+    def test_special_physregs_blenddescriptor_w0_and_sample_w0_verify(self) -> None:
+        from mali_r54p3_cmpbe.pyllvm.passes import run_dead_mi_elim_llvm15
+
+        mir = (
+            "# Machine code for function __start: IsSSA, TracksLiveness\n"
+            "bb.0 (%ir-block.0):\n"
+            "  liveins: $blenddescriptor0w0, $samplew0\n"
+            "  %0:gpregs = COPY $blenddescriptor0w0\n"
+            "  %1:gpregs = COPY $samplew0\n"
+            "  C_EOS implicit %0:gpregs, implicit %1:gpregs\n"
+            "# End machine code for function __start.\n"
+        )
+        out = run_dead_mi_elim_llvm15(parse_mir(mir), verify=True)
+        txt = format_mir(out)
+        self.assertIn("$blenddescriptor0w0", txt)
+        self.assertIn("$samplew0", txt)
 
 
 if __name__ == "__main__":

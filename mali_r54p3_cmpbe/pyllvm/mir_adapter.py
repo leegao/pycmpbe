@@ -513,6 +513,7 @@ def encode_machine_function(
         enable_tex_sched=1 if enable_tex_sched else 0,
         enable_tex_early=1 if enable_tex_early else 0,
         verify=1 if verify else 0,
+        next_vreg_id=int(mf.next_vreg or 0),
         opcodes=opcodes_arr,
         num_opcodes=len(opcode_specs),
         vregs=vreg_arr,
@@ -633,16 +634,25 @@ def decode_machine_function(
             )
         )
 
+    # Build old->new MBB ID map for passes that call MF.RenumberBlocks()
+    old_to_new_mbb: dict[int, int] = {}
+    for bi in range(res.num_blocks):
+        cb = res.blocks[bi]
+        if int(cb.orig_mbb_id) >= 0:
+            old_to_new_mbb[int(cb.orig_mbb_id)] = int(cb.mbb_id)
+
     blocks: list[MachineBasicBlock] = []
     for bi in range(res.num_blocks):
         cb = res.blocks[bi]
         mbb_id = int(cb.mbb_id)
-        orig_bb = encoded.orig_blocks_by_id.get(mbb_id)
+        orig_id = int(cb.orig_mbb_id)
+        orig_bb = encoded.orig_blocks_by_id.get(orig_id if orig_id >= 0 else mbb_id)
 
         exported_succ_ids = [
             int(res.succs[cb.succ_offset + si]) for si in range(cb.num_succs)
         ]
         # Preserve original successor probability annotations when CFG edge list is unchanged
+        # (mapping through old_to_new_mbb if blocks were renumbered).
         orig_succ_ids: list[int] = []
         if orig_bb is not None:
             seen_os: set[int] = set()
@@ -659,8 +669,15 @@ def decode_machine_function(
                         orig_succ_ids.append(osid)
                 if hit_c:
                     break
-        if orig_bb is not None and exported_succ_ids == orig_succ_ids:
-            succs = list(orig_bb.successors)
+        mapped_orig_succ_ids = [old_to_new_mbb.get(sid, sid) for sid in orig_succ_ids]
+        if orig_bb is not None and exported_succ_ids == mapped_orig_succ_ids:
+            if old_to_new_mbb and any(old_to_new_mbb.get(sid, sid) != sid for sid in orig_succ_ids):
+                def _remap_bb(m):
+                    oid = int(m.group(1))
+                    return f"%bb.{old_to_new_mbb.get(oid, oid)}"
+                succs = [_RE_MBB_ID.sub(_remap_bb, str(raw_s)) for raw_s in orig_bb.successors]
+            else:
+                succs = list(orig_bb.successors)
         else:
             succs = [f"%bb.{sid}" for sid in exported_succ_ids]
         # Preserve original livein lane-mask annotations where register name matches
@@ -811,7 +828,17 @@ def decode_machine_function(
                 mbb_id=mbb_id,
                 ir_block=orig_bb.ir_block if orig_bb is not None else "",
                 header_extra=orig_bb.header_extra if orig_bb is not None else "",
-                predecessors=list(orig_bb.predecessors) if orig_bb is not None else [],
+                predecessors=(
+                    [
+                        _RE_MBB_ID.sub(
+                            lambda m: f"%bb.{old_to_new_mbb.get(int(m.group(1)), int(m.group(1)))}",
+                            str(pred),
+                        )
+                        for pred in orig_bb.predecessors
+                    ]
+                    if orig_bb is not None
+                    else []
+                ),
                 liveins=liveins,
                 instrs=instrs,
                 successors=succs if (orig_bb is None or orig_bb.successors) else [],

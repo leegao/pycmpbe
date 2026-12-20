@@ -1629,102 +1629,40 @@ def _compute_post_sched_slots(mf: MachineFunction, pre_sched_slot: dict[int, int
 
 
 def run_detect_dead_lanes(mir_text: str) -> tuple[str, bool]:
-    """`DetectDeadLanes` (`0x26b8c40`): mark `IMPLICIT_DEF`-defined REG_SEQUENCE lanes as `undef`."""
+    """`DetectDeadLanes` (`0x26b8c40`): mark `IMPLICIT_DEF`-defined lanes as `undef` via LLVM 15."""
+    from mali_r54p3_cmpbe.pyllvm.passes import run_detect_dead_lanes_llvm15
     mf = parse_mir(mir_text)
-    if os.environ.get("PYCMPBE_USE_PYLLVM_PRE_RA_CLEANUP", "1").strip().lower() not in ("0", "false", "no", "off"):
-        try:
-            from mali_r54p3_cmpbe.pyllvm.passes import run_detect_dead_lanes_llvm15
-            mf_out = run_detect_dead_lanes_llvm15(mf)
-            out_text = format_mir(mf_out)
-            return out_text, (out_text != mir_text)
-        except Exception:
-            pass
-    imp_vregs: set[int] = set()
-    for bb in mf.blocks:
-        for mi in bb.instrs:
-            if mi.opcode == "IMPLICIT_DEF" and len(mi.defs) == 1 and mi.defs[0].vreg is not None:
-                imp_vregs.add(mi.defs[0].vreg)
-    if not imp_vregs:
-        return mir_text, False
-    changed = False
-    for bb in mf.blocks:
-        for mi in bb.instrs:
-            if mi.opcode in ("REG_SEQUENCE", "COPY"):
-                for u in mi.uses:
-                    if u.kind == "vreg" and u.vreg in imp_vregs and not u.is_undef:
-                        u.is_undef = True
-                        changed = True
-    return (format_mir(mf), True) if changed else (mir_text, False)
+    mf_out = run_detect_dead_lanes_llvm15(mf)
+    out_text = format_mir(mf_out)
+    return out_text, (out_text != mir_text)
 
 
 def run_process_implicit_defs(mir_text: str) -> tuple[str, bool]:
-    """`ProcessImplicitDefs` (`0x2810240`): erase `IMPLICIT_DEF` instructions whose uses are all `undef`."""
+    """`ProcessImplicitDefs` (`0x2810240`): erase dead `IMPLICIT_DEF` instructions via LLVM 15."""
+    from mali_r54p3_cmpbe.pyllvm.passes import run_process_implicit_defs_llvm15
     mf = parse_mir(mir_text)
-    if os.environ.get("PYCMPBE_USE_PYLLVM_PRE_RA_CLEANUP", "1").strip().lower() not in ("0", "false", "no", "off"):
-        try:
-            from mali_r54p3_cmpbe.pyllvm.passes import run_process_implicit_defs_llvm15
-            mf_out = run_process_implicit_defs_llvm15(mf)
-            out_text = format_mir(mf_out)
-            return out_text, (out_text != mir_text)
-        except Exception:
-            pass
-    live_uses: set[int] = set()
-    for bb in mf.blocks:
-        for mi in bb.instrs:
-            for u in mi.uses:
-                if u.kind == "vreg" and u.vreg is not None and not u.is_undef:
-                    live_uses.add(u.vreg)
-    changed = False
-    for bb in mf.blocks:
-        new_ins: list[MachineInstr] = []
-        for mi in bb.instrs:
-            if (
-                mi.opcode == "IMPLICIT_DEF"
-                and len(mi.defs) == 1
-                and mi.defs[0].vreg is not None
-                and mi.defs[0].vreg not in live_uses
-            ):
-                changed = True
-                continue
-            new_ins.append(mi)
-        bb.instrs = new_ins
-    return (format_mir(mf), True) if changed else (mir_text, False)
+    mf_out = run_process_implicit_defs_llvm15(mf)
+    out_text = format_mir(mf_out)
+    return out_text, (out_text != mir_text)
 
 
 def run_unreachable_machine_block_elim(mir_text: str) -> tuple[str, bool]:
-    """`UnreachableMachineBlockElim` (`0x288dc30`): drop blocks unreachable from entry."""
+    """`UnreachableMachineBlockElim` (`0x288dc30`): drop unreachable blocks and renumber via LLVM 15."""
+    from mali_r54p3_cmpbe.pyllvm.passes import run_unreachable_mbb_elim_llvm15
     mf = parse_mir(mir_text)
-    if len(mf.blocks) <= 1:
-        return mir_text, False
-    bb_by_id = {b.mbb_id: b for b in mf.blocks}
-    reachable: set[int] = {mf.blocks[0].mbb_id}
-    work = [mf.blocks[0].mbb_id]
-    while work:
-        cur_id = work.pop()
-        bb = bb_by_id.get(cur_id)
-        if bb is None:
-            continue
-        for s_line in bb.successors:
-            for sid_s in re.findall(r"%bb\.(\d+)", s_line):
-                sid = int(sid_s)
-                if sid not in reachable and sid in bb_by_id:
-                    reachable.add(sid)
-                    work.append(sid)
-    changed = len(reachable) != len(mf.blocks)
-    if changed:
-        mf.blocks = [b for b in mf.blocks if b.mbb_id in reachable]
-    if any(b.mbb_id != i for i, b in enumerate(mf.blocks)):
-        _renumber_blocks(mf)
-        changed = True
-    return (format_mir(mf), True) if changed else (mir_text, False)
+    mf_out = run_unreachable_mbb_elim_llvm15(mf)
+    out_text = format_mir(mf_out)
+    return out_text, (out_text != mir_text)
 
 
 def run_phi_elimination(mir_text: str, *, min_next_vreg: int = 0) -> tuple[str, bool]:
-    """`PHIElimination` (`0x2802410`): renumber MBBs, lower PHI nodes to predecessor COPYs, drop `IsSSA`."""
+    """`PHIElimination` (`0x2802410`): lower PHI nodes to predecessor COPYs and drop `IsSSA` via LLVM 15."""
+    from mali_r54p3_cmpbe.pyllvm.passes import run_phi_elimination_llvm15
     mf = parse_mir(mir_text)
     if "NoPHIs" in mf.properties:
         return mir_text, False
-    _mbb_id_to_obj = {b.mbb_id: id(b) for b in mf.blocks}
+    if min_next_vreg > mf.next_vreg:
+        mf.next_vreg = min_next_vreg
     pred_phi_copies: dict[int, int] = {}
     for bb in mf.blocks:
         for mi in bb.instrs:
@@ -1735,108 +1673,27 @@ def run_phi_elimination(mir_text: str, *, min_next_vreg: int = 0) -> tuple[str, 
                 if bu.kind == "mbb":
                     m_bb = re.search(r"bb\.(\d+)", bu.text)
                     if m_bb:
-                        p_obj = _mbb_id_to_obj.get(int(m_bb.group(1)))
-                        if p_obj is not None:
-                            pred_phi_copies[p_obj] = pred_phi_copies.get(p_obj, 0) + 1
-    _renumber_blocks(mf)
-    _eliminate_phis(mf, min_next_vreg=min_next_vreg)
-    if "IsSSA" in mf.properties:
-        mf.properties = mf.properties.replace("IsSSA", "NoPHIs")
-    elif "NoPHIs" not in mf.properties:
-        mf.properties = f"NoPHIs, {mf.properties}" if mf.properties else "NoPHIs"
-    out = format_mir(mf)
+                        pid = int(m_bb.group(1))
+                        pred_phi_copies[pid] = pred_phi_copies.get(pid, 0) + 1
+    mf_out = run_phi_elimination_llvm15(mf)
+    out = format_mir(mf_out)
     if pred_phi_copies:
-        # Map by mbb_id so downstream passes can recover predecessor PHI-copy counts
-        by_id = {b.mbb_id: pred_phi_copies[id(b)] for b in mf.blocks if id(b) in pred_phi_copies}
-        _PHI_COPY_COUNT_CACHE[hash(out)] = by_id
+        _PHI_COPY_COUNT_CACHE[hash(out)] = pred_phi_copies
     return out, True
 
 
 def run_two_address_instruction_pass(mir_text: str) -> tuple[str, bool]:
-    """`TwoAddressInstructionPass` (`0x2888940`): lower `REG_SEQUENCE` into subreg COPYs and set `TiedOpsRewritten`."""
+    """`TwoAddressInstructionPass` (`0x2888940`): lower `REG_SEQUENCE` into subreg COPYs via LLVM 15."""
+    from mali_r54p3_cmpbe.pyllvm.passes import run_two_address_instruction_llvm15
     mf = parse_mir(mir_text)
     if "TiedOpsRewritten" in mf.properties:
         return mir_text, False
-    if os.environ.get("PYCMPBE_USE_PYLLVM_PRE_RA_CLEANUP", "1").strip().lower() not in ("0", "false", "no", "off"):
-        try:
-            from mali_r54p3_cmpbe.pyllvm.passes import run_two_address_instruction_llvm15
-            mf_out = run_two_address_instruction_llvm15(mf)
-            out_text = format_mir(mf_out)
-            prev_phi = _PHI_COPY_COUNT_CACHE.get(hash(mir_text))
-            if prev_phi is not None:
-                _PHI_COPY_COUNT_CACHE[hash(out_text)] = prev_phi
-            return out_text, (out_text != mir_text)
-        except Exception:
-            pass
-    changed = False
-    for bb in mf.blocks:
-        new_ins: list[MachineInstr] = []
-        for mi in bb.instrs:
-            if mi.opcode == "REG_SEQUENCE" and len(mi.defs) == 1 and mi.defs[0].vreg is not None:
-                dst = mi.defs[0]
-                first_emitted = False
-                for i in range(0, len(mi.uses) - 1, 2):
-                    src = mi.uses[i]
-                    sub = mi.uses[i + 1].text.replace("%subreg.", "")
-                    if src.is_undef:
-                        continue
-                    dst_op = MachineOperand(
-                        kind="vreg",
-                        text=f"%{dst.vreg}.{sub}:{dst.reg_class}",
-                        vreg=dst.vreg,
-                        reg_class=dst.reg_class,
-                        subreg=sub,
-                        is_def=True,
-                        is_undef=(not first_emitted),
-                    )
-                    first_emitted = True
-                    new_ins.append(MachineInstr(opcode="COPY", defs=[dst_op], uses=[src.clone()]))
-                changed = True
-                continue
-            # Standard TwoAddressInstructionPass tied-def rewriting:
-            # `%dst = OP %src(tied-def N), ...` -> `%dst = COPY %src; %dst = OP %dst(tied-def N), ...`
-            for u in mi.uses:
-                m_tied = re.match(r"^%(\d+)(?:\.([a-z0-9_]+))?:([a-z0-9_]+)\(tied-def (\d+)\)$", u.text)
-                if m_tied:
-                    src_v = int(m_tied.group(1))
-                    src_sub = m_tied.group(2) or ""
-                    src_rc = m_tied.group(3)
-                    def_idx = int(m_tied.group(4))
-                    if def_idx < len(mi.defs):
-                        dst = mi.defs[def_idx]
-                        if (
-                            dst.kind == "vreg"
-                            and dst.vreg is not None
-                            and (dst.vreg != src_v or dst.subreg != src_sub)
-                        ):
-                            src_base = f"%{src_v}.{src_sub}:{src_rc}" if src_sub else f"%{src_v}:{src_rc}"
-                            src_clean = MachineOperand(
-                                kind="vreg",
-                                text=src_base,
-                                vreg=src_v,
-                                reg_class=src_rc,
-                                subreg=src_sub,
-                                is_def=False,
-                            )
-                            copy_dst = dst.clone()
-                            copy_dst.is_def = True
-                            new_ins.append(MachineInstr(opcode="COPY", defs=[copy_dst], uses=[src_clean]))
-                            dst_base = (
-                                f"%{dst.vreg}.{dst.subreg}:{dst.reg_class}"
-                                if dst.subreg
-                                else f"%{dst.vreg}:{dst.reg_class}"
-                            )
-                            u.text = f"{dst_base}(tied-def {def_idx})"
-                            changed = True
-            new_ins.append(mi)
-        bb.instrs = new_ins
-    mf.properties = f"{mf.properties}, TiedOpsRewritten" if mf.properties else "TiedOpsRewritten"
-    out = format_mir(mf)
+    mf_out = run_two_address_instruction_llvm15(mf)
+    out_text = format_mir(mf_out)
     prev_phi = _PHI_COPY_COUNT_CACHE.get(hash(mir_text))
     if prev_phi is not None:
-        _PHI_COPY_COUNT_CACHE[hash(out)] = prev_phi
-    return out, True
-
+        _PHI_COPY_COUNT_CACHE[hash(out_text)] = prev_phi
+    return out_text, (out_text != mir_text)
 
 def run_live_intervals(mir_text: str) -> tuple[str, bool]:
     """`LiveIntervals` (`0x27012c0`): analysis pass (preserves MIR text)."""
@@ -5156,7 +5013,7 @@ def run_ra_greedy(mir_text: str) -> tuple[str, bool]:
     mf = parse_mir(mir_text)
     if "NoVRegs" in mf.properties:
         return mir_text, False
-    if os.environ.get("PYCMPBE_USE_PYLLVM_RA", "0") == "1":
+    if os.environ.get("PYCMPBE_USE_PYLLVM_RA", "1") != "0":
         from mali_r54p3_cmpbe.pyllvm.passes import run_regalloc_llvm15
         verify = os.environ.get("PYCMPBE_PYLLVM_VERIFY", "1") != "0"
         mf_out = run_regalloc_llvm15(mf, verify=verify)

@@ -162,6 +162,11 @@ public:
                            const llvm::MachineInstr &MI,
                            unsigned *PredCost = nullptr) const override;
 
+  void clearInstrAddrSpaces() { mi_addrspace_.clear(); }
+  void setInstrAddrSpace(const llvm::MachineInstr *MI, unsigned as) {
+    mi_addrspace_[MI] = as;
+  }
+
   bool areMemAccessesTriviallyDisjoint(
       const llvm::MachineInstr &MIa,
       const llvm::MachineInstr &MIb) const override;
@@ -195,6 +200,7 @@ private:
   std::unordered_map<unsigned, unsigned> spill_store_by_bytes_;
   std::unordered_map<unsigned, unsigned> spill_load_op_to_bytes_;
   std::unordered_map<unsigned, unsigned> spill_store_op_to_bytes_;
+  std::unordered_map<const llvm::MachineInstr *, unsigned> mi_addrspace_;
 };
 
 class ValhallFrameLowering final : public llvm::TargetFrameLowering {
@@ -225,6 +231,7 @@ public:
 
   bool enableMachineScheduler() const override { return true; }
   bool enableSubRegLiveness() const override { return true; }
+  bool useAA() const override { return true; }
 
   void overrideSchedPolicy(llvm::MachineSchedPolicy &Policy,
                            unsigned NumRegionInstrs) const override;

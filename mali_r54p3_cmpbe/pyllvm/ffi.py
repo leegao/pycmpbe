@@ -12,13 +12,23 @@ import os
 from pathlib import Path
 from typing import Optional
 
-PYLLVM_ABI_VERSION = 2
+PYLLVM_ABI_VERSION = 3
 
 PYLLVM_PASS_DETECT_DEAD_LANES = 1
 PYLLVM_PASS_PROCESS_IMPLICIT_DEFS = 2
 PYLLVM_PASS_UNREACHABLE_MBB_ELIM = 3
 PYLLVM_PASS_PHI_ELIMINATION = 4
 PYLLVM_PASS_TWO_ADDRESS_INSTRUCTION = 5
+PYLLVM_PASS_OPTIMIZE_PHIS = 6
+PYLLVM_PASS_STACK_COLORING = 7
+PYLLVM_PASS_LOCAL_STACK_SLOT = 8
+PYLLVM_PASS_DEAD_MI_ELIM = 9
+PYLLVM_PASS_MACHINE_LICM = 10
+PYLLVM_PASS_MACHINE_CSE = 11
+PYLLVM_PASS_MACHINE_SINKING = 12
+PYLLVM_PASS_PEEPHOLE_OPT = 13
+PYLLVM_PASS_EARLY_TAIL_DUPLICATE = 14
+PYLLVM_PASS_MACHINE_BLOCK_PLACEMENT = 15
 
 _REPO_ROOT = Path(__file__).resolve().parents[2]
 _CMAKE_SO_PATH = _REPO_ROOT / "build" / "libpyllvm15.so"
@@ -177,6 +187,7 @@ class C_PyLLVMFunction(ctypes.Structure):
         ("enable_tex_sched", ctypes.c_uint32),
         ("enable_tex_early", ctypes.c_uint32),
         ("verify", ctypes.c_uint32),
+        ("next_vreg_id", ctypes.c_uint32),
         ("opcodes", ctypes.POINTER(C_PyLLVMOpcodeDesc)),
         ("num_opcodes", ctypes.c_uint32),
         ("vregs", ctypes.POINTER(C_PyLLVMVRegDecl)),
@@ -262,6 +273,7 @@ class C_PyLLVMExportInstr(ctypes.Structure):
 class C_PyLLVMExportBlock(ctypes.Structure):
     _fields_ = [
         ("mbb_id", ctypes.c_uint32),
+        ("orig_mbb_id", ctypes.c_int32),
         ("instr_offset", ctypes.c_uint32),
         ("num_instrs", ctypes.c_uint32),
         ("succ_offset", ctypes.c_uint32),

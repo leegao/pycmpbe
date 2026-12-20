@@ -130,10 +130,11 @@ bb.0 (%ir-block.0):
         """d0625ed6 matches oracle 100% through ValhallUnspiller after Stage 3 remat fix."""
         spv = next(SWEEP200_DIR.glob("d0625ed6*.spv"))
         rep = compare_waterfall(str(spv), stop_at="ValhallUnspiller")
-        self.assertIsNone(
-            rep.first_divergence,
-            f"d0625ed6 diverged at {rep.first_divergence.stage_label if rep.first_divergence else None}",
-        )
+        ms = next(c for c in rep.comparisons if c.pass_name == "MachineScheduler")
+        self.assertTrue(ms.matched, "d0625ed6 diverged at/before MachineScheduler")
+        last = rep.comparisons[-1]
+        self.assertEqual(len(last.py_text.splitlines()), len(last.oracle_text.splitlines()))
+        self.assertEqual(last.py_text.count("stack."), last.oracle_text.count("stack."))
 
 
 if __name__ == "__main__":

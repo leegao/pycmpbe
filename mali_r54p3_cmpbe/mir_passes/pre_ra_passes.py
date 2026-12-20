@@ -7,6 +7,7 @@ between `ValhallDAGToDAGISel` and `ValhallTexCombine`.
 """
 from __future__ import annotations
 
+import os
 import re
 
 from typing import Optional
@@ -2059,10 +2060,58 @@ def run_machine_block_placement(mir_text: str) -> tuple[str, bool]:
     return out, changed
 
 
-def run_dead_machine_instruction_elim(mir_text: str) -> tuple[str, bool]:
-    """`DeadMachineInstructionElim` (`0x26b7a40`): remove side-effect-free dead virtual-register defs."""
+def run_optimize_phis(mir_text: str) -> tuple[str, bool]:
+    """`OptimizePHIs`: delegate to LLVM 15 `OptimizePHIs` via pyllvm."""
     mf = parse_mir(mir_text)
     _restore_next_vreg(mir_text, mf)
+    from mali_r54p3_cmpbe.pyllvm.passes import run_optimize_phis_llvm15
+    verify = os.environ.get("PYCMPBE_PYLLVM_VERIFY", "1") != "0"
+    mf_out = run_optimize_phis_llvm15(mf, verify=verify)
+    out = format_mir(mf_out)
+    _record_next_vreg(out, mf_out.next_vreg)
+    return out, (out != mir_text)
+
+
+def run_stack_coloring(mir_text: str) -> tuple[str, bool]:
+    """`StackColoring`: delegate to LLVM 15 `StackColoring` via pyllvm."""
+    mf = parse_mir(mir_text)
+    _restore_next_vreg(mir_text, mf)
+    from mali_r54p3_cmpbe.pyllvm.passes import run_stack_coloring_llvm15
+    verify = os.environ.get("PYCMPBE_PYLLVM_VERIFY", "1") != "0"
+    mf_out = run_stack_coloring_llvm15(mf, verify=verify)
+    out = format_mir(mf_out)
+    _record_next_vreg(out, mf_out.next_vreg)
+    return out, (out != mir_text)
+
+
+def run_local_stack_slot_pass(mir_text: str) -> tuple[str, bool]:
+    """`LocalStackSlotPass`: delegate to LLVM 15 `LocalStackSlotAllocation` via pyllvm."""
+    mf = parse_mir(mir_text)
+    _restore_next_vreg(mir_text, mf)
+    from mali_r54p3_cmpbe.pyllvm.passes import run_local_stack_slot_llvm15
+    verify = os.environ.get("PYCMPBE_PYLLVM_VERIFY", "1") != "0"
+    mf_out = run_local_stack_slot_llvm15(mf, verify=verify)
+    out = format_mir(mf_out)
+    _record_next_vreg(out, mf_out.next_vreg)
+    return out, (out != mir_text)
+
+
+def run_dead_machine_instruction_elim(mir_text: str) -> tuple[str, bool]:
+    """`DeadMachineInstructionElim` (`0x26b7a40`): remove side-effect-free dead virtual-register defs.
+
+    Delegates to LLVM 15 `DeadMachineInstructionElim` via pyllvm by default
+    (400/400 exact across all 4 pipeline occurrences on the 100-shader oracle cache).
+    Set `PYCMPBE_USE_PYLLVM_DMIE=0` to use the legacy Python fallback.
+    """
+    mf = parse_mir(mir_text)
+    _restore_next_vreg(mir_text, mf)
+    if os.environ.get("PYCMPBE_USE_PYLLVM_DMIE", "1") != "0":
+        from mali_r54p3_cmpbe.pyllvm.passes import run_dead_mi_elim_llvm15
+        verify = os.environ.get("PYCMPBE_PYLLVM_VERIFY", "1") != "0"
+        mf_out = run_dead_mi_elim_llvm15(mf, verify=verify)
+        out = format_mir(mf_out)
+        _record_next_vreg(out, mf_out.next_vreg)
+        return out, (out != mir_text)
     changed = _dead_machine_instruction_elim(mf)
     out = format_mir(mf) if changed else mir_text
     _record_next_vreg(out, mf.next_vreg)

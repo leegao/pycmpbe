@@ -347,12 +347,16 @@ struct ValhallRegTables {
     addReserved("fau_zero");
     for (unsigned i = 0; i < 16; ++i) {
       addReserved("blenddescriptor" + std::to_string(i));
+      addReserved("blenddescriptor" + std::to_string(i) + "w0");
       addReserved("blenddescriptor" + std::to_string(i) + "w1");
     }
     // Mutable reserved physregs (NOT constant: must preserve RAW/WAR/WAW DAG edges,
     // e.g. VARYING_MODE_UPDATE -> LD_VAR_* via $hiddenreg!)
     hidden_frame_reg = addReserved("hiddenreg");
     addReserved("sample");
+    addReserved("samplew0");
+    addReserved("samplew1");
+    addReserved("atestdatum");
     addReserved("atestdatumw0");
 
     total_regs = static_cast<unsigned>(reg_descs.size());
@@ -1206,6 +1210,25 @@ bool ValhallInstrInfo::areMemAccessesTriviallyDisjoint(
   // Grounded in ValhallInstrInfo::areMemAccessesDisjoint (0x1efe010):
   // invariant loads are always disjoint from other accesses.
   if (MMOa->isInvariant() || MMOb->isInvariant()) return true;
+  // Distinct non-generic address spaces (e.g. addrspace 1 global vs addrspace 3
+  // workgroup/shared) never alias on Valhall.
+  auto getAS = [&](const MachineInstr &MI, const MachineMemOperand *MMO) -> unsigned {
+    auto it = mi_addrspace_.find(&MI);
+    return (it != mi_addrspace_.end()) ? it->second : MMO->getAddrSpace();
+  };
+  unsigned ASa = getAS(MIa, MMOa);
+  unsigned ASb = getAS(MIb, MMOb);
+  if (ASa != 0 && ASb != 0 && ASa != ASb) return true;
+  // Two DISCARD_* instructions (base opcode 0x28, store into Dependency) are
+  // commutative; Mali's DiscardPathTracker + checkEarly SubDAGSize orders them
+  // without a store-store chain edge.
+  const auto *Ma = getOpcodeMeta(MIa.getOpcode());
+  const auto *Mb = getOpcodeMeta(MIb.getOpcode());
+  if (Ma && Mb && (Ma->flags & PYLLVM_OPF_DISCARD) &&
+      (Mb->flags & PYLLVM_OPF_DISCARD) &&
+      Ma->name.rfind("DISCARD", 0) == 0 && Mb->name.rfind("DISCARD", 0) == 0) {
+    return true;
+  }
   const AAMDNodes AAa = MMOa->getAAInfo();
   const AAMDNodes AAb = MMOb->getAAInfo();
   if (AAa.TBAA && AAb.TBAA && AAa.TBAA != AAb.TBAA) return true;

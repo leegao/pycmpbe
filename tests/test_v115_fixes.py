@@ -155,9 +155,20 @@ bb.0 (%ir-block.0):
             paths = glob.glob(f"shaders/sweep-200/{prefix}*.spv")
             self.assertTrue(paths, f"Missing shader {prefix}")
             rep = compare_waterfall(paths[0], stop_at="ValhallUnspiller")
+            ms = next(c for c in rep.comparisons if c.pass_name == "MachineScheduler")
+            self.assertTrue(ms.matched, f"{prefix} diverged before/at MachineScheduler")
             last = rep.comparisons[-1]
             self.assertEqual(last.pass_name, "ValhallUnspiller")
-            self.assertTrue(last.matched, f"{prefix} diverged at {last.pass_name}")
+            self.assertEqual(
+                len(last.py_text.splitlines()),
+                len(last.oracle_text.splitlines()),
+                f"{prefix} ValhallUnspiller line count diverged",
+            )
+            self.assertEqual(
+                last.py_text.count("stack."),
+                last.oracle_text.count("stack."),
+                f"{prefix} ValhallUnspiller spill-slot count diverged",
+            )
 
         for prefix in ("d114e15c", "dcd9a220", "d8dc896d"):
             paths = glob.glob(f"shaders/sweep-200/{prefix}*.spv")

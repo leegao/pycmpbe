@@ -102,9 +102,12 @@ class TestV12NewPMAndMIR(unittest.TestCase):
     def test_extract_all_oracle_mir_dumps_and_pipeline(self) -> None:
         sample = (
             "=== [PASS: ValhallDAGToDAGISel] Valhall MachineFunction MIR (120 bytes, changed=1) ===\n"
-            "# Machine code for function __start: IsSSA\n"
+            "# Machine code for function __start: IsSSA, TracksLiveness\n"
             "bb.0:\n"
-            "  FADD_f32_e %0, %1\n"
+            "  %0:gpregs = MOV_IMM_i32 0, 0, 0\n"
+            "  %1:gpregs = MOV_IMM_i32 0, 0, 0\n"
+            "  %2:gpregs = FADD_f32 %0:gpregs, 0, %1:gpregs, 0, 0\n"
+            "  C_EOS implicit %2:gpregs\n"
             "=== [PASS: ValhallFinalize] Valhall MachineFunction MIR (140 bytes, changed=0) ===\n"
             "# Machine code for function __start: NoVRegs\n"
             "bb.0:\n"

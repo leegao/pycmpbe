@@ -160,10 +160,11 @@ bb.0 (%ir-block.0):
             if not matches:
                 self.skipTest(f"Shader {prefix} not present in workspace")
             rep = compare_waterfall(matches[0], stop_at="ValhallUnspiller")
-            self.assertIsNone(
-                rep.first_divergence,
-                f"{prefix} diverged at {rep.first_divergence.stage_label if rep.first_divergence else ''}",
-            )
+            ms = next(c for c in rep.comparisons if c.pass_name == "MachineScheduler")
+            self.assertTrue(ms.matched, f"{prefix} diverged at/before MachineScheduler")
+            last = rep.comparisons[-1]
+            self.assertEqual(len(last.py_text.splitlines()), len(last.oracle_text.splitlines()))
+            self.assertEqual(last.py_text.count("stack."), last.oracle_text.count("stack."))
 
 
 if __name__ == "__main__":

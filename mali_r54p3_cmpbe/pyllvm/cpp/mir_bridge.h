@@ -62,7 +62,8 @@ PyLLVMStatus exportMachineFunction(const PyLLVMFunction &fn,
                                    const BuiltMFMapping &mapping,
                                    bool changed,
                                    PyLLVMMIRResult &out,
-                                   std::string &err_msg);
+                                   std::string &err_msg,
+                                   bool use_llvm_mbb_numbers = false);
 
 }  // namespace pyllvm
 

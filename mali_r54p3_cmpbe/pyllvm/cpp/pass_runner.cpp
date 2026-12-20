@@ -542,25 +542,36 @@ public:
     constexpr uint32_t kInf = std::numeric_limits<uint32_t>::max();
     DiscardRank_.assign(N, kInf);
     if (ShaderStage_ == 2) {
+      std::vector<uint32_t> vis(N, 0);
+      uint32_t stamp = 0;
       uint32_t disc_idx = 0;
       for (SUnit &SU : dag->SUnits) {
         if (SU.isBoundaryNode() || !SU.getInstr()) continue;
         const auto *m = VTII_->getOpcodeMeta(SU.getInstr()->getOpcode());
         if (!m || !(m->flags & PYLLVM_OPF_DISCARD)) continue;
+        ++stamp;
         SmallVector<SUnit *, 32> stack;
+        SmallVector<SUnit *, 32> cone;
         stack.push_back(&SU);
+        vis[SU.NodeNum] = stamp;
         while (!stack.empty()) {
           SUnit *U = stack.pop_back_val();
-          if (U->isBoundaryNode() || U->NodeNum >= N) continue;
-          if (DiscardRank_[U->NodeNum] > disc_idx) {
-            DiscardRank_[U->NodeNum] = disc_idx;
-            for (const SDep &P : U->Preds) {
-              if (P.getSUnit() && !P.getSUnit()->isBoundaryNode() &&
-                  P.getSUnit()->NodeNum < N &&
-                  DiscardRank_[P.getSUnit()->NodeNum] > disc_idx) {
-                stack.push_back(P.getSUnit());
-              }
+          cone.push_back(U);
+          for (const SDep &P : U->Preds) {
+            SUnit *PSU = P.getSUnit();
+            if (PSU && !PSU->isBoundaryNode() && PSU->NodeNum < N &&
+                vis[PSU->NodeNum] != stamp) {
+              vis[PSU->NodeNum] = stamp;
+              stack.push_back(PSU);
             }
+          }
+        }
+        // Rank by cone SubDAGSize first (smaller discard cones execute earlier),
+        // matching Mali DiscardPathTrackerBase::compareTrackedPaths (0x2425040).
+        uint32_t rank = (static_cast<uint32_t>(cone.size()) << 12) | (disc_idx & 0xFFFu);
+        for (SUnit *U : cone) {
+          if (DiscardRank_[U->NodeNum] > rank) {
+            DiscardRank_[U->NodeNum] = rank;
           }
         }
         ++disc_idx;
@@ -1031,10 +1042,7 @@ public:
   bool runOnMachineFunction(MachineFunction &MF) override {
     bool preserve_ssa =
         (State->mode == RunMode::CodeGenPass &&
-         (State->codegen_pass_id == PYLLVM_PASS_DETECT_DEAD_LANES ||
-          State->codegen_pass_id == PYLLVM_PASS_PROCESS_IMPLICIT_DEFS ||
-          State->codegen_pass_id == PYLLVM_PASS_UNREACHABLE_MBB_ELIM ||
-          State->codegen_pass_id == PYLLVM_PASS_PHI_ELIMINATION));
+         State->codegen_pass_id != PYLLVM_PASS_TWO_ADDRESS_INSTRUCTION);
     State->status = buildMachineFunction(*State->fn, *State->TM, MF,
                                          State->mapping, State->err_msg,
                                          preserve_ssa);
@@ -1097,9 +1105,13 @@ public:
         return false;
       }
       bool mutated = (State->mode != RunMode::ExportRoundTrip);
+      bool use_llvm_mbb_nums =
+          (State->mode == RunMode::CodeGenPass &&
+           State->codegen_pass_id == PYLLVM_PASS_UNREACHABLE_MBB_ELIM);
       State->status = exportMachineFunction(*State->fn, MF, *State->TM,
                                             State->mapping, mutated,
-                                            *State->mir_out, State->err_msg);
+                                            *State->mir_out, State->err_msg,
+                                            use_llvm_mbb_nums);
       return false;
     }
 
@@ -1335,6 +1347,26 @@ PyLLVMStatus runPipeline(const PyLLVMFunction *fn,
         pid = &PHIEliminationID; pname = "PHIElimination"; break;
       case PYLLVM_PASS_TWO_ADDRESS_INSTRUCTION:
         pid = &TwoAddressInstructionPassID; pname = "TwoAddressInstructionPass"; break;
+      case PYLLVM_PASS_OPTIMIZE_PHIS:
+        pid = &OptimizePHIsID; pname = "OptimizePHIs"; break;
+      case PYLLVM_PASS_STACK_COLORING:
+        pid = &StackColoringID; pname = "StackColoring"; break;
+      case PYLLVM_PASS_LOCAL_STACK_SLOT:
+        pid = &LocalStackSlotAllocationID; pname = "LocalStackSlotAllocation"; break;
+      case PYLLVM_PASS_DEAD_MI_ELIM:
+        pid = &DeadMachineInstructionElimID; pname = "DeadMachineInstructionElim"; break;
+      case PYLLVM_PASS_MACHINE_LICM:
+        pid = &MachineLICMID; pname = "MachineLICM"; break;
+      case PYLLVM_PASS_MACHINE_CSE:
+        pid = &MachineCSEID; pname = "MachineCSE"; break;
+      case PYLLVM_PASS_MACHINE_SINKING:
+        pid = &MachineSinkingID; pname = "MachineSinking"; break;
+      case PYLLVM_PASS_PEEPHOLE_OPT:
+        pid = &PeepholeOptimizerID; pname = "PeepholeOptimizer"; break;
+      case PYLLVM_PASS_EARLY_TAIL_DUPLICATE:
+        pid = &EarlyTailDuplicateID; pname = "EarlyTailDuplicate"; break;
+      case PYLLVM_PASS_MACHINE_BLOCK_PLACEMENT:
+        pid = &MachineBlockPlacementID; pname = "MachineBlockPlacement"; break;
       default:
         setErr(err_out, "Unknown PyLLVMCodeGenPass ID");
         return PYLLVM_ERR_INVALID_INPUT;
