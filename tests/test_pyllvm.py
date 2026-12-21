@@ -1418,6 +1418,43 @@ class TestV157MachineSchedulerClosure(unittest.TestCase):
             self.assertLessEqual(diff_lines, 160)  # v162: faithful LLVM-15 tryLocalSplit replaces ad-hoc v159 cluster heuristic
 
 
+
+
+class TestV164SplitKitLocalSubregAndRematEnter(unittest.TestCase):
+    """Checkpoint v164: SplitKit LeaveCopy before FirstIntf, single-MBB RS_Split,
+    subreg-lane trimming, and COPY-chain remat-on-enter."""
+
+    def test_v164_splitkit_cpp_guards(self):
+        with open("mali_r54p3_cmpbe/pyllvm/cpp/valhall_splitkit.cpp") as f:
+            sk = f.read()
+        self.assertIn("findFirstInterferenceInRange", sk)
+        self.assertIn("findExactSubRegForMask", sk)
+        self.assertIn("CanRematEnter", sk)
+        with open("mali_r54p3_cmpbe/pyllvm/cpp/valhall_ragreedy.cpp") as f:
+            ra = f.read()
+        self.assertIn("ChildStage = static_cast<uint8_t>(RS_Split);", ra)
+
+    def test_v164_d9ad37f4_diff_reduction(self):
+        import glob, difflib
+        from mali_r54p3_cmpbe.tools.gap_finder import OracleDumpCache, normalize_mir_body
+        from mali_r54p3_cmpbe.mir_passes.pipeline import run_mir_pipeline
+        spvs = glob.glob("shaders/sweep-200/d9ad37f4*.spv")
+        cache_dir = "/working_dir/c_7aff5da2e3ae8d1b/artifacts/oracle_cache"
+        if not spvs or not os.path.isdir(cache_dir):
+            self.skipTest("d9ad37f4 or warm oracle cache not available")
+        cache = OracleDumpCache(cache_dir)
+        oracle = cache.get_or_run(spvs[0], stage="vertex", emit="all", stop_at="ValhallUnspiller")
+        py_out = run_mir_pipeline(oracle.mir_dumps[0].body, stop_at="ValhallUnspiller")
+        py_text = py_out[0] if isinstance(py_out, tuple) else py_out
+        o_lines = normalize_mir_body(oracle.mir_dumps[-1].body)
+        p_lines = normalize_mir_body(py_text)
+        diff = list(difflib.unified_diff(o_lines, p_lines, n=1))
+        changed = [l for l in diff if (l.startswith("+") or l.startswith("-")) and not l.startswith("+++") and not l.startswith("---")]
+        self.assertLessEqual(len(diff), 45)
+        self.assertLessEqual(len(changed), 20)
+        self.assertIn("  renamable $q26 = LD_PKA_i128 $ur24, 0, $ur8, 0, 0", p_lines)
+
+
 if __name__ == "__main__":
     unittest.main()
 

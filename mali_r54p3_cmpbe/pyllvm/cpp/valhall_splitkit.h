@@ -84,6 +84,13 @@ public:
                             llvm::SlotIndex Start,
                             llvm::SlotIndex End) const;
 
+  /// Returns the earliest SlotIndex in [Start, End) where PhysReg has
+  /// interference (fixed units or assigned vregs overlapping CurLI), or an
+  /// invalid SlotIndex if PhysReg is free across [Start, End).
+  llvm::SlotIndex findFirstInterferenceInRange(llvm::MCRegister PhysReg,
+                                               llvm::SlotIndex Start,
+                                               llvm::SlotIndex End) const;
+
   /// Find the highest-value rematerializable MBB region (either anchored at
   /// DefMBB keeping the original def, or anchored at any use block where the
   /// value is rematerialized once before the first use in AnchorMBB and covers

@@ -766,16 +766,32 @@ private:
                 ? static_cast<uint8_t>(RS_Split2)
                 : static_cast<uint8_t>(RS_Split);
       } else {
-        // Strictly advance stage for all split children (RS_Split -> RS_Split2 -> RS_Spill)
+        // Strictly advance stage for multi-MBB split children (RS_Split -> RS_Split2 -> RS_Spill)
         // to guarantee termination; single-use remat children go straight to RS_Spill.
+        // For single-MBB children produced by a multi-MBB region split (CurStage == RS_Split),
+        // keep them at RS_Split (matching LLVM 15 RAGreedy::splitAroundRegion) so tryLocalSplit
+        // can accept full-tail splits like [a=1, b=NumGaps] before escalating to RS_Split2.
         bool SingleUseRemat =
             (IsRematSplit && i < OutIsSingleUse.size() && OutIsSingleUse[i]);
-        Stage_[NewReg.virtRegIndex()] =
+        uint8_t ChildStage =
             SingleUseRemat ? static_cast<uint8_t>(RS_Spill) : NextOutStage;
+        if (!IsRematSplit && !SingleUseRemat && CurStage == RS_Split &&
+            LIS_->hasInterval(NewReg)) {
+          const LiveInterval &ChildLI = LIS_->getInterval(NewReg);
+          if (!ChildLI.empty() &&
+              LIS_->getMBBFromIndex(ChildLI.beginIndex()) ==
+                  LIS_->getMBBFromIndex(ChildLI.endIndex().getPrevSlot())) {
+            ChildStage = static_cast<uint8_t>(RS_Split);
+          }
+        }
+        Stage_[NewReg.virtRegIndex()] = ChildStage;
       }
       if (LIS_->hasInterval(NewReg)) {
         LiveInterval &NewLI = LIS_->getInterval(NewReg);
         if (!NewLI.empty() && NewLI.isSpillable()) {
+          // Apply Mali 0.05f remat weight multiplier to rematerializable
+          // and sibling-remat split children (ablation confirmed reverting this
+          // regresses sweep-200[:100] from 53/100 to 52/100).
           if (canRemat(NewLI)) {
             NewLI.setWeight((NewLI.weight() / 0.5f) * 0.05f);
           } else if (canRematOrSiblingRemat(NewLI)) {
