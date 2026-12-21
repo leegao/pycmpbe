@@ -415,6 +415,22 @@ def load_lib(so_path: Optional[Path] = None) -> ctypes.CDLL:
     ]
     lib.pyllvm_run_pipeline_35_to_46.restype = ctypes.c_int
 
+    lib.pyllvm_run_regalloc_with_ra_snapshot.argtypes = [
+        ctypes.POINTER(C_PyLLVMFunction),
+        ctypes.POINTER(C_PyLLVMMIRResult),
+        ctypes.POINTER(C_PyLLVMMIRResult),
+        ctypes.POINTER(ctypes.c_void_p),
+    ]
+    lib.pyllvm_run_regalloc_with_ra_snapshot.restype = ctypes.c_int
+
+    lib.pyllvm_run_pipeline_35_to_46_with_ra_snapshot.argtypes = [
+        ctypes.POINTER(C_PyLLVMFunction),
+        ctypes.POINTER(C_PyLLVMMIRResult),
+        ctypes.POINTER(C_PyLLVMMIRResult),
+        ctypes.POINTER(ctypes.c_void_p),
+    ]
+    lib.pyllvm_run_pipeline_35_to_46_with_ra_snapshot.restype = ctypes.c_int
+
     lib.pyllvm_free_sched_result.argtypes = [ctypes.POINTER(C_PyLLVMSchedResult)]
     lib.pyllvm_free_sched_result.restype = None
 

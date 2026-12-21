@@ -20,6 +20,22 @@
 
 namespace pyllvm {
 
+/// Result of ValhallSplitAnalysis::findBestRematRegion.
+struct RematRegionPlan {
+  llvm::MCRegister PhysReg;
+  llvm::MachineBasicBlock *AnchorMBB = nullptr;
+  bool KeepOrigDef = true;
+  llvm::SmallPtrSet<const llvm::MachineBasicBlock *, 16> InRegion;
+};
+
+/// Result of ValhallSplitAnalysis::findBestLocalRematCluster.
+struct LocalRematClusterPlan {
+  llvm::MCRegister PhysReg;
+  unsigned StartUseIdx = 0;
+  unsigned EndUseIdx = 0;
+  bool KeepOrigDef = false;
+};
+
 /// Lightweight split analyzer for ValhallRAGreedyPass.
 ///
 /// Mirrors the core region and local split analysis of LLVM 15's SplitAnalysis
@@ -44,13 +60,18 @@ public:
                             llvm::SlotIndex Start,
                             llvm::SlotIndex End) const;
 
-  /// Find the highest-frequency connected MBB region starting at DefMBB where
-  /// a candidate PhysReg in Order is interference-free for a single-VNI
-  /// rematerializable interval. Requires >=1 use inside and >=1 use outside.
-  bool findBestRematRegion(
-      llvm::ArrayRef<llvm::MCPhysReg> Order,
-      llvm::MCRegister &BestPhys,
-      llvm::SmallPtrSetImpl<const llvm::MachineBasicBlock *> &BestInRegion) const;
+  /// Find the highest-value rematerializable MBB region (either anchored at
+  /// DefMBB keeping the original def, or anchored at any use block where the
+  /// value is rematerialized once before the first use in AnchorMBB and covers
+  /// an upward-closed region of >=2 uses).
+  bool findBestRematRegion(llvm::ArrayRef<llvm::MCPhysReg> Order,
+                           RematRegionPlan &Plan) const;
+
+  /// Find the best single-MBB rematerializable use cluster [StartUseIdx..EndUseIdx]
+  /// covered by a single free PhysReg (either keeping DefMI or rematerializing
+  /// once before StartUseIdx for >=2 uses).
+  bool findBestLocalRematCluster(llvm::ArrayRef<llvm::MCPhysReg> Order,
+                                 LocalRematClusterPlan &Plan) const;
 
   /// Find the longest interference-free prefix [DefSlot, UseSlots[SplitAfter]]
   /// for a single-MBB single-VNI interval with >=2 distinct use instructions.
@@ -97,9 +118,10 @@ private:
 
 /// Lightweight split editor for ValhallRAGreedyPass.
 ///
-/// Materializes rematerialized region splits, intra-block COPY splits, and
-/// non-rematerializable region splits through LLVM 15's LiveRangeEdit and
-/// recomputes exact LiveIntervals and register classes/hints for all new vregs.
+/// Materializes rematerialized region splits, intra-block remat clusters,
+/// intra-block COPY splits, and non-rematerializable region splits through
+/// LLVM 15's LiveRangeEdit and recomputes exact LiveIntervals and register
+/// classes/hints for all new vregs.
 class ValhallSplitEditor {
 public:
   ValhallSplitEditor(const ValhallSplitAnalysis &SA,
@@ -110,11 +132,17 @@ public:
                      const llvm::TargetRegisterInfo &TRI,
                      const llvm::TargetInstrInfo &TII);
 
-  /// Split a rematerializable multi-MBB interval: keep Def + InRegion uses on
-  /// IntvIn, and rematerialize every out-of-region use via LRE.rematerializeAt.
-  bool splitRematRegion(
-      llvm::LiveRangeEdit &LRE,
-      const llvm::SmallPtrSetImpl<const llvm::MachineBasicBlock *> &InRegion);
+  /// Split a rematerializable multi-MBB interval according to Plan.
+  /// Out-of-region uses in the same MBB are grouped into a single remat before
+  /// the first use in that MBB (and marked multi-use via OutIsSingleUse).
+  bool splitRematRegion(llvm::LiveRangeEdit &LRE,
+                        const RematRegionPlan &Plan,
+                        llvm::SmallVectorImpl<bool> &OutIsSingleUse);
+
+  /// Split a single-MBB rematerializable interval according to Plan.
+  bool splitLocalRematCluster(llvm::LiveRangeEdit &LRE,
+                              const LocalRematClusterPlan &Plan,
+                              llvm::SmallVectorImpl<bool> &OutIsSingleUse);
 
   /// Split a single-MBB interval right after LocalUseInstrs[SplitAfterUseIdx]
   /// by inserting `IntvB = COPY IntvA` and partitioning uses across IntvA/IntvB.

@@ -1335,6 +1335,89 @@ class TestV157MachineSchedulerClosure(unittest.TestCase):
         self.assertGreaterEqual(checked, 1)
 
 
+
+    def test_v159_ragreedy_snapshot_frame_objects_and_properties(self) -> None:
+        """v159 Fix 1: RAGreedy snapshot must emit post-RA Frame Objects and TiedOpsRewritten."""
+        from mali_r54p3_cmpbe.mir_passes.post_ra_passes import run_ra_greedy, run_virt_reg_rewriter
+        from mali_r54p3_cmpbe.pyllvm.passes import run_regalloc_llvm15
+
+        # Construct a small synthetic MIR with 34 live gpregs in 32-reg locked mode to force spills.
+        defs = [f"  %{i}:gpregs = LD_ATTR_IMM_CO_f32 $r60, 0, $r61, 0, {i}, 0, 1, 0, 0" for i in range(34)]
+        uses = [f"  %34:gpregs = IADD_u32 %0:gpregs, 0, %1:gpregs, 0, 0"]
+        for i in range(2, 34):
+            uses.append(f"  %{33 + i}:gpregs = IADD_u32 %{32 + i}:gpregs, 0, %{i}:gpregs, 0, 0")
+        sink = "  C_EOS implicit %66:gpregs"
+        mir = (
+            "# Machine code for function __start: NoPHIs, TracksLiveness, TiedOpsRewritten\n"
+            "bb.0 (%ir-block.0):\n"
+            "  liveins: $r60, $r61\n"
+            + "\n".join(defs + uses + [sink])
+            + "\n# End machine code for function __start.\n"
+        )
+        mf_ra, mf_ssc = run_regalloc_llvm15(
+            parse_mir(mir), rp_limit=32, verify=True, return_ra_snapshot=True
+        )
+        ra_txt = format_mir(mf_ra)
+        ssc_txt = format_mir(mf_ssc)
+        self.assertIn("TiedOpsRewritten", ra_txt)
+        self.assertNotIn("NoVRegs", ra_txt)
+        self.assertIn("Frame Objects:", ra_txt)
+        self.assertIn("fi#0:", ra_txt)
+        self.assertIn("NoVRegs", ssc_txt)
+        self.assertIn("Frame Objects:", ssc_txt)
+
+    def test_v159_local_remat_cluster_and_d021cfe3_reduction(self) -> None:
+        """v159 Fix 2: single-MBB remat cluster emits 1 remat for consecutive uses; d021cfe3 <= 85 diff lines."""
+        import difflib
+        import json
+        from pathlib import Path
+        from mali_r54p3_cmpbe.pyllvm.passes import run_regalloc_llvm15
+
+        # Rematerializable LD_PKA_i128 defined at top, high pressure in middle (16 live gp128regs
+        # saturating 32-reg mode), then 3 consecutive uses at bottom after pressure drops.
+        lines = [
+            "# Machine code for function __start: NoPHIs, TracksLiveness, TiedOpsRewritten",
+            "bb.0 (%ir-block.0):",
+            "  liveins: $r60, $r61",
+            "  %0:gp128regs = LD_PKA_i128 $ur10, 0, $ur8, 0, 0",
+        ]
+        # 10 non-remat gp128regs live across the middle (> 8 quad slots in 32-reg mode).
+        for i in range(1, 11):
+            lines.append(
+                f"  %{i}:gp128regs = LD_ATTR_IMM_CO_v4f32 $r60, 0, $r61, 0, {i}, 0, 1, 0, 0"
+            )
+        # Consume the 10 blockers so quad registers become free again.
+        for i in range(1, 11):
+            lines.append(
+                f"  %{100 + i}:gpregs = FADD_f32 %{i}.subreg_0:gp128regs, 0, %{i}.subreg_1:gp128regs, 0, 0"
+            )
+        # Now 3 consecutive uses of %0 (rematerializable) when registers are free!
+        lines.extend([
+            "  %200:gpregs = FADD_f32 %0.subreg_0:gp128regs, 0, %101:gpregs, 0, 0",
+            "  %201:gpregs = FADD_f32 %0.subreg_1:gp128regs, 0, %200:gpregs, 0, 0",
+            "  %202:gpregs = FADD_f32 %0.subreg_2:gp128regs, 0, %201:gpregs, 0, 0",
+            "  C_EOS implicit %202:gpregs, "
+            + ", ".join(f"implicit %{100 + i}:gpregs" for i in range(2, 11)),
+            "# End machine code for function __start.",
+        ])
+        mf_out = run_regalloc_llvm15(parse_mir("\n".join(lines) + "\n"), rp_limit=32, verify=True)
+        out_txt = format_mir(mf_out)
+        # Must rematerialize LD_PKA_i128 at most ONCE for the 3-use cluster (not 3 times).
+        self.assertLessEqual(out_txt.count("LD_PKA_i128"), 1)
+
+        # Also check d021cfe3 regression against cached oracle if present.
+        cache_dir = Path("../artifacts/oracle_cache")
+        spvs = list(Path("shaders/sweep-200").glob("d021cfe3*.spv"))
+        if spvs and cache_dir.exists():
+            from mali_r54p3_cmpbe.cli import compare_waterfall
+            rep = compare_waterfall(str(spvs[0]), stop_at="ValhallUnspiller")
+            vrr = next(c for c in rep.comparisons if "VirtRegRewriter" in c.stage_label)
+            diff_lines = len(list(difflib.unified_diff(
+                vrr.oracle_text.splitlines(), vrr.py_text.splitlines(), lineterm="", n=1
+            )))
+            self.assertLessEqual(diff_lines, 85)
+
+
 if __name__ == "__main__":
     unittest.main()
 

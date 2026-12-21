@@ -667,18 +667,26 @@ private:
     LiveRangeEdit LRE(&VirtReg, NewVRegs, *MF_, *LIS_, VRM_, this, &DeadRemats_);
     bool DidSplit = false;
     bool IsRematSplit = false;
+    SmallVector<bool, 8> OutIsSingleUse;
 
     if (SA_->isInOneMBB()) {
-      MCRegister BestPhys;
-      unsigned SplitAfter = 0;
-      if (SA_->findBestLocalSplit(CandOrder, BestPhys, SplitAfter)) {
-        DidSplit = SE_->splitLocal(LRE, SplitAfter);
+      if (canRemat(VirtReg)) {
+        LocalRematClusterPlan Plan;
+        if (SA_->findBestLocalRematCluster(CandOrder, Plan)) {
+          DidSplit = SE_->splitLocalRematCluster(LRE, Plan, OutIsSingleUse);
+          IsRematSplit = DidSplit;
+        }
+      } else {
+        MCRegister BestPhys;
+        unsigned SplitAfter = 0;
+        if (SA_->findBestLocalSplit(CandOrder, BestPhys, SplitAfter)) {
+          DidSplit = SE_->splitLocal(LRE, SplitAfter);
+        }
       }
     } else if (canRemat(VirtReg)) {
-      MCRegister BestPhys;
-      SmallPtrSet<const MachineBasicBlock *, 16> InRegion;
-      if (SA_->findBestRematRegion(CandOrder, BestPhys, InRegion)) {
-        DidSplit = SE_->splitRematRegion(LRE, InRegion);
+      RematRegionPlan Plan;
+      if (SA_->findBestRematRegion(CandOrder, Plan)) {
+        DidSplit = SE_->splitRematRegion(LRE, Plan, OutIsSingleUse);
         IsRematSplit = DidSplit;
       }
     } else {
@@ -695,13 +703,12 @@ private:
     for (unsigned i = 0; i < LRE.size(); ++i) {
       Register NewReg = LRE.get(i);
       ensureVRegCapacity(NewReg);
-      // First vreg is the in-region/prefix interval (guaranteed interference-free
-      // on BestPhys), so keep it at RS_Assign; remat uses are tiny local
-      // intervals (RS_Assign); complement out-region advances stage to bound
-      // splitting depth.
       // Strictly advance stage for all split children (RS_Split -> RS_Split2 -> RS_Spill)
-      // to guarantee termination; rematerialized single-use children go straight to RS_Spill.
-      Stage_[NewReg.virtRegIndex()] = (IsRematSplit && i > 0) ? static_cast<uint8_t>(RS_Spill) : NextOutStage;
+      // to guarantee termination; single-use remat children go straight to RS_Spill.
+      bool SingleUseRemat =
+          (IsRematSplit && i < OutIsSingleUse.size() && OutIsSingleUse[i]);
+      Stage_[NewReg.virtRegIndex()] =
+          SingleUseRemat ? static_cast<uint8_t>(RS_Spill) : NextOutStage;
       if (LIS_->hasInterval(NewReg)) {
         LiveInterval &NewLI = LIS_->getInterval(NewReg);
         if (!NewLI.empty() && NewLI.isSpillable() && canRemat(NewLI)) {

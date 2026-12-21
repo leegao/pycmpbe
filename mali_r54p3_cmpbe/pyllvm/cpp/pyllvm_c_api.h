@@ -287,6 +287,16 @@ int pyllvm_run_pipeline_35_to_46(const PyLLVMFunction *fn,
                                  PyLLVMMIRResult *out,
                                  char **err_out);
 
+int pyllvm_run_regalloc_with_ra_snapshot(const PyLLVMFunction *fn,
+                                         PyLLVMMIRResult *ra_out,
+                                         PyLLVMMIRResult *out,
+                                         char **err_out);
+
+int pyllvm_run_pipeline_35_to_46_with_ra_snapshot(const PyLLVMFunction *fn,
+                                                  PyLLVMMIRResult *ra_out,
+                                                  PyLLVMMIRResult *out,
+                                                  char **err_out);
+
 void pyllvm_free_sched_result(PyLLVMSchedResult *res);
 void pyllvm_free_live_result(PyLLVMLiveInfoResult *res);
 void pyllvm_free_mir_result(PyLLVMMIRResult *res);

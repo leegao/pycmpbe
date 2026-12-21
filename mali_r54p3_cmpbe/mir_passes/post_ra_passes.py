@@ -5031,18 +5031,20 @@ def run_ra_greedy(
             pre_35_mir is not None
             and os.environ.get("PYCMPBE_USE_PYLLVM_PIPELINE35", "1") != "0"
         ):
-            mf_out = run_pipeline_35_to_46_llvm15(parse_mir(pre_35_mir), verify=verify)
+            mf_ra, mf_out = run_pipeline_35_to_46_llvm15(
+                parse_mir(pre_35_mir), verify=verify, return_ra_snapshot=True
+            )
         else:
-            mf_out = run_regalloc_llvm15(mf, verify=verify)
-        # Emit VirtRegRewriter view (without NoVRegs) on run_virt_reg_rewriter, then
-        # StackSlotColoring view (with NoVRegs) on run_stack_slot_coloring.
-        if "TracksDebugUserValues" not in mf.properties:
-            mf.properties = (
-                f"{mf.properties}, TracksDebugUserValues"
-                if mf.properties
+            mf_ra, mf_out = run_regalloc_llvm15(
+                mf, verify=verify, return_ra_snapshot=True
+            )
+        if "TracksDebugUserValues" not in mf_ra.properties:
+            mf_ra.properties = (
+                f"{mf_ra.properties}, TracksDebugUserValues"
+                if mf_ra.properties
                 else "TracksDebugUserValues"
             )
-        ra_out = format_mir(mf)
+        ra_out = format_mir(mf_ra)
         _RAGREEDY_STATE_CACHE[hash(ra_out)] = ("__PYLLVM_RA__", mf_out)
         return ra_out, True
     h_in = hash(mir_text)

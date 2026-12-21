@@ -7,6 +7,7 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <unordered_map>
 
 using namespace llvm;
 
@@ -44,6 +45,37 @@ void recomputeInterval(LiveIntervals &LIS, Register Reg) {
     LIS.removeInterval(Reg);
   }
   LIS.createAndComputeVirtRegInterval(Reg);
+}
+
+/// Erase a now-dead DefMI and shrink any virtual register operands it read.
+void eraseDeadDefMI(MachineInstr *DefMI, LiveIntervals &LIS) {
+  if (!DefMI || !DefMI->getParent()) return;
+  SmallVector<Register, 4> ReadVRegs;
+  for (const MachineOperand &MO : DefMI->operands()) {
+    if (MO.isReg() && MO.readsReg() && !MO.isUndef() && MO.getReg().isVirtual()) {
+      ReadVRegs.push_back(MO.getReg());
+    }
+  }
+  if (LIS.getSlotIndexes()->hasIndex(*DefMI)) {
+    LIS.RemoveMachineInstrFromMaps(*DefMI);
+  }
+  DefMI->eraseFromParent();
+  for (Register R : ReadVRegs) {
+    if (LIS.hasInterval(R)) {
+      LIS.shrinkToUses(&LIS.getInterval(R));
+    }
+  }
+}
+
+/// Collect all non-debug instructions reading Reg inside MBB in program order.
+void collectUsesInMBB(const MachineBasicBlock &MBB,
+                      Register Reg,
+                      SmallVectorImpl<MachineInstr *> &Out) {
+  for (const MachineInstr &MI : MBB) {
+    if (instrReadsReg(MI, Reg)) {
+      Out.push_back(const_cast<MachineInstr *>(&MI));
+    }
+  }
 }
 
 }  // namespace
@@ -142,80 +174,280 @@ bool ValhallSplitAnalysis::isPhysRegFreeInRange(MCRegister PhysReg,
   return true;
 }
 
-bool ValhallSplitAnalysis::findBestRematRegion(
-    ArrayRef<MCPhysReg> Order,
-    MCRegister &BestPhys,
-    SmallPtrSetImpl<const MachineBasicBlock *> &BestInRegion) const {
-  BestPhys = MCRegister();
-  BestInRegion.clear();
+bool ValhallSplitAnalysis::findBestRematRegion(ArrayRef<MCPhysReg> Order,
+                                               RematRegionPlan &Plan) const {
+  Plan = RematRegionPlan();
 
   if (!CurLI_ || !SingleVNI_ || InOneMBB_ || !DefMBB_) return false;
-  if (UseMBBs_.size() < 2) return false;
+  if (UseMBBs_.empty()) return false;
 
+  // Precompute per-UseMBB use count and [FirstUseSlot, LastUseSlot] in program order.
+  struct MBBUseInfo {
+    unsigned Count = 0;
+    SlotIndex FirstUse;
+    SlotIndex LastUse;
+  };
+  std::unordered_map<const MachineBasicBlock *, MBBUseInfo> UseInfo;
+  unsigned TotalUses = 0;
+  for (const MachineBasicBlock *UMBB : UseMBBs_) {
+    MBBUseInfo Info;
+    for (const MachineInstr &MI : *UMBB) {
+      if (instrReadsReg(MI, CurLI_->reg())) {
+        SlotIndex Idx = LIS_.getInstructionIndex(MI).getRegSlot();
+        if (Info.Count == 0) Info.FirstUse = Idx;
+        Info.LastUse = LIS_.getInstructionIndex(MI).getDeadSlot();
+        ++Info.Count;
+        ++TotalUses;
+      }
+    }
+    if (Info.Count > 0) {
+      UseInfo[UMBB] = Info;
+    }
+  }
+  if (TotalUses < 2) return false;
 
-  uint64_t BestScore = 0;
+  // Precompute block frequencies and live-out flags once.
+  std::unordered_map<const MachineBasicBlock *, uint64_t> BlockFreq;
+  std::unordered_map<const MachineBasicBlock *, bool> LiveOut;
+  for (const MachineBasicBlock *MBB : LiveMBBs_) {
+    BlockFreq[MBB] = MBFI_.getBlockFreq(MBB).getFrequency();
+    SlotIndex SEnd = LIS_.getMBBEndIdx(MBB);
+    LiveOut[MBB] = CurLI_->liveAt(SEnd.getPrevIndex());
+  }
+
+  // Helper: evaluate KeepOrigDef or non-def anchors for a single PhysReg using
+  // cached per-block freedom (O(|LiveMBBs|) matrix queries per PhysReg).
+  auto searchPass = [&](bool KeepOrigDef) {
+    uint64_t BestScore = 0;
+    for (MCPhysReg Cand : Order) {
+      MCRegister PhysReg(Cand);
+
+      if (KeepOrigDef) {
+        SlotIndex DefEnd = LIS_.getMBBEndIdx(DefMBB_);
+        if (!isPhysRegFreeInRange(PhysReg, DefSlot_, DefEnd)) continue;
+
+        SmallPtrSet<const MachineBasicBlock *, 16> Region;
+        SmallVector<const MachineBasicBlock *, 16> Worklist;
+        Region.insert(DefMBB_);
+        Worklist.push_back(DefMBB_);
+        SmallPtrSet<const MachineBasicBlock *, 16> Checked;
+        Checked.insert(DefMBB_);
+
+        while (!Worklist.empty()) {
+          const MachineBasicBlock *MBB = Worklist.pop_back_val();
+          for (const MachineBasicBlock *Succ : MBB->successors()) {
+            if (Checked.count(Succ) || !LiveMBBs_.count(Succ)) continue;
+            Checked.insert(Succ);
+            SlotIndex SStart = LIS_.getMBBStartIdx(Succ);
+            SlotIndex SEnd = LIS_.getMBBEndIdx(Succ);
+            SlotIndex CheckEnd = SEnd;
+            if (!LiveOut[Succ]) {
+              auto UIt = UseInfo.find(Succ);
+              if (UIt != UseInfo.end() && UIt->second.LastUse.isValid()) {
+                CheckEnd = UIt->second.LastUse;
+              }
+            }
+            if (isPhysRegFreeInRange(PhysReg, SStart, CheckEnd)) {
+              Region.insert(Succ);
+              Worklist.push_back(Succ);
+            }
+          }
+        }
+
+        unsigned InUses = 0;
+        unsigned OutUses = 0;
+        uint64_t InFreq = 0;
+        for (const auto &KV : UseInfo) {
+          if (Region.count(KV.first)) {
+            InUses += KV.second.Count;
+            InFreq += BlockFreq[KV.first];
+          } else {
+            OutUses += KV.second.Count;
+          }
+        }
+        if (InUses == 0 || OutUses == 0) continue;
+
+        if (InFreq > BestScore) {
+          BestScore = InFreq;
+          Plan.PhysReg = PhysReg;
+          Plan.AnchorMBB = DefMBB_;
+          Plan.KeepOrigDef = true;
+          Plan.InRegion.clear();
+          Plan.InRegion.insert(Region.begin(), Region.end());
+        }
+        continue;
+      }
+
+      // Non-def-block remat regions: cache per-block freedom ONCE per PhysReg.
+      SmallPtrSet<const MachineBasicBlock *, 16> BlockFree;
+      for (const MachineBasicBlock *MBB : LiveMBBs_) {
+        SlotIndex SStart = LIS_.getMBBStartIdx(MBB);
+        SlotIndex SEnd = LIS_.getMBBEndIdx(MBB);
+        SlotIndex CheckEnd = SEnd;
+        if (!LiveOut[MBB]) {
+          auto UIt = UseInfo.find(MBB);
+          if (UIt != UseInfo.end() && UIt->second.LastUse.isValid()) {
+            CheckEnd = UIt->second.LastUse;
+          }
+        }
+        if (isPhysRegFreeInRange(PhysReg, SStart, CheckEnd)) {
+          BlockFree.insert(MBB);
+        }
+      }
+
+      for (const auto &AnchorKV : UseInfo) {
+        const MachineBasicBlock *AnchorMBB = AnchorKV.first;
+        const MBBUseInfo &AInfo = AnchorKV.second;
+        SlotIndex AnchorEnd = LIS_.getMBBEndIdx(AnchorMBB);
+
+        SmallPtrSet<const MachineBasicBlock *, 16> Region;
+        Region.insert(AnchorMBB);
+
+        bool AnchorFreeToEnd =
+            BlockFree.count(AnchorMBB) ||
+            isPhysRegFreeInRange(PhysReg, AInfo.FirstUse, AnchorEnd);
+        if (AnchorFreeToEnd) {
+          // BFS forward adding successors whose CFG predecessors are all in Region.
+          SmallVector<const MachineBasicBlock *, 16> Worklist;
+          Worklist.push_back(AnchorMBB);
+          while (!Worklist.empty()) {
+            const MachineBasicBlock *MBB = Worklist.pop_back_val();
+            for (const MachineBasicBlock *Succ : MBB->successors()) {
+              if (Region.count(Succ) || !BlockFree.count(Succ)) continue;
+              bool AllPredsIn = true;
+              for (const MachineBasicBlock *Pred : Succ->predecessors()) {
+                if (!Region.count(Pred)) {
+                  AllPredsIn = false;
+                  break;
+                }
+              }
+              if (AllPredsIn) {
+                Region.insert(Succ);
+                Worklist.push_back(Succ);
+              }
+            }
+          }
+        } else {
+          if (AInfo.Count < 2 ||
+              !isPhysRegFreeInRange(PhysReg, AInfo.FirstUse, AInfo.LastUse)) {
+            continue;
+          }
+        }
+
+        unsigned InUses = 0;
+        uint64_t InFreq = 0;
+        for (const auto &KV : UseInfo) {
+          if (Region.count(KV.first)) {
+            InUses += KV.second.Count;
+            InFreq += BlockFreq[KV.first] * KV.second.Count;
+          }
+        }
+        if (InUses < 2) continue;
+        uint64_t RematCost = BlockFreq[AnchorMBB];
+        if (InFreq <= RematCost) continue;
+        InFreq -= RematCost;
+
+        if (InFreq > BestScore) {
+          BestScore = InFreq;
+          Plan.PhysReg = PhysReg;
+          Plan.AnchorMBB = const_cast<MachineBasicBlock *>(AnchorMBB);
+          Plan.KeepOrigDef = false;
+          Plan.InRegion.clear();
+          Plan.InRegion.insert(Region.begin(), Region.end());
+        }
+      }
+    }
+  };
+
+  // 1. Prefer a region anchored at DefMBB keeping original DefMI.
+  searchPass(/*KeepOrigDef=*/true);
+  if (Plan.PhysReg.isValid()) return true;
+
+  // 2. Otherwise search non-def-block remat regions anchored at any use MBB.
+  searchPass(/*KeepOrigDef=*/false);
+  return Plan.PhysReg.isValid();
+}
+
+bool ValhallSplitAnalysis::findBestLocalRematCluster(
+    ArrayRef<MCPhysReg> Order,
+    LocalRematClusterPlan &Plan) const {
+  Plan = LocalRematClusterPlan();
+
+  if (!CurLI_ || !SingleVNI_ || !InOneMBB_ || !DefMBB_) return false;
+  const unsigned NumUses = LocalUseInstrs_.size();
+  if (NumUses < 2) return false;
+
+  SmallVector<SlotIndex, 16> UseStartSlots;
+  SmallVector<SlotIndex, 16> UseEndSlots;
+  UseStartSlots.reserve(NumUses);
+  UseEndSlots.reserve(NumUses);
+  for (MachineInstr *MI : LocalUseInstrs_) {
+    SlotIndex Idx = LIS_.getInstructionIndex(*MI);
+    UseStartSlots.push_back(Idx.getRegSlot());
+    UseEndSlots.push_back(Idx.getDeadSlot());
+  }
+
+  // O(|Order| * NumUses) linear scan for both KeepOrigDef prefix and
+  // remat cluster [a..b] (b > a).
+  unsigned BestSavings = 0;
 
   for (MCPhysReg Cand : Order) {
     MCRegister PhysReg(Cand);
-    // Check if DefMBB is free from DefSlot to end of DefMBB.
-    SlotIndex DefEnd = LIS_.getMBBEndIdx(DefMBB_);
-    if (!isPhysRegFreeInRange(PhysReg, DefSlot_, DefEnd)) continue;
 
-    // Grow connected region from DefMBB along CFG successors inside LiveMBBs_.
-    SmallPtrSet<const MachineBasicBlock *, 16> Region;
-    SmallVector<const MachineBasicBlock *, 16> Worklist;
-    Region.insert(DefMBB_);
-    Worklist.push_back(DefMBB_);
-
-    while (!Worklist.empty()) {
-      const MachineBasicBlock *MBB = Worklist.pop_back_val();
-      for (const MachineBasicBlock *Succ : MBB->successors()) {
-        if (Region.count(Succ) || !LiveMBBs_.count(Succ)) continue;
-        SlotIndex SStart = LIS_.getMBBStartIdx(Succ);
-        SlotIndex SEnd = LIS_.getMBBEndIdx(Succ);
-        // If Succ is live-out for CurLI_, require the whole block to be free;
-        // otherwise require up to the last use in Succ to be free.
-        SlotIndex CheckEnd = SEnd;
-        if (!CurLI_->liveAt(SEnd.getPrevIndex())) {
-          SlotIndex LastUse = SStart;
-          for (const MachineInstr &MI : *Succ) {
-            if (instrReadsReg(MI, CurLI_->reg())) {
-              SlotIndex Idx = LIS_.getInstructionIndex(MI).getRegSlot();
-              if (LastUse < Idx) LastUse = Idx;
-            }
-          }
-          CheckEnd = LastUse;
-        }
-        if (isPhysRegFreeInRange(PhysReg, SStart, CheckEnd)) {
-          Region.insert(Succ);
-          Worklist.push_back(Succ);
-        }
-      }
-    }
-
-    // Must cover at least 1 use block and leave at least 1 use block outside.
-    unsigned InUses = 0;
-    unsigned OutUses = 0;
-    uint64_t InFreq = 0;
-    for (const MachineBasicBlock *UMBB : UseMBBs_) {
-      if (Region.count(UMBB)) {
-        ++InUses;
-        InFreq += MBFI_.getBlockFreq(UMBB).getFrequency();
+    // 1. Check KeepOrigDef prefix [DefSlot_, UseEndSlots[b]] via incremental gaps.
+    int MaxPrefix = -1;
+    SlotIndex PrevEnd = DefSlot_;
+    for (unsigned b = 0; b + 1 < NumUses; ++b) {
+      if (PrevEnd < UseEndSlots[b] &&
+          isPhysRegFreeInRange(PhysReg, PrevEnd, UseEndSlots[b])) {
+        MaxPrefix = static_cast<int>(b);
+        PrevEnd = UseEndSlots[b];
       } else {
-        ++OutUses;
+        break;
       }
     }
-    if (InUses == 0 || OutUses == 0) continue;
+    if (MaxPrefix >= 0) {
+      unsigned Savings = static_cast<unsigned>(MaxPrefix + 1);
+      if (Savings > BestSavings) {
+        BestSavings = Savings;
+        Plan.PhysReg = PhysReg;
+        Plan.StartUseIdx = 0;
+        Plan.EndUseIdx = static_cast<unsigned>(MaxPrefix);
+        Plan.KeepOrigDef = true;
+      }
+    }
 
-    if (InFreq > BestScore) {
-      BestScore = InFreq;
-      BestPhys = PhysReg;
-      BestInRegion.clear();
-      BestInRegion.insert(Region.begin(), Region.end());
+    // 2. Linear-scan maximal contiguous free use cluster [RunStart..i].
+    unsigned RunStart = 0;
+    bool InRun = false;
+    for (unsigned i = 0; i < NumUses; ++i) {
+      if (!InRun) {
+        if (isPhysRegFreeInRange(PhysReg, UseStartSlots[i], UseEndSlots[i])) {
+          RunStart = i;
+          InRun = true;
+        }
+      } else {
+        // Extend run from i-1 to i if [UseEndSlots[i-1], UseEndSlots[i]] is free.
+        if (isPhysRegFreeInRange(PhysReg, UseEndSlots[i - 1], UseEndSlots[i])) {
+          unsigned Savings = i - RunStart;
+          if (Savings > BestSavings) {
+            BestSavings = Savings;
+            Plan.PhysReg = PhysReg;
+            Plan.StartUseIdx = RunStart;
+            Plan.EndUseIdx = i;
+            Plan.KeepOrigDef = false;
+          }
+        } else if (isPhysRegFreeInRange(PhysReg, UseStartSlots[i], UseEndSlots[i])) {
+          RunStart = i;
+          InRun = true;
+        } else {
+          InRun = false;
+        }
+      }
     }
   }
 
-  return BestPhys.isValid();
+  return Plan.PhysReg.isValid();
 }
 
 bool ValhallSplitAnalysis::findBestLocalSplit(ArrayRef<MCPhysReg> Order,
@@ -233,7 +465,7 @@ bool ValhallSplitAnalysis::findBestLocalSplit(ArrayRef<MCPhysReg> Order,
   for (MCPhysReg Cand : Order) {
     MCRegister PhysReg(Cand);
     // Find the largest use index b in [0, NumUses - 2] such that PhysReg is
-    // free over [DefSlot_, UseSlot(b).getRegSlot()].
+    // free over [DefSlot_, UseSlot(b).getDeadSlot()].
     int MaxB = -1;
     for (unsigned i = 0; i + 1 < NumUses; ++i) {
       SlotIndex EndIdx = LIS_.getInstructionIndex(*LocalUseInstrs_[i]).getDeadSlot();
@@ -285,7 +517,6 @@ bool ValhallSplitAnalysis::findBestNonRematRegion(
       Progress = false;
       for (const MachineBasicBlock *MBB : LiveMBBs_) {
         if (Region.count(MBB) || MBB == DefMBB_) continue;
-        // Require all live-out predecessors of MBB to be in Region.
         bool AllPredsIn = true;
         bool HasLivePred = false;
         for (const MachineBasicBlock *Pred : MBB->predecessors()) {
@@ -346,7 +577,6 @@ bool ValhallSplitAnalysis::findBestNonRematRegion(
     }
     if (InUses == 0 || OutUses == 0) continue;
 
-    // Require strict positive net frequency gain (in-region uses beat copies).
     int64_t NetGain = static_cast<int64_t>(InFreq) - static_cast<int64_t>(ExitFreq);
     if (NetGain > BestNetGain) {
       BestNetGain = NetGain;
@@ -382,9 +612,11 @@ ValhallSplitEditor::ValhallSplitEditor(const ValhallSplitAnalysis &SA,
 
 bool ValhallSplitEditor::splitRematRegion(
     LiveRangeEdit &LRE,
-    const SmallPtrSetImpl<const MachineBasicBlock *> &InRegion) {
+    const RematRegionPlan &Plan,
+    SmallVectorImpl<bool> &OutIsSingleUse) {
+  OutIsSingleUse.clear();
   const LiveInterval *CurLI = SA_.getCurLI();
-  if (!CurLI || !SA_.isSingleVNI()) return false;
+  if (!CurLI || !SA_.isSingleVNI() || !Plan.AnchorMBB) return false;
   if (!LRE.anyRematerializable()) return false;
 
   Register OrigReg = CurLI->reg();
@@ -392,49 +624,188 @@ bool ValhallSplitEditor::splitRematRegion(
   MachineInstr *DefMI = LIS_.getInstructionFromIndex(VNI->def);
   if (!DefMI) return false;
 
-  // Verify every out-of-region use can be rematerialized before mutating IR.
+  // Partition uses into InRegion and per-MBB OutUse groups (in program order).
   SmallVector<MachineInstr *, 8> InUses;
-  SmallVector<MachineInstr *, 8> OutUses;
-  for (MachineInstr &UseMI : MRI_.use_nodbg_instructions(OrigReg)) {
-    if (InRegion.count(UseMI.getParent())) {
-      InUses.push_back(&UseMI);
+  SmallVector<MachineBasicBlock *, 8> OutMBBOrder;
+  std::unordered_map<MachineBasicBlock *, SmallVector<MachineInstr *, 4>> OutByMBB;
+  MachineInstr *AnchorFirstUse = nullptr;
+
+  for (MachineBasicBlock &MBB : MF_) {
+    SmallVector<MachineInstr *, 4> MBBUses;
+    collectUsesInMBB(MBB, OrigReg, MBBUses);
+    if (MBBUses.empty()) continue;
+    if (Plan.InRegion.count(&MBB)) {
+      if (&MBB == Plan.AnchorMBB) {
+        AnchorFirstUse = MBBUses.front();
+      }
+      InUses.append(MBBUses.begin(), MBBUses.end());
     } else {
-      OutUses.push_back(&UseMI);
+      OutMBBOrder.push_back(&MBB);
+      OutByMBB[&MBB] = std::move(MBBUses);
     }
   }
-  if (InUses.empty() || OutUses.empty()) return false;
+  if (InUses.empty()) return false;
+  if (Plan.KeepOrigDef && OutMBBOrder.empty()) return false;
+  if (!Plan.KeepOrigDef && !AnchorFirstUse) return false;
 
-  SmallVector<LiveRangeEdit::Remat, 8> Remats;
-  Remats.reserve(OutUses.size());
-  for (MachineInstr *UseMI : OutUses) {
-    SlotIndex UseIdx = LIS_.getInstructionIndex(*UseMI).getRegSlot(false);
+  // Verify every needed rematerialization point BEFORE mutating IR.
+  LiveRangeEdit::Remat AnchorRM(VNI);
+  AnchorRM.OrigMI = DefMI;
+  if (!Plan.KeepOrigDef) {
+    SlotIndex AnchorIdx = LIS_.getInstructionIndex(*AnchorFirstUse).getRegSlot(false);
+    if (!LRE.canRematerializeAt(AnchorRM, VNI, AnchorIdx, /*cheapAsAMove=*/false)) {
+      return false;
+    }
+  }
+
+  SmallVector<LiveRangeEdit::Remat, 8> OutRemats;
+  OutRemats.reserve(OutMBBOrder.size());
+  for (MachineBasicBlock *OMBB : OutMBBOrder) {
+    MachineInstr *FirstUseMI = OutByMBB[OMBB].front();
+    SlotIndex UseIdx = LIS_.getInstructionIndex(*FirstUseMI).getRegSlot(false);
     LiveRangeEdit::Remat RM(VNI);
     RM.OrigMI = DefMI;
     if (!LRE.canRematerializeAt(RM, VNI, UseIdx, /*cheapAsAMove=*/false)) {
       return false;
     }
-    Remats.push_back(RM);
+    OutRemats.push_back(RM);
   }
 
-  // Create IntvIn for original def + in-region uses.
+  // 1. Materialize IntvIn for InRegion.
   Register IntvIn = MRI_.createVirtualRegister(MRI_.getRegClass(OrigReg));
-  rewriteOperandsOnInstr(*DefMI, OrigReg, IntvIn);
+  OutIsSingleUse.push_back(false);
+  if (Plan.KeepOrigDef) {
+    rewriteOperandsOnInstr(*DefMI, OrigReg, IntvIn);
+  } else {
+    LRE.rematerializeAt(*Plan.AnchorMBB, AnchorFirstUse->getIterator(), IntvIn,
+                        AnchorRM, TRI_, /*Late=*/false);
+  }
   for (MachineInstr *UseMI : InUses) {
     rewriteOperandsOnInstr(*UseMI, OrigReg, IntvIn);
   }
 
-  // Rematerialize each out-of-region use into its own short-lived vreg.
-  for (size_t i = 0; i < OutUses.size(); ++i) {
-    MachineInstr *UseMI = OutUses[i];
-    MachineBasicBlock *UseMBB = UseMI->getParent();
+  // 2. Materialize one remat per out-of-region MBB (inserted before its first use).
+  for (size_t i = 0; i < OutMBBOrder.size(); ++i) {
+    MachineBasicBlock *OMBB = OutMBBOrder[i];
+    auto &MBBUses = OutByMBB[OMBB];
     Register RematReg = MRI_.createVirtualRegister(MRI_.getRegClass(OrigReg));
-    LRE.rematerializeAt(*UseMBB, UseMI->getIterator(), RematReg, Remats[i], TRI_,
-                        /*Late=*/false);
-    rewriteOperandsOnInstr(*UseMI, OrigReg, RematReg);
+    OutIsSingleUse.push_back(MBBUses.size() == 1);
+    LRE.rematerializeAt(*OMBB, MBBUses.front()->getIterator(), RematReg,
+                        OutRemats[i], TRI_, /*Late=*/false);
+    for (MachineInstr *UseMI : MBBUses) {
+      rewriteOperandsOnInstr(*UseMI, OrigReg, RematReg);
+    }
     recomputeInterval(LIS_, RematReg);
   }
 
   recomputeInterval(LIS_, IntvIn);
+
+  // If we did not keep DefMI, erase the now-dead original def.
+  if (!Plan.KeepOrigDef && MRI_.use_nodbg_empty(OrigReg)) {
+    eraseDeadDefMI(DefMI, LIS_);
+  }
+
+  LRE.calculateRegClassAndHint(MF_, VRAI_);
+
+  if (MRI_.reg_nodbg_empty(OrigReg)) {
+    const_cast<LiveInterval *>(CurLI)->clear();
+  }
+  return true;
+}
+
+bool ValhallSplitEditor::splitLocalRematCluster(
+    LiveRangeEdit &LRE,
+    const LocalRematClusterPlan &Plan,
+    SmallVectorImpl<bool> &OutIsSingleUse) {
+  OutIsSingleUse.clear();
+  const LiveInterval *CurLI = SA_.getCurLI();
+  if (!CurLI || !SA_.isSingleVNI() || !SA_.isInOneMBB()) return false;
+  if (!LRE.anyRematerializable()) return false;
+
+  ArrayRef<MachineInstr *> Uses = SA_.getLocalUseInstrs();
+  const unsigned NumUses = Uses.size();
+  if (NumUses < 2 || Plan.EndUseIdx >= NumUses || Plan.StartUseIdx > Plan.EndUseIdx) {
+    return false;
+  }
+  if (Plan.KeepOrigDef && Plan.EndUseIdx + 1 >= NumUses) return false;
+  if (!Plan.KeepOrigDef && Plan.StartUseIdx == Plan.EndUseIdx) return false;
+
+  Register OrigReg = CurLI->reg();
+  VNInfo *VNI = const_cast<LiveInterval *>(CurLI)->getValNumInfo(0);
+  MachineInstr *DefMI = LIS_.getInstructionFromIndex(VNI->def);
+  if (!DefMI) return false;
+  MachineBasicBlock *MBB = DefMI->getParent();
+  if (!MBB) return false;
+
+  // Verify remat legality at cluster start (if !KeepOrigDef) and post-cluster
+  // tail (if EndUseIdx + 1 < NumUses) BEFORE mutating IR.
+  LiveRangeEdit::Remat ClusterRM(VNI);
+  ClusterRM.OrigMI = DefMI;
+  if (!Plan.KeepOrigDef) {
+    SlotIndex Idx = LIS_.getInstructionIndex(*Uses[Plan.StartUseIdx]).getRegSlot(false);
+    if (!LRE.canRematerializeAt(ClusterRM, VNI, Idx, /*cheapAsAMove=*/false)) {
+      return false;
+    }
+  }
+
+  const bool HasPost = (Plan.EndUseIdx + 1 < NumUses);
+  LiveRangeEdit::Remat PostRM(VNI);
+  PostRM.OrigMI = DefMI;
+  if (HasPost) {
+    SlotIndex Idx = LIS_.getInstructionIndex(*Uses[Plan.EndUseIdx + 1]).getRegSlot(false);
+    if (!LRE.canRematerializeAt(PostRM, VNI, Idx, /*cheapAsAMove=*/false)) {
+      return false;
+    }
+  }
+
+  const bool HasPre = (!Plan.KeepOrigDef && Plan.StartUseIdx > 0);
+  const TargetRegisterClass *RC = MRI_.getRegClass(OrigReg);
+
+  // 1. Cluster interval [StartUseIdx..EndUseIdx].
+  Register IntvCluster = MRI_.createVirtualRegister(RC);
+  OutIsSingleUse.push_back(false);
+  if (Plan.KeepOrigDef) {
+    rewriteOperandsOnInstr(*DefMI, OrigReg, IntvCluster);
+  } else {
+    LRE.rematerializeAt(*MBB, Uses[Plan.StartUseIdx]->getIterator(), IntvCluster,
+                        ClusterRM, TRI_, /*Late=*/false);
+  }
+  for (unsigned i = Plan.StartUseIdx; i <= Plan.EndUseIdx; ++i) {
+    rewriteOperandsOnInstr(*Uses[i], OrigReg, IntvCluster);
+  }
+
+  // 2. Pre-cluster uses [0..StartUseIdx-1] (kept on original DefMI).
+  Register IntvPre;
+  if (HasPre) {
+    IntvPre = MRI_.createVirtualRegister(RC);
+    OutIsSingleUse.push_back(Plan.StartUseIdx == 1);
+    rewriteOperandsOnInstr(*DefMI, OrigReg, IntvPre);
+    for (unsigned i = 0; i < Plan.StartUseIdx; ++i) {
+      rewriteOperandsOnInstr(*Uses[i], OrigReg, IntvPre);
+    }
+  }
+
+  // 3. Post-cluster uses [EndUseIdx+1..NumUses-1] (single remat before first tail use).
+  Register IntvPost;
+  if (HasPost) {
+    const unsigned TailCount = NumUses - (Plan.EndUseIdx + 1);
+    IntvPost = MRI_.createVirtualRegister(RC);
+    OutIsSingleUse.push_back(TailCount == 1);
+    LRE.rematerializeAt(*MBB, Uses[Plan.EndUseIdx + 1]->getIterator(), IntvPost,
+                        PostRM, TRI_, /*Late=*/false);
+    for (unsigned i = Plan.EndUseIdx + 1; i < NumUses; ++i) {
+      rewriteOperandsOnInstr(*Uses[i], OrigReg, IntvPost);
+    }
+  }
+
+  recomputeInterval(LIS_, IntvCluster);
+  if (IntvPre.isValid()) recomputeInterval(LIS_, IntvPre);
+  if (IntvPost.isValid()) recomputeInterval(LIS_, IntvPost);
+
+  if (!Plan.KeepOrigDef && !HasPre && MRI_.use_nodbg_empty(OrigReg)) {
+    eraseDeadDefMI(DefMI, LIS_);
+  }
+
   LRE.calculateRegClassAndHint(MF_, VRAI_);
 
   if (MRI_.reg_nodbg_empty(OrigReg)) {

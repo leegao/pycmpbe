@@ -201,56 +201,96 @@ def run_rename_independent_subregs_llvm15(
         lib.pyllvm_free_mir_result(ctypes.byref(res))
 
 
-def run_regalloc_llvm15(
-    mf: MachineFunction, *, verify: bool = False, rp_limit: int = 128
-) -> MachineFunction:
-    """Run upstream LLVM 15 RAGreedy + VirtRegRewriter + StackSlotColoring on ``mf``."""
-    lib = load_lib()
-    encoded = encode_machine_function(mf, rp_limit=rp_limit, verify=verify)
-    res = C_PyLLVMMIRResult()
-    err = ctypes.c_void_p(0)
-    try:
-        rc = lib.pyllvm_run_regalloc(
-            ctypes.byref(encoded.c_func), ctypes.byref(res), ctypes.byref(err)
-        )
-        if rc != PYLLVM_OK:
-            raise PyLLVMError(rc, _consume_err(lib, err))
-        mf_out = decode_machine_function(mf, encoded, res)
-        # VirtRegRewriter strips virtual-register bindings (` in %N`) from Function Live Ins.
-        if mf_out.live_ins:
-            mf_out.live_ins = [
-                (li[0], None) if isinstance(li, tuple) else (li.split(" in ", 1)[0].strip() if " in " in li else li)
-                for li in mf_out.live_ins
-            ]
-        # LLVM TableGen assigns MCRegister IDs in alphabetical-prefix, numeric-index
-        # order (e.g., $h123 < $q2 < $r7 < $r60), so sortUniqueLiveIns sorts naturally.
-        def _livein_sort_key(entry: str) -> tuple[str, int, str]:
-            name = entry.split(":", 1)[0].lstrip("$")
-            i = 0
-            while i < len(name) and not name[i].isdigit():
-                i += 1
-            pfx = name[:i]
-            num = int(name[i:]) if i < len(name) and name[i:].isdigit() else -1
-            return (pfx, num, name)
+def _livein_sort_key(entry: str) -> tuple[str, int, str]:
+    name = entry.split(":", 1)[0].lstrip("$")
+    i = 0
+    while i < len(name) and not name[i].isdigit():
+        i += 1
+    pfx = name[:i]
+    num = int(name[i:]) if i < len(name) and name[i:].isdigit() else -1
+    return (pfx, num, name)
 
+
+def _normalize_ra_snapshot_mf(mf_ra: MachineFunction) -> None:
+    props = [p.strip() for p in mf_ra.properties.split(",") if p.strip()]
+    props = [p for p in props if p not in ("IsSSA", "NoVRegs")]
+    if "NoPHIs" not in props:
+        props.insert(0, "NoPHIs")
+    if "TracksLiveness" not in props:
+        props.append("TracksLiveness")
+    if "TiedOpsRewritten" not in props:
+        props.append("TiedOpsRewritten")
+    if "TracksDebugUserValues" not in props:
+        props.append("TracksDebugUserValues")
+    mf_ra.properties = ", ".join(props)
+
+
+def _normalize_post_ssc_mf(mf_out: MachineFunction, *, sort_liveins: bool = False) -> None:
+    if sort_liveins:
         for bb in mf_out.blocks:
             if bb.liveins:
                 bb.liveins = sorted(bb.liveins, key=_livein_sort_key)
-        # VirtRegRewriter adds TracksDebugUserValues and StackSlotColoring finalizes NoVRegs.
-        props = [prop.strip() for prop in mf_out.properties.split(",") if prop.strip()]
-        if "NoVRegs" not in props:
-            if "TracksLiveness" in props:
-                props.insert(props.index("TracksLiveness") + 1, "NoVRegs")
-            else:
-                props.append("NoVRegs")
-        if "TiedOpsRewritten" not in props:
-            props.append("TiedOpsRewritten")
-        if "TracksDebugUserValues" not in props:
-            props.append("TracksDebugUserValues")
-        mf_out.properties = ", ".join(props)
-        mf_out.live_ins = [(li[0], None) if isinstance(li, tuple) else re.sub(r"\s+in\s+%\d+$", "", li) for li in mf_out.live_ins]
+    props = [p.strip() for p in mf_out.properties.split(",") if p.strip()]
+    props = [p for p in props if p != "IsSSA"]
+    if "NoPHIs" not in props:
+        props.insert(0, "NoPHIs")
+    if "NoVRegs" not in props:
+        if "TracksLiveness" in props:
+            props.insert(props.index("TracksLiveness") + 1, "NoVRegs")
+        else:
+            props.append("NoVRegs")
+    if "TiedOpsRewritten" not in props:
+        props.append("TiedOpsRewritten")
+    if "TracksDebugUserValues" not in props:
+        props.append("TracksDebugUserValues")
+    mf_out.properties = ", ".join(props)
+    if mf_out.live_ins:
+        mf_out.live_ins = [
+            (li[0], None) if isinstance(li, tuple) else re.sub(r"\s+in\s+%\d+$", "", li)
+            for li in mf_out.live_ins
+        ]
+
+
+def run_regalloc_llvm15(
+    mf: MachineFunction,
+    *,
+    verify: bool = False,
+    rp_limit: int = 128,
+    return_ra_snapshot: bool = False,
+):
+    """Run upstream LLVM 15 RAGreedy + VirtRegRewriter + StackSlotColoring on ``mf``.
+
+    When ``return_ra_snapshot`` is True, returns ``(mf_after_ra, mf_after_ssc)``.
+    """
+    lib = load_lib()
+    encoded = encode_machine_function(mf, rp_limit=rp_limit, verify=verify)
+    ra_res = C_PyLLVMMIRResult()
+    res = C_PyLLVMMIRResult()
+    err = ctypes.c_void_p(0)
+    try:
+        if return_ra_snapshot:
+            rc = lib.pyllvm_run_regalloc_with_ra_snapshot(
+                ctypes.byref(encoded.c_func),
+                ctypes.byref(ra_res),
+                ctypes.byref(res),
+                ctypes.byref(err),
+            )
+        else:
+            rc = lib.pyllvm_run_regalloc(
+                ctypes.byref(encoded.c_func), ctypes.byref(res), ctypes.byref(err)
+            )
+        if rc != PYLLVM_OK:
+            raise PyLLVMError(rc, _consume_err(lib, err))
+        mf_out = decode_machine_function(mf, encoded, res)
+        _normalize_post_ssc_mf(mf_out, sort_liveins=True)
+        if return_ra_snapshot:
+            mf_ra = decode_machine_function(mf, encoded, ra_res)
+            _normalize_ra_snapshot_mf(mf_ra)
+            return mf_ra, mf_out
         return mf_out
     finally:
+        if return_ra_snapshot:
+            lib.pyllvm_free_mir_result(ctypes.byref(ra_res))
         lib.pyllvm_free_mir_result(ctypes.byref(res))
 
 
@@ -383,43 +423,64 @@ def run_pipeline_35_to_46_llvm15(
     *,
     rp_limit: int = 0,
     verify: bool = False,
-) -> MachineFunction:
+    return_ra_snapshot: bool = False,
+):
     """Run passes #35 (DetectDeadLanes) through #46 (StackSlotColoring) in a single
     LLVM 15 `legacy::PassManager` without per-pass FFI round-trips.
 
     Input `mf` must be SSA MIR (the state immediately before `DetectDeadLanes`).
-    Returns the post-`StackSlotColoring` `MachineFunction` with physical registers.
+    Returns the post-`StackSlotColoring` `MachineFunction` with physical registers,
+    or ``(mf_after_ra, mf_after_ssc)`` when ``return_ra_snapshot`` is True.
     """
     lib = load_lib()
-    encoded = encode_machine_function(
-        mf, rp_limit=rp_limit, verify=verify
-    )
+    encoded = encode_machine_function(mf, rp_limit=rp_limit, verify=verify)
+    ra_res = C_PyLLVMMIRResult()
     res = C_PyLLVMMIRResult()
     err = ctypes.c_void_p(0)
     try:
-        rc = lib.pyllvm_run_pipeline_35_to_46(
-            ctypes.byref(encoded.c_func),
-            ctypes.byref(res),
-            ctypes.byref(err),
-        )
+        if return_ra_snapshot:
+            rc = lib.pyllvm_run_pipeline_35_to_46_with_ra_snapshot(
+                ctypes.byref(encoded.c_func),
+                ctypes.byref(ra_res),
+                ctypes.byref(res),
+                ctypes.byref(err),
+            )
+        else:
+            rc = lib.pyllvm_run_pipeline_35_to_46(
+                ctypes.byref(encoded.c_func),
+                ctypes.byref(res),
+                ctypes.byref(err),
+            )
         if rc != PYLLVM_OK:
             raise PyLLVMError(rc, _consume_err(lib, err))
         mf_out = decode_machine_function(mf, encoded, res)
-        props = [p.strip() for p in mf_out.properties.split(",") if p.strip()]
-        props = [p for p in props if p != "IsSSA"]
-        if "NoPHIs" not in props:
-            props.insert(0, "NoPHIs")
-        if "NoVRegs" not in props:
-            if "TracksLiveness" in props:
-                props.insert(props.index("TracksLiveness") + 1, "NoVRegs")
-            else:
-                props.append("NoVRegs")
-        if "TiedOpsRewritten" not in props:
-            props.append("TiedOpsRewritten")
-        if "TracksDebugUserValues" not in props:
-            props.append("TracksDebugUserValues")
-        mf_out.properties = ", ".join(props)
-        mf_out.live_ins = [(li[0], None) if isinstance(li, tuple) else re.sub(r"\s+in\s+%\d+$", "", li) for li in mf_out.live_ins]
+        _normalize_post_ssc_mf(mf_out, sort_liveins=False)
+        if return_ra_snapshot:
+            mf_ra = decode_machine_function(mf, encoded, ra_res)
+            _normalize_ra_snapshot_mf(mf_ra)
+            return mf_ra, mf_out
         return mf_out
     finally:
+        if return_ra_snapshot:
+            lib.pyllvm_free_mir_result(ctypes.byref(ra_res))
         lib.pyllvm_free_mir_result(ctypes.byref(res))
+
+
+def run_regalloc_with_ra_snapshot_llvm15(
+    mf: MachineFunction,
+    *,
+    rp_limit: int = 128,
+    verify: bool = False,
+) -> tuple[MachineFunction, MachineFunction]:
+    """Run ValhallRAGreedy -> VirtRegRewriter -> StackSlotColoring, returning (mf_after_ra, mf_after_ssc)."""
+    return run_regalloc_llvm15(mf, verify=verify, rp_limit=rp_limit, return_ra_snapshot=True)
+
+
+def run_pipeline_35_to_46_with_ra_snapshot_llvm15(
+    mf: MachineFunction,
+    *,
+    rp_limit: int = 0,
+    verify: bool = False,
+) -> tuple[MachineFunction, MachineFunction]:
+    """Run fused Pipeline #35..#46, returning (mf_after_ra, mf_after_ssc)."""
+    return run_pipeline_35_to_46_llvm15(mf, rp_limit=rp_limit, verify=verify, return_ra_snapshot=True)
