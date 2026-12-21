@@ -84,6 +84,7 @@ void collectUsesInMBB(const MachineBasicBlock &MBB,
 ValhallSplitAnalysis::ValhallSplitAnalysis(
     MachineFunction &MF,
     LiveIntervals &LIS,
+    VirtRegMap &VRM,
     LiveRegMatrix &Matrix,
     const MachineBlockFrequencyInfo &MBFI,
     const TargetRegisterInfo &TRI,
@@ -91,6 +92,7 @@ ValhallSplitAnalysis::ValhallSplitAnalysis(
     : MF_(MF),
       MRI_(MF.getRegInfo()),
       LIS_(LIS),
+      VRM_(VRM),
       Matrix_(Matrix),
       MBFI_(MBFI),
       TRI_(TRI),
@@ -189,9 +191,30 @@ bool ValhallSplitAnalysis::isPhysRegFreeInRange(MCRegister PhysReg,
     if (UnitLR.overlaps(Start, End)) {
       return false;
     }
-    // Virtual register interference via LiveRegMatrix.
+    // Virtual register interference via LiveRegMatrix (subrange-aware).
     LiveIntervalUnion::Query &Q = Matrix_.query(*CurLI_, *Units);
     for (const LiveInterval *Intf : Q.interferingVRegs(~0u)) {
+      if (Intf->hasSubRanges() && VRM_.hasPhys(Intf->reg())) {
+        MCRegister AssignedPhys = VRM_.getPhys(Intf->reg());
+        LaneBitmask UnitMask = LaneBitmask::getNone();
+        for (MCRegUnitMaskIterator MUnits(AssignedPhys, &TRI_); MUnits.isValid(); ++MUnits) {
+          if ((*MUnits).first == *Units) {
+            UnitMask = (*MUnits).second;
+            break;
+          }
+        }
+        if (UnitMask.any()) {
+          bool SubOverlaps = false;
+          for (const LiveInterval::SubRange &SR : Intf->subranges()) {
+            if ((SR.LaneMask & UnitMask).any() && SR.overlaps(Start, End)) {
+              SubOverlaps = true;
+              break;
+            }
+          }
+          if (SubOverlaps) return false;
+          continue;
+        }
+      }
       if (Intf->overlaps(Start, End)) {
         return false;
       }
@@ -526,14 +549,17 @@ bool ValhallSplitAnalysis::findBestMultiMBBSubBlockRematCluster(
           }
         } else {
           if (isPhysRegFreeInRange(PhysReg, CB.UseEndSlots[i - 1], CB.UseEndSlots[i])) {
-            unsigned Savings = i - RunStart;
+            bool CanKeepDef = (CB.MBB == DefMBB_ && RunStart == 0 &&
+                               DefSlot_.isValid() &&
+                               isPhysRegFreeInRange(PhysReg, DefSlot_, CB.UseStartSlots[0]));
+            unsigned Savings = (i - RunStart) + (CanKeepDef ? 1u : 0u);
             uint64_t Score = CB.Freq * static_cast<uint64_t>(Savings);
             if (Score > BestScore) {
               BestScore = Score;
               Plan.PhysReg = PhysReg;
               Plan.StartUseIdx = RunStart;
               Plan.EndUseIdx = i;
-              Plan.KeepOrigDef = false;
+              Plan.KeepOrigDef = CanKeepDef;
               Plan.TargetMBB = CB.MBB;
             }
           } else if (isPhysRegFreeInRange(PhysReg, CB.UseStartSlots[i], CB.UseEndSlots[i])) {
@@ -754,6 +780,7 @@ bool ValhallSplitAnalysis::findBestRegionSplitLLVM15(
     SlotIndex LastInstr;
     bool HasDef = false;
     bool HasUse = false;
+    unsigned NumUses = 0;
     bool FirstIsUse = false;
     bool LiveIn = false;
     bool LiveOut = false;
@@ -774,6 +801,7 @@ bool ValhallSplitAnalysis::findBestRegionSplitLLVM15(
     SlotIndex FirstInstr, LastInstr;
     bool HasDef = false;
     bool HasUse = false;
+    unsigned NumUses = 0;
     bool FirstIsUse = false;
 
     for (const MachineInstr &MI : MBB) {
@@ -795,7 +823,10 @@ bool ValhallSplitAnalysis::findBestRegionSplitLLVM15(
         FirstIsUse = Reads;
       }
       LastInstr = Idx;
-      if (Reads) HasUse = true;
+      if (Reads) {
+        HasUse = true;
+        ++NumUses;
+      }
       if (Writes) HasDef = true;
     }
 
@@ -809,6 +840,7 @@ bool ValhallSplitAnalysis::findBestRegionSplitLLVM15(
       BUI.LastInstr = LastInstr;
       BUI.HasDef = HasDef;
       BUI.HasUse = HasUse;
+      BUI.NumUses = NumUses;
       BUI.FirstIsUse = FirstIsUse;
       BUI.LiveIn = LiveIn;
       BUI.LiveOut = LiveOut;
@@ -851,8 +883,23 @@ bool ValhallSplitAnalysis::findBestRegionSplitLLVM15(
     UseBlockAllOK.reserve(UseBlocks.size());
 
     for (const BlockUseInfo &BI : UseBlocks) {
+      // Compute FirstSplitPoint (after PHIs) and LastSplitPoint (before first terminator).
+      auto *MBB = const_cast<MachineBasicBlock *>(BI.MBB);
+      auto FirstIt = MBB->SkipPHIsLabelsAndDebug(MBB->begin());
+      SlotIndex FirstSplitPt = (FirstIt != MBB->end())
+                                   ? LIS_.getInstructionIndex(*FirstIt).getBaseIndex()
+                                   : BI.End;
+      auto LastIt = MBB->getFirstTerminator();
+      SlotIndex LastSplitPt = (LastIt != MBB->end())
+                                  ? LIS_.getInstructionIndex(*LastIt).getBaseIndex()
+                                  : BI.End;
+
+      bool BoundaryEntryFree =
+          !BI.LiveIn || isPhysRegFreeInRange(PhysReg, BI.Start, FirstSplitPt.getRegSlot());
       bool EntryOK = !BI.LiveIn ||
                      isPhysRegFreeInRange(PhysReg, BI.Start, BI.FirstInstr.getDeadSlot());
+      bool BoundaryExitFree =
+          !BI.LiveOut || isPhysRegFreeInRange(PhysReg, LastSplitPt, BI.End);
       bool ExitOK = !BI.LiveOut ||
                     isPhysRegFreeInRange(PhysReg, BI.LastInstr.getBaseIndex(), BI.End);
       bool AllOK = isPhysRegFreeInRange(PhysReg, BI.Start, BI.End);
@@ -865,15 +912,21 @@ bool ValhallSplitAnalysis::findBestRegionSplitLLVM15(
       BC.ChangesValue = !AllOK || BI.HasDef;
 
       if (BI.LiveIn) {
-        if (!EntryOK) {
+        if (!BoundaryEntryFree) {
           BC.Entry = SpillPlacement::MustSpill;
+        } else if (!EntryOK) {
+          BC.Entry = SpillPlacement::PrefSpill;
         } else if (BI.FirstIsUse) {
           BC.Entry = SpillPlacement::PrefReg;
+        } else {
+          BC.Entry = SpillPlacement::PrefSpill;
         }
       }
       if (BI.LiveOut) {
-        if (!ExitOK) {
+        if (!BoundaryExitFree) {
           BC.Exit = SpillPlacement::MustSpill;
+        } else if (!ExitOK) {
+          BC.Exit = SpillPlacement::PrefSpill;
         } else {
           BC.Exit = SpillPlacement::PrefReg;
         }
@@ -895,10 +948,21 @@ bool ValhallSplitAnalysis::findBestRegionSplitLLVM15(
       if (AllOK) {
         ActiveLinks.push_back(Num);
       } else {
+        auto *MBB = const_cast<MachineBasicBlock *>(TMBB);
+        auto FirstIt = MBB->SkipPHIsLabelsAndDebug(MBB->begin());
+        SlotIndex FirstSplitPt = (FirstIt != MBB->end())
+                                     ? LIS_.getInstructionIndex(*FirstIt).getBaseIndex()
+                                     : TEnd;
+        auto LastIt = MBB->getFirstTerminator();
+        SlotIndex LastSplitPt = (LastIt != MBB->end())
+                                    ? LIS_.getInstructionIndex(*LastIt).getBaseIndex()
+                                    : TEnd;
+        bool BEntryFree = isPhysRegFreeInRange(PhysReg, TStart, FirstSplitPt.getRegSlot());
+        bool BExitFree = isPhysRegFreeInRange(PhysReg, LastSplitPt, TEnd);
         SpillPlacement::BlockConstraint BC;
         BC.Number = Num;
-        BC.Entry = SpillPlacement::MustSpill;
-        BC.Exit = SpillPlacement::MustSpill;
+        BC.Entry = BEntryFree ? SpillPlacement::PrefSpill : SpillPlacement::MustSpill;
+        BC.Exit = BExitFree ? SpillPlacement::PrefSpill : SpillPlacement::MustSpill;
         BC.ChangesValue = true;
         Constraints.push_back(BC);
       }
@@ -909,7 +973,10 @@ bool ValhallSplitAnalysis::findBestRegionSplitLLVM15(
     SpillPlacer.addLinks(ActiveLinks);
     SpillPlacer.scanActiveBundles();
     SpillPlacer.iterate();
-    if (!SpillPlacer.finish()) continue;
+    // SpillPlacement::finish() returns true only when ALL active bundles are
+    // assigned to registers (perfect); a normal region split has finish()==false
+    // with LiveBundles.any()==true.
+    SpillPlacer.finish();
     if (!LiveBundles.any()) continue;
 
     // Evaluate total split cost for this candidate's LiveBundles, matching
@@ -947,7 +1014,9 @@ bool ValhallSplitAnalysis::findBestRegionSplitLLVM15(
         bool SuffixCoversAll =
             isPhysRegFreeInRange(PhysReg, BI.FirstInstr.getBaseIndex(), BI.End);
         if (BI.LiveIn) {
-          Cost += BI.Freq;
+          // Enter InReg from CompReg; if interference precedes the suffix,
+          // earlier use(s) in this block also remain on CompReg (+1x Freq).
+          Cost += SuffixCoversAll ? BI.Freq : 2u * BI.Freq;
         } else if (!SuffixCoversAll) {
           // Def before interference must spill (unless remat) + re-enter InReg.
           Cost += (IsRemat ? BI.Freq : 2u * BI.Freq);
@@ -966,8 +1035,10 @@ bool ValhallSplitAnalysis::findBestRegionSplitLLVM15(
       bool Out = LiveBundles.test(Bundles.getBundle(Num, true));
       uint64_t F = MBFI_.getBlockFreq(TMBB).getFrequency();
       uint64_t Freq = F ? F : 1u;
-      if (In != Out) {
+      if (!In && Out) {
         Cost += Freq;
+      } else if (In && !Out) {
+        if (!IsRemat) Cost += Freq;
       } else if (In && Out && !ThroughAllOK[i]) {
         Cost += (IsRemat ? Freq : 2u * Freq);
       }
@@ -1361,27 +1432,58 @@ bool ValhallSplitEditor::splitMultiMBBSubBlockRematCluster(
 
   const TargetRegisterClass *RC = MRI_.getRegClass(OrigReg);
 
-  // 1. Materialize IntvCluster before TargetUses[StartUseIdx].
+  // If Plan.KeepOrigDef and there is a subsequent use in TargetMBB (which
+  // dominates all remaining uses since TargetMBB == DefMBB), keep DefMI on
+  // IntvCluster and rematerialize IntvRem at TargetUses[EndUseIdx + 1].
+  bool RematRemInTarget = false;
+  LiveRangeEdit::Remat RemRM(VNI);
+  RemRM.OrigMI = DefMI;
+  if (Plan.KeepOrigDef && !RemUses.empty() && Plan.EndUseIdx + 1 < NumTargetUses) {
+    SlotIndex RemIdx =
+        LIS_.getInstructionIndex(*TargetUses[Plan.EndUseIdx + 1]).getRegSlot(false);
+    if (LRE.canRematerializeAt(RemRM, VNI, RemIdx, /*cheapAsAMove=*/false)) {
+      RematRemInTarget = true;
+    }
+  }
+
+  // 1. Materialize IntvCluster.
   Register IntvCluster = MRI_.createVirtualRegister(RC);
   OutIsSingleUse.push_back(false);
-  LRE.rematerializeAt(*Plan.TargetMBB, TargetUses[Plan.StartUseIdx]->getIterator(),
-                      IntvCluster, ClusterRM, TRI_, /*Late=*/false);
-  for (unsigned i = Plan.StartUseIdx; i <= Plan.EndUseIdx; ++i) {
-    rewriteOperandsOnInstr(*TargetUses[i], OrigReg, IntvCluster);
-  }
-  recomputeInterval(LIS_, IntvCluster);
-
-  // 2. Keep original DefMI for all remaining uses on a shrunken IntvRem.
-  if (!RemUses.empty()) {
+  if (RematRemInTarget) {
+    // Rematerialize IntvRem first while DefMI still defines OrigReg, then move DefMI.
     Register IntvRem = MRI_.createVirtualRegister(RC);
     OutIsSingleUse.push_back(RemUses.size() == 1);
-    rewriteOperandsOnInstr(*DefMI, OrigReg, IntvRem);
+    LRE.rematerializeAt(*Plan.TargetMBB, TargetUses[Plan.EndUseIdx + 1]->getIterator(),
+                        IntvRem, RemRM, TRI_, /*Late=*/false);
+    rewriteOperandsOnInstr(*DefMI, OrigReg, IntvCluster);
+    for (unsigned i = Plan.StartUseIdx; i <= Plan.EndUseIdx; ++i) {
+      rewriteOperandsOnInstr(*TargetUses[i], OrigReg, IntvCluster);
+    }
     for (MachineInstr *UseMI : RemUses) {
       rewriteOperandsOnInstr(*UseMI, OrigReg, IntvRem);
     }
+    recomputeInterval(LIS_, IntvCluster);
     recomputeInterval(LIS_, IntvRem);
-  } else if (MRI_.use_nodbg_empty(OrigReg)) {
-    eraseDeadDefMI(DefMI, LIS_);
+  } else {
+    LRE.rematerializeAt(*Plan.TargetMBB, TargetUses[Plan.StartUseIdx]->getIterator(),
+                        IntvCluster, ClusterRM, TRI_, /*Late=*/false);
+    for (unsigned i = Plan.StartUseIdx; i <= Plan.EndUseIdx; ++i) {
+      rewriteOperandsOnInstr(*TargetUses[i], OrigReg, IntvCluster);
+    }
+    recomputeInterval(LIS_, IntvCluster);
+
+    // 2. Keep original DefMI for all remaining uses on a shrunken IntvRem.
+    if (!RemUses.empty()) {
+      Register IntvRem = MRI_.createVirtualRegister(RC);
+      OutIsSingleUse.push_back(RemUses.size() == 1);
+      rewriteOperandsOnInstr(*DefMI, OrigReg, IntvRem);
+      for (MachineInstr *UseMI : RemUses) {
+        rewriteOperandsOnInstr(*UseMI, OrigReg, IntvRem);
+      }
+      recomputeInterval(LIS_, IntvRem);
+    } else if (MRI_.use_nodbg_empty(OrigReg)) {
+      eraseDeadDefMI(DefMI, LIS_);
+    }
   }
 
   LRE.calculateRegClassAndHint(MF_, VRAI_);
@@ -1733,6 +1835,253 @@ bool ValhallSplitEditor::splitRegionBundles(LiveRangeEdit &LRE,
     LIS_.splitSeparateComponents(LIS_.getInterval(InReg), SplitLIs);
     for (LiveInterval *SLI : SplitLIs) {
       VRM_.setIsSplitFromReg(SLI->reg(), RootOrig);
+    }
+  }
+
+  LRE.calculateRegClassAndHint(MF_, VRAI_);
+  return true;
+}
+
+bool ValhallSplitEditor::splitSingleBlocks(LiveRangeEdit &LRE,
+                                           Register &OutCompReg,
+                                           bool OnlyIfSubregNarrows) {
+  OutCompReg = Register();
+  const LiveInterval *CurLI = SA_.getCurLI();
+  if (!CurLI || SA_.isInOneMBB()) return false;
+  Register OrigReg = CurLI->reg();
+  const TargetRegisterClass *RC = MRI_.getRegClass(OrigReg);
+  if (!RC) return false;
+
+  // Collect per-MBB touching instructions in program order.
+  struct BlockOps {
+    MachineBasicBlock *MBB = nullptr;
+    SmallVector<MachineInstr *, 8> Instrs;
+    bool LiveIn = false;
+    bool LiveOut = false;
+    bool HasDef = false;
+    bool HasUse = false;
+  };
+  SmallVector<BlockOps, 8> Blocks;
+  unsigned SplitCount = 0;
+
+  for (MachineBasicBlock &MBB : MF_) {
+    SlotIndex MBBStart = LIS_.getMBBStartIdx(&MBB);
+    SlotIndex MBBEnd = LIS_.getMBBEndIdx(&MBB);
+    if (!CurLI->liveAt(MBBStart) && !CurLI->liveAt(MBBEnd.getPrevIndex())) {
+      // Still check if defined and killed inside MBB.
+    }
+    BlockOps BO;
+    BO.MBB = &MBB;
+    BO.LiveIn = CurLI->liveAt(MBBStart);
+    BO.LiveOut = CurLI->liveAt(MBBEnd.getPrevIndex());
+    for (MachineInstr &MI : MBB) {
+      if (MI.isDebugInstr()) continue;
+      bool Touches = false;
+      for (const MachineOperand &MO : MI.operands()) {
+        if (MO.isReg() && MO.getReg() == OrigReg) {
+          Touches = true;
+          if (MO.isDef()) BO.HasDef = true;
+          if (MO.readsReg() && !MO.isUndef()) BO.HasUse = true;
+        }
+      }
+      if (Touches) BO.Instrs.push_back(&MI);
+    }
+    if (!BO.Instrs.empty()) {
+      // Split blocks with 2+ touching instructions (or multi-use local span).
+      // Single-instruction blocks (e.g. a pure def-only block or a single-use
+      // tail block) stay on CompReg so InlineSpiller can remat/reload directly.
+      if (BO.Instrs.size() >= 2 && !BO.Instrs.front()->isPHI() &&
+          !(BO.HasDef && BO.LiveOut && BO.Instrs.back()->isTerminator())) {
+        ++SplitCount;
+      }
+      Blocks.push_back(std::move(BO));
+    }
+  }
+
+  if (SplitCount == 0) return false;
+
+  // Check if all non-def-block uses (including any other split block that
+  // would read CompReg via an enter COPY) reference a single narrower
+  // subregister (e.g., gp128regs -> subreg_0 -> gpregs), mirroring LLVM 15
+  // SplitEditor / LiveRangeEdit::calculateRegClassAndHint subreg narrowing.
+  // Require SplitCount == 1 with a single def-only split block (HasDef &&
+  // !LiveIn) so no second split block emits a full-width `Local = COPY Comp`
+  // reading undefined lanes.
+  unsigned CommonCompSubIdx = 0;
+  bool CompHasUses = false;
+  bool CompSingleSubIdx = (SplitCount == 1);
+  if (CompSingleSubIdx) {
+    for (const BlockOps &BO : Blocks) {
+      bool ShouldSplitBlock = (BO.Instrs.size() >= 2 && !BO.Instrs.front()->isPHI() &&
+                               !(BO.HasDef && BO.LiveOut && BO.Instrs.back()->isTerminator()));
+      if (ShouldSplitBlock) {
+        if (!BO.HasDef || BO.LiveIn || !BO.LiveOut) {
+          CompSingleSubIdx = false;
+          break;
+        }
+        continue;
+      }
+      for (const MachineInstr *MI : BO.Instrs) {
+        for (const MachineOperand &MO : MI->operands()) {
+          if (!MO.isReg() || MO.getReg() != OrigReg) continue;
+          if (MO.isDef()) {
+            CompSingleSubIdx = false;
+            break;
+          }
+          CompHasUses = true;
+          unsigned Sub = MO.getSubReg();
+          if (Sub == 0) {
+            CompSingleSubIdx = false;
+            break;
+          }
+          if (CommonCompSubIdx == 0) {
+            CommonCompSubIdx = Sub;
+          } else if (CommonCompSubIdx != Sub) {
+            CompSingleSubIdx = false;
+            break;
+          }
+        }
+        if (!CompSingleSubIdx) break;
+      }
+      if (!CompSingleSubIdx) break;
+    }
+  }
+
+  const TargetRegisterClass *NarrowRC = nullptr;
+  if (CompHasUses && CompSingleSubIdx && CommonCompSubIdx != 0) {
+    const TargetRegisterClass *SubRC = TRI_.getMatchingSuperRegClass(RC, RC, CommonCompSubIdx);
+    (void)SubRC;
+    // Resolve subreg class by inspecting the subreg of the first reg in RC.
+    if (RC->getNumRegs() > 0) {
+      MCRegister SampleSub = TRI_.getSubReg(*RC->begin(), CommonCompSubIdx);
+      if (SampleSub.isValid()) {
+        for (const TargetRegisterClass *CandRC : TRI_.regclasses()) {
+          if (CandRC->contains(SampleSub) &&
+              TRI_.getRegSizeInBits(*CandRC) < TRI_.getRegSizeInBits(*RC)) {
+            if (!NarrowRC || CandRC->getNumRegs() > NarrowRC->getNumRegs()) {
+              NarrowRC = CandRC;
+            }
+          }
+        }
+      }
+    }
+  }
+  if (OnlyIfSubregNarrows) {
+    if (!NarrowRC) return false;
+    // Require each split block's uses to form a tight cluster (no large
+    // internal gap that should be sub-block split first).
+    for (const BlockOps &BO : Blocks) {
+      bool ShouldSplitBlock = (BO.Instrs.size() >= 2 && !BO.Instrs.front()->isPHI() &&
+                               !(BO.HasDef && BO.LiveOut && BO.Instrs.back()->isTerminator()));
+      if (!ShouldSplitBlock) continue;
+      for (size_t k = 1; k < BO.Instrs.size(); ++k) {
+        SlotIndex Prev = LIS_.getInstructionIndex(*BO.Instrs[k - 1]);
+        SlotIndex Curr = LIS_.getInstructionIndex(*BO.Instrs[k]);
+        if (Prev.distance(Curr) > 32 * SlotIndex::InstrDist) {
+          return false;
+        }
+      }
+    }
+  }
+
+  Register RootOrig = VRM_.getOriginal(OrigReg);
+  if (!RootOrig.isValid()) RootOrig = OrigReg;
+
+  // Create CompReg for cross-MBB / unsplit instructions (preserving OrigReg's
+  // RC so TracksSubRegLiveness allocates CompReg in RC with only CommonCompSubIdx
+  // live, matching LLVM 15 SplitEditor).
+  Register CompReg = LRE.createEmptyInterval().reg();
+  VRM_.setIsSplitFromReg(CompReg, RootOrig);
+  OutCompReg = CompReg;
+
+  SmallVector<Register, 8> LocalRegs;
+  for (BlockOps &BO : Blocks) {
+    bool ShouldSplitBlock = (BO.Instrs.size() >= 2 && !BO.Instrs.front()->isPHI() &&
+                             !(BO.HasDef && BO.LiveOut && BO.Instrs.back()->isTerminator()));
+    if (!ShouldSplitBlock) {
+      for (MachineInstr *MI : BO.Instrs) {
+        rewriteOperandsOnInstr(*MI, OrigReg, CompReg);
+      }
+      continue;
+    }
+
+    Register LocalReg = LRE.createEmptyInterval().reg();
+    VRM_.setIsSplitFromReg(LocalReg, RootOrig);
+    LocalRegs.push_back(LocalReg);
+
+    MachineInstr *FirstMI = BO.Instrs.front();
+    MachineInstr *LastMI = BO.Instrs.back();
+    SlotIndex FirstIdx = LIS_.getInstructionIndex(*FirstMI);
+    SlotIndex LastIdx = LIS_.getInstructionIndex(*LastMI);
+    bool FirstReadsOrig = false;
+    for (const MachineOperand &MO : FirstMI->operands()) {
+      if (MO.isReg() && MO.getReg() == OrigReg && MO.readsReg() && !MO.isUndef()) {
+        FirstReadsOrig = true;
+        break;
+      }
+    }
+    bool NeedEnterCopy = BO.LiveIn && FirstReadsOrig &&
+                         CurLI->liveAt(FirstIdx.getBaseIndex());
+    // Only re-export LocalReg -> CompReg if this block actually defines OrigReg;
+    // read-only blocks leave CompReg intact so SSA/VNI dominance is preserved.
+    bool NeedLeaveCopy = BO.HasDef && BO.LiveOut &&
+                         CurLI->liveAt(LastIdx.getDeadSlot()) &&
+                         !LastMI->isTerminator();
+
+    for (MachineInstr *MI : BO.Instrs) {
+      rewriteOperandsOnInstr(*MI, OrigReg, LocalReg);
+    }
+
+    if (NeedEnterCopy) {
+      MachineInstr *EnterCopy =
+          BuildMI(*BO.MBB, FirstMI->getIterator(), FirstMI->getDebugLoc(),
+                  TII_.get(TargetOpcode::COPY), LocalReg)
+              .addReg(CompReg);
+      LIS_.InsertMachineInstrInMaps(*EnterCopy);
+    }
+    if (NeedLeaveCopy) {
+      if (NarrowRC) {
+        // Insert subreg-lane COPY right before LastMI (or after LastMI if
+        // LastMI itself defines LocalReg):
+        //   undef %comp.subreg_k = COPY %local.subreg_k
+        // (matching LLVM 15 SplitEditor::leaveIntvBefore with TracksSubRegLiveness).
+        bool LastDefinesLocal = false;
+        for (const MachineOperand &MO : LastMI->operands()) {
+          if (MO.isReg() && MO.getReg() == LocalReg && MO.isDef()) {
+            LastDefinesLocal = true;
+            break;
+          }
+        }
+        auto LeavePt = LastDefinesLocal ? std::next(LastMI->getIterator())
+                                        : LastMI->getIterator();
+        MachineInstr *LeaveCopy =
+            BuildMI(*BO.MBB, LeavePt, LastMI->getDebugLoc(),
+                    TII_.get(TargetOpcode::COPY))
+                .addReg(CompReg, RegState::Define | RegState::Undef, CommonCompSubIdx)
+                .addReg(LocalReg, 0, CommonCompSubIdx);
+        LIS_.InsertMachineInstrInMaps(*LeaveCopy);
+      } else {
+        MachineInstr *LeaveCopy =
+            BuildMI(*BO.MBB, std::next(LastMI->getIterator()), LastMI->getDebugLoc(),
+                    TII_.get(TargetOpcode::COPY), CompReg)
+                .addReg(LocalReg);
+        LIS_.InsertMachineInstrInMaps(*LeaveCopy);
+      }
+    }
+  }
+
+  // Recompute intervals for CompReg and all LocalRegs.
+  if (!MRI_.reg_nodbg_empty(CompReg)) {
+    recomputeInterval(LIS_, CompReg);
+    SmallVector<LiveInterval *, 4> SplitLIs;
+    LIS_.splitSeparateComponents(LIS_.getInterval(CompReg), SplitLIs);
+    for (LiveInterval *SLI : SplitLIs) {
+      VRM_.setIsSplitFromReg(SLI->reg(), RootOrig);
+    }
+  }
+  for (Register LR : LocalRegs) {
+    if (!MRI_.reg_nodbg_empty(LR)) {
+      recomputeInterval(LIS_, LR);
     }
   }
 

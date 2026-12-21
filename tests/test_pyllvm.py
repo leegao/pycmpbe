@@ -1650,3 +1650,60 @@ class TestV162LocalSplitAndSpillPlacement(unittest.TestCase):
         )
         self.assertTrue(res.final_exact, f"d7b05c5b regressed: {res.final_diff_signature}")
         self.assertEqual(res.py_lines, res.oracle_lines)
+
+
+class TestV163RegionSplitDefaultAndD021cfe3Exact(unittest.TestCase):
+    """Verify v163 default-on EdgeBundles+SpillPlacement region split, RematOrigRegs_,
+    subrange-aware interference, RematRemInTarget, and subreg-lane splitSingleBlocks."""
+
+    def test_region_split_default_on_and_guards(self):
+        from pathlib import Path
+        from mali_r54p3_cmpbe.pyllvm import load_lib
+
+        self.assertIsNotNone(load_lib())
+        ra = Path("mali_r54p3_cmpbe/pyllvm/cpp/valhall_ragreedy.cpp").read_text()
+        self.assertIn("RematOrigRegs_", ra)
+        self.assertIn('std::getenv("PYLLVM_REGION_SPLIT")[0] == \'0\'', ra)
+
+        sk = Path("mali_r54p3_cmpbe/pyllvm/cpp/valhall_splitkit.cpp").read_text()
+        self.assertIn("MCRegUnitMaskIterator", sk)
+        self.assertIn("RematRemInTarget", sk)
+        self.assertIn("CompSingleSubIdx = (SplitCount == 1);", sk)
+        self.assertIn("LastDefinesLocal", sk)
+
+    def test_v163_closed_shaders_and_verifier_regression(self):
+        import glob
+        from pathlib import Path
+        from mali_r54p3_cmpbe.tools.gap_finder import triage_shader_lir, OracleDumpCache
+
+        cache_dir = Path("/working_dir/c_7aff5da2e3ae8d1b/artifacts/oracle_cache")
+        if not cache_dir.exists():
+            self.skipTest("warm oracle cache not present")
+        cache = OracleDumpCache(str(cache_dir))
+
+        for prefix in ("d021cfe3", "d4834f07", "da91e6b0"):
+            matches = glob.glob(f"shaders/sweep-200/{prefix}*.spv")
+            if not matches:
+                self.skipTest(f"sweep-200 shader {prefix} not present")
+            res = triage_shader_lir(
+                matches[0],
+                start_from="mir",
+                stop_at="ValhallUnspiller",
+                cache=cache,
+            )
+            self.assertIsNone(res.error, f"{prefix} errored: {res.error}")
+            self.assertTrue(
+                res.final_exact,
+                f"{prefix} not bit-exact: {res.final_diff_signature}",
+            )
+
+        # Regression guard: d3e7ef59 must pass MachineVerifier cleanly
+        d3e = glob.glob("shaders/sweep-200/d3e7ef59*.spv")
+        if d3e:
+            res = triage_shader_lir(
+                d3e[0],
+                start_from="mir",
+                stop_at="ValhallUnspiller",
+                cache=cache,
+            )
+            self.assertIsNone(res.error, f"d3e7ef59 MachineVerifier regression: {res.error}")

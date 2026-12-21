@@ -69,6 +69,7 @@ class ValhallSplitAnalysis {
 public:
   ValhallSplitAnalysis(llvm::MachineFunction &MF,
                        llvm::LiveIntervals &LIS,
+                       llvm::VirtRegMap &VRM,
                        llvm::LiveRegMatrix &Matrix,
                        const llvm::MachineBlockFrequencyInfo &MBFI,
                        const llvm::TargetRegisterInfo &TRI,
@@ -154,6 +155,7 @@ private:
   llvm::MachineFunction &MF_;
   llvm::MachineRegisterInfo &MRI_;
   llvm::LiveIntervals &LIS_;
+  llvm::VirtRegMap &VRM_;
   llvm::LiveRegMatrix &Matrix_;
   const llvm::MachineBlockFrequencyInfo &MBFI_;
   const llvm::TargetRegisterInfo &TRI_;
@@ -225,6 +227,14 @@ public:
   bool splitRegionBundles(llvm::LiveRangeEdit &LRE,
                           const RegionSplitPlan &Plan,
                           const llvm::EdgeBundles &Bundles);
+
+  /// Materialize LLVM 15 RAGreedy::tryBlockSplit (SplitEditor::splitSingleBlocks):
+  /// split every multi-instruction UseBlock of a multi-MBB interval into its own
+  /// local single-MBB vreg with entry/exit COPYs, leaving CompReg for cross-MBB
+  /// traffic (which InlineSpiller rematerializes or spills).
+  bool splitSingleBlocks(llvm::LiveRangeEdit &LRE,
+                         llvm::Register &OutCompReg,
+                         bool OnlyIfSubregNarrows = false);
 
   /// Split a non-rematerializable multi-MBB interval across non-critical exit
   /// edges by inserting `IntvOut = COPY IntvIn` on each boundary edge.
