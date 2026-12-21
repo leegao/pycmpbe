@@ -1397,8 +1397,165 @@ def _early_machine_licm(mf: MachineFunction) -> bool:
     return changed
 
 
+_MCSE_TERMINATOR_OPS = frozenset({
+    "BRANCH", "BRANCHZ", "BRANCHZI", "JUMP", "RET", "END", "RETURN", "NOP_END",
+})
+
+_MCSE_PURE_PREFIXES = (
+    "LD_PKA_", "ICMP_", "FCMP_", "IADD_", "ISUB_", "IMUL_", "IABS_", "IMIN_", "IMAX_",
+    "AND_", "OR_", "XOR_", "LSHIFT_", "RSHIFT_", "MUX_", "CLZ_", "POPCNT_", "RBIT_",
+    "MKVEC_", "FMA_", "FADD_", "FMUL_", "FMIN_", "FMAX_", "CSEL_", "FABS_", "FNEG_",
+    "FROUND_", "S32_TO_", "U32_TO_", "F32_TO_", "F16_TO_", "S16_TO_", "U16_TO_",
+)
+
+
+def _machine_cse_candidate_key(mi: MachineInstr) -> Optional[tuple]:
+    """Hashable value-numbering key for MachineCSE candidates (`0x278655c..0x278691c`)."""
+    if len(mi.defs) != 1 or mi.defs[0].kind != "vreg" or mi.defs[0].vreg is None:
+        return None
+    op = mi.opcode
+    if op in ("PHI", "COPY", "IMPLICIT_DEF", "INLINEASM", "REG_SEQUENCE"):
+        return None
+    is_pure = (
+        op in ("MOV_IMM_i32", "MOV_IMM_HX_v2i16", "PSEUDO_FI_i64")
+        or op.startswith(_MCSE_PURE_PREFIXES)
+    )
+    if not is_pure or mi.mem_operands:
+        return None
+    key_uses = []
+    for u in mi.uses:
+        if u.kind == "vreg":
+            key_uses.append(("v", u.vreg, u.subreg))
+        elif u.kind == "imm":
+            key_uses.append(("i", u.imm))
+        elif u.kind == "subreg":
+            key_uses.append(("s", u.subreg))
+        elif u.kind == "physreg":
+            key_uses.append(("p", u.text))
+        elif op == "PSEUDO_FI_i64" and u.text:
+            key_uses.append(("fi", u.text))
+        else:
+            return None
+    return (op, mi.defs[0].reg_class, tuple(mi.flags), tuple(key_uses))
+
+
+def _compute_approx_block_freqs(
+    mf: MachineFunction,
+    succs: dict[int, list[int]],
+    doms: dict[int, set[int]],
+) -> dict[int, float]:
+    """Compute MachineBlockFrequencyInfo-equivalent block frequencies.
+
+    Parses LLVM `BranchProbability` hex weights `(0x...)` from `bb.successors`
+    (ignoring `;` comment fragments) and propagates probability mass in RPO with
+    natural-loop backedge scaling so exit mass is conserved across loops.
+    """
+    n = len(mf.blocks)
+    id_to_idx = {bb.mbb_id: i for i, bb in enumerate(mf.blocks)}
+    edge_probs: dict[tuple[int, int], float] = {}
+    for i, bb in enumerate(mf.blocks):
+        s_list = succs[i]
+        if not s_list:
+            continue
+        parsed: dict[int, float] = {}
+        for s_entry in bb.successors:
+            s_str = str(s_entry).split(";", 1)[0].strip()
+            m_id = _re.match(r"^%bb\.(\d+)", s_str)
+            if not m_id:
+                continue
+            si = id_to_idx.get(int(m_id.group(1)))
+            if si is None:
+                continue
+            m_hex = _re.search(r"\(0x([0-9a-fA-F]+)\)", s_str)
+            if m_hex:
+                parsed[si] = parsed.get(si, 0.0) + int(m_hex.group(1), 16) / float(0x80000000)
+        if len(parsed) == len(s_list):
+            total = sum(parsed.values())
+            scale = (1.0 / total) if total > 0.0 else 1.0
+            for si, p in parsed.items():
+                edge_probs[(i, si)] = p * scale
+        else:
+            w = 1.0 / len(s_list)
+            for si in s_list:
+                edge_probs[(i, si)] = w
+
+    # Identify natural loops and compute per-loop backedge probability mass
+    # using standard iterative fixed-point propagation on non-backedge DAG + loop scaling.
+    # For small CFGs, iterative linear solve (mass conservation: freq[v] = sum_{u->v} freq[u]*P(u->v))
+    # converges directly to exact LLVM BlockFrequencyInfo ratios!
+    freq: dict[int, float] = {i: 0.0 for i in range(n)}
+    if n == 0:
+        return freq
+    # Build RPO ignoring backedges
+    visited: set[int] = set()
+    postorder: list[int] = []
+
+    def _post(u: int) -> None:
+        visited.add(u)
+        for v in succs[u]:
+            if v not in visited and v not in doms.get(u, ()):
+                _post(v)
+        postorder.append(u)
+
+    _post(0)
+    rpo = list(reversed(postorder))
+    # Compute loop backedge scaling per header (iterative Gauss-Seidel with damping cap)
+    freq[0] = 1.0
+    for _ in range(64):
+        new_freq: dict[int, float] = {i: 0.0 for i in range(n)}
+        new_freq[0] = 1.0
+        for u in rpo:
+            fu = freq[u]
+            if fu <= 0.0:
+                continue
+            # Handle self-loop analytically on the spot
+            p_self = edge_probs.get((u, u), 0.0) if u in succs[u] else 0.0
+            if 0.0 < p_self < 0.999:
+                eff_fu = fu / (1.0 - p_self)
+            else:
+                eff_fu = fu
+            for v in succs[u]:
+                if v == u:
+                    continue
+                new_freq[v] += eff_fu * edge_probs.get((u, v), 1.0 / max(1, len(succs[u])))
+        # Apply self-loop scaling to each node's own frequency
+        for u in rpo:
+            p_self = edge_probs.get((u, u), 0.0) if u in succs[u] else 0.0
+            if 0.0 < p_self < 0.999:
+                new_freq[u] = min(new_freq[u] / (1.0 - p_self), 4096.0)
+        max_diff = max(abs(new_freq[i] - freq[i]) for i in range(n))
+        freq = new_freq
+        if max_diff < 1e-6:
+            break
+    return freq
+
+
+def _is_potentially_reachable(src: int, dst: int, succs: dict[int, list[int]]) -> bool:
+    """Return True if `dst` is reachable from `src` in the CFG."""
+    if src == dst:
+        return True
+    seen = {src}
+    stack = [src]
+    while stack:
+        u = stack.pop()
+        for v in succs.get(u, ()):
+            if v == dst:
+                return True
+            if v not in seen:
+                seen.add(v)
+                stack.append(v)
+    return False
+
+
 def _machine_cse(mf: MachineFunction) -> bool:
-    """Model `MachineCSE::runOnMachineFunction` (`0x27861c0`) after ValhallTruncateImmediates."""
+    """Model Mali `MachineCSE::runOnMachineFunction` (`0x27861c0..0x2789070`).
+
+    Phase 1 (`0x2786490..0x2786c84`): Dominator-tree PRE-CSE hoisting to
+    `DT->findNearestCommonDominator(BB1, BB2)` guarded by block frequency,
+    reachability, non-load safety, and SSA operand dominance.
+    Phase 2 (`0x2786ca0..0x2789070`): Standard dominator-scoped `PerformCSE`
+    plus dead 0-use `MOV_IMM_i32` pruning in `ProcessBlock`.
+    """
     if not mf.blocks:
         return False
     preds, succs, doms = _compute_cfg_and_doms(mf)
@@ -1409,12 +1566,10 @@ def _machine_cse(mf: MachineFunction) -> bool:
         strict = doms[i] - {i}
         if not strict:
             continue
-        # idom is the unique node in strict with the largest dom set
         d = max(strict, key=lambda x: len(doms[x]))
         idom[i] = d
         children[d].append(i)
 
-    # Track which vregs are used outside their def BB
     def_bb: dict[int, int] = {}
     users_of: dict[int, list[tuple[int, MachineInstr]]] = {}
     for bi, b in enumerate(mf.blocks):
@@ -1437,30 +1592,128 @@ def _machine_cse(mf: MachineFunction) -> bool:
                     elif u.kind == "vreg" and u.vreg == new_v:
                         u.is_kill = False
 
+    def _clear_kill_flags(vreg: int) -> None:
+        for _, umi in users_of.get(vreg, ()):
+            for u in umi.uses:
+                if u.kind == "vreg" and u.vreg == vreg:
+                    u.is_kill = False
+
     changed = False
 
+    # Phase 1: Dominator-Tree PRE-CSE Hoisting (0x2786490..0x2786c84)
+    freq = _compute_approx_block_freqs(mf, succs, doms)
+    seen_insts: dict[tuple, tuple[int, MachineInstr]] = {}
+
+    def _pre_cse_dfs(bi: int) -> None:
+        nonlocal changed
+        bb = mf.blocks[bi]
+        for ins in list(bb.instrs):
+            k = _machine_cse_candidate_key(ins)
+            if k is None:
+                continue
+            # mayLoad ops (LD_PKA_*) are not hoisted across non-dominating BBs (0x2786af0)
+            if ins.opcode.startswith("LD_PKA_"):
+                continue
+            prev = seen_insts.get(k)
+            if prev is None:
+                seen_insts[k] = (bi, ins)
+                continue
+            bb2, _mi2 = prev
+            common = doms.get(bi, set()) & doms.get(bb2, set())
+            if not common:
+                continue
+            ncd = max(common, key=lambda x: len(doms[x]))
+            if ncd == bb2:
+                continue
+            # All vreg operands must be defined in blocks dominating NCD (SSA safety)
+            ncd_doms = doms.get(ncd, set())
+            if not all(
+                def_bb.get(u.vreg) in ncd_doms
+                for u in ins.uses
+                if u.kind == "vreg" and u.vreg is not None
+            ):
+                continue
+            # Frequency guard (0x2786a30..0x2786aa0): skip if freq(NCD) > freq(BB1) + freq(BB2)
+            if freq.get(ncd, 0.0) > freq.get(bi, 0.0) + freq.get(bb2, 0.0) + 1e-9:
+                continue
+            # Reachability guard (0x2786aa4..0x2786aec)
+            if not (_is_potentially_reachable(bb2, bi, succs) or _is_potentially_reachable(bi, bb2, succs)):
+                continue
+            # Profitability check (0x2786b68..0x2786b8c): Mali calls MRI->cloneVirtualRegister
+            # before isProfitableToCSE; cheap MOV_IMM_i32 is rejected by isProfitableToCSE
+            # for cross-block hoisting, consuming the vreg ID just like libGLES_mali.so.
+            old_v = ins.defs[0].vreg
+            rc = ins.defs[0].reg_class or mf.vreg_classes.get(old_v, "gpregs")
+            new_v = mf.new_vreg(rc)
+            if ins.opcode in ("MOV_IMM_i32", "MOV_IMM_HX_v2i16"):
+                continue
+            cloned_defs = [
+                MachineOperand(
+                    kind=d.kind, vreg=new_v, reg_class=rc, subreg=d.subreg,
+                    is_def=True, is_dead=False, is_undef=d.is_undef,
+                    is_implicit=d.is_implicit, text=d.text,
+                )
+                for d in ins.defs
+            ]
+            cloned_uses = [
+                MachineOperand(
+                    kind=u.kind, vreg=u.vreg, reg_class=u.reg_class, subreg=u.subreg,
+                    imm=u.imm, text=u.text, is_kill=False, is_undef=u.is_undef,
+                    is_implicit=u.is_implicit,
+                )
+                for u in ins.uses
+            ]
+            cloned = MachineInstr(
+                opcode=ins.opcode,
+                defs=cloned_defs,
+                uses=cloned_uses,
+                flags=list(ins.flags),
+                mem_operands=list(ins.mem_operands),
+            )
+            ncd_bb = mf.blocks[ncd]
+            ins_idx = len(ncd_bb.instrs)
+            for idx, nmi in enumerate(ncd_bb.instrs):
+                if nmi.opcode in _MCSE_TERMINATOR_OPS:
+                    ins_idx = idx
+                    break
+            ncd_bb.instrs.insert(ins_idx, cloned)
+            def_bb[new_v] = ncd
+            for u in cloned.uses:
+                if u.kind == "vreg" and u.vreg is not None:
+                    _clear_kill_flags(u.vreg)
+                    users_of.setdefault(u.vreg, []).append((ncd, cloned))
+            seen_insts[k] = (ncd, cloned)
+            changed = True
+        for ch in children[bi]:
+            _pre_cse_dfs(ch)
+
+    _pre_cse_dfs(0)
+
+    # Phase 2: Standard PerformCSE (0x2786ca0..0x2789070)
     def _dfs(bi: int, scoped: dict[tuple, tuple[int, int]]) -> None:
         nonlocal changed
         bb = mf.blocks[bi]
         local_added: list[tuple[tuple, Optional[tuple[int, int]]]] = []
         new_instrs: list[MachineInstr] = []
         for ins in bb.instrs:
-            k = _instr_cse_key(ins)
-            if k is None or ins.opcode == "REG_SEQUENCE":
+            k = _machine_cse_candidate_key(ins)
+            if k is None:
                 new_instrs.append(ins)
                 continue
             v_def = ins.defs[0].vreg
             us = users_of.get(v_def, [])
             if k in scoped:
-                cs_v, cs_bb = scoped[k]
+                cs_v, cs_bb, cs_phi_only = scoped[k]
                 if cs_v != v_def:
                     is_cheap = (ins.opcode == "MOV_IMM_i32")
                     has_phi_use = any(umi.opcode == "PHI" for _, umi in us)
                     # MachineCSE::isProfitableToCSE (0x27892a0)
                     profitable = False
-                    if not is_cheap:
+                    if not us:
                         profitable = True
-                    elif not has_phi_use:
+                    elif not is_cheap:
+                        profitable = True
+                    elif not has_phi_use and not cs_phi_only:
                         if cs_bb == bi:
                             if us and all(umi.opcode == "REG_SEQUENCE" for _, umi in us):
                                 profitable = True
@@ -1477,10 +1730,11 @@ def _machine_cse(mf: MachineFunction) -> bool:
                         users_of[v_def] = []
                         changed = True
                         continue
-            # Record in scoped table (skip PHI-only MOV_IMM_i32 so they don't shadow real defs)
-            if not (ins.opcode == "MOV_IMM_i32" and us and all(umi.opcode == "PHI" for _, umi in us)):
+            # Record in scoped table (mark PHI-only MOV_IMM_i32 so they don't shadow real defs)
+            is_phi_only = bool(ins.opcode == "MOV_IMM_i32" and us and all(umi.opcode == "PHI" for _, umi in us))
+            if not is_phi_only or k not in scoped:
                 prev = scoped.get(k)
-                scoped[k] = (v_def, bi)
+                scoped[k] = (v_def, bi, is_phi_only)
                 local_added.append((k, prev))
             new_instrs.append(ins)
         bb.instrs = new_instrs

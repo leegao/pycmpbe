@@ -1,4 +1,5 @@
 #include "valhall_ragreedy.h"
+#include "valhall_splitkit.h"
 #include "valhall_target.h"
 
 #include "llvm/ADT/SmallSet.h"
@@ -7,15 +8,20 @@
 #include "llvm/CodeGen/LiveInterval.h"
 #include "llvm/CodeGen/LiveIntervalUnion.h"
 #include "llvm/CodeGen/LiveIntervals.h"
+#include "llvm/CodeGen/LiveRangeEdit.h"
 #include "llvm/CodeGen/LiveRegMatrix.h"
+#include "llvm/CodeGen/LiveStacks.h"
 #include "llvm/CodeGen/MachineBlockFrequencyInfo.h"
+#include "llvm/CodeGen/MachineDominators.h"
 #include "llvm/CodeGen/MachineFunction.h"
 #include "llvm/CodeGen/MachineFunctionPass.h"
 #include "llvm/CodeGen/MachineLoopInfo.h"
 #include "llvm/CodeGen/MachineRegisterInfo.h"
 #include "llvm/CodeGen/RegisterClassInfo.h"
 #include "llvm/CodeGen/SlotIndexes.h"
+#include "llvm/CodeGen/Spiller.h"
 #include "llvm/CodeGen/VirtRegMap.h"
+#include <memory>
 
 #include <cmath>
 #include <cstdio>
@@ -58,7 +64,8 @@ struct ValhallAllocationOrder {
   }
 };
 
-class ValhallRAGreedyPass final : public MachineFunctionPass {
+class ValhallRAGreedyPass final : public MachineFunctionPass,
+                                  private LiveRangeEdit::Delegate {
 public:
   static char ID;
 
@@ -78,12 +85,16 @@ public:
     AU.setPreservesCFG();
     AU.addRequired<MachineBlockFrequencyInfo>();
     AU.addPreserved<MachineBlockFrequencyInfo>();
+    AU.addRequired<MachineDominatorTree>();
+    AU.addPreserved<MachineDominatorTree>();
     AU.addRequired<MachineLoopInfo>();
     AU.addPreserved<MachineLoopInfo>();
     AU.addRequired<SlotIndexes>();
     AU.addPreserved<SlotIndexes>();
     AU.addRequired<LiveIntervals>();
     AU.addPreserved<LiveIntervals>();
+    AU.addRequired<LiveStacks>();
+    AU.addPreserved<LiveStacks>();
     AU.addRequired<VirtRegMap>();
     AU.addPreserved<VirtRegMap>();
     AU.addRequired<LiveRegMatrix>();
@@ -109,8 +120,12 @@ public:
     MRI_->freezeReservedRegs(MF);
     RCI_.runOnMachineFunction(MF);
 
-    VirtRegAuxInfo VRAI(MF, *LIS_, *VRM_, *Loops_, *MBFI_);
-    VRAI.calculateSpillWeightsAndHints();
+    VRAI_ = std::make_unique<VirtRegAuxInfo>(MF, *LIS_, *VRM_, *Loops_, *MBFI_);
+    VRAI_->calculateSpillWeightsAndHints();
+    Spiller_.reset(createInlineSpiller(*this, MF, *VRM_, *VRAI_));
+    SA_ = std::make_unique<ValhallSplitAnalysis>(MF, *LIS_, *Matrix_, *MBFI_, *VTRI_, *TII_);
+    SE_ = std::make_unique<ValhallSplitEditor>(*SA_, MF, *LIS_, *VRM_, *VRAI_, *VTRI_, *TII_);
+    DeadRemats_.clear();
 
     const unsigned NumVRegs = MRI_->getNumVirtRegs();
     // Mali VirtRegAuxInfo::weightCalcHelper (0x275daf0..0x275db20) replaces
@@ -159,8 +174,13 @@ public:
       Register Reg(~Top.second);
       if (!Reg.isVirtual() || !LIS_->hasInterval(Reg)) continue;
       if (VRM_->hasPhys(Reg)) continue;
+      if (MRI_->reg_nodbg_empty(Reg)) {
+        LIS_->removeInterval(Reg);
+        continue;
+      }
       LiveInterval &LI = LIS_->getInterval(Reg);
       if (LI.empty()) continue;
+      ensureVRegCapacity(Reg);
 
       NewVRegs.clear();
       MCRegister PhysReg = selectOrSplit(LI, NewVRegs);
@@ -173,7 +193,8 @@ public:
         }
         // Satisfy VirtRegRewriter invariants so the pipeline unwinds cleanly;
         // PyLLVMExecutePass will skip export and caller will re-run stock RAGreedy.
-        for (unsigned j = 0; j < NumVRegs; ++j) {
+        const unsigned CurNumVRegs = MRI_->getNumVirtRegs();
+        for (unsigned j = 0; j < CurNumVRegs; ++j) {
           Register R = Register::index2VirtReg(j);
           if (MRI_->reg_nodbg_empty(R) || VRM_->hasPhys(R)) continue;
           const TargetRegisterClass *RC = MRI_->getRegClass(R);
@@ -211,10 +232,71 @@ public:
       }
     }
 
+    if (Spiller_) {
+      Spiller_->postOptimization();
+    }
+    postOptimization();
+    SE_.reset();
+    SA_.reset();
+    Spiller_.reset();
+    VRAI_.reset();
     return true;
   }
 
 private:
+  void ensureVRegCapacity(Register Reg) {
+    if (!Reg.isVirtual()) return;
+    unsigned Idx = Reg.virtRegIndex();
+    if (Idx >= Cascade_.size()) {
+      Cascade_.resize(Idx + 1, 0u);
+      Stage_.resize(Idx + 1, RS_New);
+    }
+  }
+
+  /// LiveRangeEdit::Delegate overrides matching upstream RAGreedy.
+  bool LRE_CanEraseVirtReg(Register VirtReg) override {
+    if (VRM_->hasPhys(VirtReg)) {
+      LiveInterval &LI = LIS_->getInterval(VirtReg);
+      Matrix_->unassign(LI);
+      return true;
+    }
+    // Unassigned virtreg may still be in Queue_; erase lazily on dequeue.
+    return false;
+  }
+
+  void LRE_WillShrinkVirtReg(Register VirtReg) override {
+    if (!VRM_->hasPhys(VirtReg)) return;
+    LiveInterval &LI = LIS_->getInterval(VirtReg);
+    Matrix_->unassign(LI);
+    ensureVRegCapacity(VirtReg);
+    enqueue(LI);
+  }
+
+  void LRE_DidCloneVirtReg(Register New, Register Old) override {
+    ensureVRegCapacity(New);
+    ensureVRegCapacity(Old);
+    Stage_[New.virtRegIndex()] = Stage_[Old.virtRegIndex()];
+    Cascade_[New.virtRegIndex()] = Cascade_[Old.virtRegIndex()];
+  }
+
+  void postOptimization() {
+    SmallVector<MachineInstr *, 8> ToErase;
+    for (MachineInstr *MI : DeadRemats_) {
+      if (!MI || !MI->getParent()) continue;
+      if (MI->getNumOperands() > 0 && MI->getOperand(0).isReg()) {
+        Register R = MI->getOperand(0).getReg();
+        if (R.isVirtual() && !MRI_->use_nodbg_empty(R)) continue;
+      }
+      ToErase.push_back(MI);
+    }
+    for (MachineInstr *MI : ToErase) {
+      if (LIS_->getSlotIndexes()->hasIndex(*MI)) {
+        LIS_->RemoveMachineInstrFromMaps(*MI);
+      }
+      MI->eraseFromParent();
+    }
+    DeadRemats_.clear();
+  }
   /// Exact Mali RAGreedy::enqueueImpl (0x27ff0d0).
   void enqueue(LiveInterval &LI) {
     Register Reg = LI.reg();
@@ -239,6 +321,7 @@ private:
       Prio = Size + 0x20000000u;
     }
 
+    ensureVRegCapacity(Reg);
     uint8_t Stg = Stage_[Reg.virtRegIndex()];
     if (Stg >= RS_Split) {
       // RS_Split / RS_Spill: lower tier (no 0x80000000 bit), ordered by Size.
@@ -346,7 +429,8 @@ private:
 
     EvictionCost Cost;
     bool IsLocal = VirtReg.empty() || LIS_->intervalIsInOneMBB(VirtReg);
-    unsigned Cascade = Cascade_[VirtReg.reg().virtRegIndex()];
+    unsigned Cascade = (VirtReg.reg().virtRegIndex() < Cascade_.size())
+                           ? Cascade_[VirtReg.reg().virtRegIndex()] : 0u;
     if (!Cascade) Cascade = NextCascade_;
 
     for (MCRegUnitIterator Units(PhysReg, VTRI_); Units.isValid(); ++Units) {
@@ -359,7 +443,8 @@ private:
         // Prevent eviction cascades (livelock); unspillable VirtReg can break
         // cascades with a +10 BrokenHints penalty (0x27fc668..0x27fc7c4).
         bool Forced = false;
-        unsigned IntfCascade = Cascade_[Intf->reg().virtRegIndex()];
+        unsigned IntfCascade = (Intf->reg().virtRegIndex() < Cascade_.size())
+                                   ? Cascade_[Intf->reg().virtRegIndex()] : 0u;
         if (VirtReg.isSpillable()) {
           if (IntfCascade >= Cascade) return false;
         } else {
@@ -443,6 +528,7 @@ private:
   void evictInterference(const LiveInterval &VirtReg,
                          MCRegister PhysReg,
                          SmallVectorImpl<Register> &NewVRegs) {
+    ensureVRegCapacity(VirtReg.reg());
     unsigned Cascade = Cascade_[VirtReg.reg().virtRegIndex()];
     if (!Cascade) {
       Cascade = NextCascade_++;
@@ -460,6 +546,7 @@ private:
     for (Register EvReg : Evicted) {
       LiveInterval &EvLI = LIS_->getInterval(EvReg);
       Matrix_->unassign(EvLI);
+      ensureVRegCapacity(EvReg);
       unsigned &EvCascade = Cascade_[EvReg.virtRegIndex()];
       if (EvCascade < Cascade) EvCascade = Cascade;
       NewVRegs.push_back(EvReg);
@@ -500,13 +587,14 @@ private:
     // at all its uses, do NOT escalate yet — defer to RS_Split so it can be
     // rematerialized in 32-reg mode (or allocated in 64-reg mode if a later
     // non-rematerializable vreg triggers escalation).
-    if (In32RegMode_ && AllowModeEscalation_ && VirtReg.isSpillable()) {
-      if (!canRemat(VirtReg)) {
+    if (In32RegMode_ && AllowModeEscalation_) {
+      if (!VirtReg.isSpillable() || !canRemat(VirtReg)) {
         In32RegMode_ = false;
         return selectOrSplit(VirtReg, NewVRegs);
       }
     }
 
+    ensureVRegCapacity(VirtReg.reg());
     unsigned VIdx = VirtReg.reg().virtRegIndex();
     if (Stage_[VIdx] < RS_Split) {
       Stage_[VIdx] = RS_Split;
@@ -514,10 +602,120 @@ private:
       return MCRegister();
     }
 
+    // Region / local splitting before falling through to InlineSpiller
+    // (mirrors Mali RAGreedy::selectOrSplitImpl 0x2805270 -> trySplit 0x2802a10).
+    if (Stage_[VIdx] < RS_Spill && VirtReg.isSpillable() && SA_ && SE_) {
+      ValhallAllocationOrder SplitOrder =
+          Order1.UsedDynamicOrder
+              ? buildAllocationOrder(VirtReg.reg(), /*UseDynamicOrder=*/false)
+              : Order1;
+      const size_t PrevSize = NewVRegs.size();
+      if (trySplit(VirtReg, SplitOrder, NewVRegs) && NewVRegs.size() > PrevSize) {
+        return MCRegister();
+      }
+    }
+
+    // Spill / rematerialize via upstream LLVM 15 InlineSpiller (0x280d020).
+    if (VirtReg.isSpillable() && Spiller_) {
+      LiveRangeEdit LRE(&VirtReg, NewVRegs, *MF_, *LIS_, VRM_, this, &DeadRemats_);
+      Spiller_->spill(LRE);
+      for (Register NewReg : LRE.regs()) {
+        ensureVRegCapacity(NewReg);
+        Stage_[NewReg.virtRegIndex()] = RS_Spill;
+        if (LIS_->hasInterval(NewReg)) {
+          LiveInterval &NewLI = LIS_->getInterval(NewReg);
+          if (!NewLI.empty() && NewLI.isSpillable() && canRemat(NewLI)) {
+            NewLI.setWeight((NewLI.weight() / 0.5f) * 0.05f);
+          }
+        }
+      }
+      if (TraceRA_) {
+        std::fprintf(stderr, "[ValhallRA] spilled/remat %%%u (%s) -> %u new vregs (mode32=%d)\n",
+                     VirtReg.reg().virtRegIndex(),
+                     VTRI_->getRegClassName(MRI_->getRegClass(VirtReg.reg())),
+                     LRE.size(), (int)In32RegMode_);
+      }
+      return MCRegister();
+    }
+
     if (OutNeedsSplitFallback_) {
       *OutNeedsSplitFallback_ = true;
     }
     return MCRegister();
+  }
+
+  /// Mali RAGreedy::trySplit (0x2802a10): attempt local or region split via
+  /// ValhallSplitAnalysis + ValhallSplitEditor before falling back to spilling.
+  bool trySplit(LiveInterval &VirtReg,
+                const ValhallAllocationOrder &AO,
+                SmallVectorImpl<Register> &NewVRegs) {
+    SA_->analyze(VirtReg);
+    if (!SA_->isSingleVNI()) return false;
+
+    const uint8_t CurStage = Stage_[VirtReg.reg().virtRegIndex()];
+    const uint8_t NextOutStage =
+        (CurStage < RS_Split2) ? RS_Split2 : RS_Spill;
+
+    // Build combined candidate order (hints first, then remaining order).
+    SmallVector<MCPhysReg, 64> CandOrder;
+    CandOrder.reserve(AO.Order.size());
+    for (MCPhysReg H : AO.Hints) CandOrder.push_back(H);
+    for (MCPhysReg R : AO.Order) {
+      if (!AO.isHint(R)) CandOrder.push_back(R);
+    }
+
+    LiveRangeEdit LRE(&VirtReg, NewVRegs, *MF_, *LIS_, VRM_, this, &DeadRemats_);
+    bool DidSplit = false;
+    bool IsRematSplit = false;
+
+    if (SA_->isInOneMBB()) {
+      MCRegister BestPhys;
+      unsigned SplitAfter = 0;
+      if (SA_->findBestLocalSplit(CandOrder, BestPhys, SplitAfter)) {
+        DidSplit = SE_->splitLocal(LRE, SplitAfter);
+      }
+    } else if (canRemat(VirtReg)) {
+      MCRegister BestPhys;
+      SmallPtrSet<const MachineBasicBlock *, 16> InRegion;
+      if (SA_->findBestRematRegion(CandOrder, BestPhys, InRegion)) {
+        DidSplit = SE_->splitRematRegion(LRE, InRegion);
+        IsRematSplit = DidSplit;
+      }
+    } else {
+      MCRegister BestPhys;
+      SmallPtrSet<const MachineBasicBlock *, 16> InRegion;
+      SmallVector<std::pair<MachineBasicBlock *, MachineBasicBlock *>, 8> Exits;
+      if (SA_->findBestNonRematRegion(CandOrder, BestPhys, InRegion, Exits)) {
+        DidSplit = SE_->splitNonRematRegion(LRE, InRegion, Exits);
+      }
+    }
+
+    if (!DidSplit || LRE.empty()) return false;
+
+    for (unsigned i = 0; i < LRE.size(); ++i) {
+      Register NewReg = LRE.get(i);
+      ensureVRegCapacity(NewReg);
+      // First vreg is the in-region/prefix interval (guaranteed interference-free
+      // on BestPhys), so keep it at RS_Assign; remat uses are tiny local
+      // intervals (RS_Assign); complement out-region advances stage to bound
+      // splitting depth.
+      // Strictly advance stage for all split children (RS_Split -> RS_Split2 -> RS_Spill)
+      // to guarantee termination; rematerialized single-use children go straight to RS_Spill.
+      Stage_[NewReg.virtRegIndex()] = (IsRematSplit && i > 0) ? static_cast<uint8_t>(RS_Spill) : NextOutStage;
+      if (LIS_->hasInterval(NewReg)) {
+        LiveInterval &NewLI = LIS_->getInterval(NewReg);
+        if (!NewLI.empty() && NewLI.isSpillable() && canRemat(NewLI)) {
+          NewLI.setWeight((NewLI.weight() / 0.5f) * 0.05f);
+        }
+      }
+    }
+    if (TraceRA_) {
+      std::fprintf(stderr, "[ValhallRA] split %%%u (%s) remat=%d local=%d -> %u new vregs\n",
+                   VirtReg.reg().virtRegIndex(),
+                   VTRI_->getRegClassName(MRI_->getRegClass(VirtReg.reg())),
+                   (int)IsRematSplit, (int)SA_->isInOneMBB(), LRE.size());
+    }
+    return true;
   }
 
   /// Approximate Mali InlineSpiller::canRemat (0x2810270):
@@ -581,6 +779,11 @@ private:
   MachineBlockFrequencyInfo *MBFI_ = nullptr;
   MachineLoopInfo *Loops_ = nullptr;
   RegisterClassInfo RCI_;
+  std::unique_ptr<VirtRegAuxInfo> VRAI_;
+  std::unique_ptr<Spiller> Spiller_;
+  std::unique_ptr<ValhallSplitAnalysis> SA_;
+  std::unique_ptr<ValhallSplitEditor> SE_;
+  SmallPtrSet<MachineInstr *, 32> DeadRemats_;
 
   std::priority_queue<std::pair<uint32_t, uint32_t>> Queue_;
   std::vector<unsigned> Cascade_;

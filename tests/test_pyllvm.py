@@ -973,7 +973,7 @@ class TestPyLLVMMilestoneF(unittest.TestCase):
         )
         md = format_triage_markdown(rep)
         self.assertIn("ValhallUnspiller", md)
-        self.assertIn("## Errors", md)
+        self.assertIn("## Error Breakdown", md)
         self.assertIn("`b.spv`", md)
 
 
@@ -1337,3 +1337,64 @@ class TestV157MachineSchedulerClosure(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TestCheckpointV158MachineCSEAndSplitKit(unittest.TestCase):
+    """Checkpoint v158: MachineCSE PRE-CSE hoisting + ValhallSplitKit/InlineSpiller."""
+
+    def test_v158_machine_cse_pre_hoist_and_zero_use_cse(self):
+        """PRE-CSE hoists common FMA_f32 to NCD and CSEs 0-use MOV_IMM_i32."""
+        from mali_r54p3_cmpbe.mir_passes.mir_ir import parse_mir
+        from mali_r54p3_cmpbe.mir_passes.pre_ra_passes import _machine_cse
+
+        mir_text = """# Machine code for function __start: IsSSA, TracksLiveness
+
+bb.0 (%ir-block.0):
+  successors: %bb.1(0x40000000), %bb.2(0x40000000); %bb.1(50.00%), %bb.2(50.00%)
+  %1:gpregs = MOV_IMM_i32 0, 0, 0
+  %2:gpregs = MOV_IMM_i32 1, 0, 0
+  BRANCH %1:gpregs, 0, %bb.1, 0, 0
+
+bb.1 (%ir-block.1):
+; predecessors: %bb.0
+  successors: %bb.2(0x80000000); %bb.2(100.00%)
+  %3:gpregs = nnan nsz FMA_f32 %1:gpregs, 0, %2:gpregs, 0, %1:gpregs, 0, 0
+  %4:gpregs = MOV_IMM_i32 0, 0, 0
+
+bb.2 (%ir-block.2):
+; predecessors: %bb.0, %bb.1
+  %5:gpregs = nnan nsz FMA_f32 %1:gpregs, 0, %2:gpregs, 0, %1:gpregs, 0, 0
+  %6:gpregs = FADD_f32 %5:gpregs, 0, %2:gpregs, 0, 0
+
+# End machine code for function __start.
+"""
+        mf = parse_mir(mir_text)
+        changed = _machine_cse(mf)
+        self.assertTrue(changed)
+        bb0_ops = [ins.opcode for ins in mf.blocks[0].instrs]
+        self.assertIn("FMA_f32", bb0_ops)
+        self.assertLess(bb0_ops.index("FMA_f32"), bb0_ops.index("BRANCH"))
+        self.assertNotIn("FMA_f32", [ins.opcode for ins in mf.blocks[1].instrs])
+        self.assertNotIn("FMA_f32", [ins.opcode for ins in mf.blocks[2].instrs])
+        self.assertNotIn("MOV_IMM_i32", [ins.opcode for ins in mf.blocks[1].instrs])
+
+    def test_v158_valhall_splitkit_remat_region_d4834f07_exact(self):
+        """ValhallRAGreedyPass + ValhallSplitKit matches oracle ValhallUnspiller on d4834f07."""
+        import glob
+        import subprocess
+        import sys
+        from pathlib import Path
+
+        matches = glob.glob("shaders/sweep-200/d4834f07*.spv")
+        if not matches or not Path("third_party/prebuilts/ddk/libGLES_mali.so").exists():
+            self.skipTest("d4834f07 shader or oracle DDK not present")
+        proc = subprocess.run(
+            [
+                sys.executable, "-m", "mali_r54p3_cmpbe.cli",
+                "--waterfall", "--stop-at", "ValhallUnspiller", matches[0],
+            ],
+            capture_output=True, text=True, timeout=60,
+        )
+        self.assertIn("[MATCH] MIR #46: VirtRegRewriter (occ=1)", proc.stdout)
+        self.assertIn("[MATCH] MIR #47: StackSlotColoring (occ=1)", proc.stdout)
+        self.assertIn("[MATCH] MIR #48: ValhallUnspiller (occ=1)", proc.stdout)

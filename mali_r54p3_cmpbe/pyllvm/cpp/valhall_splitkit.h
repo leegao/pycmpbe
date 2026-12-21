@@ -1,0 +1,142 @@
+#pragma once
+
+#include "llvm/ADT/ArrayRef.h"
+#include "llvm/ADT/SmallPtrSet.h"
+#include "llvm/ADT/SmallVector.h"
+#include "llvm/CodeGen/LiveInterval.h"
+#include "llvm/CodeGen/LiveIntervals.h"
+#include "llvm/CodeGen/LiveRangeEdit.h"
+#include "llvm/CodeGen/LiveRegMatrix.h"
+#include "llvm/CodeGen/MachineBasicBlock.h"
+#include "llvm/CodeGen/MachineBlockFrequencyInfo.h"
+#include "llvm/CodeGen/MachineFunction.h"
+#include "llvm/CodeGen/MachineRegisterInfo.h"
+#include "llvm/CodeGen/SlotIndexes.h"
+#include "llvm/CodeGen/TargetInstrInfo.h"
+#include "llvm/CodeGen/TargetRegisterInfo.h"
+#include "llvm/CodeGen/VirtRegMap.h"
+
+#include <utility>
+
+namespace pyllvm {
+
+/// Lightweight split analyzer for ValhallRAGreedyPass.
+///
+/// Mirrors the core region and local split analysis of LLVM 15's SplitAnalysis
+/// (libGLES_mali.so RAGreedy::trySplit @ 0x2802a10), querying LiveRegMatrix
+/// interference per-range to identify profitable physical-register regions and
+/// intra-block split points before falling back to InlineSpiller.
+class ValhallSplitAnalysis {
+public:
+  ValhallSplitAnalysis(llvm::MachineFunction &MF,
+                       llvm::LiveIntervals &LIS,
+                       llvm::LiveRegMatrix &Matrix,
+                       const llvm::MachineBlockFrequencyInfo &MBFI,
+                       const llvm::TargetRegisterInfo &TRI,
+                       const llvm::TargetInstrInfo &TII);
+
+  /// Analyze a single virtual register interval prior to splitting.
+  void analyze(const llvm::LiveInterval &LI);
+
+  /// Returns true if PhysReg has no interference (fixed units, regmasks, or
+  /// assigned vregs overlapping CurLI) within [Start, End).
+  bool isPhysRegFreeInRange(llvm::MCRegister PhysReg,
+                            llvm::SlotIndex Start,
+                            llvm::SlotIndex End) const;
+
+  /// Find the highest-frequency connected MBB region starting at DefMBB where
+  /// a candidate PhysReg in Order is interference-free for a single-VNI
+  /// rematerializable interval. Requires >=1 use inside and >=1 use outside.
+  bool findBestRematRegion(
+      llvm::ArrayRef<llvm::MCPhysReg> Order,
+      llvm::MCRegister &BestPhys,
+      llvm::SmallPtrSetImpl<const llvm::MachineBasicBlock *> &BestInRegion) const;
+
+  /// Find the longest interference-free prefix [DefSlot, UseSlots[SplitAfter]]
+  /// for a single-MBB single-VNI interval with >=2 distinct use instructions.
+  bool findBestLocalSplit(llvm::ArrayRef<llvm::MCPhysReg> Order,
+                          llvm::MCRegister &BestPhys,
+                          unsigned &SplitAfterUseIdx) const;
+
+  /// Find a profitable, upward-closed MBB region starting at DefMBB with
+  /// non-critical exit edges for a single-VNI non-rematerializable interval.
+  bool findBestNonRematRegion(
+      llvm::ArrayRef<llvm::MCPhysReg> Order,
+      llvm::MCRegister &BestPhys,
+      llvm::SmallPtrSetImpl<const llvm::MachineBasicBlock *> &BestInRegion,
+      llvm::SmallVectorImpl<std::pair<llvm::MachineBasicBlock *,
+                                      llvm::MachineBasicBlock *>> &ExitEdges) const;
+
+  const llvm::LiveInterval *getCurLI() const { return CurLI_; }
+  llvm::MachineBasicBlock *getDefMBB() const { return DefMBB_; }
+  llvm::SlotIndex getDefSlot() const { return DefSlot_; }
+  llvm::ArrayRef<llvm::MachineInstr *> getLocalUseInstrs() const {
+    return LocalUseInstrs_;
+  }
+  bool isSingleVNI() const { return SingleVNI_; }
+  bool isInOneMBB() const { return InOneMBB_; }
+
+private:
+  llvm::MachineFunction &MF_;
+  llvm::MachineRegisterInfo &MRI_;
+  llvm::LiveIntervals &LIS_;
+  llvm::LiveRegMatrix &Matrix_;
+  const llvm::MachineBlockFrequencyInfo &MBFI_;
+  const llvm::TargetRegisterInfo &TRI_;
+  const llvm::TargetInstrInfo &TII_;
+
+  const llvm::LiveInterval *CurLI_ = nullptr;
+  bool SingleVNI_ = false;
+  bool InOneMBB_ = false;
+  llvm::MachineBasicBlock *DefMBB_ = nullptr;
+  llvm::SlotIndex DefSlot_;
+  llvm::SmallPtrSet<const llvm::MachineBasicBlock *, 16> LiveMBBs_;
+  llvm::SmallPtrSet<const llvm::MachineBasicBlock *, 16> UseMBBs_;
+  llvm::SmallVector<llvm::MachineInstr *, 16> LocalUseInstrs_;
+};
+
+/// Lightweight split editor for ValhallRAGreedyPass.
+///
+/// Materializes rematerialized region splits, intra-block COPY splits, and
+/// non-rematerializable region splits through LLVM 15's LiveRangeEdit and
+/// recomputes exact LiveIntervals and register classes/hints for all new vregs.
+class ValhallSplitEditor {
+public:
+  ValhallSplitEditor(const ValhallSplitAnalysis &SA,
+                     llvm::MachineFunction &MF,
+                     llvm::LiveIntervals &LIS,
+                     llvm::VirtRegMap &VRM,
+                     llvm::VirtRegAuxInfo &VRAI,
+                     const llvm::TargetRegisterInfo &TRI,
+                     const llvm::TargetInstrInfo &TII);
+
+  /// Split a rematerializable multi-MBB interval: keep Def + InRegion uses on
+  /// IntvIn, and rematerialize every out-of-region use via LRE.rematerializeAt.
+  bool splitRematRegion(
+      llvm::LiveRangeEdit &LRE,
+      const llvm::SmallPtrSetImpl<const llvm::MachineBasicBlock *> &InRegion);
+
+  /// Split a single-MBB interval right after LocalUseInstrs[SplitAfterUseIdx]
+  /// by inserting `IntvB = COPY IntvA` and partitioning uses across IntvA/IntvB.
+  bool splitLocal(llvm::LiveRangeEdit &LRE, unsigned SplitAfterUseIdx);
+
+  /// Split a non-rematerializable multi-MBB interval across non-critical exit
+  /// edges by inserting `IntvOut = COPY IntvIn` on each boundary edge.
+  bool splitNonRematRegion(
+      llvm::LiveRangeEdit &LRE,
+      const llvm::SmallPtrSetImpl<const llvm::MachineBasicBlock *> &InRegion,
+      llvm::ArrayRef<std::pair<llvm::MachineBasicBlock *,
+                               llvm::MachineBasicBlock *>> ExitEdges);
+
+private:
+  const ValhallSplitAnalysis &SA_;
+  llvm::MachineFunction &MF_;
+  llvm::MachineRegisterInfo &MRI_;
+  llvm::LiveIntervals &LIS_;
+  llvm::VirtRegMap &VRM_;
+  llvm::VirtRegAuxInfo &VRAI_;
+  const llvm::TargetRegisterInfo &TRI_;
+  const llvm::TargetInstrInfo &TII_;
+};
+
+}  // namespace pyllvm
