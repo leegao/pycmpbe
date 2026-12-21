@@ -34,6 +34,7 @@ struct LocalRematClusterPlan {
   unsigned StartUseIdx = 0;
   unsigned EndUseIdx = 0;
   bool KeepOrigDef = false;
+  llvm::MachineBasicBlock *TargetMBB = nullptr;
 };
 
 /// Lightweight split analyzer for ValhallRAGreedyPass.
@@ -72,6 +73,12 @@ public:
   /// once before StartUseIdx for >=2 uses).
   bool findBestLocalRematCluster(llvm::ArrayRef<llvm::MCPhysReg> Order,
                                  LocalRematClusterPlan &Plan) const;
+
+  /// Fallback for multi-MBB rematerializable intervals when no whole-MBB
+  /// region exists: find the highest-value contiguous sub-block use cluster
+  /// [StartUseIdx..EndUseIdx] (EndUseIdx > StartUseIdx) inside any high-use MBB.
+  bool findBestMultiMBBSubBlockRematCluster(llvm::ArrayRef<llvm::MCPhysReg> Order,
+                                            LocalRematClusterPlan &Plan) const;
 
   /// Find the longest interference-free prefix [DefSlot, UseSlots[SplitAfter]]
   /// for a single-MBB single-VNI interval with >=2 distinct use instructions.
@@ -143,6 +150,13 @@ public:
   bool splitLocalRematCluster(llvm::LiveRangeEdit &LRE,
                               const LocalRematClusterPlan &Plan,
                               llvm::SmallVectorImpl<bool> &OutIsSingleUse);
+
+  /// Split a single contiguous sub-block remat cluster out of a multi-MBB
+  /// rematerializable interval, leaving all remaining uses on a shrunken vreg.
+  bool splitMultiMBBSubBlockRematCluster(
+      llvm::LiveRangeEdit &LRE,
+      const LocalRematClusterPlan &Plan,
+      llvm::SmallVectorImpl<bool> &OutIsSingleUse);
 
   /// Split a single-MBB interval right after LocalUseInstrs[SplitAfterUseIdx]
   /// by inserting `IntvB = COPY IntvA` and partitioning uses across IntvA/IntvB.

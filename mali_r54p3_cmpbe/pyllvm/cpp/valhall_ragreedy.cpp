@@ -688,6 +688,13 @@ private:
       if (SA_->findBestRematRegion(CandOrder, Plan)) {
         DidSplit = SE_->splitRematRegion(LRE, Plan, OutIsSingleUse);
         IsRematSplit = DidSplit;
+      } else {
+        LocalRematClusterPlan SubPlan;
+        if (SA_->findBestMultiMBBSubBlockRematCluster(CandOrder, SubPlan)) {
+          DidSplit = SE_->splitMultiMBBSubBlockRematCluster(
+              LRE, SubPlan, OutIsSingleUse);
+          IsRematSplit = DidSplit;
+        }
       }
     } else {
       MCRegister BestPhys;

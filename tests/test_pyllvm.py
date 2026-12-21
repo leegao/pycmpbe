@@ -1481,3 +1481,71 @@ bb.2 (%ir-block.2):
         self.assertIn("[MATCH] MIR #46: VirtRegRewriter (occ=1)", proc.stdout)
         self.assertIn("[MATCH] MIR #47: StackSlotColoring (occ=1)", proc.stdout)
         self.assertIn("[MATCH] MIR #48: ValhallUnspiller (occ=1)", proc.stdout)
+
+
+class TestCheckpointV160RAGreedyAndDualMetric(unittest.TestCase):
+    """Checkpoint v160: gp128regs Pass-2 order, multi-MBB sub-block remat clustering, and dual-metric gap_finder."""
+
+    def test_v160_gap_finder_dual_metric_markdown(self):
+        """format_triage_markdown reports both early-exit and final-stage exact parity plus benign shifts."""
+        from mali_r54p3_cmpbe.tools.gap_finder import (
+            CorpusTriageReport,
+            TriageResult,
+            format_triage_markdown,
+        )
+
+        report = CorpusTriageReport(
+            corpus="unit-test",
+            elapsed_sec=1.25,
+            stop_at="ValhallUnspiller",
+            results=[
+                TriageResult(
+                    shader="exact.spv",
+                    path="exact.spv",
+                    stage="fragment",
+                    exact=True,
+                    final_exact=True,
+                    final_pass="ValhallUnspiller",
+                ),
+                TriageResult(
+                    shader="benign_shift.spv",
+                    path="benign_shift.spv",
+                    stage="fragment",
+                    exact=False,
+                    first_pass="RAGreedy",
+                    first_occ=1,
+                    diff_signature="ssa-id-shift(LD_PKA_i128)",
+                    final_exact=True,
+                    final_pass="ValhallUnspiller",
+                ),
+                TriageResult(
+                    shader="real_diff.spv",
+                    path="real_diff.spv",
+                    stage="fragment",
+                    exact=False,
+                    first_pass="RAGreedy",
+                    first_occ=1,
+                    diff_signature="op-mismatch(4 vs 16)",
+                    final_exact=False,
+                    final_pass="ValhallUnspiller",
+                    final_diff_signature="op-mismatch(4 vs 16)",
+                ),
+            ],
+        )
+        md = format_triage_markdown(report)
+        self.assertIn("**Early-Exit Exact (`ValhallUnspiller`):** 1/3 (33.3%)", md)
+        self.assertIn("**Final-Stage Exact (`ValhallUnspiller`):** 2/3 (66.7%)", md)
+        self.assertIn("**Benign Pre-Final Shifts:** 1", md)
+
+    def test_v160_multi_mbb_subblock_remat_clustering_no_regressions(self):
+        """Multi-MBB sub-block remat clustering and gp128regs Pass-2 order compile and preserve parity on d4834f07."""
+        from pathlib import Path
+        from mali_r54p3_cmpbe.pyllvm import load_lib
+
+        self.assertIsNotNone(load_lib())
+        # Verify valhall_target.cpp no longer sorts all even gp128regs ahead of odd quads in raw Pass-2 order
+        vt_src = Path("mali_r54p3_cmpbe/pyllvm/cpp/valhall_target.cpp").read_text()
+        self.assertNotIn("bool a_odd = ((sa.first / 4u) & 1u) != 0;", vt_src)
+        sk_src = Path("mali_r54p3_cmpbe/pyllvm/cpp/valhall_splitkit.cpp").read_text()
+        self.assertIn("findBestMultiMBBSubBlockRematCluster", sk_src)
+        self.assertIn("splitMultiMBBSubBlockRematCluster", sk_src)

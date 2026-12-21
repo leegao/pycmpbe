@@ -450,6 +450,80 @@ bool ValhallSplitAnalysis::findBestLocalRematCluster(
   return Plan.PhysReg.isValid();
 }
 
+bool ValhallSplitAnalysis::findBestMultiMBBSubBlockRematCluster(
+    ArrayRef<MCPhysReg> Order,
+    LocalRematClusterPlan &Plan) const {
+  Plan = LocalRematClusterPlan();
+
+  if (!CurLI_ || !SingleVNI_ || InOneMBB_ || !DefMBB_) return false;
+  if (UseMBBs_.empty()) return false;
+
+  struct CandidateBlock {
+    MachineBasicBlock *MBB = nullptr;
+    uint64_t Freq = 0;
+    SmallVector<SlotIndex, 16> UseStartSlots;
+    SmallVector<SlotIndex, 16> UseEndSlots;
+  };
+  SmallVector<CandidateBlock, 8> Blocks;
+  for (MachineBasicBlock &MBB : MF_) {
+    if (!UseMBBs_.count(&MBB)) continue;
+    SmallVector<MachineInstr *, 16> MBBUses;
+    collectUsesInMBB(MBB, CurLI_->reg(), MBBUses);
+    if (MBBUses.size() < 2) continue;
+    CandidateBlock CB;
+    CB.MBB = &MBB;
+    CB.Freq = MBFI_.getBlockFreq(&MBB).getFrequency();
+    if (CB.Freq == 0) CB.Freq = 1;
+    CB.UseStartSlots.reserve(MBBUses.size());
+    CB.UseEndSlots.reserve(MBBUses.size());
+    for (MachineInstr *MI : MBBUses) {
+      SlotIndex Idx = LIS_.getInstructionIndex(*MI);
+      CB.UseStartSlots.push_back(Idx.getRegSlot());
+      CB.UseEndSlots.push_back(Idx.getDeadSlot());
+    }
+    Blocks.push_back(std::move(CB));
+  }
+  if (Blocks.empty()) return false;
+
+  uint64_t BestScore = 0;
+  for (MCPhysReg Cand : Order) {
+    MCRegister PhysReg(Cand);
+    for (const CandidateBlock &CB : Blocks) {
+      const unsigned NumUses = CB.UseStartSlots.size();
+      unsigned RunStart = 0;
+      bool InRun = false;
+      for (unsigned i = 0; i < NumUses; ++i) {
+        if (!InRun) {
+          if (isPhysRegFreeInRange(PhysReg, CB.UseStartSlots[i], CB.UseEndSlots[i])) {
+            RunStart = i;
+            InRun = true;
+          }
+        } else {
+          if (isPhysRegFreeInRange(PhysReg, CB.UseEndSlots[i - 1], CB.UseEndSlots[i])) {
+            unsigned Savings = i - RunStart;
+            uint64_t Score = CB.Freq * static_cast<uint64_t>(Savings);
+            if (Score > BestScore) {
+              BestScore = Score;
+              Plan.PhysReg = PhysReg;
+              Plan.StartUseIdx = RunStart;
+              Plan.EndUseIdx = i;
+              Plan.KeepOrigDef = false;
+              Plan.TargetMBB = CB.MBB;
+            }
+          } else if (isPhysRegFreeInRange(PhysReg, CB.UseStartSlots[i], CB.UseEndSlots[i])) {
+            RunStart = i;
+            InRun = true;
+          } else {
+            InRun = false;
+          }
+        }
+      }
+    }
+  }
+
+  return Plan.PhysReg.isValid() && Plan.TargetMBB != nullptr;
+}
+
 bool ValhallSplitAnalysis::findBestLocalSplit(ArrayRef<MCPhysReg> Order,
                                               MCRegister &BestPhys,
                                               unsigned &SplitAfterUseIdx) const {
@@ -803,6 +877,84 @@ bool ValhallSplitEditor::splitLocalRematCluster(
   if (IntvPost.isValid()) recomputeInterval(LIS_, IntvPost);
 
   if (!Plan.KeepOrigDef && !HasPre && MRI_.use_nodbg_empty(OrigReg)) {
+    eraseDeadDefMI(DefMI, LIS_);
+  }
+
+  LRE.calculateRegClassAndHint(MF_, VRAI_);
+
+  if (MRI_.reg_nodbg_empty(OrigReg)) {
+    const_cast<LiveInterval *>(CurLI)->clear();
+  }
+  return true;
+}
+
+bool ValhallSplitEditor::splitMultiMBBSubBlockRematCluster(
+    LiveRangeEdit &LRE,
+    const LocalRematClusterPlan &Plan,
+    SmallVectorImpl<bool> &OutIsSingleUse) {
+  OutIsSingleUse.clear();
+  const LiveInterval *CurLI = SA_.getCurLI();
+  if (!CurLI || !SA_.isSingleVNI() || SA_.isInOneMBB() || !Plan.TargetMBB) {
+    return false;
+  }
+  if (!LRE.anyRematerializable()) return false;
+
+  Register OrigReg = CurLI->reg();
+  VNInfo *VNI = const_cast<LiveInterval *>(CurLI)->getValNumInfo(0);
+  MachineInstr *DefMI = LIS_.getInstructionFromIndex(VNI->def);
+  if (!DefMI) return false;
+
+  SmallVector<MachineInstr *, 16> TargetUses;
+  collectUsesInMBB(*Plan.TargetMBB, OrigReg, TargetUses);
+  const unsigned NumTargetUses = TargetUses.size();
+  if (NumTargetUses < 2 || Plan.EndUseIdx >= NumTargetUses ||
+      Plan.StartUseIdx >= Plan.EndUseIdx) {
+    return false;
+  }
+
+  LiveRangeEdit::Remat ClusterRM(VNI);
+  ClusterRM.OrigMI = DefMI;
+  SlotIndex ClusterIdx =
+      LIS_.getInstructionIndex(*TargetUses[Plan.StartUseIdx]).getRegSlot(false);
+  if (!LRE.canRematerializeAt(ClusterRM, VNI, ClusterIdx, /*cheapAsAMove=*/false)) {
+    return false;
+  }
+
+  // Collect all remaining uses (outside [StartUseIdx..EndUseIdx] in TargetMBB
+  // plus all uses in other MBBs) before mutating IR.
+  SmallPtrSet<MachineInstr *, 16> ClusterSet;
+  for (unsigned i = Plan.StartUseIdx; i <= Plan.EndUseIdx; ++i) {
+    ClusterSet.insert(TargetUses[i]);
+  }
+  SmallVector<MachineInstr *, 16> RemUses;
+  for (MachineInstr &UseMI : MRI_.use_nodbg_instructions(OrigReg)) {
+    if (!ClusterSet.count(&UseMI)) {
+      RemUses.push_back(&UseMI);
+    }
+  }
+
+  const TargetRegisterClass *RC = MRI_.getRegClass(OrigReg);
+
+  // 1. Materialize IntvCluster before TargetUses[StartUseIdx].
+  Register IntvCluster = MRI_.createVirtualRegister(RC);
+  OutIsSingleUse.push_back(false);
+  LRE.rematerializeAt(*Plan.TargetMBB, TargetUses[Plan.StartUseIdx]->getIterator(),
+                      IntvCluster, ClusterRM, TRI_, /*Late=*/false);
+  for (unsigned i = Plan.StartUseIdx; i <= Plan.EndUseIdx; ++i) {
+    rewriteOperandsOnInstr(*TargetUses[i], OrigReg, IntvCluster);
+  }
+  recomputeInterval(LIS_, IntvCluster);
+
+  // 2. Keep original DefMI for all remaining uses on a shrunken IntvRem.
+  if (!RemUses.empty()) {
+    Register IntvRem = MRI_.createVirtualRegister(RC);
+    OutIsSingleUse.push_back(RemUses.size() == 1);
+    rewriteOperandsOnInstr(*DefMI, OrigReg, IntvRem);
+    for (MachineInstr *UseMI : RemUses) {
+      rewriteOperandsOnInstr(*UseMI, OrigReg, IntvRem);
+    }
+    recomputeInterval(LIS_, IntvRem);
+  } else if (MRI_.use_nodbg_empty(OrigReg)) {
     eraseDeadDefMI(DefMI, LIS_);
   }
 

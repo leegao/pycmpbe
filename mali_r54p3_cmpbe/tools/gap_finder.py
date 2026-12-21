@@ -210,6 +210,9 @@ class TriageResult:
     diff_signature: str = ""
     py_lines: int = 0
     oracle_lines: int = 0
+    final_exact: Optional[bool] = None
+    final_pass: Optional[str] = None
+    final_diff_signature: str = ""
     error: Optional[str] = None
     elapsed_sec: float = 0.0
 
@@ -281,7 +284,19 @@ def triage_shader_lir(
                 pass_sequence=mir_seq,
                 stop_at=None if want_mir_end else stop_at,
             )
-            for msnap, od_mir in zip(py_mir_snaps, ores.mir_dumps):
+            pairs = list(zip(py_mir_snaps, ores.mir_dumps))
+            final_exact: Optional[bool] = None
+            final_pass: Optional[str] = None
+            final_sig = ""
+            if pairs:
+                f_msnap, f_od = pairs[-1]
+                f_py = "\n".join(normalize_mir_body(f_msnap.mir_text))
+                f_or = "\n".join(normalize_mir_body(f_od.body))
+                final_pass = f_od.pass_name
+                final_exact = (f_py == f_or)
+                if not final_exact:
+                    final_sig = classify_diff_signature(f_py, f_or)
+            for msnap, od_mir in pairs:
                 py_m = "\n".join(normalize_mir_body(msnap.mir_text))
                 or_m = "\n".join(normalize_mir_body(od_mir.body))
                 if py_m != or_m:
@@ -295,6 +310,9 @@ def triage_shader_lir(
                         diff_signature=classify_diff_signature(py_m, or_m),
                         py_lines=len(py_m.splitlines()),
                         oracle_lines=len(or_m.splitlines()),
+                        final_exact=final_exact,
+                        final_pass=final_pass,
+                        final_diff_signature=final_sig,
                         elapsed_sec=round(time.time() - t0, 2),
                     )
             return TriageResult(
@@ -302,6 +320,8 @@ def triage_shader_lir(
                 path=spirv_path,
                 stage=stage,
                 exact=True,
+                final_exact=True if pairs else None,
+                final_pass=final_pass,
                 elapsed_sec=round(time.time() - t0, 2),
             )
         legalize_dumps = ores.legalize_dumps()
@@ -410,7 +430,19 @@ def triage_shader_lir(
                 pass_sequence=mir_seq,
                 stop_at=None if want_mir_end else stop_at,
             )
-            for msnap, od_mir in zip(py_mir_snaps, ores.mir_dumps):
+            pairs = list(zip(py_mir_snaps, ores.mir_dumps))
+            final_exact: Optional[bool] = None
+            final_pass: Optional[str] = None
+            final_sig = ""
+            if pairs:
+                f_msnap, f_od = pairs[-1]
+                f_py = "\n".join(normalize_mir_body(f_msnap.mir_text))
+                f_or = "\n".join(normalize_mir_body(f_od.body))
+                final_pass = f_od.pass_name
+                final_exact = (f_py == f_or)
+                if not final_exact:
+                    final_sig = classify_diff_signature(f_py, f_or)
+            for msnap, od_mir in pairs:
                 py_m = "\n".join(normalize_mir_body(msnap.mir_text))
                 or_m = "\n".join(normalize_mir_body(od_mir.body))
                 if py_m != or_m:
@@ -424,8 +456,20 @@ def triage_shader_lir(
                         diff_signature=classify_diff_signature(py_m, or_m),
                         py_lines=len(py_m.splitlines()),
                         oracle_lines=len(or_m.splitlines()),
+                        final_exact=final_exact,
+                        final_pass=final_pass,
+                        final_diff_signature=final_sig,
                         elapsed_sec=round(time.time() - t0, 2),
                     )
+            return TriageResult(
+                shader=shader,
+                path=spirv_path,
+                stage=stage,
+                exact=True,
+                final_exact=True if pairs else None,
+                final_pass=final_pass,
+                elapsed_sec=round(time.time() - t0, 2),
+            )
         return TriageResult(
             shader=shader,
             path=spirv_path,
@@ -509,16 +553,26 @@ def format_triage_markdown(report: CorpusTriageReport) -> str:
     exact = [r for r in report.results if r.exact]
     diffs = [r for r in report.results if not r.exact and not r.error]
 
+    has_final_metric = any(r.final_exact is not None for r in report.results if not r.error)
+    final_exact_list = [r for r in report.results if not r.error and r.final_exact is True]
+    benign_shifts = [r for r in diffs if r.final_exact is True]
+
     lines = [
         f"# Early-Exit Divergence Triage (`{report.corpus}`, stop-at `{report.stop_at}`)",
         "",
-        f"**Total:** {total} | **Runnable:** {runnable} | **Exact (`{report.stop_at}`):** {len(exact)}/{max(runnable,1)} ({100.0*len(exact)/max(runnable,1):.1f}%) | **Diffs:** {len(diffs)} | **Errors:** {len(errors)} | **Elapsed:** {report.elapsed_sec:.2f}s",
+        f"**Total:** {total} | **Runnable:** {runnable} | **Early-Exit Exact (`{report.stop_at}`):** {len(exact)}/{max(runnable,1)} ({100.0*len(exact)/max(runnable,1):.1f}%) | **Diffs:** {len(diffs)} | **Errors:** {len(errors)} | **Elapsed:** {report.elapsed_sec:.2f}s",
+    ]
+    if has_final_metric:
+        lines.append(
+            f"**Final-Stage Exact (`{report.stop_at}`):** {len(final_exact_list)}/{max(runnable,1)} ({100.0*len(final_exact_list)/max(runnable,1):.1f}%) | **Benign Pre-Final Shifts:** {len(benign_shifts)}"
+        )
+    lines.extend([
         "",
         "## First-Divergence Clusters",
         "",
         "| Count | Pass (occ) | Signature | Example Shaders |",
         "| ---: | :--- | :--- | :--- |",
-    ]
+    ])
     by_cluster: dict[tuple[str, int, str], list[str]] = defaultdict(list)
     by_pass: Counter[tuple[str, int]] = Counter()
     for r in diffs:

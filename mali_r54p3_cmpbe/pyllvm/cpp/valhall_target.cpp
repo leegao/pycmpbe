@@ -255,16 +255,13 @@ struct ValhallRegTables {
         return 2;                                    // r16..r47 or straddling banks
       };
       for (unsigned rc = 0; rc < RC_COUNT; ++rc) {
-        bool is_q = (rc == RC_gp128regs);
+        // Match libGLES_mali.so 0x48d460 bank-interleaved raw order
+        // ([q0..q6, q24..q30, q7..q23] for gp128regs); Pass 1 even-quad
+        // filtering is applied in buildAllocationOrder (getDynamicOrder 0x1ff26c0).
         std::stable_sort(rc_regs[rc].begin(), rc_regs[rc].end(),
                          [&](MCPhysReg a, MCPhysReg b) {
                            auto sa = id_to_span[a];
                            auto sb = id_to_span[b];
-                           if (is_q) {
-                             bool a_odd = ((sa.first / 4u) & 1u) != 0;
-                             bool b_odd = ((sb.first / 4u) & 1u) != 0;
-                             if (a_odd != b_odd) return !a_odd;
-                           }
                            unsigned ba = bankOf(sa.first, sa.second);
                            unsigned bb = bankOf(sb.first, sb.second);
                            if (ba != bb) return ba < bb;
