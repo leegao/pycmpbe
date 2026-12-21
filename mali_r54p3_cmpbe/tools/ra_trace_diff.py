@@ -64,13 +64,33 @@ class RADecision:
     raw: str = ""
 
 
+_ORACLE_STAGE_MAP = {
+    "RS_New": 0,
+    "RS_Assign": 1,
+    "RS_Split": 2,
+    "RS_Split2": 3,
+    "RS_Spill": 4,
+    "RS_Done": 5,
+}
+
 _ORACLE_SELECT_RE = re.compile(
-    r"\[OracleRA\]\s+#(\d+)\s+select\s+%(\d+)\s+w=([0-9eE.+\-infnanINFNAN]+)\s+"
-    r"mode=(-?\d+)->(-?\d+)\s+->\s+(?:phys=(\d+)|(DEFER/SPLIT))\s+new=\[([^\]]*)\]"
+    r"\[OracleRA\]\s+#(\d+)\s+select\s+%(\d+)\s+"
+    r"(?:stage=(\S+)\s+)?"
+    r"(?:size=(\d+)\s+)?"
+    r"w=([0-9eE.+\-infnanINFNAN]+)\s+"
+    r"(?:hint=\S+\s+)?"
+    r"mode=(-?\d+)->(-?\d+)\s+->\s+(?:phys=(\d+)|(DEFER/SPLIT))\s+"
+    r"(?:new|evicted|split_children)=\[([^\]]*)\]"
 )
 
 _ORACLE_ENQUEUE_RE = re.compile(
-    r"\[OracleRA\]\s+#(\d+)\s+enqueue\s+%(\d+)\s+w=([0-9eE.+\-infnanINFNAN]+)\s+mode=(-?\d+)"
+    r"\[OracleRA\]\s+#(\d+)\s+enqueue\s+%(\d+)\s+"
+    r"(?:stage=\S+\s+)?"
+    r"(?:prio=0x[0-9a-fA-F]+\s+)?"
+    r"(?:size=\d+\s+)?"
+    r"w=([0-9eE.+\-infnanINFNAN]+)\s+"
+    r"(?:hint=\S+\s+)?"
+    r"mode=(-?\d+)"
 )
 
 _PY_POP_RE = re.compile(
@@ -117,11 +137,14 @@ def parse_oracle_ra_log(text: str) -> tuple[list[RADecision], dict[int, float]]:
         if m:
             step = int(m.group(1))
             vreg = int(m.group(2))
-            weight = _parse_float(m.group(3))
-            m1 = int(m.group(4))
-            m2 = int(m.group(5))
-            phys_s = m.group(6)
-            new_s = m.group(8).strip()
+            stage_s = m.group(3)
+            stage_val = _ORACLE_STAGE_MAP.get(stage_s.split("->")[-1]) if stage_s else None
+            size_val = int(m.group(4)) if m.group(4) is not None else None
+            weight = _parse_float(m.group(5))
+            m1 = int(m.group(6))
+            m2 = int(m.group(7))
+            phys_s = m.group(8)
+            new_s = m.group(10).strip()
             new_vregs = [int(x.strip().lstrip("%")) for x in new_s.split(",") if x.strip()]
             if phys_s is not None:
                 decisions.append(
@@ -134,6 +157,9 @@ def parse_oracle_ra_log(text: str) -> tuple[list[RADecision], dict[int, float]]:
                         mode_before=m1,
                         mode_after=m2,
                         new_vregs=new_vregs,
+                        stage=stage_val,
+                        size=size_val,
+                        evictions=len(new_vregs),
                         raw=line.strip(),
                     )
                 )
@@ -148,6 +174,8 @@ def parse_oracle_ra_log(text: str) -> tuple[list[RADecision], dict[int, float]]:
                         mode_before=m1,
                         mode_after=m2,
                         new_vregs=new_vregs,
+                        stage=stage_val,
+                        size=size_val,
                         raw=line.strip(),
                     )
                 )

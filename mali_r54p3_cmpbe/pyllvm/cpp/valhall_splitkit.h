@@ -90,6 +90,9 @@ public:
   llvm::SlotIndex findFirstInterferenceInRange(llvm::MCRegister PhysReg,
                                                llvm::SlotIndex Start,
                                                llvm::SlotIndex End) const;
+  llvm::SlotIndex findLastInterferenceInRange(llvm::MCRegister PhysReg,
+                                              llvm::SlotIndex Start,
+                                              llvm::SlotIndex End) const;
 
   /// Find the highest-value rematerializable MBB region (either anchored at
   /// DefMBB keeping the original def, or anchored at any use block where the

@@ -3,6 +3,7 @@
 #include "llvm/CodeGen/CalcSpillWeights.h"
 #include "llvm/CodeGen/LiveIntervalUnion.h"
 #include "llvm/CodeGen/MachineInstrBuilder.h"
+#include "llvm/CodeGen/MachineInstrBundle.h"
 #include "llvm/CodeGen/TargetOpcodes.h"
 
 #include <algorithm>
@@ -19,21 +20,75 @@ namespace {
 /// Rewrite all operands matching OldReg on MI to NewReg, clearing kill flags
 /// so LiveIntervals::computeVirtRegInterval recomputes exact liveness.
 void rewriteOperandsOnInstr(MachineInstr &MI, Register OldReg, Register NewReg) {
-  for (MachineOperand &MO : MI.operands()) {
-    if (MO.isReg() && MO.getReg() == OldReg) {
-      MO.setReg(NewReg);
-      if (MO.isUse()) {
-        MO.setIsKill(false);
+  for (MIBundleOperands MO(MI); MO.isValid(); ++MO) {
+    if (MO->isReg() && MO->getReg() == OldReg) {
+      MO->setReg(NewReg);
+      if (MO->isUse()) {
+        MO->setIsKill(false);
       }
     }
   }
 }
 
+/// Emit COPY(s) from SrcReg to DstReg covering LiveMask (or a full COPY when
+/// LiveMask == FullMask or no covering subregs exist). Multiple sub-register
+/// COPYs are bundled with bundleWithPred() and InternalRead on subsequent defs,
+/// matching LLVM 15 SplitEditor::buildCopy / buildSingleSubRegCopy.
+MachineInstr *emitCoveringCopy(MachineBasicBlock &MBB,
+                               MachineBasicBlock::iterator Pt,
+                               const DebugLoc &DL,
+                               Register DstReg,
+                               Register SrcReg,
+                               LaneBitmask LiveMask,
+                               LaneBitmask FullMask,
+                               const TargetRegisterClass *RC,
+                               const MachineRegisterInfo &MRI,
+                               const TargetRegisterInfo &TRI,
+                               const TargetInstrInfo &TII,
+                               LiveIntervals &LIS,
+                               bool Late = false) {
+  auto insertInMaps = [&](MachineInstr &MI) {
+    if (Late) {
+      LIS.getSlotIndexes()->insertMachineInstrInMaps(MI, /*Late=*/true);
+    } else {
+      LIS.InsertMachineInstrInMaps(MI);
+    }
+  };
+  if (RC && LiveMask.any() && LiveMask != FullMask) {
+    SmallVector<unsigned, 4> SubRegs;
+    if (TRI.getCoveringSubRegIndexes(MRI, RC, LiveMask, SubRegs) &&
+        !SubRegs.empty()) {
+      MachineInstr *FirstCopy = nullptr;
+      for (size_t idx = 0; idx < SubRegs.size(); ++idx) {
+        const unsigned SubIdx = SubRegs[idx];
+        const unsigned DstFlags =
+            RegState::Define |
+            (idx == 0 ? RegState::Undef : RegState::InternalRead);
+        MachineInstr *SubCopy =
+            BuildMI(MBB, Pt, DL, TII.get(TargetOpcode::COPY))
+                .addReg(DstReg, DstFlags, SubIdx)
+                .addReg(SrcReg, 0, SubIdx);
+        if (idx == 0) {
+          FirstCopy = SubCopy;
+        } else {
+          SubCopy->bundleWithPred();
+        }
+      }
+      insertInMaps(*FirstCopy);
+      return FirstCopy;
+    }
+  }
+  MachineInstr *Copy =
+      BuildMI(MBB, Pt, DL, TII.get(TargetOpcode::COPY), DstReg).addReg(SrcReg);
+  insertInMaps(*Copy);
+  return Copy;
+}
+
 /// Return true if MI is a non-debug instruction that reads Reg.
 bool instrReadsReg(const MachineInstr &MI, Register Reg) {
   if (MI.isDebugInstr()) return false;
-  for (const MachineOperand &MO : MI.operands()) {
-    if (MO.isReg() && MO.readsReg() && !MO.isUndef() && MO.getReg() == Reg) {
+  for (ConstMIBundleOperands MO(MI); MO.isValid(); ++MO) {
+    if (MO->isReg() && MO->readsReg() && !MO->isUndef() && MO->getReg() == Reg) {
       return true;
     }
   }
@@ -52,15 +107,15 @@ void recomputeInterval(LiveIntervals &LIS, Register Reg) {
 void eraseDeadDefMI(MachineInstr *DefMI, LiveIntervals &LIS) {
   if (!DefMI || !DefMI->getParent()) return;
   SmallVector<Register, 4> ReadVRegs;
-  for (const MachineOperand &MO : DefMI->operands()) {
-    if (MO.isReg() && MO.readsReg() && !MO.isUndef() && MO.getReg().isVirtual()) {
-      ReadVRegs.push_back(MO.getReg());
+  for (ConstMIBundleOperands MO(*DefMI); MO.isValid(); ++MO) {
+    if (MO->isReg() && MO->readsReg() && !MO->isUndef() && MO->getReg().isVirtual()) {
+      ReadVRegs.push_back(MO->getReg());
     }
   }
   if (LIS.getSlotIndexes()->hasIndex(*DefMI)) {
     LIS.RemoveMachineInstrFromMaps(*DefMI);
   }
-  DefMI->eraseFromParent();
+  DefMI->eraseFromBundle();
   for (Register R : ReadVRegs) {
     if (LIS.hasInterval(R)) {
       LIS.shrinkToUses(&LIS.getInterval(R));
@@ -279,6 +334,61 @@ SlotIndex ValhallSplitAnalysis::findFirstInterferenceInRange(
     }
   }
   return FirstIntf;
+}
+
+SlotIndex ValhallSplitAnalysis::findLastInterferenceInRange(
+    MCRegister PhysReg, SlotIndex Start, SlotIndex End) const {
+  SlotIndex LastIntf;
+  if (!CurLI_ || !Start.isValid() || !End.isValid() || !(Start < End)) {
+    return LastIntf;
+  }
+
+  auto record = [&](SlotIndex E) {
+    if (E > End) E = End;
+    if (E > Start && (!LastIntf.isValid() || E > LastIntf)) {
+      LastIntf = E;
+    }
+  };
+
+  for (MCRegUnitIterator Units(PhysReg, &TRI_); Units.isValid(); ++Units) {
+    const LiveRange &UnitLR = LIS_.getRegUnit(*Units);
+    for (const LiveRange::Segment &Seg : UnitLR) {
+      if (Seg.end <= Start) continue;
+      if (Seg.start >= End) break;
+      record(Seg.end);
+    }
+    LiveIntervalUnion::Query &Q = Matrix_.query(*CurLI_, *Units);
+    for (const LiveInterval *Intf : Q.interferingVRegs(~0u)) {
+      if (Intf->hasSubRanges() && VRM_.hasPhys(Intf->reg())) {
+        MCRegister AssignedPhys = VRM_.getPhys(Intf->reg());
+        LaneBitmask UnitMask = LaneBitmask::getNone();
+        for (MCRegUnitMaskIterator MUnits(AssignedPhys, &TRI_); MUnits.isValid(); ++MUnits) {
+          if ((*MUnits).first == *Units) {
+            UnitMask = (*MUnits).second;
+            break;
+          }
+        }
+        if (UnitMask.any()) {
+          for (const LiveInterval::SubRange &SR : Intf->subranges()) {
+            if ((SR.LaneMask & UnitMask).any()) {
+              for (const LiveRange::Segment &Seg : SR) {
+                if (Seg.end <= Start) continue;
+                if (Seg.start >= End) break;
+                record(Seg.end);
+              }
+            }
+          }
+          continue;
+        }
+      }
+      for (const LiveRange::Segment &Seg : *Intf) {
+        if (Seg.end <= Start) continue;
+        if (Seg.start >= End) break;
+        record(Seg.end);
+      }
+    }
+  }
+  return LastIntf;
 }
 
 bool ValhallSplitAnalysis::findBestRematRegion(ArrayRef<MCPhysReg> Order,
@@ -1667,21 +1777,10 @@ bool ValhallSplitEditor::splitLocalRange(LiveRangeEdit &LRE,
     }
     return M & FullMask;
   };
-  auto findExactSubRegForMask = [&](LaneBitmask Mask) -> unsigned {
-    if (!Mask.any() || Mask == FullMask || RC->getNumRegs() == 0) return 0;
-    MCRegister Sample = *RC->begin();
-    for (unsigned Idx = 1, E = TRI_.getNumSubRegIndices(); Idx < E; ++Idx) {
-      if (TRI_.getSubRegIndexLaneMask(Idx) == Mask &&
-          TRI_.getSubReg(Sample, Idx).isValid()) {
-        return Idx;
-      }
-    }
-    return 0;
-  };
-  const unsigned EnterSubIdx =
-      NeedEnterCopy ? findExactSubRegForMask(computeLiveMaskAt(EnterIdx.getBaseIndex())) : 0;
-  const unsigned LeaveSubIdxCand =
-      NeedLeaveCopy ? findExactSubRegForMask(computeLiveMaskAt(LeaveIdx.getDeadSlot())) : 0;
+  const LaneBitmask EnterLiveMask =
+      NeedEnterCopy ? computeLiveMaskAt(EnterIdx.getBaseIndex()) : FullMask;
+  const LaneBitmask LeaveLiveMask =
+      NeedLeaveCopy ? computeLiveMaskAt(LeaveIdx.getDeadSlot()) : FullMask;
 
   // Check if the entering value can be trivially rematerialized at FirstMI
   // instead of emitting InnerReg = COPY CompReg (mirrors LLVM 15
@@ -1736,24 +1835,12 @@ bool ValhallSplitEditor::splitLocalRange(LiveRangeEdit &LRE,
   // component ordering: [CompReg=BEFORE, InnerReg=INNER, SplitReg=AFTER].
   if (NeedLeaveCopy) {
     // Because splitLocalRange rewrites all uses in [BestBefore..BestAfter] to
-    // InnerReg inside a single MBB and LeaveSubIdxCand is the exact live lane
-    // mask of CurLI at LeaveIdx.getDeadSlot(), all other lanes are dead after
-    // LastMI. An undef subreg-def COPY (undef %comp.sub = COPY %inner.sub) is
-    // always legal and allows splitSeparateComponents to disconnect the post-
-    // split live range from any prior def of CompReg.
-    const unsigned LeaveSubIdx = LeaveSubIdxCand;
-    MachineInstr *LeaveCopy = nullptr;
-    if (LeaveSubIdx != 0) {
-      LeaveCopy = BuildMI(*MBB, std::next(LastMI->getIterator()), LastMI->getDebugLoc(),
-                          TII_.get(TargetOpcode::COPY))
-                      .addReg(CompReg, RegState::Define | RegState::Undef, LeaveSubIdx)
-                      .addReg(InnerReg, 0, LeaveSubIdx);
-    } else {
-      LeaveCopy = BuildMI(*MBB, std::next(LastMI->getIterator()), LastMI->getDebugLoc(),
-                          TII_.get(TargetOpcode::COPY), CompReg)
-                      .addReg(InnerReg);
-    }
-    LIS_.InsertMachineInstrInMaps(*LeaveCopy);
+    // InnerReg inside a single MBB and LeaveLiveMask is the exact live lane
+    // mask of CurLI at LeaveIdx.getDeadSlot(), emitCoveringCopy emits bundled
+    // subreg COPYs (or a full COPY) matching LLVM 15 SplitEditor::defFromParent.
+    emitCoveringCopy(*MBB, std::next(LastMI->getIterator()), LastMI->getDebugLoc(),
+                     CompReg, InnerReg, LeaveLiveMask, FullMask, RC, MRI_, TRI_,
+                     TII_, LIS_, /*Late=*/false);
   }
 
   for (unsigned k = 0; k < Instrs.size(); ++k) {
@@ -1769,18 +1856,9 @@ bool ValhallSplitEditor::splitLocalRange(LiveRangeEdit &LRE,
       LRE.rematerializeAt(*MBB, FirstMI->getIterator(), InnerReg, *EnterRM, TRI_,
                           /*Late=*/false);
     } else {
-      MachineInstr *EnterCopy = nullptr;
-      if (EnterSubIdx != 0) {
-        EnterCopy = BuildMI(*MBB, FirstMI->getIterator(), FirstMI->getDebugLoc(),
-                            TII_.get(TargetOpcode::COPY))
-                        .addReg(InnerReg, RegState::Define | RegState::Undef, EnterSubIdx)
-                        .addReg(CompReg, 0, EnterSubIdx);
-      } else {
-        EnterCopy = BuildMI(*MBB, FirstMI->getIterator(), FirstMI->getDebugLoc(),
-                            TII_.get(TargetOpcode::COPY), InnerReg)
-                        .addReg(CompReg);
-      }
-      LIS_.InsertMachineInstrInMaps(*EnterCopy);
+      emitCoveringCopy(*MBB, FirstMI->getIterator(), FirstMI->getDebugLoc(),
+                       InnerReg, CompReg, EnterLiveMask, FullMask, RC, MRI_,
+                       TRI_, TII_, LIS_, /*Late=*/false);
     }
   }
 
@@ -1819,6 +1897,13 @@ bool ValhallSplitEditor::splitRegionBundles(LiveRangeEdit &LRE,
   const Register OrigReg = CurLI->reg();
   const Register CompReg = LRE.createFrom(OrigReg);
   const Register InReg = LRE.createFrom(OrigReg);
+  const char *trace_split_env = std::getenv("PYLLVM_TRACE_SPLIT");
+  const bool TraceSplit = (trace_split_env != nullptr && trace_split_env[0] == '1');
+  if (TraceSplit) {
+    std::fprintf(stderr, "[SplitRegion] %%%u phys=%s CompReg=%%%u InReg=%%%u\n",
+                 OrigReg.virtRegIndex(), TRI_.getName(Plan.PhysReg),
+                 CompReg.virtRegIndex(), InReg.virtRegIndex());
+  }
   const Register RootOrig = VRM_.getOriginal(OrigReg);
 
   // Mirror LLVM 15 SplitEditor::enterIntvBefore / rematValue: if OrigReg is a
@@ -1853,6 +1938,27 @@ bool ValhallSplitEditor::splitRegionBundles(LiveRangeEdit &LRE,
   const bool HasDirectRemat =
       (RematDefMI && RematDefMI == OrigDefMI && LRE.anyRematerializable());
   bool DidRematEnter = false;
+  const TargetRegisterClass *RC = MRI_.getRegClass(OrigReg);
+  const LaneBitmask FullMask = RC ? RC->LaneMask : LaneBitmask::getAll();
+  const LiveInterval *MaskLI =
+      (RootOrig == OrigReg) ? CurLI
+                            : (LIS_.hasInterval(RootOrig) ? &LIS_.getInterval(RootOrig) : nullptr);
+  auto computeLiveMaskAt = [&](SlotIndex Idx) -> LaneBitmask {
+    if (!MaskLI || !MaskLI->hasSubRanges() || !RC || TRI_.getRegSizeInBits(*RC) <= 32) {
+      return FullMask;
+    }
+    LaneBitmask M;
+    for (const LiveInterval::SubRange &SR : MaskLI->subranges()) {
+      if (SR.liveAt(Idx)) {
+        M |= SR.LaneMask;
+      }
+    }
+    if (!M.any() && MaskLI->hasSubRanges()) {
+      M = MaskLI->subranges().begin()->LaneMask;
+    }
+    return M & FullMask;
+  };
+
   auto emitEnter = [&](MachineBasicBlock &MBB, MachineBasicBlock::iterator Pt,
                        const DebugLoc &DL, SlotIndex EnterSlot) {
     if (HasDirectRemat && OrigVNI && EnterSlot.isValid()) {
@@ -1865,10 +1971,10 @@ bool ValhallSplitEditor::splitRegionBundles(LiveRangeEdit &LRE,
         return;
       }
     }
-    MachineInstr *EnterCopy =
-        BuildMI(MBB, Pt, DL, TII_.get(TargetOpcode::COPY), InReg)
-            .addReg(CompReg);
-    LIS_.InsertMachineInstrInMaps(*EnterCopy);
+    LaneBitmask LiveMask =
+        (EnterSlot.isValid() && RC) ? computeLiveMaskAt(EnterSlot) : FullMask;
+    emitCoveringCopy(MBB, Pt, DL, InReg, CompReg, LiveMask, FullMask, RC, MRI_,
+                     TRI_, TII_, LIS_, /*Late=*/false);
   };
 
   SmallVector<MachineInstr *, 8> LeaveCopies;
@@ -1903,6 +2009,12 @@ bool ValhallSplitEditor::splitRegionBundles(LiveRangeEdit &LRE,
     const bool LiveOut = CurLI->liveAt(MBBEnd.getPrevIndex());
     const bool In = LiveIn && Plan.LiveBundles.test(Bundles.getBundle(Num, false));
     const bool Out = LiveOut && Plan.LiveBundles.test(Bundles.getBundle(Num, true));
+    if (TraceSplit) {
+      std::fprintf(stderr, "  bb.%u [%u..%u] LiveIn=%d LiveOut=%d In=%d Out=%d\n",
+                   Num, (unsigned)MBBStart.distance(LIS_.getSlotIndexes()->getZeroIndex()),
+                   (unsigned)MBBEnd.distance(LIS_.getSlotIndexes()->getZeroIndex()),
+                   (int)LiveIn, (int)LiveOut, (int)In, (int)Out);
+    }
 
     SmallVector<MachineInstr *, 16> MBBInstrs;
     for (MachineInstr &MI : MBB) {
@@ -1918,8 +2030,11 @@ bool ValhallSplitEditor::splitRegionBundles(LiveRangeEdit &LRE,
     if (MBBInstrs.empty()) {
       // Live-through block with no uses/defs.
       if (In && !Out) {
+        // Mirror LLVM 15 SplitEditor::splitLiveThroughBlock -> leaveIntvAtTop:
+        // when a live-through block enters in InReg and exits in CompReg,
+        // leave at the top of the block rather than holding InReg across it.
         MachineInstr *CopyMI =
-            BuildMI(MBB, MBB.getFirstTerminator(), DebugLoc(),
+            BuildMI(MBB, MBB.SkipPHIsLabelsAndDebug(MBB.begin()), DebugLoc(),
                     TII_.get(TargetOpcode::COPY), CompReg)
                 .addReg(InReg);
         LIS_.InsertMachineInstrInMaps(*CopyMI);
@@ -2012,6 +2127,11 @@ bool ValhallSplitEditor::splitRegionBundles(LiveRangeEdit &LRE,
       if (NeedsLeave) {
         SlotIndex FirstIntf =
             SA_.findFirstInterferenceInRange(Plan.PhysReg, MBBStart, MBBEnd);
+        if (TraceSplit) {
+          std::fprintf(stderr, "    In&&!Out PrefixEnd=%d/%zu FirstIntf=%d\n",
+                       PrefixEnd, MBBInstrs.size(),
+                       FirstIntf.isValid() ? (int)LIS_.getSlotIndexes()->getZeroIndex().distance(FirstIntf) : -1);
+        }
         MachineBasicBlock::iterator LeavePt = MBB.end();
         DebugLoc LeaveDL;
         if (FirstIntf.isValid()) {
@@ -2046,7 +2166,7 @@ bool ValhallSplitEditor::splitRegionBundles(LiveRangeEdit &LRE,
               BuildMI(MBB, LeavePt, LeaveDL,
                       TII_.get(TargetOpcode::COPY), CompReg)
                   .addReg(InReg);
-          LIS_.InsertMachineInstrInMaps(*LeaveCopy);
+          LIS_.getSlotIndexes()->insertMachineInstrInMaps(*LeaveCopy, /*Late=*/true);
           LeaveCopies.push_back(LeaveCopy);
         }
       }
@@ -2064,19 +2184,52 @@ bool ValhallSplitEditor::splitRegionBundles(LiveRangeEdit &LRE,
         rewriteOperandsOnInstr(*MBBInstrs[k], OrigReg,
                                (k >= SuffixStart) ? InReg : CompReg);
       }
-      if (SuffixStart >= static_cast<int>(MBBInstrs.size())) {
-        auto TermPt = MBB.getFirstTerminator();
-        SlotIndex EnterSlot = (TermPt != MBB.end())
-                                  ? LIS_.getInstructionIndex(*TermPt).getRegSlot(false)
-                                  : MBBEnd.getPrevSlot();
-        emitEnter(MBB, TermPt, DebugLoc(), EnterSlot);
-      } else {
-        SlotIndex EnterIdx = LIS_.getInstructionIndex(*MBBInstrs[SuffixStart]);
-        if (CurLI->liveAt(EnterIdx.getBaseIndex()) &&
-            !MBBInstrs[SuffixStart]->isPHI()) {
-          emitEnter(MBB, MBBInstrs[SuffixStart]->getIterator(),
-                    MBBInstrs[SuffixStart]->getDebugLoc(),
-                    EnterIdx.getRegSlot(false));
+      if (TraceSplit) {
+        std::fprintf(stderr, "    !In&&Out SuffixStart=%d/%zu\n", SuffixStart, MBBInstrs.size());
+      }
+      // Mirror LLVM 15 SplitEditor::enterIntvAfter(Intf.last()): when !In && Out,
+      // enter InReg right after the last interference on Plan.PhysReg in this block
+      // (as long as OrigReg is already live there and it precedes SuffixStart),
+      // rather than waiting until SuffixStart.
+      bool EmittedAfterIntf = false;
+      SlotIndex LastIntf =
+          HasDirectRemat
+              ? SlotIndex()
+              : SA_.findLastInterferenceInRange(Plan.PhysReg, MBBStart, MBBEnd);
+      if (LastIntf.isValid() && CurLI->liveAt(LastIntf)) {
+        if (MachineInstr *IntfMI = LIS_.getInstructionFromIndex(LastIntf)) {
+          if (IntfMI->getParent() == &MBB && !IntfMI->isTerminator()) {
+            auto AfterIt = std::next(IntfMI->getIterator());
+            bool BeforeSuffix = true;
+            if (SuffixStart < static_cast<int>(MBBInstrs.size())) {
+              SlotIndex SuffixSlot = LIS_.getInstructionIndex(*MBBInstrs[SuffixStart]);
+              SlotIndex IntfSlot = LIS_.getInstructionIndex(*IntfMI);
+              if (!(IntfSlot < SuffixSlot)) BeforeSuffix = false;
+            }
+            if (BeforeSuffix &&
+                (SuffixStart >= static_cast<int>(MBBInstrs.size()) ||
+                 CurLI->liveAt(LIS_.getInstructionIndex(*MBBInstrs[SuffixStart]).getBaseIndex()))) {
+              emitEnter(MBB, AfterIt, IntfMI->getDebugLoc(), LastIntf);
+              EmittedAfterIntf = true;
+            }
+          }
+        }
+      }
+      if (!EmittedAfterIntf) {
+        if (SuffixStart >= static_cast<int>(MBBInstrs.size())) {
+          auto TermPt = MBB.getFirstTerminator();
+          SlotIndex EnterSlot = (TermPt != MBB.end())
+                                    ? LIS_.getInstructionIndex(*TermPt).getRegSlot(false)
+                                    : MBBEnd.getPrevSlot();
+          emitEnter(MBB, TermPt, DebugLoc(), EnterSlot);
+        } else {
+          SlotIndex EnterIdx = LIS_.getInstructionIndex(*MBBInstrs[SuffixStart]);
+          if (CurLI->liveAt(EnterIdx.getBaseIndex()) &&
+              !MBBInstrs[SuffixStart]->isPHI()) {
+            emitEnter(MBB, MBBInstrs[SuffixStart]->getIterator(),
+                      MBBInstrs[SuffixStart]->getDebugLoc(),
+                      EnterIdx.getRegSlot(false));
+          }
         }
       }
     } else {

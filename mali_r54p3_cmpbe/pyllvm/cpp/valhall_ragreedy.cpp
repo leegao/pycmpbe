@@ -488,13 +488,16 @@ private:
       AO.Order.assign(ModeOrder.begin(), ModeOrder.end());
     }
 
-    // Query target allocation hints and filter them against AO.Order.
+    // Query target allocation hints against ModeOrder (full register class
+    // order for current mode), matching LLVM 15 AllocationOrder::create:
+    // copy hints (e.g. an odd quad for gp128regs) remain valid hints in Pass 1
+    // even when dynamic order restricts non-hint candidates to even quads.
     SmallVector<MCPhysReg, 4> RawHints;
     bool HardHints = VTRI_->getRegAllocationHints(
-        Reg, AO.Order, RawHints, *MF_, VRM_, Matrix_);
+        Reg, ModeOrder, RawHints, *MF_, VRM_, Matrix_);
     (void)HardHints;
     for (MCPhysReg H : RawHints) {
-      if (llvm::is_contained(AO.Order, H) && !llvm::is_contained(AO.Hints, H)) {
+      if (llvm::is_contained(ModeOrder, H) && !llvm::is_contained(AO.Hints, H)) {
         AO.Hints.push_back(H);
       }
     }
@@ -743,7 +746,7 @@ private:
     // rematerialized in 32-reg mode (or allocated in 64-reg mode if a later
     // non-rematerializable vreg triggers escalation).
     if (In32RegMode_ && AllowModeEscalation_) {
-      if (!VirtReg.isSpillable() || !canRematOrSiblingRemat(VirtReg)) {
+      if (VirtReg.isSpillable() && !canRematOrSiblingRemat(VirtReg)) {
         In32RegMode_ = false;
         return selectOrSplit(VirtReg, NewVRegs);
       }
@@ -847,7 +850,7 @@ private:
                                            IsRemat, RPlan)) {
           DidSplit = SE_->splitRegionBundles(LRE, RPlan, *Bundles_);
         } else if (SE_->splitSingleBlocks(LRE, BlockCompReg,
-                                          /*OnlyIfSubregNarrows=*/true)) {
+                                          /*OnlyIfSubregNarrows=*/false)) {
           DidSplit = true;
           IsBlockLLVM15Split = true;
         } else if (canRemat(VirtReg)) {
@@ -896,12 +899,12 @@ private:
                 ? static_cast<uint8_t>(RS_Split2)
                 : static_cast<uint8_t>(RS_Assign);
       } else if (IsBlockLLVM15Split) {
-        // Mirror LLVM 15 tryBlockSplit: per-block local intervals stay at RS_Split
-        // (eligible for tryLocalSplit), while CompReg advances to RS_Spill.
+        // Mirror LLVM 15 tryBlockSplit: per-block local intervals start at RS_Assign
+        // (RS_New -> RS_Assign), while CompReg advances to RS_Spill.
         Stage_[NewReg.virtRegIndex()] =
             (NewReg == BlockCompReg)
-                ? static_cast<uint8_t>(RS_Split2)
-                : static_cast<uint8_t>(RS_Split);
+                ? static_cast<uint8_t>(RS_Spill)
+                : static_cast<uint8_t>(RS_Assign);
       } else {
         // Strictly advance stage for multi-MBB split children (RS_Split -> RS_Split2 -> RS_Spill)
         // to guarantee termination; single-use remat children go straight to RS_Spill.
