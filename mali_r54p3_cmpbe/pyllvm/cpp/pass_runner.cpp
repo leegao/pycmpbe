@@ -1,4 +1,5 @@
 #include "mir_bridge.h"
+#include "llvm/CodeGen/MachineFrameInfo.h"
 #include "pyllvm_c_api.h"
 #include "valhall_ragreedy.h"
 #include "valhall_target.h"
@@ -1256,6 +1257,57 @@ public:
 };
 char PyLLVMValhallSchedPass::ID = 0;
 
+class PyLLVMSetRegModePass final : public MachineFunctionPass {
+public:
+  static char ID;
+  PassSharedState *State = nullptr;
+  bool ReserveMidBank = false;
+
+  explicit PyLLVMSetRegModePass(PassSharedState *S = nullptr, bool Reserve = false)
+      : MachineFunctionPass(ID), State(S), ReserveMidBank(Reserve) {}
+
+  StringRef getPassName() const override { return "PyLLVM Set Reg Mode Pass"; }
+
+  void getAnalysisUsage(AnalysisUsage &AU) const override {
+    AU.setPreservesAll();
+    MachineFunctionPass::getAnalysisUsage(AU);
+  }
+
+  bool runOnMachineFunction(MachineFunction &MF) override {
+    if (!State || !State->TM || State->status != PYLLVM_OK) return false;
+    State->TM->getValhallSubtarget().getMutableRegisterInfo()->setReserveMidBank(ReserveMidBank);
+    MF.getRegInfo().freezeReservedRegs(MF);
+    return false;
+  }
+};
+char PyLLVMSetRegModePass::ID = 0;
+
+class PyLLVMCheckSpillEscalationPass final : public MachineFunctionPass {
+public:
+  static char ID;
+  PassSharedState *State = nullptr;
+
+  explicit PyLLVMCheckSpillEscalationPass(PassSharedState *S = nullptr)
+      : MachineFunctionPass(ID), State(S) {}
+
+  StringRef getPassName() const override { return "PyLLVM Check Spill Escalation Pass"; }
+
+  void getAnalysisUsage(AnalysisUsage &AU) const override {
+    AU.setPreservesAll();
+    MachineFunctionPass::getAnalysisUsage(AU);
+  }
+
+  bool runOnMachineFunction(MachineFunction &MF) override {
+    if (!State || State->status != PYLLVM_OK) return false;
+    const unsigned orig_objs = State->fn ? State->fn->num_frame_objects : 0u;
+    if (MF.getFrameInfo().getNumObjects() > orig_objs) {
+      State->needs_split_fallback = true;
+    }
+    return false;
+  }
+};
+char PyLLVMCheckSpillEscalationPass::ID = 0;
+
 class PyLLVMCaptureRASnapshotPass final : public MachineFunctionPass {
 public:
   static char ID;
@@ -1437,21 +1489,31 @@ PyLLVMStatus runPipeline(const PyLLVMFunction *fn,
   std::lock_guard<std::mutex> pipeline_lock(g_pipeline_mutex);
   ensureLLVMPassesInitialized();
 
+  const char *stock_ra_env = std::getenv("PYLLVM_STOCK_RAGREEDY");
+  const bool use_stock_ra_escalating =
+      (mode == RunMode::RegAlloc || mode == RunMode::Pipeline35To46) &&
+      (stock_ra_env != nullptr && stock_ra_env[0] == '1');
   const char *valhall_ra_env = std::getenv("PYLLVM_VALHALL_RAGREEDY");
   const bool use_valhall_ra =
+      !use_stock_ra_escalating &&
       (mode == RunMode::RegAlloc || mode == RunMode::Pipeline35To46) &&
       !(valhall_ra_env != nullptr && valhall_ra_env[0] == '0');
-  const int max_attempts = use_valhall_ra ? 2 : 1;
+  const int max_attempts = (use_valhall_ra || use_stock_ra_escalating) ? 2 : 1;
 
   for (int attempt = 0; attempt < max_attempts; ++attempt) {
-    const bool force_stock_ra = (attempt > 0);
+    const bool force_stock_ra = use_stock_ra_escalating || (attempt > 0);
     LLVMContext Ctx;
     Module Mod("pyllvm_module", Ctx);
     const bool enable_alloc_prio = (fn->shader_stage == 0);
     const bool lock_32reg_mode =
         (mode == RunMode::RegAlloc && fn->rp_limit > 0 && fn->rp_limit <= 64);
-    const bool reserve_mid_bank = ((!use_valhall_ra || force_stock_ra) && lock_32reg_mode);
-    ValhallTargetMachine TM(fn->rp_limit ? fn->rp_limit : 128, enable_alloc_prio, reserve_mid_bank);
+    const bool reserve_mid_bank =
+        use_stock_ra_escalating
+            ? (attempt == 0 || lock_32reg_mode)
+            : ((!use_valhall_ra || force_stock_ra) && lock_32reg_mode);
+    const bool init_reserve_mid_bank =
+        (mode == RunMode::Pipeline35To46) ? false : reserve_mid_bank;
+    ValhallTargetMachine TM(fn->rp_limit ? fn->rp_limit : 128, enable_alloc_prio, init_reserve_mid_bank);
     Mod.setDataLayout(TM.createDataLayout());
 
     FunctionType *FTy = FunctionType::get(Type::getVoidTy(Ctx), false);
@@ -1498,6 +1560,9 @@ PyLLVMStatus runPipeline(const PyLLVMFunction *fn,
                                          &State.needs_split_fallback));
       } else {
         PM.add(createGreedyRegisterAllocator());
+        if (use_stock_ra_escalating && attempt == 0 && !lock_32reg_mode) {
+          PM.add(new PyLLVMCheckSpillEscalationPass(&State));
+        }
       }
       if (ra_mir_out) PM.add(new PyLLVMCaptureRASnapshotPass(&State));
       PM.add(createVirtRegRewriter(/*ClearVirtRegs=*/true));
@@ -1578,7 +1643,13 @@ PyLLVMStatus runPipeline(const PyLLVMFunction *fn,
                                        /*allow_mode_escalation=*/true,
                                        &State.needs_split_fallback));
     } else {
+      if (use_stock_ra_escalating && reserve_mid_bank) {
+        PM.add(new PyLLVMSetRegModePass(&State, /*Reserve=*/true));
+      }
       PM.add(createGreedyRegisterAllocator());
+      if (use_stock_ra_escalating && attempt == 0 && !lock_32reg_mode) {
+        PM.add(new PyLLVMCheckSpillEscalationPass(&State));
+      }
     }
     if (ra_mir_out) PM.add(new PyLLVMCaptureRASnapshotPass(&State));
     PM.add(createVirtRegRewriter(/*ClearVirtRegs=*/true));

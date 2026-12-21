@@ -1,5 +1,7 @@
 #include "valhall_ragreedy.h"
 #include "valhall_splitkit.h"
+#include "llvm/CodeGen/EdgeBundles.h"
+#include "llvm_spill_placement_shim.h"
 #include "valhall_target.h"
 
 #include "llvm/ADT/SmallSet.h"
@@ -99,6 +101,10 @@ public:
     AU.addPreserved<VirtRegMap>();
     AU.addRequired<LiveRegMatrix>();
     AU.addPreserved<LiveRegMatrix>();
+    AU.addRequired<EdgeBundles>();
+    AU.addPreserved<EdgeBundles>();
+    AU.addRequired<SpillPlacement>();
+    AU.addPreserved<SpillPlacement>();
     MachineFunctionPass::getAnalysisUsage(AU);
   }
 
@@ -116,6 +122,8 @@ public:
     Matrix_ = &getAnalysis<LiveRegMatrix>();
     MBFI_ = &getAnalysis<MachineBlockFrequencyInfo>();
     Loops_ = &getAnalysis<MachineLoopInfo>();
+    Bundles_ = &getAnalysis<EdgeBundles>();
+    SpillPlacer_ = &getAnalysis<SpillPlacement>();
 
     MRI_->freezeReservedRegs(MF);
     RCI_.runOnMachineFunction(MF);
@@ -588,7 +596,7 @@ private:
     // rematerialized in 32-reg mode (or allocated in 64-reg mode if a later
     // non-rematerializable vreg triggers escalation).
     if (In32RegMode_ && AllowModeEscalation_) {
-      if (!VirtReg.isSpillable() || !canRemat(VirtReg)) {
+      if (!VirtReg.isSpillable() || !canRematOrSiblingRemat(VirtReg)) {
         In32RegMode_ = false;
         return selectOrSplit(VirtReg, NewVRegs);
       }
@@ -650,7 +658,6 @@ private:
                 const ValhallAllocationOrder &AO,
                 SmallVectorImpl<Register> &NewVRegs) {
     SA_->analyze(VirtReg);
-    if (!SA_->isSingleVNI()) return false;
 
     const uint8_t CurStage = Stage_[VirtReg.reg().virtRegIndex()];
     const uint8_t NextOutStage =
@@ -667,41 +674,55 @@ private:
     LiveRangeEdit LRE(&VirtReg, NewVRegs, *MF_, *LIS_, VRM_, this, &DeadRemats_);
     bool DidSplit = false;
     bool IsRematSplit = false;
+    bool IsLocalLLVM15Split = false;
+    Register LocalInnerReg;
+    bool MarkInnerSplit2 = false;
     SmallVector<bool, 8> OutIsSingleUse;
 
     if (SA_->isInOneMBB()) {
-      if (canRemat(VirtReg)) {
-        LocalRematClusterPlan Plan;
-        if (SA_->findBestLocalRematCluster(CandOrder, Plan)) {
-          DidSplit = SE_->splitLocalRematCluster(LRE, Plan, OutIsSingleUse);
+      // Faithful LLVM 15 RAGreedy::tryLocalSplit (0x2802a10): handles both
+      // rematerializable and non-rematerializable single-MBB intervals via
+      // GapWeight scoring + SplitEditor COPY insertion.
+      LocalSplitPlan Plan;
+      if (SA_->findBestLocalSplitLLVM15(CandOrder, CurStage, Plan)) {
+        DidSplit = SE_->splitLocalRange(LRE, Plan, LocalInnerReg);
+        IsLocalLLVM15Split = DidSplit;
+        MarkInnerSplit2 = Plan.MarkInnerSplit2;
+      }
+    } else {
+      // Faithful LLVM 15 RAGreedy::tryRegionSplit using libLLVM-15 EdgeBundles
+      // + SpillPlacement Hopfield network for both remat and non-remat multi-MBB
+      // intervals (mirrors libGLES_mali.so 0x2800cc0 + 0x2804558).
+      static const bool EnableRegionSplit =
+          (std::getenv("PYLLVM_REGION_SPLIT") != nullptr &&
+           std::getenv("PYLLVM_REGION_SPLIT")[0] == '1');
+      if (EnableRegionSplit && Bundles_ && SpillPlacer_) {
+        bool IsRemat = canRematOrSiblingRemat(VirtReg);
+        RegionSplitPlan RPlan;
+        if (SA_->findBestRegionSplitLLVM15(CandOrder, *Bundles_, *SpillPlacer_,
+                                           IsRemat, RPlan)) {
+          DidSplit = SE_->splitRegionBundles(LRE, RPlan, *Bundles_);
+        }
+      } else if (canRemat(VirtReg)) {
+        RematRegionPlan Plan;
+        if (SA_->findBestRematRegion(CandOrder, Plan)) {
+          DidSplit = SE_->splitRematRegion(LRE, Plan, OutIsSingleUse);
           IsRematSplit = DidSplit;
+        } else {
+          LocalRematClusterPlan SubPlan;
+          if (SA_->findBestMultiMBBSubBlockRematCluster(CandOrder, SubPlan)) {
+            DidSplit = SE_->splitMultiMBBSubBlockRematCluster(
+                LRE, SubPlan, OutIsSingleUse);
+            IsRematSplit = DidSplit;
+          }
         }
       } else {
         MCRegister BestPhys;
-        unsigned SplitAfter = 0;
-        if (SA_->findBestLocalSplit(CandOrder, BestPhys, SplitAfter)) {
-          DidSplit = SE_->splitLocal(LRE, SplitAfter);
+        SmallPtrSet<const MachineBasicBlock *, 16> InRegion;
+        SmallVector<std::pair<MachineBasicBlock *, MachineBasicBlock *>, 8> Exits;
+        if (SA_->findBestNonRematRegion(CandOrder, BestPhys, InRegion, Exits)) {
+          DidSplit = SE_->splitNonRematRegion(LRE, InRegion, Exits);
         }
-      }
-    } else if (canRemat(VirtReg)) {
-      RematRegionPlan Plan;
-      if (SA_->findBestRematRegion(CandOrder, Plan)) {
-        DidSplit = SE_->splitRematRegion(LRE, Plan, OutIsSingleUse);
-        IsRematSplit = DidSplit;
-      } else {
-        LocalRematClusterPlan SubPlan;
-        if (SA_->findBestMultiMBBSubBlockRematCluster(CandOrder, SubPlan)) {
-          DidSplit = SE_->splitMultiMBBSubBlockRematCluster(
-              LRE, SubPlan, OutIsSingleUse);
-          IsRematSplit = DidSplit;
-        }
-      }
-    } else {
-      MCRegister BestPhys;
-      SmallPtrSet<const MachineBasicBlock *, 16> InRegion;
-      SmallVector<std::pair<MachineBasicBlock *, MachineBasicBlock *>, 8> Exits;
-      if (SA_->findBestNonRematRegion(CandOrder, BestPhys, InRegion, Exits)) {
-        DidSplit = SE_->splitNonRematRegion(LRE, InRegion, Exits);
       }
     }
 
@@ -710,12 +731,22 @@ private:
     for (unsigned i = 0; i < LRE.size(); ++i) {
       Register NewReg = LRE.get(i);
       ensureVRegCapacity(NewReg);
-      // Strictly advance stage for all split children (RS_Split -> RS_Split2 -> RS_Spill)
-      // to guarantee termination; single-use remat children go straight to RS_Spill.
-      bool SingleUseRemat =
-          (IsRematSplit && i < OutIsSingleUse.size() && OutIsSingleUse[i]);
-      Stage_[NewReg.virtRegIndex()] =
-          SingleUseRemat ? static_cast<uint8_t>(RS_Spill) : NextOutStage;
+      if (IsLocalLLVM15Split) {
+        // Mirror LLVM 15 tryLocalSplit (0x2803e20): children inherit CurStage
+        // via LRE_DidCloneVirtReg; only inner interval advances to RS_Split2
+        // if (BestAfter - BestBefore) + NumCopies >= NumGaps.
+        Stage_[NewReg.virtRegIndex()] =
+            (MarkInnerSplit2 && NewReg == LocalInnerReg)
+                ? static_cast<uint8_t>(RS_Split2)
+                : CurStage;
+      } else {
+        // Strictly advance stage for all split children (RS_Split -> RS_Split2 -> RS_Spill)
+        // to guarantee termination; single-use remat children go straight to RS_Spill.
+        bool SingleUseRemat =
+            (IsRematSplit && i < OutIsSingleUse.size() && OutIsSingleUse[i]);
+        Stage_[NewReg.virtRegIndex()] =
+            SingleUseRemat ? static_cast<uint8_t>(RS_Spill) : NextOutStage;
+      }
       if (LIS_->hasInterval(NewReg)) {
         LiveInterval &NewLI = LIS_->getInterval(NewReg);
         if (!NewLI.empty() && NewLI.isSpillable() && canRemat(NewLI)) {
@@ -736,6 +767,38 @@ private:
   /// Returns true if all VNI defs of VirtReg are trivially rematerializable
   /// (MCID::Rematerializable and all non-constant register operands are live
   /// at every use of VirtReg).
+  /// Like canRemat, but also traces split siblings via VRM_->getOriginal()
+  /// (mirroring Mali InlineSpiller::canRemat -> traceSiblingValue before
+  /// deciding whether to escalate from 32-reg to 64-reg mode).
+  bool canRematOrSiblingRemat(const LiveInterval &VirtReg) const {
+    if (canRemat(VirtReg)) return true;
+    Register OrigReg = VRM_ ? VRM_->getOriginal(VirtReg.reg()) : Register();
+    if (!OrigReg.isValid() || OrigReg == VirtReg.reg()) return false;
+    if (!LIS_->hasInterval(OrigReg)) return false;
+    const LiveInterval &OrigLI = LIS_->getInterval(OrigReg);
+    if (OrigLI.getNumValNums() != 1) return false;
+    const VNInfo *VNI = OrigLI.getValNumInfo(0);
+    if (!VNI || VNI->isPHIDef() || VNI->isUnused()) return false;
+    MachineInstr *DefMI = LIS_->getInstructionFromIndex(VNI->def);
+    if (!DefMI || !TII_->isTriviallyReMaterializable(*DefMI)) return false;
+    for (const MachineOperand &MO : DefMI->operands()) {
+      if (!MO.isReg() || !MO.readsReg() || MO.isUndef()) continue;
+      Register R = MO.getReg();
+      if (R.isPhysical()) {
+        if (!VTRI_->isConstantPhysReg(R.asMCReg())) return false;
+      } else if (R.isVirtual()) {
+        if (!LIS_->hasInterval(R)) return false;
+        for (const MachineInstr &UseMI : MRI_->use_nodbg_instructions(VirtReg.reg())) {
+          if (UseMI.isPHI()) return false;
+          if (!LIS_->getInterval(R).liveAt(LIS_->getInstructionIndex(UseMI))) {
+            return false;
+          }
+        }
+      }
+    }
+    return true;
+  }
+
   bool canRemat(const LiveInterval &VirtReg) const {
     if (VirtReg.getNumValNums() != 1) return false;
     const VNInfo *VNI = VirtReg.getValNumInfo(0);
@@ -792,6 +855,8 @@ private:
   LiveRegMatrix *Matrix_ = nullptr;
   MachineBlockFrequencyInfo *MBFI_ = nullptr;
   MachineLoopInfo *Loops_ = nullptr;
+  EdgeBundles *Bundles_ = nullptr;
+  SpillPlacement *SpillPlacer_ = nullptr;
   RegisterClassInfo RCI_;
   std::unique_ptr<VirtRegAuxInfo> VRAI_;
   std::unique_ptr<Spiller> Spiller_;

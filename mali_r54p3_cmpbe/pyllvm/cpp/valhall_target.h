@@ -81,6 +81,7 @@ public:
 
   void setRPLimit(unsigned limit) { rp_limit_ = limit ? limit : 128; }
   unsigned getRPLimit() const { return rp_limit_; }
+  void setReserveMidBank(bool v) { reserve_mid_bank_ = v; }
   bool getEnableAllocPrio() const { return enable_alloc_prio_; }
   unsigned getNumRegsToCoverRegFile(const llvm::TargetRegisterClass *RC) const;
   bool isMidBankReg(llvm::MCRegister PhysReg) const;

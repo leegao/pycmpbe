@@ -1,6 +1,9 @@
 #pragma once
 
 #include "llvm/ADT/ArrayRef.h"
+#include "llvm/ADT/BitVector.h"
+#include "llvm/CodeGen/EdgeBundles.h"
+#include "llvm_spill_placement_shim.h"
 #include "llvm/ADT/SmallPtrSet.h"
 #include "llvm/ADT/SmallVector.h"
 #include "llvm/CodeGen/LiveInterval.h"
@@ -20,12 +23,31 @@
 
 namespace pyllvm {
 
+/// Result of ValhallSplitAnalysis::findBestRegionSplitLLVM15 (mirrors LLVM 15
+/// RAGreedy::calculateRegionSplitCost using libLLVM-15 EdgeBundles +
+/// SpillPlacement Hopfield network).
+struct RegionSplitPlan {
+  llvm::MCRegister PhysReg;
+  llvm::BitVector LiveBundles;
+};
+
 /// Result of ValhallSplitAnalysis::findBestRematRegion.
 struct RematRegionPlan {
   llvm::MCRegister PhysReg;
   llvm::MachineBasicBlock *AnchorMBB = nullptr;
   bool KeepOrigDef = true;
   llvm::SmallPtrSet<const llvm::MachineBasicBlock *, 16> InRegion;
+};
+
+/// Result of ValhallSplitAnalysis::findBestLocalSplitLLVM15 (mirrors LLVM 15
+/// RAGreedy::tryLocalSplit @ 0x2802a10).
+struct LocalSplitPlan {
+  llvm::MCRegister PhysReg;
+  unsigned BestBefore = 0;
+  unsigned BestAfter = 0;
+  bool NeedsBefore = false;
+  bool NeedsAfter = false;
+  bool MarkInnerSplit2 = false;
 };
 
 /// Result of ValhallSplitAnalysis::findBestLocalRematCluster.
@@ -86,6 +108,21 @@ public:
                           llvm::MCRegister &BestPhys,
                           unsigned &SplitAfterUseIdx) const;
 
+  /// Faithful LLVM 15 RAGreedy::tryLocalSplit (0x2802a10): compute per-gap
+  /// interference weights across all uses/defs in the single MBB and select
+  /// the highest-margin contiguous subrange [BestBefore..BestAfter].
+  bool findBestLocalSplitLLVM15(llvm::ArrayRef<llvm::MCPhysReg> Order,
+                                uint8_t Stage,
+                                LocalSplitPlan &Plan) const;
+
+  /// Faithful LLVM 15 RAGreedy::calculateRegionSplitCost using libLLVM-15
+  /// EdgeBundles + SpillPlacement Hopfield solver.
+  bool findBestRegionSplitLLVM15(llvm::ArrayRef<llvm::MCPhysReg> Order,
+                                 const llvm::EdgeBundles &Bundles,
+                                 llvm::SpillPlacement &SpillPlacer,
+                                 bool IsRemat,
+                                 RegionSplitPlan &Plan) const;
+
   /// Find a profitable, upward-closed MBB region starting at DefMBB with
   /// non-critical exit edges for a single-VNI non-rematerializable interval.
   bool findBestNonRematRegion(
@@ -103,6 +140,15 @@ public:
   }
   bool isSingleVNI() const { return SingleVNI_; }
   bool isInOneMBB() const { return InOneMBB_; }
+  llvm::MachineBasicBlock *getLocalMBB() const { return LocalMBB_; }
+  llvm::ArrayRef<llvm::MachineInstr *> getLocalInstrs() const {
+    return LocalInstrs_;
+  }
+  llvm::ArrayRef<llvm::SlotIndex> getLocalUseSlots() const {
+    return LocalUseSlots_;
+  }
+  bool isLocalLiveIn() const { return LocalLiveIn_; }
+  bool isLocalLiveOut() const { return LocalLiveOut_; }
 
 private:
   llvm::MachineFunction &MF_;
@@ -121,6 +167,11 @@ private:
   llvm::SmallPtrSet<const llvm::MachineBasicBlock *, 16> LiveMBBs_;
   llvm::SmallPtrSet<const llvm::MachineBasicBlock *, 16> UseMBBs_;
   llvm::SmallVector<llvm::MachineInstr *, 16> LocalUseInstrs_;
+  llvm::MachineBasicBlock *LocalMBB_ = nullptr;
+  bool LocalLiveIn_ = false;
+  bool LocalLiveOut_ = false;
+  llvm::SmallVector<llvm::MachineInstr *, 16> LocalInstrs_;
+  llvm::SmallVector<llvm::SlotIndex, 16> LocalUseSlots_;
 };
 
 /// Lightweight split editor for ValhallRAGreedyPass.
@@ -161,6 +212,19 @@ public:
   /// Split a single-MBB interval right after LocalUseInstrs[SplitAfterUseIdx]
   /// by inserting `IntvB = COPY IntvA` and partitioning uses across IntvA/IntvB.
   bool splitLocal(llvm::LiveRangeEdit &LRE, unsigned SplitAfterUseIdx);
+
+  /// Materialize an LLVM 15 local split [BestBefore..BestAfter] using
+  /// SplitEditor::enterIntvBefore / leaveIntvAfter COPY insertion and
+  /// LiveIntervals::splitSeparateComponents on the complement interval.
+  bool splitLocalRange(llvm::LiveRangeEdit &LRE,
+                       const LocalSplitPlan &Plan,
+                       llvm::Register &OutInnerReg);
+
+  /// Materialize an LLVM 15 EdgeBundles/SpillPlacement region split with
+  /// intra-block entry/exit COPYs and LiveIntervals::splitSeparateComponents.
+  bool splitRegionBundles(llvm::LiveRangeEdit &LRE,
+                          const RegionSplitPlan &Plan,
+                          const llvm::EdgeBundles &Bundles);
 
   /// Split a non-rematerializable multi-MBB interval across non-critical exit
   /// edges by inserting `IntvOut = COPY IntvIn` on each boundary edge.
