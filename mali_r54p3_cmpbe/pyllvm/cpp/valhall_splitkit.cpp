@@ -709,6 +709,16 @@ bool ValhallSplitAnalysis::findBestLocalSplitLLVM15(
 
   const SlotIndex FirstSlot = LocalUseSlots_[0].getBaseIndex();
   const SlotIndex LastSlot = LocalUseSlots_[NumGaps].getDeadSlot();
+  const char *trace_split_env = std::getenv("PYLLVM_TRACE_SPLIT");
+  const bool TraceSplit = (trace_split_env != nullptr && trace_split_env[0] == '1');
+  if (TraceSplit) {
+    std::fprintf(stderr, "[SplitLocal] %%%u NumGaps=%u RelFreq=%.6g liveIn=%d liveOut=%d Stage=%u\n",
+                 CurLI_->reg().virtRegIndex(), NumGaps, RelFreq,
+                 (int)LocalLiveIn_, (int)LocalLiveOut_, (unsigned)Stage);
+    for (unsigned i = 0; i <= NumGaps; ++i) {
+      std::fprintf(stderr, "  use[%u]=%u\n", i, LocalUseSlots_[i].getBaseIndex().distance(FirstSlot));
+    }
+  }
 
   SmallVector<float, 32> GapWeight;
   for (MCPhysReg Cand : Order) {
@@ -775,6 +785,11 @@ bool ValhallSplitAnalysis::findBestLocalSplitLLVM15(
                                25 * SlotIndex::InstrDist);
         if (MaxWeight <= Weight * Hysteresis) {
           const float Diff = Weight - MaxWeight;
+          if (TraceSplit) {
+            std::fprintf(stderr, "  cand=%s [%u..%u] w=%.6g maxW=%.6g diff=%.6g bestDiff=%.6g copies=%u dist=%lld\n",
+                         TRI_.getName(PhysReg), a, b, Weight, MaxWeight, Diff, BestDiff,
+                         NumCopies, (long long)Dist);
+          }
           if (Diff > BestDiff) {
             BestDiff = Diff * Hysteresis;
             BestBefore = a;
@@ -1628,17 +1643,27 @@ bool ValhallSplitEditor::splitLocalRange(LiveRangeEdit &LRE,
   const TargetRegisterClass *RC = MRI_.getRegClass(OrigReg);
 
   // Compute live lane masks at entry/exit BEFORE mutating IR, mirroring
-  // LLVM 15 SplitEditor::buildSingleSubRegCopy with TracksSubRegLiveness.
+  // libGLES_mali.so SplitEditor::defFromParent (0x2847830, 0x2847aa0..0x2847be4):
+  // queries LIS.getInterval(VRM.getOriginal(Reg)).subranges(). For 2nd+ gen
+  // split children whose root OrigReg interval was already erased, SubRanges is
+  // null so LaneMask falls back to FullMask (emitting a full COPY).
+  const Register RootOrig = VRM_.getOriginal(OrigReg);
+  const LiveInterval *MaskLI =
+      (RootOrig == OrigReg) ? CurLI
+                            : (LIS_.hasInterval(RootOrig) ? &LIS_.getInterval(RootOrig) : nullptr);
   const LaneBitmask FullMask = RC->LaneMask;
   auto computeLiveMaskAt = [&](SlotIndex Idx) -> LaneBitmask {
-    if (!CurLI->hasSubRanges() || TRI_.getRegSizeInBits(*RC) <= 32) {
+    if (!MaskLI || !MaskLI->hasSubRanges() || TRI_.getRegSizeInBits(*RC) <= 32) {
       return FullMask;
     }
     LaneBitmask M;
-    for (const LiveInterval::SubRange &SR : CurLI->subranges()) {
+    for (const LiveInterval::SubRange &SR : MaskLI->subranges()) {
       if (SR.liveAt(Idx)) {
         M |= SR.LaneMask;
       }
+    }
+    if (!M.any() && MaskLI->hasSubRanges()) {
+      M = MaskLI->subranges().begin()->LaneMask;
     }
     return M & FullMask;
   };

@@ -1,0 +1,481 @@
+"""Oracle vs PyLLVM RAGreedy decision-trace differ and corpus clusterer.
+
+Runs Mali r54p3 Oracle (`ddk_google_r54p3_compiler --trace-ra`) and PyLLVM
+(`PYLLVM_TRACE_RA=1`) on one or more SPIR-V shaders, parses both `select`/
+`pop` decision streams, and pinpoints the exact first register-allocation
+divergence (weight mismatch, physical register choice, assign vs defer/split,
+split child count, or 32->64 reg mode escalation).
+"""
+
+from __future__ import annotations
+
+import argparse
+import dataclasses
+import glob
+import math
+import os
+import re
+import subprocess
+import sys
+import tempfile
+from collections import Counter, defaultdict
+from typing import Optional
+
+from mali_r54p3_cmpbe.cli import DEFAULT_DDK, DEFAULT_LIBCPP, DEFAULT_ORACLE, STAGE_ALIAS
+from mali_r54p3_cmpbe.spirv.parser import parse_spirv_file
+
+# Verified Mali r54p3 Oracle MCPhysReg enum -> Valhall register name bases.
+_ORACLE_PHYS_RANGES: list[tuple[int, int, str]] = [
+    (59, 59 + 32, "d"),
+    (97, 97 + 128, "h"),
+    (321, 321 + 29, "o"),
+    (350, 350 + 32, "p"),
+    (387, 418, "q"),
+    (418, 418 + 64, "r"),
+    (488, 488 + 32, "s"),
+    (553, 553 + 32, "t"),
+]
+
+
+def oracle_phys_to_name(phys_id: int) -> str:
+    """Convert an Oracle MCPhysReg integer ID to a Valhall register name."""
+    for lo, hi, prefix in _ORACLE_PHYS_RANGES:
+        if lo <= phys_id < hi:
+            return f"{prefix}{phys_id - lo}"
+    return f"phys_{phys_id}"
+
+
+@dataclasses.dataclass
+class RADecision:
+    """Single register-allocator select/pop decision."""
+
+    step: int
+    vreg: int
+    weight: float
+    action: str  # "ASSIGN" | "DEFER"
+    phys: Optional[str] = None
+    mode_before: Optional[int] = None
+    mode_after: Optional[int] = None
+    new_vregs: list[int] = dataclasses.field(default_factory=list)
+    reg_class: str = ""
+    stage: Optional[int] = None
+    size: Optional[int] = None
+    evictions: Optional[int] = None
+    raw: str = ""
+
+
+_ORACLE_SELECT_RE = re.compile(
+    r"\[OracleRA\]\s+#(\d+)\s+select\s+%(\d+)\s+w=([0-9eE.+\-infnanINFNAN]+)\s+"
+    r"mode=(-?\d+)->(-?\d+)\s+->\s+(?:phys=(\d+)|(DEFER/SPLIT))\s+new=\[([^\]]*)\]"
+)
+
+_ORACLE_ENQUEUE_RE = re.compile(
+    r"\[OracleRA\]\s+#(\d+)\s+enqueue\s+%(\d+)\s+w=([0-9eE.+\-infnanINFNAN]+)\s+mode=(-?\d+)"
+)
+
+_PY_POP_RE = re.compile(
+    r"\[ValhallRA\]\s+pop\s+%(\d+)\s+\(([^)]+)\)\s+stg=(\d+)\s+prio=0x[0-9a-fA-F]+\s+"
+    r"size=(\d+)\s+in1mbb=\d+\s+w=([0-9eE.+\-infnanINFNAN]+)\s+->\s+(\S+)\s+"
+    r"\(mode32=(\d+)\s+ev=(\d+)\)"
+)
+
+_PY_DEFER_RE = re.compile(
+    r"\[ValhallRA\]\s+defer\s+%(\d+)\s+\(([^)]+)\)\s+->\s+stg=(\d+)\s+"
+    r"prio=0x[0-9a-fA-F]+\s+size=(\d+)\s+w=([0-9eE.+\-infnanINFNAN]+)\s+\(mode32=(\d+)\)"
+)
+
+_PY_SPLIT_RE = re.compile(
+    r"\[ValhallRA\]\s+split\s+%(\d+)\s+\(([^)]+)\)\s+remat=\d+\s+local=\d+\s+->\s+(\d+)\s+new vregs"
+)
+
+_PY_SPILL_RE = re.compile(
+    r"\[ValhallRA\]\s+spilled/remat\s+%(\d+)\s+\(([^)]+)\)\s+->\s+(\d+)\s+new vregs\s+\(mode32=(\d+)\)"
+)
+
+_PY_ESCALATE_RE = re.compile(
+    r"\[ValhallRA\]\s+ESCALATE\s+32->64\s+on\s+%(\d+)"
+)
+
+
+def _parse_float(tok: str) -> float:
+    low = tok.lower()
+    if low == "inf" or low == "+inf":
+        return float("inf")
+    if low == "-inf":
+        return float("-inf")
+    if low == "nan":
+        return float("nan")
+    return float(tok)
+
+
+def parse_oracle_ra_log(text: str) -> tuple[list[RADecision], dict[int, float]]:
+    """Parse `[OracleRA]` lines into select decisions and initial enqueue weights."""
+    decisions: list[RADecision] = []
+    init_weights: dict[int, float] = {}
+    for line in text.splitlines():
+        m = _ORACLE_SELECT_RE.search(line)
+        if m:
+            step = int(m.group(1))
+            vreg = int(m.group(2))
+            weight = _parse_float(m.group(3))
+            m1 = int(m.group(4))
+            m2 = int(m.group(5))
+            phys_s = m.group(6)
+            new_s = m.group(8).strip()
+            new_vregs = [int(x.strip().lstrip("%")) for x in new_s.split(",") if x.strip()]
+            if phys_s is not None:
+                decisions.append(
+                    RADecision(
+                        step=step,
+                        vreg=vreg,
+                        weight=weight,
+                        action="ASSIGN",
+                        phys=oracle_phys_to_name(int(phys_s)),
+                        mode_before=m1,
+                        mode_after=m2,
+                        new_vregs=new_vregs,
+                        raw=line.strip(),
+                    )
+                )
+            else:
+                decisions.append(
+                    RADecision(
+                        step=step,
+                        vreg=vreg,
+                        weight=weight,
+                        action="DEFER",
+                        phys=None,
+                        mode_before=m1,
+                        mode_after=m2,
+                        new_vregs=new_vregs,
+                        raw=line.strip(),
+                    )
+                )
+            continue
+        em = _ORACLE_ENQUEUE_RE.search(line)
+        if em:
+            vreg = int(em.group(2))
+            if vreg not in init_weights:
+                init_weights[vreg] = _parse_float(em.group(3))
+    return decisions, init_weights
+
+
+def parse_pyllvm_ra_log(text: str) -> list[RADecision]:
+    """Parse `[ValhallRA]` stderr lines into a normalized select/pop decision list."""
+    decisions: list[RADecision] = []
+    step = 0
+    pending_split_vreg: Optional[int] = None
+    pending_split_count: int = 0
+
+    for line in text.splitlines():
+        m = _PY_POP_RE.search(line)
+        if m:
+            step += 1
+            mode32 = int(m.group(7))
+            # Oracle mode: 0 = 32-reg, 1 = 64-reg
+            ora_mode = 0 if mode32 == 1 else 1
+            decisions.append(
+                RADecision(
+                    step=step,
+                    vreg=int(m.group(1)),
+                    reg_class=m.group(2),
+                    stage=int(m.group(3)),
+                    size=int(m.group(4)),
+                    weight=_parse_float(m.group(5)),
+                    action="ASSIGN",
+                    phys=m.group(6),
+                    mode_before=ora_mode,
+                    mode_after=ora_mode,
+                    evictions=int(m.group(8)),
+                    raw=line.strip(),
+                )
+            )
+            pending_split_vreg = None
+            continue
+
+        m = _PY_SPLIT_RE.search(line)
+        if m:
+            pending_split_vreg = int(m.group(1))
+            pending_split_count = int(m.group(3))
+            continue
+
+        m = _PY_SPILL_RE.search(line)
+        if m:
+            pending_split_vreg = int(m.group(1))
+            pending_split_count = int(m.group(3))
+            continue
+
+        m = _PY_DEFER_RE.search(line)
+        if m:
+            step += 1
+            vreg = int(m.group(1))
+            mode32 = int(m.group(6))
+            ora_mode = 0 if mode32 == 1 else 1
+            n_new = pending_split_count if pending_split_vreg == vreg else 1
+            pending_split_vreg = None
+            decisions.append(
+                RADecision(
+                    step=step,
+                    vreg=vreg,
+                    reg_class=m.group(2),
+                    stage=int(m.group(3)),
+                    size=int(m.group(4)),
+                    weight=_parse_float(m.group(5)),
+                    action="DEFER",
+                    phys=None,
+                    mode_before=ora_mode,
+                    mode_after=ora_mode,
+                    new_vregs=[-1] * n_new,
+                    raw=line.strip(),
+                )
+            )
+            continue
+
+    return decisions
+
+
+def weights_close(a: float, b: float, rel_tol: float = 1e-3) -> bool:
+    if math.isinf(a) and math.isinf(b):
+        return (a > 0) == (b > 0)
+    if math.isinf(a) or math.isinf(b) or math.isnan(a) or math.isnan(b):
+        return False
+    if a == 0.0 and b == 0.0:
+        return True
+    denom = max(abs(a), abs(b), 1e-30)
+    return abs(a - b) / denom <= rel_tol
+
+
+def classify_weight_ratio(ora_w: float, py_w: float) -> str:
+    if math.isinf(ora_w) or math.isinf(py_w) or ora_w <= 0 or py_w <= 0:
+        return f"WEIGHT_DIFF(ora={ora_w:g},py={py_w:g})"
+    ratio = py_w / ora_w
+    for target, label in [
+        (20.0, "WEIGHT_PY_20X_ORA"),
+        (10.0, "WEIGHT_PY_10X_ORA"),
+        (2.0, "WEIGHT_PY_2X_ORA"),
+        (0.5, "WEIGHT_PY_0.5X_ORA"),
+        (0.1, "WEIGHT_PY_0.1X_ORA"),
+        (0.05, "WEIGHT_PY_0.05X_ORA"),
+    ]:
+        if abs(ratio - target) / target < 0.02:
+            return label
+    return f"WEIGHT_DIFF(ratio={ratio:.3g})"
+
+
+@dataclasses.dataclass
+class TraceDiffResult:
+    shader: str
+    oracle_selects: int
+    pyllvm_selects: int
+    first_diff_idx: Optional[int]
+    category: str
+    detail: str
+    ora_dec: Optional[RADecision] = None
+    py_dec: Optional[RADecision] = None
+
+
+def diff_decisions(
+    shader: str,
+    ora: list[RADecision],
+    py: list[RADecision],
+) -> TraceDiffResult:
+    """Compare Oracle and PyLLVM select streams and return the first divergence."""
+    n = min(len(ora), len(py))
+    for i in range(n):
+        od = ora[i]
+        pd = py[i]
+
+        # 1. Weight comparison (catches spill-weight / remat-multiplier / pop-order bugs)
+        if not weights_close(od.weight, pd.weight):
+            cat = classify_weight_ratio(od.weight, pd.weight)
+            detail = (
+                f"idx={i} ora=%{od.vreg} w={od.weight:g} ({od.action} {od.phys or len(od.new_vregs)}) "
+                f"vs py=%{pd.vreg} ({pd.reg_class}) w={pd.weight:g} ({pd.action} {pd.phys or len(pd.new_vregs)})"
+            )
+            return TraceDiffResult(shader, len(ora), len(py), i, cat, detail, od, pd)
+
+        # 2. Mode check (skip when Oracle reports mode=-1)
+        if (
+            od.mode_after is not None
+            and od.mode_after >= 0
+            and pd.mode_after is not None
+            and od.mode_after != pd.mode_after
+        ):
+            detail = (
+                f"idx={i} ora=%{od.vreg} mode={od.mode_before}->{od.mode_after} "
+                f"vs py=%{pd.vreg} mode={pd.mode_after}"
+            )
+            return TraceDiffResult(shader, len(ora), len(py), i, "MODE_MISMATCH", detail, od, pd)
+
+        # 3. Action check (ASSIGN vs DEFER)
+        if od.action != pd.action:
+            cat = "ORA_ASSIGN_PY_DEFER" if od.action == "ASSIGN" else "ORA_DEFER_PY_ASSIGN"
+            detail = (
+                f"idx={i} w={od.weight:g} ora=%{od.vreg}->{od.phys or f'DEFER({len(od.new_vregs)})'} "
+                f"vs py=%{pd.vreg} ({pd.reg_class})->{pd.phys or f'DEFER({len(pd.new_vregs)})'}"
+            )
+            return TraceDiffResult(shader, len(ora), len(py), i, cat, detail, od, pd)
+
+        # 4. Physical register assignment check
+        if od.action == "ASSIGN" and od.phys != pd.phys:
+            detail = (
+                f"idx={i} w={od.weight:g} ora=%{od.vreg}->{od.phys} "
+                f"vs py=%{pd.vreg} ({pd.reg_class} stg={pd.stage} ev={pd.evictions})->{pd.phys}"
+            )
+            return TraceDiffResult(shader, len(ora), len(py), i, "PHYS_MISMATCH", detail, od, pd)
+
+        # 5. Split/defer child count check
+        if od.action == "DEFER" and len(od.new_vregs) != len(pd.new_vregs):
+            detail = (
+                f"idx={i} w={od.weight:g} ora=%{od.vreg} new={len(od.new_vregs)} ({od.new_vregs}) "
+                f"vs py=%{pd.vreg} ({pd.reg_class} stg={pd.stage}) new={len(pd.new_vregs)}"
+            )
+            return TraceDiffResult(
+                shader, len(ora), len(py), i, "SPLIT_NEW_COUNT_MISMATCH", detail, od, pd
+            )
+
+    if len(ora) != len(py):
+        return TraceDiffResult(
+            shader,
+            len(ora),
+            len(py),
+            n,
+            "LEN_MISMATCH",
+            f"prefix matched {n}, ora_len={len(ora)} vs py_len={len(py)}",
+        )
+    return TraceDiffResult(shader, len(ora), len(py), None, "EXACT_RA_TRACE", "all decisions match")
+
+
+def run_oracle_ra_trace(spirv_path: str, stage: str = "auto", timeout: int = 30) -> str:
+    """Run Oracle with `--trace-ra` and return the raw trace text."""
+    resolved_stage = STAGE_ALIAS.get(stage, stage)
+    if resolved_stage == "auto":
+        spv_mod = parse_spirv_file(spirv_path)
+        detected = spv_mod.detect_stage(None)
+        resolved_stage = STAGE_ALIAS.get(detected or "fragment", "fragment")
+
+    with tempfile.NamedTemporaryFile(prefix="ora_ra_", suffix=".log", delete=False) as tf:
+        out_path = tf.name
+    try:
+        env = os.environ.copy()
+        env["MALI_AOT_DRIVER_SO"] = os.path.abspath(DEFAULT_DDK)
+        env["MALI_AOT_LIBCPP_SO"] = os.path.abspath(DEFAULT_LIBCPP)
+        cmd = [
+            os.path.abspath(DEFAULT_ORACLE),
+            "--spirv",
+            os.path.abspath(spirv_path),
+            "--stage",
+            resolved_stage,
+            "--emit",
+            "all",
+            "--stop-at",
+            "ValhallUnspiller",
+            "--trace-ra",
+            "--trace-ra-out",
+            out_path,
+        ]
+        subprocess.run(cmd, env=env, capture_output=True, text=True, timeout=timeout, check=False)
+        with open(out_path, "r", encoding="utf-8", errors="replace") as f:
+            return f.read()
+    finally:
+        if os.path.exists(out_path):
+            os.unlink(out_path)
+
+
+def run_pyllvm_ra_trace(spirv_path: str, timeout: int = 60) -> str:
+    """Run PyLLVM waterfall up to ValhallUnspiller with PYLLVM_TRACE_RA=1 and return stderr."""
+    env = os.environ.copy()
+    env["PYLLVM_TRACE_RA"] = "1"
+    cmd = [
+        sys.executable,
+        "-m",
+        "mali_r54p3_cmpbe.cli",
+        "--waterfall",
+        "--stop-at",
+        "ValhallUnspiller",
+        spirv_path,
+    ]
+    res = subprocess.run(cmd, env=env, capture_output=True, text=True, timeout=timeout, check=False)
+    return res.stderr
+
+
+def diff_shader(spirv_path: str, context: int = 5) -> tuple[TraceDiffResult, list[RADecision], list[RADecision]]:
+    shader = os.path.basename(spirv_path)
+    ora_txt = run_oracle_ra_trace(spirv_path)
+    py_txt = run_pyllvm_ra_trace(spirv_path)
+    ora_decs, _ = parse_oracle_ra_log(ora_txt)
+    py_decs = parse_pyllvm_ra_log(py_txt)
+    res = diff_decisions(shader, ora_decs, py_decs)
+    return res, ora_decs, py_decs
+
+
+def _parse_non_exact_from_triage(triage_md: str) -> set[str]:
+    """Extract shader prefixes that are non-exact at final stage from a triage markdown report."""
+    non_exact: set[str] = set()
+    with open(triage_md, "r", encoding="utf-8") as f:
+        for line in f:
+            # Table rows: | `d114e15c6a32af13c654` | ... | NO | or similar
+            if "| `d" in line or "| `0" in line:
+                parts = [p.strip() for p in line.split("|")]
+                if len(parts) >= 6:
+                    sh = parts[1].strip("`")
+                    # Check if final-stage column says diff / NO / non-zero lines
+                    if any("NO" == p or "diff" in p.lower() for p in parts[2:]):
+                        non_exact.add(sh)
+    return non_exact
+
+
+def main(argv: Optional[list[str]] = None) -> int:
+    ap = argparse.ArgumentParser(description="Diff Oracle --trace-ra vs PyLLVM PYLLVM_TRACE_RA=1")
+    ap.add_argument("--spirv", help="Single SPIR-V file to inspect")
+    ap.add_argument("--corpus", help="Directory of .spv shaders for batch triage")
+    ap.add_argument("--limit", type=int, default=100, help="Max shaders from corpus")
+    ap.add_argument("--shaders", nargs="*", help="Optional list of shader filename prefixes to filter")
+    ap.add_argument("--context", type=int, default=4, help="Context lines around first diff")
+    args = ap.parse_args(argv)
+
+    if args.spirv:
+        res, ora_decs, py_decs = diff_shader(args.spirv, context=args.context)
+        print(f"Shader: {res.shader}")
+        print(f"Selects: Oracle={res.oracle_selects}, PyLLVM={res.pyllvm_selects}")
+        print(f"First Diff: {res.category} @ idx={res.first_diff_idx}")
+        print(f"Detail: {res.detail}")
+        if res.first_diff_idx is not None:
+            lo = max(0, res.first_diff_idx - args.context)
+            hi = res.first_diff_idx + args.context + 1
+            print("\n--- Context around first diff ---")
+            for idx in range(lo, hi):
+                mark = ">>>" if idx == res.first_diff_idx else "   "
+                os_str = ora_decs[idx].raw if idx < len(ora_decs) else "<EOF>"
+                py_str = py_decs[idx].raw if idx < len(py_decs) else "<EOF>"
+                print(f"{mark} [{idx:04d}] ORA: {os_str}")
+                print(f"{mark} [{idx:04d}]  PY: {py_str}")
+        return 0
+
+    if args.corpus:
+        spvs = sorted(glob.glob(os.path.join(args.corpus, "*.spv")))[: args.limit]
+        if args.shaders:
+            prefixes = tuple(args.shaders)
+            spvs = [p for p in spvs if os.path.basename(p).startswith(prefixes)]
+        counts: Counter[str] = Counter()
+        by_cat: dict[str, list[TraceDiffResult]] = defaultdict(list)
+        for spv in spvs:
+            try:
+                res, _, _ = diff_shader(spv)
+            except Exception as e:
+                res = TraceDiffResult(os.path.basename(spv), 0, 0, 0, f"ERROR({type(e).__name__})", str(e))
+            counts[res.category] += 1
+            by_cat[res.category].append(res)
+            print(f"[{res.category:24s}] {res.shader[:16]} | {res.detail}", flush=True)
+        print("\n=== Summary ===")
+        for cat, cnt in counts.most_common():
+            ex = ", ".join(r.shader[:8] for r in by_cat[cat][:5])
+            print(f"  {cnt:3d}  {cat:28s}  ({ex})")
+        return 0
+
+    ap.print_help()
+    return 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

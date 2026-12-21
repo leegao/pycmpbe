@@ -1432,7 +1432,7 @@ class TestV164SplitKitLocalSubregAndRematEnter(unittest.TestCase):
         self.assertIn("CanRematEnter", sk)
         with open("mali_r54p3_cmpbe/pyllvm/cpp/valhall_ragreedy.cpp") as f:
             ra = f.read()
-        self.assertIn("ChildStage = static_cast<uint8_t>(RS_Split);", ra)
+        self.assertIn("ChildStage = static_cast<uint8_t>(RS_Assign);", ra)
 
     def test_v164_d9ad37f4_diff_reduction(self):
         import glob, difflib
@@ -1802,6 +1802,116 @@ class TestV165SplitKitAndLocalSplitStage(unittest.TestCase):
         cache = OracleDumpCache(str(cache_dir))
 
         for prefix in ("d90c47d7", "d5f5ba79", "d73d1711"):
+            matches = glob.glob(f"shaders/sweep-200/{prefix}*.spv")
+            if not matches:
+                self.skipTest(f"sweep-200 shader {prefix} not present")
+            res = triage_shader_lir(
+                matches[0],
+                start_from="mir",
+                stop_at="ValhallUnspiller",
+                cache=cache,
+            )
+            self.assertIsNone(res.error, f"{prefix} errored: {res.error}")
+            self.assertTrue(
+                res.final_exact,
+                f"{prefix} not bit-exact: {res.final_diff_signature}",
+            )
+
+
+class TestV166OracleRATraceAndFixes(unittest.TestCase):
+    """v166: Oracle --trace-ra diff tool & grounded Mali RAGreedy fixes."""
+
+    def test_ra_trace_diff_parsers_and_phys_mapping(self):
+        from mali_r54p3_cmpbe.tools.ra_trace_diff import (
+            diff_decisions,
+            oracle_phys_to_name,
+            parse_oracle_ra_log,
+            parse_pyllvm_ra_log,
+        )
+
+        self.assertEqual(oracle_phys_to_name(59), "d0")
+        self.assertEqual(oracle_phys_to_name(97), "h0")
+        self.assertEqual(oracle_phys_to_name(321), "o0")
+        self.assertEqual(oracle_phys_to_name(350), "p0")
+        self.assertEqual(oracle_phys_to_name(391), "q4")
+        self.assertEqual(oracle_phys_to_name(418), "r0")
+        self.assertEqual(oracle_phys_to_name(488), "s0")
+        self.assertEqual(oracle_phys_to_name(553), "t0")
+
+        ora_log = (
+            "[OracleRA] #0001 enqueue %30 w=0.05 mode=0\n"
+            "[OracleRA] #0002 select %30 w=0.05 mode=0->0 -> phys=418 new=[]\n"
+            "[OracleRA] #0003 select %31 w=inf mode=0->-1 -> DEFER/SPLIT new=[%31]\n"
+        )
+        py_log = (
+            "[ValhallRA] pop %10 (gpregs) stg=1 prio=0x80000100 size=16 in1mbb=1 w=0.05 -> r0 (mode32=1 ev=0)\n"
+            "[ValhallRA] defer %11 (gpregs) -> stg=2 prio=0x80000100 size=16 w=inf (mode32=0)\n"
+        )
+        ora_decs, init_w = parse_oracle_ra_log(ora_log)
+        py_decs = parse_pyllvm_ra_log(py_log)
+        self.assertEqual(len(ora_decs), 2)
+        self.assertEqual(len(py_decs), 2)
+        self.assertAlmostEqual(init_w[30], 0.05)
+        res = diff_decisions("synthetic.spv", ora_decs, py_decs)
+        self.assertEqual(res.category, "EXACT_RA_TRACE")
+
+    def test_v166_ragreedy_cpp_guards(self):
+        with open("mali_r54p3_cmpbe/pyllvm/cpp/valhall_ragreedy.cpp") as f:
+            ra = f.read()
+        self.assertIn("isMaliAllowNonTrivialRemat", ra)
+        self.assertIn("adjustMaliSpillWeight", ra)
+        self.assertIn("if (Stage_[VirtReg.reg().virtRegIndex()] != RS_Split)", ra)
+        self.assertIn("if (Stg == RS_Split)", ra)
+
+    def test_v166_closed_shaders_exact_at_valhall_unspiller(self):
+        import glob
+        import subprocess
+        import sys
+
+        matches = sorted(glob.glob("shaders/sweep-200/de5a8b33*.spv"))
+        if not matches:
+            self.skipTest("Shader de5a8b33 not present")
+        proc = subprocess.run(
+            [
+                sys.executable, "-m", "mali_r54p3_cmpbe.cli",
+                "--spirv", matches[0],
+                "--waterfall", "--stop-at", "ValhallUnspiller",
+            ],
+            capture_output=True, text=True, timeout=60,
+        )
+        self.assertIn("ValhallUnspiller (occ=1) (MATCH)", proc.stdout, proc.stderr)
+
+
+class TestV168RecoloringSplitOrderAndDefFromParent(unittest.TestCase):
+    """v168: tryHintsRecoloring (0x2809478), trySplit Order1 (0x2805350),
+    and SplitEditor::defFromParent RootOrig subrange lane mask (0x2847830)."""
+
+    def test_v168_source_invariants(self):
+        from pathlib import Path
+        from mali_r54p3_cmpbe.pyllvm import load_lib
+
+        self.assertIsNotNone(load_lib())
+        ra = Path("mali_r54p3_cmpbe/pyllvm/cpp/valhall_ragreedy.cpp").read_text()
+        self.assertIn("SetOfBrokenHints_", ra)
+        self.assertIn("void collectHintInfo(", ra)
+        self.assertIn("void tryHintsRecoloring()", ra)
+        self.assertIn("trySplit(VirtReg, Order1, NewVRegs)", ra)
+
+        sk = Path("mali_r54p3_cmpbe/pyllvm/cpp/valhall_splitkit.cpp").read_text()
+        self.assertIn("const Register RootOrig = VRM_.getOriginal(OrigReg);", sk)
+        self.assertIn("PYLLVM_TRACE_SPLIT", sk)
+
+    def test_v168_closed_shaders_bit_exact(self):
+        import glob
+        from pathlib import Path
+        from mali_r54p3_cmpbe.tools.gap_finder import triage_shader_lir, OracleDumpCache
+
+        cache_dir = Path("../artifacts/oracle_cache")
+        if not cache_dir.exists():
+            self.skipTest("warm oracle cache not present")
+        cache = OracleDumpCache(str(cache_dir))
+
+        for prefix in ("d2b3a318", "de465ca4", "d68b9d3c", "d90c47d7"):
             matches = glob.glob(f"shaders/sweep-200/{prefix}*.spv")
             if not matches:
                 self.skipTest(f"sweep-200 shader {prefix} not present")
