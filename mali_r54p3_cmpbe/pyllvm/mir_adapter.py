@@ -612,6 +612,42 @@ def _decode_cstr(ptr: Optional[bytes]) -> str:
     return ptr.decode("utf-8")
 
 
+
+_SPILL_OP_BYTES = {
+    "LOAD_i16": 2, "STORE_i16": 2,
+    "LOAD_i32": 4, "STORE_i32": 4,
+    "LOAD_i64": 8, "STORE_i64": 8,
+    "LOAD_i96": 12, "STORE_i96": 12,
+    "LOAD_i128": 16, "STORE_i128": 16,
+}
+
+
+def _synthesize_stack_mmo(
+    opcode: str,
+    mem_flags: int,
+    stack_fi: int | None,
+    fo_by_fi: dict[int, FrameObject],
+) -> str:
+    """Reconstruct LLVM MIR MachineMemOperand text for spill/reload ops targeting %stack.K."""
+    if stack_fi is None:
+        return ""
+    is_store = bool(mem_flags & 2) or opcode.startswith("STORE_i")
+    is_load = bool(mem_flags & 1) or opcode.startswith("LOAD_i")
+    if not (is_store or is_load):
+        return ""
+    fo = fo_by_fi.get(stack_fi)
+    size_bytes = fo.size if (fo is not None and fo.size > 0) else _SPILL_OP_BYTES.get(opcode, 0)
+    if size_bytes <= 0:
+        return ""
+    align_bytes = fo.align if (fo is not None and fo.align > 0) else size_bytes
+    if is_store:
+        verb, prep = "store", "into"
+    else:
+        verb, prep = "load", "from"
+    align_suffix = f", align {align_bytes}" if align_bytes != size_bytes else ""
+    return f"({verb} (s{size_bytes * 8}) {prep} %stack.{stack_fi}{align_suffix})"
+
+
 def decode_machine_function(
     mf_template: MachineFunction,
     encoded: EncodedMIR,
@@ -642,6 +678,8 @@ def decode_machine_function(
                 is_spill_slot=bool(cfo.is_spill_slot),
             )
         )
+
+    fo_by_fi: dict[int, FrameObject] = {fo.index: fo for fo in frame_objects}
 
     # Build old->new MBB ID map for passes that call MF.RenumberBlocks()
     old_to_new_mbb: dict[int, int] = {}
@@ -733,6 +771,7 @@ def decode_machine_function(
 
             defs: list[MachineOperand] = []
             uses: list[MachineOperand] = []
+            stack_fi: int | None = None
             for oi in range(ci.num_operands):
                 co = res.operands[ci.op_offset + oi]
                 flags = int(co.flags)
@@ -827,7 +866,8 @@ def decode_machine_function(
                 elif co.kind == PYLLVM_OP_MBB:
                     mop = MachineOperand(kind="mbb", text=f"%bb.{int(co.val)}")
                 elif co.kind == PYLLVM_OP_FI:
-                    mop = MachineOperand(kind="raw", text=f"%stack.{int(co.val)}")
+                    stack_fi = int(co.val)
+                    mop = MachineOperand(kind="raw", text=f"%stack.{stack_fi}")
                 else:
                     raw_txt = _decode_cstr(co.name)
                     if raw_txt.startswith("%subreg."):
@@ -852,7 +892,19 @@ def decode_machine_function(
                     defs=defs,
                     uses=uses,
                     flags=list(orig_mi.flags) if orig_mi is not None else [],
-                    mem_operands=orig_mi.mem_operands if orig_mi is not None else "",
+                    mem_operands=(
+                        _synthesize_stack_mmo(opcode, int(ci.mem_flags), stack_fi, fo_by_fi)
+                        if (
+                            stack_fi is not None
+                            and opcode in _SPILL_OP_BYTES
+                            and (
+                                orig_mi is None
+                                or not orig_mi.mem_operands
+                                or f"%stack.{stack_fi}" not in orig_mi.mem_operands
+                            )
+                        )
+                        else (orig_mi.mem_operands if orig_mi is not None else "")
+                    ),
                 )
             )
 

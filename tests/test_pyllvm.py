@@ -1549,3 +1549,56 @@ class TestCheckpointV160RAGreedyAndDualMetric(unittest.TestCase):
         sk_src = Path("mali_r54p3_cmpbe/pyllvm/cpp/valhall_splitkit.cpp").read_text()
         self.assertIn("findBestMultiMBBSubBlockRematCluster", sk_src)
         self.assertIn("splitMultiMBBSubBlockRematCluster", sk_src)
+
+
+class TestSynthesizeStackMMO(unittest.TestCase):
+    """Verify LLVM-exact MachineMemOperand formatting for Valhall spill/reload ops."""
+
+    def test_load_store_sizes_and_alignment(self):
+        from mali_r54p3_cmpbe.mir_passes.mir_ir import FrameObject
+        from mali_r54p3_cmpbe.pyllvm.mir_adapter import _synthesize_stack_mmo
+
+        fo_by_fi = {
+            0: FrameObject(index=0, size=4, align=4),
+            1: FrameObject(index=1, size=8, align=8),
+            2: FrameObject(index=2, size=8, align=8),
+            3: FrameObject(index=3, size=4, align=4),
+            4: FrameObject(index=4, size=12, align=16),
+            5: FrameObject(index=5, size=12, align=16),
+            7: FrameObject(index=7, size=16, align=16),
+            8: FrameObject(index=8, size=16, align=16),
+        }
+        self.assertEqual(
+            _synthesize_stack_mmo("LOAD_i32", 1, 0, fo_by_fi),
+            "(load (s32) from %stack.0)",
+        )
+        self.assertEqual(
+            _synthesize_stack_mmo("STORE_i32", 2, 3, fo_by_fi),
+            "(store (s32) into %stack.3)",
+        )
+        self.assertEqual(
+            _synthesize_stack_mmo("LOAD_i64", 0, 2, fo_by_fi),
+            "(load (s64) from %stack.2)",
+        )
+        self.assertEqual(
+            _synthesize_stack_mmo("STORE_i64", 0, 1, fo_by_fi),
+            "(store (s64) into %stack.1)",
+        )
+        self.assertEqual(
+            _synthesize_stack_mmo("LOAD_i96", 1, 4, fo_by_fi),
+            "(load (s96) from %stack.4, align 16)",
+        )
+        self.assertEqual(
+            _synthesize_stack_mmo("STORE_i96", 2, 5, fo_by_fi),
+            "(store (s96) into %stack.5, align 16)",
+        )
+        self.assertEqual(
+            _synthesize_stack_mmo("LOAD_i128", 1, 7, fo_by_fi),
+            "(load (s128) from %stack.7)",
+        )
+        self.assertEqual(
+            _synthesize_stack_mmo("STORE_i128", 2, 8, fo_by_fi),
+            "(store (s128) into %stack.8)",
+        )
+        self.assertEqual(_synthesize_stack_mmo("COPY", 0, 0, fo_by_fi), "")
+        self.assertEqual(_synthesize_stack_mmo("MOV_IMM_i32", 0, None, fo_by_fi), "")
