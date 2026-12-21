@@ -1455,6 +1455,33 @@ class TestV164SplitKitLocalSubregAndRematEnter(unittest.TestCase):
         self.assertIn("  renamable $q26 = LD_PKA_i128 $ur24, 0, $ur8, 0, 0", p_lines)
 
 
+
+
+class TestV167LeaveCopyOrdering(unittest.TestCase):
+    """v167: Verify LeaveCopy is emitted before OrigReg->CompReg rewrite in splitLocalRange."""
+
+    def test_v167_split_local_range_leave_copy_before_rewrite(self):
+        cpp_path = os.path.join(
+            os.path.dirname(__file__),
+            "..",
+            "mali_r54p3_cmpbe",
+            "pyllvm",
+            "cpp",
+            "valhall_splitkit.cpp",
+        )
+        with open(cpp_path, "r", encoding="utf-8") as f:
+            code = f.read()
+        fn_start = code.index("bool ValhallSplitEditor::splitLocalRange(")
+        fn_body = code[fn_start:fn_start + 12000]
+        leave_pos = fn_body.index("if (NeedLeaveCopy)")
+        rewrite_pos = fn_body.index("for (unsigned k = 0; k < Instrs.size(); ++k)")
+        self.assertLess(
+            leave_pos,
+            rewrite_pos,
+            "LeaveCopy must be emitted before OrigReg->CompReg rewrite so OrigDef is valno 0",
+        )
+
+
 if __name__ == "__main__":
     unittest.main()
 

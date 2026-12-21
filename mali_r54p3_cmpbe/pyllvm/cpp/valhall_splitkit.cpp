@@ -1705,6 +1705,32 @@ bool ValhallSplitEditor::splitLocalRange(LiveRangeEdit &LRE,
   const Register CompReg = LRE.createFrom(OrigReg);
   const Register InnerReg = LRE.createFrom(OrigReg);
 
+  // Emit LeaveCopy BEFORE rewriting OrigReg -> CompReg so that OrigDef (before
+  // the inner interval) is prepended to the head of CompReg's MRI def list
+  // (valno 0), matching upstream SplitEditor::finish -> splitSeparateComponents
+  // component ordering: [CompReg=BEFORE, InnerReg=INNER, SplitReg=AFTER].
+  if (NeedLeaveCopy) {
+    // Because splitLocalRange rewrites all uses in [BestBefore..BestAfter] to
+    // InnerReg inside a single MBB and LeaveSubIdxCand is the exact live lane
+    // mask of CurLI at LeaveIdx.getDeadSlot(), all other lanes are dead after
+    // LastMI. An undef subreg-def COPY (undef %comp.sub = COPY %inner.sub) is
+    // always legal and allows splitSeparateComponents to disconnect the post-
+    // split live range from any prior def of CompReg.
+    const unsigned LeaveSubIdx = LeaveSubIdxCand;
+    MachineInstr *LeaveCopy = nullptr;
+    if (LeaveSubIdx != 0) {
+      LeaveCopy = BuildMI(*MBB, std::next(LastMI->getIterator()), LastMI->getDebugLoc(),
+                          TII_.get(TargetOpcode::COPY))
+                      .addReg(CompReg, RegState::Define | RegState::Undef, LeaveSubIdx)
+                      .addReg(InnerReg, 0, LeaveSubIdx);
+    } else {
+      LeaveCopy = BuildMI(*MBB, std::next(LastMI->getIterator()), LastMI->getDebugLoc(),
+                          TII_.get(TargetOpcode::COPY), CompReg)
+                      .addReg(InnerReg);
+    }
+    LIS_.InsertMachineInstrInMaps(*LeaveCopy);
+  }
+
   for (unsigned k = 0; k < Instrs.size(); ++k) {
     if (k >= Plan.BestBefore && k <= Plan.BestAfter) {
       rewriteOperandsOnInstr(*Instrs[k], OrigReg, InnerReg);
@@ -1731,28 +1757,6 @@ bool ValhallSplitEditor::splitLocalRange(LiveRangeEdit &LRE,
       }
       LIS_.InsertMachineInstrInMaps(*EnterCopy);
     }
-  }
-
-  if (NeedLeaveCopy) {
-    // Because splitLocalRange rewrites all uses in [BestBefore..BestAfter] to
-    // InnerReg inside a single MBB and LeaveSubIdxCand is the exact live lane
-    // mask of CurLI at LeaveIdx.getDeadSlot(), all other lanes are dead after
-    // LastMI. An undef subreg-def COPY (undef %comp.sub = COPY %inner.sub) is
-    // always legal and allows splitSeparateComponents to disconnect the post-
-    // split live range from any prior def of CompReg.
-    const unsigned LeaveSubIdx = LeaveSubIdxCand;
-    MachineInstr *LeaveCopy = nullptr;
-    if (LeaveSubIdx != 0) {
-      LeaveCopy = BuildMI(*MBB, std::next(LastMI->getIterator()), LastMI->getDebugLoc(),
-                          TII_.get(TargetOpcode::COPY))
-                      .addReg(CompReg, RegState::Define | RegState::Undef, LeaveSubIdx)
-                      .addReg(InnerReg, 0, LeaveSubIdx);
-    } else {
-      LeaveCopy = BuildMI(*MBB, std::next(LastMI->getIterator()), LastMI->getDebugLoc(),
-                          TII_.get(TargetOpcode::COPY), CompReg)
-                      .addReg(InnerReg);
-    }
-    LIS_.InsertMachineInstrInMaps(*LeaveCopy);
   }
 
   if (CanRematEnter && OrigDefMI && MRI_.use_nodbg_empty(CompReg)) {
