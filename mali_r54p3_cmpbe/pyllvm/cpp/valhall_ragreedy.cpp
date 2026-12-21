@@ -751,13 +751,14 @@ private:
       Register NewReg = LRE.get(i);
       ensureVRegCapacity(NewReg);
       if (IsLocalLLVM15Split) {
-        // Mirror LLVM 15 tryLocalSplit (0x2803e20): children inherit CurStage
-        // via LRE_DidCloneVirtReg; only inner interval advances to RS_Split2
-        // if (BestAfter - BestBefore) + NumCopies >= NumGaps.
+        // Mirror LLVM 15 RAGreedy::tryLocalSplit (0x2803c68..0x2803c9c):
+        // split children start at RS_Split (not inheriting RS_Split2 from parent);
+        // only the inner interval advances to RS_Split2 when
+        // (BestAfter - BestBefore) + NumCopies >= NumGaps.
         Stage_[NewReg.virtRegIndex()] =
             (MarkInnerSplit2 && NewReg == LocalInnerReg)
                 ? static_cast<uint8_t>(RS_Split2)
-                : CurStage;
+                : static_cast<uint8_t>(RS_Split);
       } else if (IsBlockLLVM15Split) {
         // Mirror LLVM 15 tryBlockSplit: per-block local intervals stay at RS_Split
         // (eligible for tryLocalSplit), while CompReg advances to RS_Spill.

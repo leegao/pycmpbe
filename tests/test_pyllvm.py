@@ -1744,3 +1744,48 @@ class TestV163RegionSplitDefaultAndD021cfe3Exact(unittest.TestCase):
                 cache=cache,
             )
             self.assertIsNone(res.error, f"d3e7ef59 MachineVerifier regression: {res.error}")
+
+
+class TestV165SplitKitAndLocalSplitStage(unittest.TestCase):
+    """Verify v165 fixes: splitLocalRange LeaveSubIdx narrowing, splitRegionBundles
+    enter-remat + dead LeaveCopy pruning, and tryLocalSplit RS_Split child stage."""
+
+    def test_v165_source_invariants(self):
+        from pathlib import Path
+        from mali_r54p3_cmpbe.pyllvm import load_lib
+
+        self.assertIsNotNone(load_lib())
+        sk = Path("mali_r54p3_cmpbe/pyllvm/cpp/valhall_splitkit.cpp").read_text()
+        self.assertIn("const unsigned LeaveSubIdx = LeaveSubIdxCand;", sk)
+        self.assertIn("LRE.anyRematerializable()", sk)
+        self.assertIn("eraseDeadDefMI", sk)
+
+        ra = Path("mali_r54p3_cmpbe/pyllvm/cpp/valhall_ragreedy.cpp").read_text()
+        self.assertIn("? static_cast<uint8_t>(RS_Split2)", ra)
+        self.assertIn(": static_cast<uint8_t>(RS_Split);", ra)
+
+    def test_v165_closed_shaders_bit_exact(self):
+        import glob
+        from pathlib import Path
+        from mali_r54p3_cmpbe.tools.gap_finder import triage_shader_lir, OracleDumpCache
+
+        cache_dir = Path("../artifacts/oracle_cache")
+        if not cache_dir.exists():
+            self.skipTest("warm oracle cache not present")
+        cache = OracleDumpCache(str(cache_dir))
+
+        for prefix in ("d90c47d7", "d5f5ba79", "d73d1711"):
+            matches = glob.glob(f"shaders/sweep-200/{prefix}*.spv")
+            if not matches:
+                self.skipTest(f"sweep-200 shader {prefix} not present")
+            res = triage_shader_lir(
+                matches[0],
+                start_from="mir",
+                stop_at="ValhallUnspiller",
+                cache=cache,
+            )
+            self.assertIsNone(res.error, f"{prefix} errored: {res.error}")
+            self.assertTrue(
+                res.final_exact,
+                f"{prefix} not bit-exact: {res.final_diff_signature}",
+            )
