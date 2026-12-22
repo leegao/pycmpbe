@@ -801,8 +801,71 @@ private:
 
     // Spill / rematerialize via upstream LLVM 15 InlineSpiller (0x280d020).
     if (VirtReg.isSpillable() && Spiller_) {
+      // Mirror Mali InlineSpiller::spillAroundUses (libGLES_mali.so @ 0x280eca0..0x280ecc8):
+      // stock LLVM 15 computes HasLiveDef |= !MO.isDead() without ignoring
+      // internal subreg defs (isInternalRead() && getSubReg() != 0), causing
+      // phantom spill stores after dead bundled SplitKit subreg copies.
+      // InlineSpiller calls Edit->createFrom(Original) -> MRI_NoteNewVirtualRegister
+      // right after reMaterializeAll() marks bundle-header defs dead and right
+      // before spillAroundUses() scans Ops for HasLiveDef. Temporarily marking
+      // those internal subreg defs dead makes stock LLVM 15 skip
+      // storeRegToStackSlot and HoistSpillHelper registration identically to Mali.
+      struct DeadBundleSpillDelegate final
+          : public MachineRegisterInfo::Delegate {
+        MachineRegisterInfo &MRI;
+        MachineRegisterInfo::Delegate &Inner;
+        Register SpillingReg;
+        SmallVector<MachineOperand *, 8> TempDeadOps;
+        DeadBundleSpillDelegate(MachineRegisterInfo &M,
+                                MachineRegisterInfo::Delegate &I, Register R)
+            : MRI(M), Inner(I), SpillingReg(R) {}
+        void MRI_NoteNewVirtualRegister(Register NewReg) override {
+          Inner.MRI_NoteNewVirtualRegister(NewReg);
+          if (!SpillingReg.isVirtual())
+            return;
+          for (MachineInstr &DefMI : MRI.def_instructions(SpillingReg)) {
+            if (!DefMI.isBundledWithSucc())
+              continue;
+            bool SawDeadDef = false;
+            bool SawLiveNonInternalDef = false;
+            SmallVector<MachineOperand *, 4> InternalSubDefs;
+            MachineBasicBlock *MBB = DefMI.getParent();
+            for (auto BI = DefMI.getIterator(), BE = MBB->instr_end();
+                 BI != BE; ++BI) {
+              for (MachineOperand &MO : BI->operands()) {
+                if (MO.isReg() && MO.getReg() == SpillingReg && MO.isDef()) {
+                  if (MO.isDead()) {
+                    SawDeadDef = true;
+                  } else if (MO.isInternalRead() && MO.getSubReg() != 0) {
+                    InternalSubDefs.push_back(&MO);
+                  } else {
+                    SawLiveNonInternalDef = true;
+                  }
+                }
+              }
+              if (!BI->isBundledWithSucc())
+                break;
+            }
+            if (SawDeadDef && !SawLiveNonInternalDef) {
+              for (MachineOperand *MO : InternalSubDefs) {
+                MO->setIsDead(true);
+                TempDeadOps.push_back(MO);
+              }
+            }
+          }
+        }
+      };
+
       LiveRangeEdit LRE(&VirtReg, NewVRegs, *MF_, *LIS_, VRM_, this, &DeadRemats_);
+      auto *LREDel = (MachineRegisterInfo::Delegate *)&LRE;
+      DeadBundleSpillDelegate SpillDel(*MRI_, *LREDel, VirtReg.reg());
+      MRI_->resetDelegate(LREDel);
+      MRI_->setDelegate(&SpillDel);
       Spiller_->spill(LRE);
+      MRI_->resetDelegate(&SpillDel);
+      MRI_->setDelegate(LREDel);
+      for (MachineOperand *MO : SpillDel.TempDeadOps)
+        MO->setIsDead(false);
       if (TraceSplit_) {
         auto ParentHint = MRI_->getRegAllocationHint(VirtReg.reg());
         std::fprintf(stderr, "[ValhallSpill] %%%u hint=(%u,%u) -> %zu children\n",
@@ -812,9 +875,28 @@ private:
           auto SH = MRI_->getRegAllocationHint(SR);
           unsigned ssz = LIS_->hasInterval(SR) ? LIS_->getInterval(SR).getSize() : 0;
           float sw = LIS_->hasInterval(SR) ? LIS_->getInterval(SR).weight() : 0.0f;
-          std::fprintf(stderr, "  spill_child %%%u size=%u w=%g hasPref=%d hint=(%u,%u)\n",
+          std::fprintf(stderr, "  spill_child %%%u size=%u w=%g hasPref=%d hint=(%u,%u)",
                        SR.virtRegIndex(), ssz, sw, (int)VRM_->hasKnownPreference(SR),
                        SH.first, SH.second.id());
+          if (LIS_->hasInterval(SR)) {
+            const auto &SLI = LIS_->getInterval(SR);
+            std::fprintf(stderr, " segs(%zu)=[", SLI.size());
+            for (size_t si = 0; si < SLI.segments.size(); ++si) {
+              if (si) std::fprintf(stderr, ",");
+              std::fprintf(stderr, "%ld..%ld",
+                           (long)Indexes_->getZeroIndex().distance(SLI.segments[si].start),
+                           (long)Indexes_->getZeroIndex().distance(SLI.segments[si].end));
+            }
+            std::fprintf(stderr, "] ops=[");
+            bool first_op = true;
+            for (const MachineInstr &MI : MRI_->reg_instructions(SR)) {
+              if (!first_op) std::fprintf(stderr, ",");
+              first_op = false;
+              std::fprintf(stderr, "%s", static_cast<const ValhallInstrInfo *>(TII_)->getOpcodeName(MI.getOpcode()));
+            }
+            std::fprintf(stderr, "]");
+          }
+          std::fprintf(stderr, "\n");
         }
       }
       for (Register NewReg : LRE.regs()) {
@@ -1028,6 +1110,10 @@ private:
   /// region exists (SpillPlacer->finish() == false and LiveBundles.any()).
   bool calcCompactRegion(BitVector &CompactBundles,
                          SmallVectorImpl<unsigned> &CompactActiveBlocks) const {
+    // libGLES_mali.so @ 0x2802d74: skip compact region when ThroughBlocks is empty.
+    if (StockSA_->getThroughBlocks().none())
+      return false;
+
     ArrayRef<llvm::SplitAnalysis::BlockInfo> UseBlocks =
         StockSA_->getUseBlocks();
     if (UseBlocks.empty())
@@ -1053,8 +1139,8 @@ private:
 
     llvm::InterferenceCache::Cursor EmptyIntf;
     growRegion(MCRegister(), EmptyIntf, CompactActiveBlocks);
-    bool Perfect = SpillPlacer_->finish();
-    return !Perfect && CompactBundles.any();
+    SpillPlacer_->finish();
+    return CompactBundles.any();
   }
 
   /// Stock LLVM 15 RAGreedy::calculateRegionSplitCost (libGLES_mali.so @ 0x2800cc0).
@@ -1194,11 +1280,14 @@ private:
           !(std::getenv("PYLLVM_REGION_SPLIT") != nullptr &&
             std::getenv("PYLLVM_REGION_SPLIT")[0] == '0');
       if (EnableRegionSplit && Bundles_ && SpillPlacer_) {
-        if (UseStockSplitKit) {
+        // libGLES_mali.so @ 0x2802c24: skip tryRegionSplit when CurStage > RS_Split
+        // (RS_Split2 goes straight to tryBlockSplit / tryInstructionSplit).
+        if (CurStage <= RS_Split && UseStockSplitKit) {
           SpillPlacer_->setThreshold(BlockFrequency(MBFI_->getEntryFreq()));
           BitVector CompactBundles;
           SmallVector<unsigned, 16> CompactActiveBlocks;
-          bool HasCompact = calcCompactRegion(CompactBundles, CompactActiveBlocks);
+          bool HasCompact = (CurStage == RS_Split) &&
+                            calcCompactRegion(CompactBundles, CompactActiveBlocks);
 
           MCRegister BestPhys;
           BitVector BestBundles;
