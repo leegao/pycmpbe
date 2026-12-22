@@ -165,6 +165,7 @@ class C_PyLLVMInstr(ctypes.Structure):
         ("mem_tbaa_id", ctypes.c_uint32),
         ("mem_alias_scope_id", ctypes.c_uint32),
         ("mem_noalias_id", ctypes.c_uint32),
+        ("mi_flags", ctypes.c_uint32),
     ]
 
 
@@ -269,6 +270,7 @@ class C_PyLLVMExportInstr(ctypes.Structure):
         ("num_defs", ctypes.c_uint32),
         ("mem_addrspace", ctypes.c_uint32),
         ("mem_flags", ctypes.c_uint32),
+        ("mi_flags", ctypes.c_uint32),
     ]
 
 

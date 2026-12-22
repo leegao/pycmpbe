@@ -481,10 +481,12 @@ def main(argv: Optional[list[str]] = None) -> int:
         return 0
 
     if args.corpus:
-        spvs = sorted(glob.glob(os.path.join(args.corpus, "*.spv")))[: args.limit]
+        spvs = sorted(glob.glob(os.path.join(args.corpus, "*.spv")))
         if args.shaders:
             prefixes = tuple(args.shaders)
             spvs = [p for p in spvs if os.path.basename(p).startswith(prefixes)]
+        if args.limit:
+            spvs = spvs[: args.limit]
         counts: Counter[str] = Counter()
         by_cat: dict[str, list[TraceDiffResult]] = defaultdict(list)
         for spv in spvs:

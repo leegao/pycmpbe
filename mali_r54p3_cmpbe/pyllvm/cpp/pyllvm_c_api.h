@@ -111,6 +111,7 @@ typedef struct PyLLVMInstr {
   uint32_t mem_tbaa_id;         /* 0 if none, else !tbaa !N (N+1 encoded) */
   uint32_t mem_alias_scope_id;  /* 0 if none, else !alias.scope !N (N+1 encoded) */
   uint32_t mem_noalias_id;      /* 0 if none, else !noalias !N (N+1 encoded) */
+  uint32_t mi_flags;            /* llvm::MachineInstr::MIFlag bitmask */
 } PyLLVMInstr;
 
 typedef struct PyLLVMBlock {
@@ -193,6 +194,7 @@ typedef struct PyLLVMExportInstr {
   uint32_t num_defs;
   uint32_t mem_addrspace;  /* 0xFFFFFFFFu if none */
   uint32_t mem_flags;      /* 1=load, 2=store, 4=volatile, 8=invariant */
+  uint32_t mi_flags;       /* llvm::MachineInstr::MIFlag bitmask */
 } PyLLVMExportInstr;
 
 typedef struct PyLLVMExportBlock {

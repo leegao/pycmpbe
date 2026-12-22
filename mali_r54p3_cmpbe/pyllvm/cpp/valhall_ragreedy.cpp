@@ -350,10 +350,8 @@ private:
       return (Sum < A) ? std::numeric_limits<uint64_t>::max() : Sum;
     };
 
-    for (LiveInterval *LI : SetOfBrokenHints_) {
-      if (!LI) continue;
-      Register Reg = LI->reg();
-      if (!Reg.isVirtual() || !VRM_->hasPhys(Reg)) continue;
+    for (Register Reg : SetOfBrokenHints_) {
+      if (!Reg.isVirtual() || !LIS_->hasInterval(Reg) || !VRM_->hasPhys(Reg)) continue;
       MCRegister PhysReg = VRM_->getPhys(Reg);
       if (!PhysReg.isValid()) continue;
 
@@ -548,7 +546,7 @@ private:
             evictInterference(VirtReg, Hint, NewVRegs);
             return MCRegister(Hint);
           }
-          SetOfBrokenHints_.insert(&VirtReg);
+          SetOfBrokenHints_.insert(VirtReg.reg());
         }
         return MCRegister(R);
       }
@@ -741,7 +739,6 @@ private:
     for (Register EvReg : Evicted) {
       LiveInterval &EvLI = LIS_->getInterval(EvReg);
       Matrix_->unassign(EvLI);
-      SetOfBrokenHints_.remove(&EvLI);
       ensureVRegCapacity(EvReg);
       unsigned &EvCascade = Cascade_[EvReg.virtRegIndex()];
       if (EvCascade < Cascade) EvCascade = Cascade;
@@ -784,7 +781,7 @@ private:
         // SimpleHint is valid and != PhysReg.
         Register Hint = MRI_->getSimpleHint(VirtReg.reg());
         if (Hint.isValid() && Hint != PhysReg) {
-          SetOfBrokenHints_.insert(&VirtReg);
+          SetOfBrokenHints_.insert(VirtReg.reg());
         }
         return PhysReg;
       }
@@ -1581,7 +1578,7 @@ private:
     // Phase B2: Mirror Mali SplitEditor::defFromParent -> LiveRangeEdit::LDPKAInfo
     // (0x2847830 / 0x275f640): fold split-enter full COPYs from non-trivial LD_PKA_*
     // siblings directly into rematerialized LD_PKA_* when address operands are live.
-    if (UseStockSplitKit) {
+    if (UseStockSplitKit && !IsLocalLLVM15Split) {
       tryFoldSplitLDPKACopies(LRE, VirtReg.reg());
     }
 
@@ -1813,22 +1810,37 @@ private:
       NewVRegs.push_back(NewReg);
     }
 
-    // Remove the dead original VirtReg def (direct LD_PKA_* or sibling COPY).
+    // Remove the dead original VirtReg def (direct LD_PKA_* or sibling COPY),
+    // and shrink any source vreg whose use was removed (mirroring LLVM
+    // LiveRangeEdit::eliminateDeadDefs -> RAGreedy::LRE_WillShrinkVirtReg).
     if (MRI_->use_nodbg_empty(Reg)) {
       SmallVector<MachineInstr *, 4> DeadDefs;
+      SmallSetVector<Register, 4> ShrinkRegs;
       for (MachineInstr &DMI : MRI_->def_instructions(Reg)) {
         DeadDefs.push_back(&DMI);
+        for (const MachineOperand &MO : DMI.operands()) {
+          if (MO.isReg() && MO.readsReg() && !MO.isUndef() &&
+              MO.getReg().isVirtual() && MO.getReg() != Reg) {
+            ShrinkRegs.insert(MO.getReg());
+          }
+        }
       }
       for (MachineInstr *DMI : DeadDefs) {
         LIS_->RemoveMachineInstrFromMaps(*DMI);
         DMI->eraseFromParent();
       }
       LIS_->removeInterval(Reg);
-      if (DirectDef) {
-        for (const auto &KV : OpdVNIs) {
-          if (LIS_->hasInterval(KV.first)) {
-            LIS_->shrinkToUses(&LIS_->getInterval(KV.first));
-          }
+      (void)DirectDef;
+      for (Register UR : ShrinkRegs) {
+        if (!LIS_->hasInterval(UR)) continue;
+        LiveInterval &ULI = LIS_->getInterval(UR);
+        bool WasAssigned = VRM_ && VRM_->hasPhys(UR);
+        if (WasAssigned) {
+          Matrix_->unassign(ULI);
+        }
+        LIS_->shrinkToUses(&ULI);
+        if (WasAssigned && !ULI.empty()) {
+          NewVRegs.push_back(UR);
         }
       }
     }
@@ -2264,7 +2276,7 @@ private:
   std::unique_ptr<llvm::SplitEditor> StockSE_;
   SmallPtrSet<MachineInstr *, 32> DeadRemats_;
   DenseSet<Register> RematOrigRegs_;
-  SmallSetVector<LiveInterval *, 8> SetOfBrokenHints_;
+  SmallSetVector<Register, 8> SetOfBrokenHints_;
 
   std::priority_queue<std::pair<uint32_t, uint32_t>> Queue_;
   std::vector<unsigned> Cascade_;

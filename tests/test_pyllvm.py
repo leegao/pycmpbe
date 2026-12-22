@@ -2212,3 +2212,54 @@ class TestCheckpointV181(unittest.TestCase):
         )
         out = res.stdout + res.stderr
         self.assertIn("EXACT_RA_TRACE", out, f"Expected EXACT_RA_TRACE for f6cdc7a7:\n{out[-800:]}")
+
+
+class TestCheckpointV183(unittest.TestCase):
+    """Checkpoint v183: mi_flags round-trip, SetOfBrokenHints_ retention, tryRematLDPKA shrink, gp16hiregs class."""
+
+    def test_mi_flags_pack_unpack_roundtrip(self):
+        from mali_r54p3_cmpbe.pyllvm.mir_adapter import _pack_mi_flags, _unpack_mi_flags
+
+        flags = ["nnan", "nsz", "contract"]
+        bits = _pack_mi_flags(flags)
+        self.assertEqual(bits, (1 << 4) | (1 << 6) | (1 << 8))
+        self.assertEqual(_unpack_mi_flags(bits), flags)
+        self.assertEqual(_unpack_mi_flags(0), [])
+
+    def test_v183_cpp_invariants(self):
+        ra = Path("mali_r54p3_cmpbe/pyllvm/cpp/valhall_ragreedy.cpp").read_text()
+        self.assertIn("SmallSetVector<Register, 8> SetOfBrokenHints_;", ra)
+        self.assertNotIn("SetOfBrokenHints_.remove(", ra)
+        self.assertIn("if (UseStockSplitKit && !IsLocalLLVM15Split)", ra)
+        self.assertIn("SmallSetVector<Register, 4> ShrinkRegs;", ra)
+
+        tgt = Path("mali_r54p3_cmpbe/pyllvm/cpp/valhall_target.cpp").read_text()
+        self.assertIn(
+            "if (id == RC_gp16loregs || id == RC_gp16hiregs || id == RC_gp16even32regs) {\n    return RC;",
+            tgt,
+        )
+
+    def test_v183_closed_ragreedy_shaders_match_valhall_unspiller(self):
+        """Verify representative v183 closed shaders match Oracle at ValhallUnspiller."""
+        import glob, subprocess, sys
+
+        if not Path("third_party/prebuilts/ddk/libGLES_mali.so").exists():
+            self.skipTest("Oracle DDK not present")
+        for prefix in ("d52c8ad5", "d977c205", "fb3fa06f"):
+            matches = glob.glob(f"shaders/sweep-200/{prefix}*.spv")
+            if not matches:
+                self.skipTest(f"{prefix} shader not present")
+            res = subprocess.run(
+                [
+                    sys.executable, "-m", "mali_r54p3_cmpbe.cli",
+                    matches[0], "--start-from", "mir", "--stop-at", "ValhallUnspiller",
+                    "--waterfall",
+                ],
+                capture_output=True, text=True, timeout=120,
+            )
+            out = res.stdout + res.stderr
+            self.assertIn(
+                "ValhallUnspiller (occ=1) (MATCH)",
+                out,
+                f"{prefix} failed ValhallUnspiller MATCH:\n{out[-800:]}",
+            )

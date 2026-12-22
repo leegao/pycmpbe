@@ -929,8 +929,13 @@ const TargetRegisterClass *ValhallRegisterInfo::getLargestLegalSuperClass(
     const TargetRegisterClass *RC, const MachineFunction &) const {
   if (!RC) return nullptr;
   unsigned id = RC->getID();
+  // Keep gp16 sub-classes (gp16loregs / gp16hiregs / gp16even32regs) intact:
+  // non-generic Valhall MCInstrDescs are variadic with OpInfo only for defs,
+  // so widening here would drop hardware hi/lo half-reg constraints on use
+  // operands (e.g. LD_VAR_IMM_W_XHXX_*, BLEND_FRAG_TERM_XXXH_*) during
+  // SplitKit/InlineSpiller recomputeRegClass().
   if (id == RC_gp16loregs || id == RC_gp16hiregs || id == RC_gp16even32regs) {
-    return getRegTables(enable_alloc_prio_).rc_ptrs[RC_gp16regs];
+    return RC;
   }
   if (id == RC_gploregs || id == RC_gphiregs) {
     return getRegTables(enable_alloc_prio_).rc_ptrs[RC_gpregs];

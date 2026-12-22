@@ -389,6 +389,9 @@ PyLLVMStatus buildMachineFunction(const PyLLVMFunction &fn,
         MIB.addMemOperand(MMO);
       }
 
+      if (ins.mi_flags != 0u) {
+        MI->setFlags(ins.mi_flags);
+      }
       mapping.mi_to_orig_idx[MI] = ins.orig_index;
       // Populate MCInstrDesc::OpInfo[0].RegClass for non-generic opcodes so
       // RegisterCoalescer::joinCopy / reMaterializeTrivialDef get a valid RC
@@ -631,6 +634,7 @@ PyLLVMStatus exportMachineFunction(const PyLLVMFunction &fn,
     uint32_t num_defs;
     uint32_t mem_addrspace;
     uint32_t mem_flags;
+    uint32_t mi_flags;
   };
   constexpr size_t kNullOff = static_cast<size_t>(-1);
 
@@ -684,6 +688,7 @@ PyLLVMStatus exportMachineFunction(const PyLLVMFunction &fn,
       itmp.num_defs = MI.getDesc().getNumDefs();
       itmp.mem_addrspace = 0xFFFFFFFFu;
       itmp.mem_flags = 0u;
+      itmp.mi_flags = MI.getFlags();
 
       if (!MI.memoperands_empty()) {
         const MachineMemOperand *MMO = *MI.memoperands_begin();
@@ -850,6 +855,7 @@ PyLLVMStatus exportMachineFunction(const PyLLVMFunction &fn,
     out.instrs[i].num_defs = instrs_tmp[i].num_defs;
     out.instrs[i].mem_addrspace = instrs_tmp[i].mem_addrspace;
     out.instrs[i].mem_flags = instrs_tmp[i].mem_flags;
+    out.instrs[i].mi_flags = instrs_tmp[i].mi_flags;
   }
   for (size_t i = 0; i < blocks_tmp.size(); ++i) {
     out.blocks[i] = blocks_tmp[i];

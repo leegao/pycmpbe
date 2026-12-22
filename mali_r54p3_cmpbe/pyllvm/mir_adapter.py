@@ -484,6 +484,7 @@ def encode_machine_function(
                     mem_tbaa_id=tbaa_id,
                     mem_alias_scope_id=scope_id,
                     mem_noalias_id=noalias_id,
+                    mi_flags=_pack_mi_flags(mi.flags),
                 )
             )
 
@@ -611,6 +612,36 @@ def _decode_cstr(ptr: Optional[bytes]) -> str:
         return ""
     return ptr.decode("utf-8")
 
+
+
+_LLVM_MI_FLAG_BITS = (
+    ("nnan", 1 << 4),        # FmNoNans
+    ("ninf", 1 << 5),        # FmNoInfs
+    ("nsz", 1 << 6),         # FmNsz
+    ("arcp", 1 << 7),        # FmArcp
+    ("contract", 1 << 8),    # FmContract
+    ("afn", 1 << 9),         # FmAfn
+    ("reassoc", 1 << 10),    # FmReassoc
+    ("nuw", 1 << 11),        # NoUWrap
+    ("nsw", 1 << 12),        # NoSWrap
+    ("exact", 1 << 13),      # IsExact
+    ("nofpexcept", 1 << 14), # NoFPExcept
+    ("nomerge", 1 << 15),    # NoMerge
+)
+_LLVM_MI_FLAG_BY_NAME = dict(_LLVM_MI_FLAG_BITS)
+
+
+def _pack_mi_flags(flags: list[str]) -> int:
+    bits = 0
+    for f in flags:
+        bits |= _LLVM_MI_FLAG_BY_NAME.get(f, 0)
+    return bits
+
+
+def _unpack_mi_flags(bits: int) -> list[str]:
+    if not bits:
+        return []
+    return [name for name, mask in _LLVM_MI_FLAG_BITS if bits & mask]
 
 
 _SPILL_OP_BYTES = {
@@ -904,7 +935,7 @@ def decode_machine_function(
                     opcode=opcode,
                     defs=defs,
                     uses=uses,
-                    flags=list(orig_mi.flags) if orig_mi is not None else [],
+                    flags=(([f for f in orig_mi.flags if f not in _LLVM_MI_FLAG_BY_NAME] if (orig_mi is not None and orig_mi.opcode == opcode) else []) + _unpack_mi_flags(int(ci.mi_flags))),
                     mem_operands=(
                         _synthesize_stack_mmo(opcode, int(ci.mem_flags), stack_fi, fo_by_fi)
                         if (
