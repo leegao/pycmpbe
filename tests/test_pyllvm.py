@@ -1512,6 +1512,29 @@ class TestV175RegionSplitParity(unittest.TestCase):
             self.assertIn(sym, ra, f"Missing v175 symbol in valhall_ragreedy.cpp: {sym}")
 
 
+
+
+class TestV176PhaseABAndCParity(unittest.TestCase):
+    """v176: Phase A enqueue bit-29, Phase B CopyCst64Info + split-time LDPKAInfo, Phase C tryHintsRecoloring."""
+
+    def test_v176_source_invariants(self):
+        ra = Path("mali_r54p3_cmpbe/pyllvm/cpp/valhall_ragreedy.cpp").read_text()
+        for sym in (
+            "RS_Memory = 5",
+            "Stg == RS_Assign && !IsLong",
+            "isMovImm32(",
+            "isMovFau32(",
+            "tryGetOther32MovCstFauUndefDef(",
+            "findCopyCst64Info(",
+            "tryRematCopyCst64(",
+            "tryFoldSplitLDPKACopies(",
+            "collectHintInfo(",
+            "tryHintsRecoloring(",
+            "SetOfBrokenHints_",
+        ):
+            self.assertIn(sym, ra, f"Missing v176 symbol in valhall_ragreedy.cpp: {sym}")
+
+
 if __name__ == "__main__":
     unittest.main()
 
