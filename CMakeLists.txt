@@ -40,12 +40,30 @@ if(PYLLVM_BUILD_LIBXML2_SHIM OR NOT HOST_LIBXML2_SO2)
     )
 endif()
 
+# Extract private LLVM 15 CodeGen objects not exported by libLLVM-15.so.
+set(LLVM15_CODEGEN_A "${LLVM15_LIB}/libLLVMCodeGen.a")
+if(NOT EXISTS "${LLVM15_CODEGEN_A}")
+    message(FATAL_ERROR "Missing libLLVMCodeGen.a at ${LLVM15_CODEGEN_A}")
+endif()
+set(LLVM15_EXTRACTED_OBJS
+    "${CMAKE_BINARY_DIR}/SplitKit.cpp.o"
+    "${CMAKE_BINARY_DIR}/InterferenceCache.cpp.o"
+)
+add_custom_command(
+    OUTPUT ${LLVM15_EXTRACTED_OBJS}
+    COMMAND "${CMAKE_AR}" x "${LLVM15_CODEGEN_A}" SplitKit.cpp.o InterferenceCache.cpp.o
+    WORKING_DIRECTORY "${CMAKE_BINARY_DIR}"
+    DEPENDS "${LLVM15_CODEGEN_A}"
+    COMMENT "Extracting SplitKit.cpp.o and InterferenceCache.cpp.o from libLLVMCodeGen.a"
+)
+
 add_library(pyllvm15 SHARED
     "${PYLLVM_CPP_DIR}/valhall_target.cpp"
     "${PYLLVM_CPP_DIR}/mir_bridge.cpp"
     "${PYLLVM_CPP_DIR}/valhall_splitkit.cpp"
     "${PYLLVM_CPP_DIR}/valhall_ragreedy.cpp"
     "${PYLLVM_CPP_DIR}/pass_runner.cpp"
+    ${LLVM15_EXTRACTED_OBJS}
 )
 
 # Output build/libpyllvm15.so directly in the top-level build directory.
