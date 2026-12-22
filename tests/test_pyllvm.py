@@ -1535,6 +1535,36 @@ class TestV176PhaseABAndCParity(unittest.TestCase):
             self.assertIn(sym, ra, f"Missing v176 symbol in valhall_ragreedy.cpp: {sym}")
 
 
+
+
+class TestV180RAGreedyAndMMO(unittest.TestCase):
+    """Regression tests for Checkpoint v180 RAGreedy + colored-slot MMO fixes."""
+
+    def test_synthesize_stack_mmo_preserves_spill_width_on_colored_slot(self):
+        from mali_r54p3_cmpbe.mir_passes.mir_ir import FrameObject
+        from mali_r54p3_cmpbe.pyllvm.mir_adapter import _synthesize_stack_mmo
+
+        # StackSlotColoring may merge a 4-byte gpregs spill onto a 16-byte slot.
+        fo_16 = FrameObject(index=4, size=16, align=16, is_spill_slot=True)
+        fo_map = {4: fo_16}
+        self.assertEqual(
+            _synthesize_stack_mmo("STORE_i32", 2, 4, fo_map),
+            "(store (s32) into %stack.4)",
+        )
+        self.assertEqual(
+            _synthesize_stack_mmo("LOAD_i32", 1, 4, fo_map),
+            "(load (s32) from %stack.4)",
+        )
+        self.assertEqual(
+            _synthesize_stack_mmo("LOAD_i96", 1, 4, fo_map),
+            "(load (s96) from %stack.4, align 16)",
+        )
+        self.assertEqual(
+            _synthesize_stack_mmo("STORE_i128", 2, 4, fo_map),
+            "(store (s128) into %stack.4)",
+        )
+
+
 if __name__ == "__main__":
     unittest.main()
 
@@ -1842,7 +1872,7 @@ class TestV165SplitKitAndLocalSplitStage(unittest.TestCase):
 
         ra = Path("mali_r54p3_cmpbe/pyllvm/cpp/valhall_ragreedy.cpp").read_text()
         self.assertIn("? static_cast<uint8_t>(RS_Split2)", ra)
-        self.assertIn(": (NoShrink ? NextOutStage : static_cast<uint8_t>(RS_New));", ra)
+        self.assertIn(": static_cast<uint8_t>(RS_New);", ra)
 
     def test_v165_closed_shaders_bit_exact(self):
         import glob
@@ -2130,8 +2160,8 @@ class TestV174TryInstructionSplit(unittest.TestCase):
 
         ra = Path("mali_r54p3_cmpbe/pyllvm/cpp/valhall_ragreedy.cpp").read_text()
         self.assertIn("shouldSplitSingleBlock(BI, false)", ra)
-        self.assertIn("shouldSplitSingleBlock(BI, true)", ra)
-        self.assertIn("PYLLVM_INSTR_SPLIT", ra)
+        self.assertIn("shouldSplitSingleBlock(BI, SingleInstrs)", ra)
+        self.assertIn("RCI_.isProperSubClass", ra)
+        self.assertIn("llvm::SplitEditor::SM_Speed", ra)
         self.assertIn("StockSE_->reset(LRE, BlockSM);", ra)
-        self.assertIn("StockSE_->reset(LRE, llvm::SplitEditor::SM_Size);", ra)
         self.assertIn("StockSE_->splitSingleBlock(BI);", ra)

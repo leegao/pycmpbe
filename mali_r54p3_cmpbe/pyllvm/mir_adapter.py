@@ -636,10 +636,18 @@ def _synthesize_stack_mmo(
     if not (is_store or is_load):
         return ""
     fo = fo_by_fi.get(stack_fi)
-    size_bytes = fo.size if (fo is not None and fo.size > 0) else _SPILL_OP_BYTES.get(opcode, 0)
-    if size_bytes <= 0:
-        return ""
-    align_bytes = fo.align if (fo is not None and fo.align > 0) else size_bytes
+    op_bytes = _SPILL_OP_BYTES.get(opcode, 0)
+    if op_bytes > 0:
+        # StackSlotColoring may merge a smaller spill (e.g. STORE_i32) into a
+        # larger colored slot (%stack.K of size 16) while preserving the
+        # original spill MMO size and alignment (16B->2, 32B->4, 64B->8, 96B/128B->16).
+        size_bytes = op_bytes
+        align_bytes = 16 if op_bytes == 12 else op_bytes
+    else:
+        size_bytes = fo.size if (fo is not None and fo.size > 0) else 0
+        if size_bytes <= 0:
+            return ""
+        align_bytes = fo.align if (fo is not None and fo.align > 0) else size_bytes
     if is_store:
         verb, prep = "store", "into"
     else:

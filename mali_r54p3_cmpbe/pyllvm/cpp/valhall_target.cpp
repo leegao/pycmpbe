@@ -1368,10 +1368,10 @@ void ValhallInstrInfo::storeRegToStackSlot(MachineBasicBlock &MBB,
   auto it = spill_store_by_bytes_.find(bytes);
   unsigned sop = (it != spill_store_by_bytes_.end()) ? it->second
                                                      : spill_store_by_bytes_.at(4u);
+  Align align = TRI ? TRI->getSpillAlign(*RC) : MFI.getObjectAlign(FrameIndex);
   MachineMemOperand *MMO = MF.getMachineMemOperand(
       MachinePointerInfo::getFixedStack(MF, FrameIndex),
-      MachineMemOperand::MOStore, MFI.getObjectSize(FrameIndex),
-      MFI.getObjectAlign(FrameIndex));
+      MachineMemOperand::MOStore, bytes, align);
   BuildMI(MBB, MI, DebugLoc(), get(sop))
       .addReg(SrcReg, getKillRegState(isKill))
       .addImm(0)
@@ -1394,10 +1394,10 @@ void ValhallInstrInfo::loadRegFromStackSlot(MachineBasicBlock &MBB,
   auto it = spill_load_by_bytes_.find(bytes);
   unsigned lop = (it != spill_load_by_bytes_.end()) ? it->second
                                                     : spill_load_by_bytes_.at(4u);
+  Align align = TRI ? TRI->getSpillAlign(*RC) : MFI.getObjectAlign(FrameIndex);
   MachineMemOperand *MMO = MF.getMachineMemOperand(
       MachinePointerInfo::getFixedStack(MF, FrameIndex),
-      MachineMemOperand::MOLoad, MFI.getObjectSize(FrameIndex),
-      MFI.getObjectAlign(FrameIndex));
+      MachineMemOperand::MOLoad, bytes, align);
   BuildMI(MBB, MI, DebugLoc(), get(lop), DestReg)
       .addFrameIndex(FrameIndex)
       .addImm(0)

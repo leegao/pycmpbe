@@ -601,20 +601,33 @@ private:
       if (Q.interferingVRegs().size() >= 10) return false;
 
       for (const LiveInterval *Intf : llvm::reverse(Q.interferingVRegs())) {
-        if (!Intf->isSpillable()) return false;
-
-        // Prevent eviction cascades (livelock); unspillable VirtReg can break
-        // cascades with a +10 BrokenHints penalty (0x27fc668..0x27fc7c4).
+        // Prevent eviction cascades (livelock) and enforce LLVM 15's
+        // unspillable-vs-unspillable constrained-class rule (0x27fc668..0x27fc7c4).
         bool Forced = false;
         unsigned IntfCascade = (Intf->reg().virtRegIndex() < Cascade_.size())
                                    ? Cascade_[Intf->reg().virtRegIndex()] : 0u;
         if (VirtReg.isSpillable()) {
+          if (!Intf->isSpillable()) return false;
           if (IntfCascade >= Cascade) return false;
         } else {
-          if (IntfCascade >= Cascade) {
-            Cost.BrokenHints += 10;
+          if (!Intf->isSpillable()) {
+            const TargetRegisterClass *VRC = MRI_->getRegClass(VirtReg.reg());
+            const TargetRegisterClass *IRC = MRI_->getRegClass(Intf->reg());
+            bool MoreConstrained =
+                RCI_.getNumAllocatableRegs(VRC) < RCI_.getNumAllocatableRegs(IRC);
+            if (Cascade <= IntfCascade) {
+              if (!MoreConstrained) return false;
+              Cost.BrokenHints += 10;
+              Forced = true;
+            } else {
+              Forced = MoreConstrained;
+            }
+          } else {
+            if (IntfCascade >= Cascade) {
+              Cost.BrokenHints += 10;
+            }
+            Forced = true;
           }
-          Forced = true;
         }
 
         bool IntfHasPref = VRM_->hasPreferredPhys(Intf->reg());
@@ -626,8 +639,12 @@ private:
 
         if (!Forced) {
           // 0x27fc80c..0x27fc844: allow hint eviction of a non-preferred Intf
-          // regardless of weight; otherwise require strictly greater weight.
-          bool AllowHintEvict = IsHint && !IntfHasPref;
+          // only when IntfStage < RS_Spill; otherwise require strictly greater weight.
+          uint8_t IntfStage = (Intf->reg().virtRegIndex() < Stage_.size())
+                                  ? Stage_[Intf->reg().virtRegIndex()]
+                                  : static_cast<uint8_t>(RS_New);
+          bool AllowHintEvict =
+              IsHint && !IntfHasPref && IntfStage < RS_Spill;
           if (!AllowHintEvict && VirtReg.weight() <= Intf->weight()) {
             return false;
           }
@@ -870,14 +887,14 @@ private:
         auto ParentHint = MRI_->getRegAllocationHint(VirtReg.reg());
         std::fprintf(stderr, "[ValhallSpill] %%%u hint=(%u,%u) -> %zu children\n",
                      VirtReg.reg().virtRegIndex(),
-                     ParentHint.first, ParentHint.second.id(), NewVRegs.size());
+                     ParentHint.first.id(), ParentHint.second.id(), NewVRegs.size());
         for (Register SR : NewVRegs) {
           auto SH = MRI_->getRegAllocationHint(SR);
           unsigned ssz = LIS_->hasInterval(SR) ? LIS_->getInterval(SR).getSize() : 0;
           float sw = LIS_->hasInterval(SR) ? LIS_->getInterval(SR).weight() : 0.0f;
           std::fprintf(stderr, "  spill_child %%%u size=%u w=%g hasPref=%d hint=(%u,%u)",
                        SR.virtRegIndex(), ssz, sw, (int)VRM_->hasKnownPreference(SR),
-                       SH.first, SH.second.id());
+                       SH.first.id(), SH.second.id());
           if (LIS_->hasInterval(SR)) {
             const auto &SLI = LIS_->getInterval(SR);
             std::fprintf(stderr, " segs(%zu)=[", SLI.size());
@@ -1304,10 +1321,15 @@ private:
                          OrigLiveBlocks);
           }
           if (HasBest || HasCompact) {
+            // libGLES_mali.so _GLOBAL__sub_I_RegAllocGreedy.cpp @ 0x280b860
+            // initializes SplitSpillMode (*0x3175a60) to SM_Speed (2), which
+            // doRegionSplit (@ 0x2801d14) passes directly to SplitEditor::reset.
             const char *sm_env = std::getenv("PYLLVM_SPLIT_SPILL_MODE");
-            auto RegionSM = (sm_env && sm_env[0] == 's')
-                                ? llvm::SplitEditor::SM_Size
-                                : llvm::SplitEditor::SM_Partition;
+            auto RegionSM = llvm::SplitEditor::SM_Speed;
+            if (sm_env) {
+              if (sm_env[0] == 'p') RegionSM = llvm::SplitEditor::SM_Partition;
+              else if (sm_env[0] == 'z') RegionSM = llvm::SplitEditor::SM_Size;
+            }
             StockSE_->reset(LRE, RegionSM);
 
             // Mirror RAGreedy::doRegionSplit (libGLES_mali.so @ 0x2801b90):
@@ -1445,16 +1467,22 @@ private:
           }
         }
         if (!DidSplit && UseStockSplitKit) {
-          // Mirror LLVM 15 RAGreedy::tryBlockSplit (SplitSpillMode, default
-          // SM_Size), then fall back to tryInstructionSplit (SingleInstrs=true,
-          // always SM_Size per RegAllocGreedy.cpp.o).
+          // Mirror Mali r54p3 RAGreedy::tryBlockSplit (@ 0x2804700, passes
+          // SplitSpillMode *0x3175a60 == SM_Speed = 2), then fall back to
+          // tryInstructionSplit (@ 0x28040b8, always passes SM_Size = 1).
           const char *sm_env = std::getenv("PYLLVM_SPLIT_SPILL_MODE");
-          auto BlockSM = (sm_env && sm_env[0] == 's')
-                             ? llvm::SplitEditor::SM_Size
-                             : llvm::SplitEditor::SM_Partition;
+          auto BlockSM = llvm::SplitEditor::SM_Speed;
+          if (sm_env) {
+            if (sm_env[0] == 'p') BlockSM = llvm::SplitEditor::SM_Partition;
+            else if (sm_env[0] == 'z') BlockSM = llvm::SplitEditor::SM_Size;
+          }
+          // libGLES_mali.so @ 0x28045d8..0x2804758: SingleInstrs is
+          // RCI_.isProperSubClass(RC) (never an unconditional true fallback).
+          const bool SingleInstrs =
+              RCI_.isProperSubClass(MRI_->getRegClass(VirtReg.reg()));
           bool AnyBlockSplit = false;
           for (const auto &BI : StockSA_->getUseBlocks()) {
-            if (StockSA_->shouldSplitSingleBlock(BI, false)) {
+            if (StockSA_->shouldSplitSingleBlock(BI, SingleInstrs)) {
               AnyBlockSplit = true;
               break;
             }
@@ -1462,7 +1490,7 @@ private:
           if (AnyBlockSplit) {
             StockSE_->reset(LRE, BlockSM);
             for (const auto &BI : StockSA_->getUseBlocks()) {
-              if (StockSA_->shouldSplitSingleBlock(BI, false))
+              if (StockSA_->shouldSplitSingleBlock(BI, SingleInstrs))
                 StockSE_->splitSingleBlock(BI);
             }
             SmallVector<unsigned, 8> LRMap;
@@ -1473,8 +1501,8 @@ private:
             }
             IsBlockLLVM15Split = DidSplit;
             if (TraceSplit_) {
-              std::fprintf(stderr, "[ValhallSplit] %%%u block origSize=%u origLiveBlks=%u -> %u children\n",
-                           VirtReg.reg().virtRegIndex(), OrigSize, OrigLiveBlocks, LRE.size());
+              std::fprintf(stderr, "[ValhallSplit] %%%u block singleInstrs=%d origSize=%u origLiveBlks=%u -> %u children\n",
+                           VirtReg.reg().virtRegIndex(), (int)SingleInstrs, OrigSize, OrigLiveBlocks, LRE.size());
               for (unsigned ci = 0; ci < LRE.size(); ++ci) {
                 Register CR = LRE.get(ci);
                 unsigned clb = LIS_->hasInterval(CR) ? StockSA_->countLiveBlocks(&LIS_->getInterval(CR)) : 0;
@@ -1482,44 +1510,6 @@ private:
                 unsigned clrm = (ci < LRMap.size()) ? LRMap[ci] : 999;
                 std::fprintf(stderr, "  child %%%u lrMap=%u size=%u liveBlks=%u\n",
                              CR.virtRegIndex(), clrm, csz, clb);
-              }
-            }
-          }
-          const bool EnableInstrSplit =
-              !(std::getenv("PYLLVM_INSTR_SPLIT") != nullptr &&
-                std::getenv("PYLLVM_INSTR_SPLIT")[0] == '0');
-          if (!DidSplit && EnableInstrSplit) {
-            bool AnyInstrSplit = false;
-            for (const auto &BI : StockSA_->getUseBlocks()) {
-              if (StockSA_->shouldSplitSingleBlock(BI, true)) {
-                AnyInstrSplit = true;
-                break;
-              }
-            }
-            if (AnyInstrSplit) {
-              StockSE_->reset(LRE, llvm::SplitEditor::SM_Size);
-              for (const auto &BI : StockSA_->getUseBlocks()) {
-                if (StockSA_->shouldSplitSingleBlock(BI, true))
-                  StockSE_->splitSingleBlock(BI);
-              }
-              SmallVector<unsigned, 8> LRMap;
-              StockSE_->finish(&LRMap);
-              DidSplit = !LRE.empty();
-              for (unsigned i = 0; i < LRE.size() && i < LRMap.size(); ++i) {
-                if (LRMap[i] == 0) BlockCompRegs.insert(LRE.get(i));
-              }
-              IsBlockLLVM15Split = DidSplit;
-              if (TraceSplit_) {
-                std::fprintf(stderr, "[ValhallSplit] %%%u instr origSize=%u origLiveBlks=%u -> %u children\n",
-                             VirtReg.reg().virtRegIndex(), OrigSize, OrigLiveBlocks, LRE.size());
-                for (unsigned ci = 0; ci < LRE.size(); ++ci) {
-                  Register CR = LRE.get(ci);
-                  unsigned clb = LIS_->hasInterval(CR) ? StockSA_->countLiveBlocks(&LIS_->getInterval(CR)) : 0;
-                  unsigned csz = LIS_->hasInterval(CR) ? LIS_->getInterval(CR).getSize() : 0;
-                  unsigned clrm = (ci < LRMap.size()) ? LRMap[ci] : 999;
-                  std::fprintf(stderr, "  child %%%u lrMap=%u size=%u liveBlks=%u\n",
-                               CR.virtRegIndex(), clrm, csz, clb);
-                }
               }
             }
           }
@@ -1575,35 +1565,27 @@ private:
           LIS_->hasInterval(NewReg) &&
           LIS_->getInterval(NewReg).getSize() >= OrigSize;
       if (IsLocalLLVM15Split) {
-        // Mirror LLVM 15 RAGreedy::tryLocalSplit (0x2803e20):
+        // Mirror Mali r54p3 RAGreedy::tryLocalSplit (@ 0x2803c40..0x2803cac):
         // split children start at RS_New (-> RS_Assign on enqueue); only the
         // inner interval advances to RS_Split2 when (BestAfter - BestBefore) +
-        // BeforeCopy + AfterCopy >= NumGaps (or if no size reduction occurred).
+        // BeforeCopy + AfterCopy >= NumGaps. Outer interval is never promoted
+        // to RS_Split2 even if its size equals OrigSize.
         Stage_[NewReg.virtRegIndex()] =
             (MarkInnerSplit2 && NewReg == LocalInnerReg)
                 ? static_cast<uint8_t>(RS_Split2)
-                : (NoShrink ? NextOutStage : static_cast<uint8_t>(RS_New));
+                : static_cast<uint8_t>(RS_New);
       } else if (IsBlockLLVM15Split) {
-        // Mirror LLVM 15 tryBlockSplit: per-block local intervals start at
-        // RS_New (-> RS_Assign), while CompReg advances to RS_Spill.
-        const char *sm_env_c = std::getenv("PYLLVM_SPLIT_SPILL_MODE");
-        const uint8_t CompStage =
-            (sm_env_c && sm_env_c[0] == 's')
-                ? NextOutStage
-                : static_cast<uint8_t>(RS_Spill);
+        // Mirror Mali r54p3 tryBlockSplit (@ 0x2804a50..0x2804b04): per-block
+        // local intervals start at RS_New (-> RS_Assign), while complement
+        // intervals (LRMap[i] == 0) unconditionally advance to RS_Spill (4).
         Stage_[NewReg.virtRegIndex()] =
             BlockCompRegs.count(NewReg)
-                ? CompStage
-                : (NoShrink ? NextOutStage : static_cast<uint8_t>(RS_New));
+                ? static_cast<uint8_t>(RS_Spill)
+                : static_cast<uint8_t>(RS_New);
       } else if (IsRegionBundlesSplit) {
-        // Mirror LLVM 15 RAGreedy::doRegionSplit (libGLES_mali.so @ 0x2801b90):
-        // complement interval(s) (LRMap == 0) advance to RS_Spill under
-        // SM_Partition (*0x3175a60 == 0), or NextOutStage (RS_Split2) under SM_Size.
-        const char *sm_env_c = std::getenv("PYLLVM_SPLIT_SPILL_MODE");
-        const uint8_t CompStage =
-            (sm_env_c && sm_env_c[0] == 's')
-                ? NextOutStage
-                : static_cast<uint8_t>(RS_Spill);
+        // Mirror Mali r54p3 RAGreedy::doRegionSplit (@ 0x2801b90): complement
+        // intervals (LRMap[i] == 0) advance to RS_Spill (4).
+        const uint8_t CompStage = static_cast<uint8_t>(RS_Spill);
         const bool RegionNoShrink =
             UseStockSplitKit
                 ? (LIS_->hasInterval(NewReg) &&
