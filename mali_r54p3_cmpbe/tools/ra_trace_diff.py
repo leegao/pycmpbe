@@ -12,6 +12,7 @@ from __future__ import annotations
 import argparse
 import dataclasses
 import glob
+import json
 import math
 import os
 import re
@@ -300,6 +301,29 @@ class TraceDiffResult:
     detail: str
     ora_dec: Optional[RADecision] = None
     py_dec: Optional[RADecision] = None
+    weight_delta: Optional[str] = None
+    bucket: str = ""
+
+    def to_dict(self) -> dict:
+        return {
+            "shader": self.shader,
+            "oracle_selects": self.oracle_selects,
+            "pyllvm_selects": self.pyllvm_selects,
+            "first_diff_idx": self.first_diff_idx,
+            "category": self.category,
+            "bucket": self.bucket or self.category,
+            "detail": self.detail,
+            "weight_delta": self.weight_delta,
+        }
+
+
+def _format_weight_delta(ora_w: float, py_w: float) -> str:
+    if weights_close(ora_w, py_w):
+        return "eq"
+    if math.isinf(ora_w) or math.isinf(py_w) or ora_w <= 0 or py_w <= 0:
+        return f"ora={ora_w:g},py={py_w:g}"
+    ratio = py_w / ora_w
+    return f"ora={ora_w:g},py={py_w:g} (py/ora={ratio:.3g}x)"
 
 
 def diff_decisions(
@@ -313,14 +337,20 @@ def diff_decisions(
         od = ora[i]
         pd = py[i]
 
+        w_close = weights_close(od.weight, pd.weight)
+        w_delta = _format_weight_delta(od.weight, pd.weight)
+
         # 1. Weight comparison (catches spill-weight / remat-multiplier / pop-order bugs)
-        if not weights_close(od.weight, pd.weight):
+        if not w_close:
             cat = classify_weight_ratio(od.weight, pd.weight)
             detail = (
                 f"idx={i} ora=%{od.vreg} w={od.weight:g} ({od.action} {od.phys or len(od.new_vregs)}) "
                 f"vs py=%{pd.vreg} ({pd.reg_class}) w={pd.weight:g} ({pd.action} {pd.phys or len(pd.new_vregs)})"
             )
-            return TraceDiffResult(shader, len(ora), len(py), i, cat, detail, od, pd)
+            return TraceDiffResult(
+                shader, len(ora), len(py), i, cat, detail, od, pd,
+                weight_delta=w_delta, bucket="PRIO_OR_ORDER",
+            )
 
         # 2. Mode check (skip when Oracle reports mode=-1)
         if (
@@ -333,33 +363,58 @@ def diff_decisions(
                 f"idx={i} ora=%{od.vreg} mode={od.mode_before}->{od.mode_after} "
                 f"vs py=%{pd.vreg} mode={pd.mode_after}"
             )
-            return TraceDiffResult(shader, len(ora), len(py), i, "MODE_MISMATCH", detail, od, pd)
+            return TraceDiffResult(
+                shader, len(ora), len(py), i, "MODE_MISMATCH", detail, od, pd,
+                weight_delta=w_delta, bucket="MODE_MISMATCH",
+            )
 
-        # 3. Action check (ASSIGN vs DEFER)
+        # 3. Stage check when weights match (ignore size=0 post-split artifact)
+        if od.stage is not None and pd.stage is not None and od.stage != pd.stage:
+            if od.action == pd.action and (od.action != "ASSIGN" or od.phys == pd.phys):
+                detail = (
+                    f"idx={i} w={od.weight:g} ora=%{od.vreg} (stg={od.stage} sz={od.size}) "
+                    f"vs py=%{pd.vreg} ({pd.reg_class} stg={pd.stage} sz={pd.size})"
+                )
+                return TraceDiffResult(
+                    shader, len(ora), len(py), i, "PRIO_OR_ORDER", detail, od, pd,
+                    weight_delta=w_delta, bucket="PRIO_OR_ORDER",
+                )
+
+        # 4. Action check (ASSIGN vs DEFER)
         if od.action != pd.action:
             cat = "ORA_ASSIGN_PY_DEFER" if od.action == "ASSIGN" else "ORA_DEFER_PY_ASSIGN"
             detail = (
                 f"idx={i} w={od.weight:g} ora=%{od.vreg}->{od.phys or f'DEFER({len(od.new_vregs)})'} "
                 f"vs py=%{pd.vreg} ({pd.reg_class})->{pd.phys or f'DEFER({len(pd.new_vregs)})'}"
             )
-            return TraceDiffResult(shader, len(ora), len(py), i, cat, detail, od, pd)
-
-        # 4. Physical register assignment check
-        if od.action == "ASSIGN" and od.phys != pd.phys:
-            detail = (
-                f"idx={i} w={od.weight:g} ora=%{od.vreg}->{od.phys} "
-                f"vs py=%{pd.vreg} ({pd.reg_class} stg={pd.stage} ev={pd.evictions})->{pd.phys}"
+            return TraceDiffResult(
+                shader, len(ora), len(py), i, cat, detail, od, pd,
+                weight_delta=w_delta, bucket="SPLIT_DECISION",
             )
-            return TraceDiffResult(shader, len(ora), len(py), i, "PHYS_MISMATCH", detail, od, pd)
 
-        # 5. Split/defer child count check
+        # 5. Physical register assignment check
+        if od.action == "ASSIGN" and od.phys != pd.phys:
+            oe = od.evictions or 0
+            pe = pd.evictions or 0
+            bucket = "PHYS_MISMATCH (FREE)" if (oe == 0 and pe == 0) else "PHYS_MISMATCH (EVICT)"
+            detail = (
+                f"idx={i} w={od.weight:g} ora=%{od.vreg} (ev={oe})->{od.phys} "
+                f"vs py=%{pd.vreg} ({pd.reg_class} stg={pd.stage} ev={pe})->{pd.phys}"
+            )
+            return TraceDiffResult(
+                shader, len(ora), len(py), i, "PHYS_MISMATCH", detail, od, pd,
+                weight_delta=w_delta, bucket=bucket,
+            )
+
+        # 6. Split/defer child count check
         if od.action == "DEFER" and len(od.new_vregs) != len(pd.new_vregs):
             detail = (
                 f"idx={i} w={od.weight:g} ora=%{od.vreg} new={len(od.new_vregs)} ({od.new_vregs}) "
                 f"vs py=%{pd.vreg} ({pd.reg_class} stg={pd.stage}) new={len(pd.new_vregs)}"
             )
             return TraceDiffResult(
-                shader, len(ora), len(py), i, "SPLIT_NEW_COUNT_MISMATCH", detail, od, pd
+                shader, len(ora), len(py), i, "SPLIT_NEW_COUNT_MISMATCH", detail, od, pd,
+                weight_delta=w_delta, bucket="SPLIT_DECISION",
             )
 
     if len(ora) != len(py):
@@ -370,8 +425,13 @@ def diff_decisions(
             n,
             "LEN_MISMATCH",
             f"prefix matched {n}, ora_len={len(ora)} vs py_len={len(py)}",
+            weight_delta="eq",
+            bucket="SELECT_COUNT_ONLY",
         )
-    return TraceDiffResult(shader, len(ora), len(py), None, "EXACT_RA_TRACE", "all decisions match")
+    return TraceDiffResult(
+        shader, len(ora), len(py), None, "EXACT_RA_TRACE", "all decisions match",
+        weight_delta="eq", bucket="EXACT_RA_TRACE",
+    )
 
 
 def run_oracle_ra_trace(spirv_path: str, stage: str = "auto", timeout: int = 30) -> str:
@@ -427,10 +487,15 @@ def run_pyllvm_ra_trace(spirv_path: str, timeout: int = 60) -> str:
     return res.stderr
 
 
-def diff_shader(spirv_path: str, context: int = 5) -> tuple[TraceDiffResult, list[RADecision], list[RADecision]]:
+def diff_shader(
+    spirv_path: str,
+    context: int = 5,
+    oracle_timeout: int = 60,
+    pyllvm_timeout: int = 120,
+) -> tuple[TraceDiffResult, list[RADecision], list[RADecision]]:
     shader = os.path.basename(spirv_path)
-    ora_txt = run_oracle_ra_trace(spirv_path)
-    py_txt = run_pyllvm_ra_trace(spirv_path)
+    ora_txt = run_oracle_ra_trace(spirv_path, timeout=oracle_timeout)
+    py_txt = run_pyllvm_ra_trace(spirv_path, timeout=pyllvm_timeout)
     ora_decs, _ = parse_oracle_ra_log(ora_txt)
     py_decs = parse_pyllvm_ra_log(py_txt)
     res = diff_decisions(shader, ora_decs, py_decs)
@@ -460,13 +525,22 @@ def main(argv: Optional[list[str]] = None) -> int:
     ap.add_argument("--limit", type=int, default=100, help="Max shaders from corpus")
     ap.add_argument("--shaders", nargs="*", help="Optional list of shader filename prefixes to filter")
     ap.add_argument("--context", type=int, default=4, help="Context lines around first diff")
+    ap.add_argument("--timeout", type=int, default=120, help="Per-shader PyLLVM subprocess timeout (s)")
+    ap.add_argument("--json", dest="json_out", help="Optional path to write JSON cluster report")
     args = ap.parse_args(argv)
 
     if args.spirv:
-        res, ora_decs, py_decs = diff_shader(args.spirv, context=args.context)
+        res, ora_decs, py_decs = diff_shader(
+            args.spirv,
+            context=args.context,
+            oracle_timeout=max(60, args.timeout // 2),
+            pyllvm_timeout=args.timeout,
+        )
         print(f"Shader: {res.shader}")
         print(f"Selects: Oracle={res.oracle_selects}, PyLLVM={res.pyllvm_selects}")
-        print(f"First Diff: {res.category} @ idx={res.first_diff_idx}")
+        print(f"First Diff: {res.category} [{res.bucket}] @ idx={res.first_diff_idx}")
+        if res.weight_delta:
+            print(f"Weight Delta: {res.weight_delta}")
         print(f"Detail: {res.detail}")
         if res.first_diff_idx is not None:
             lo = max(0, res.first_diff_idx - args.context)
@@ -478,6 +552,9 @@ def main(argv: Optional[list[str]] = None) -> int:
                 py_str = py_decs[idx].raw if idx < len(py_decs) else "<EOF>"
                 print(f"{mark} [{idx:04d}] ORA: {os_str}")
                 print(f"{mark} [{idx:04d}]  PY: {py_str}")
+        if args.json_out:
+            with open(args.json_out, "w", encoding="utf-8") as f:
+                json.dump([res.to_dict()], f, indent=2)
         return 0
 
     if args.corpus:
@@ -487,20 +564,47 @@ def main(argv: Optional[list[str]] = None) -> int:
             spvs = [p for p in spvs if os.path.basename(p).startswith(prefixes)]
         if args.limit:
             spvs = spvs[: args.limit]
-        counts: Counter[str] = Counter()
-        by_cat: dict[str, list[TraceDiffResult]] = defaultdict(list)
+        results: list[TraceDiffResult] = []
+        bucket_counts: Counter[str] = Counter()
+        by_bucket: dict[str, list[TraceDiffResult]] = defaultdict(list)
         for spv in spvs:
             try:
-                res, _, _ = diff_shader(spv)
+                res, _, _ = diff_shader(
+                    spv,
+                    oracle_timeout=max(60, args.timeout // 2),
+                    pyllvm_timeout=args.timeout,
+                )
             except Exception as e:
-                res = TraceDiffResult(os.path.basename(spv), 0, 0, 0, f"ERROR({type(e).__name__})", str(e))
-            counts[res.category] += 1
-            by_cat[res.category].append(res)
-            print(f"[{res.category:24s}] {res.shader[:16]} | {res.detail}", flush=True)
-        print("\n=== Summary ===")
-        for cat, cnt in counts.most_common():
-            ex = ", ".join(r.shader[:8] for r in by_cat[cat][:5])
-            print(f"  {cnt:3d}  {cat:28s}  ({ex})")
+                res = TraceDiffResult(
+                    os.path.basename(spv), 0, 0, 0,
+                    f"ERROR({type(e).__name__})", str(e),
+                    bucket=f"ERROR({type(e).__name__})",
+                )
+            results.append(res)
+            b = res.bucket or res.category
+            bucket_counts[b] += 1
+            by_bucket[b].append(res)
+            print(f"[{b:22s}] {res.shader[:16]} | {res.category:22s} | {res.detail}", flush=True)
+
+        print("\n=== Grouped Cluster Summary (shortest 3 by total selects) ===")
+        print(f"{'Bucket':24s} | {'Count':>5s} | {'First-Diff Pattern':30s} | Shortest 3 Shaders")
+        print("-" * 100)
+        for b, cnt in bucket_counts.most_common():
+            items = sorted(by_bucket[b], key=lambda r: (r.oracle_selects or 10**9, r.shader))
+            top_cat = Counter(r.category for r in items).most_common(1)[0][0]
+            shortest = ", ".join(f"{r.shader[:8]}({r.oracle_selects})" for r in items[:3])
+            print(f"{b:24s} | {cnt:5d} | {top_cat:30s} | {shortest}")
+
+        if args.json_out:
+            payload = {
+                "summary": {
+                    b: [r.to_dict() for r in sorted(by_bucket[b], key=lambda r: (r.oracle_selects or 10**9, r.shader))]
+                    for b, _ in bucket_counts.most_common()
+                },
+                "results": [r.to_dict() for r in results],
+            }
+            with open(args.json_out, "w", encoding="utf-8") as f:
+                json.dump(payload, f, indent=2)
         return 0
 
     ap.print_help()

@@ -540,13 +540,24 @@ private:
             llvm::is_contained(AO.Order, static_cast<MCPhysReg>(Hint.id()))) {
           EvictionCost Cost;
           Cost.setMax();
-          if (!Matrix_->checkRegMaskInterference(VirtReg, Hint) &&
-              !Matrix_->checkRegUnitInterference(VirtReg, Hint) &&
-              canEvictInterferenceBasedOnCost(VirtReg, Hint, /*IsHint=*/true, Cost)) {
+          bool RegMaskBad = Matrix_->checkRegMaskInterference(VirtReg, Hint);
+          bool RegUnitBad = !RegMaskBad && Matrix_->checkRegUnitInterference(VirtReg, Hint);
+          bool CanEv = !RegMaskBad && !RegUnitBad &&
+                       canEvictInterferenceBasedOnCost(VirtReg, Hint, /*IsHint=*/true, Cost);
+          if (TraceRA_ >= 2 && !CanEv) {
+            std::fprintf(stderr, "    [hint-reject] %%%u hint=%s free=%s reason=%s\n",
+                         VirtReg.reg().virtRegIndex(), VTRI_->getName(Hint),
+                         VTRI_->getName(R),
+                         RegMaskBad ? "regMask" : (RegUnitBad ? "regUnit" : "canEvict"));
+          }
+          if (CanEv) {
             evictInterference(VirtReg, Hint, NewVRegs);
             return MCRegister(Hint);
           }
           SetOfBrokenHints_.insert(VirtReg.reg());
+        } else if (TraceRA_ >= 2 && Hint.isPhysical()) {
+          std::fprintf(stderr, "    [hint-reject] %%%u hint=%s free=%s reason=notInOrder\n",
+                       VirtReg.reg().virtRegIndex(), VTRI_->getName(Hint), VTRI_->getName(R));
         }
         return MCRegister(R);
       }
@@ -606,7 +617,14 @@ private:
 
     for (MCRegUnitIterator Units(PhysReg, VTRI_); Units.isValid(); ++Units) {
       LiveIntervalUnion::Query &Q = Matrix_->query(VirtReg, *Units);
-      if (Q.interferingVRegs().size() >= 10) return false;
+      if (Q.interferingVRegs().size() >= 10) {
+        if (TraceRA_ >= 2) {
+          std::fprintf(stderr, "    [evict-reject] %%%u -> %s reason=qsize(%zu)\n",
+                       VirtReg.reg().virtRegIndex(), VTRI_->getName(PhysReg),
+                       Q.interferingVRegs().size());
+        }
+        return false;
+      }
 
       for (const LiveInterval *Intf : llvm::reverse(Q.interferingVRegs())) {
         // Prevent eviction cascades (livelock) and enforce LLVM 15's
@@ -619,7 +637,14 @@ private:
           // unspillable Intf (w=inf) is still blocked for non-hint eviction by
           // VirtReg.weight() <= Intf->weight() below, while IsHint eviction of a
           // non-preferred Intf (IntfStage < RS_Spill) is allowed to evict w=inf.
-          if (IntfCascade >= Cascade) return false;
+          if (IntfCascade >= Cascade) {
+            if (TraceRA_ >= 2) {
+              std::fprintf(stderr, "    [evict-reject] %%%u -> %s intf=%%%u reason=cascade(%u>=%u)\n",
+                           VirtReg.reg().virtRegIndex(), VTRI_->getName(PhysReg),
+                           Intf->reg().virtRegIndex(), IntfCascade, Cascade);
+            }
+            return false;
+          }
         } else {
           if (!Intf->isSpillable()) {
             const TargetRegisterClass *VRC = MRI_->getRegClass(VirtReg.reg());
@@ -627,7 +652,14 @@ private:
             bool MoreConstrained =
                 RCI_.getNumAllocatableRegs(VRC) < RCI_.getNumAllocatableRegs(IRC);
             if (Cascade <= IntfCascade) {
-              if (!MoreConstrained) return false;
+              if (!MoreConstrained) {
+                if (TraceRA_ >= 2) {
+                  std::fprintf(stderr, "    [evict-reject] %%%u -> %s intf=%%%u reason=unspillable-vs-unspillable\n",
+                               VirtReg.reg().virtRegIndex(), VTRI_->getName(PhysReg),
+                               Intf->reg().virtRegIndex());
+                }
+                return false;
+              }
               Cost.BrokenHints += 10;
               Forced = true;
             } else {
@@ -646,7 +678,16 @@ private:
           Cost.BrokenHints += 1;
         }
         Cost.MaxWeight = std::max(Cost.MaxWeight, Intf->weight());
-        if (!(Cost < MaxCost)) return false;
+        if (!(Cost < MaxCost)) {
+          if (TraceRA_ >= 2) {
+            std::fprintf(stderr, "    [evict-reject] %%%u -> %s intf=%%%u reason=cost(bh=%u,w=%g vs max bh=%u,w=%g)\n",
+                         VirtReg.reg().virtRegIndex(), VTRI_->getName(PhysReg),
+                         Intf->reg().virtRegIndex(),
+                         Cost.BrokenHints, Cost.MaxWeight,
+                         MaxCost.BrokenHints, MaxCost.MaxWeight);
+          }
+          return false;
+        }
 
         if (!Forced) {
           // 0x27fc80c..0x27fc844: allow hint eviction of a non-preferred Intf
@@ -657,6 +698,13 @@ private:
           bool AllowHintEvict =
               IsHint && !IntfHasPref && IntfStage < RS_Spill;
           if (!AllowHintEvict && VirtReg.weight() <= Intf->weight()) {
+            if (TraceRA_ >= 2) {
+              std::fprintf(stderr, "    [evict-reject] %%%u -> %s intf=%%%u reason=weight(v=%g<=i=%g hint=%d pref=%d stg=%u)\n",
+                           VirtReg.reg().virtRegIndex(), VTRI_->getName(PhysReg),
+                           Intf->reg().virtRegIndex(),
+                           VirtReg.weight(), Intf->weight(),
+                           (int)IsHint, (int)IntfHasPref, (unsigned)IntfStage);
+            }
             return false;
           }
           // 0x27fc848..0x27fc888: EnableLocalReassign guard. Once we already
@@ -1639,6 +1687,15 @@ private:
                    VirtReg.reg().virtRegIndex(),
                    VTRI_->getRegClassName(MRI_->getRegClass(VirtReg.reg())),
                    (int)IsRematSplit, (int)SA_->isInOneMBB(), LRE.size());
+      if (TraceRA_ >= 2) {
+        const char *kind = IsLocalLLVM15Split ? "local"
+                         : IsRegionBundlesSplit ? "region"
+                         : IsBlockLLVM15Split ? "block"
+                         : IsRematSplit ? "remat"
+                         : "other";
+        std::fprintf(stderr, "    [split-kind] %%%u kind=%s stg=%u -> %u children\n",
+                     VirtReg.reg().virtRegIndex(), kind, (unsigned)CurStage, LRE.size());
+      }
     }
     return true;
   }
