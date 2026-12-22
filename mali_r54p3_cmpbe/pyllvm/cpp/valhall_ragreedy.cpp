@@ -133,7 +133,9 @@ public:
     VRAI_ = std::make_unique<VirtRegAuxInfo>(MF, *LIS_, *VRM_, *Loops_, *MBFI_);
     VRAI_->calculateSpillWeightsAndHints();
     Spiller_.reset(createInlineSpiller(*this, MF, *VRM_, *VRAI_));
+    ICache_.init(&MF, Matrix_->getLiveUnions(), Indexes_, LIS_, VTRI_);
     SA_ = std::make_unique<ValhallSplitAnalysis>(MF, *LIS_, *VRM_, *Matrix_, *MBFI_, *VTRI_, *TII_);
+    SA_->setInterferenceCache(&ICache_);
     SE_ = std::make_unique<ValhallSplitEditor>(*SA_, MF, *LIS_, *VRM_, *VRAI_, *VTRI_, *TII_);
     StockSA_ = std::make_unique<llvm::SplitAnalysis>(*VRM_, *LIS_, *Loops_);
     StockSE_ = std::make_unique<llvm::SplitEditor>(
@@ -767,7 +769,11 @@ private:
         if (SA_->findBestRegionSplitLLVM15(CandOrder, *Bundles_, *SpillPlacer_,
                                            IsRemat, RPlan)) {
           if (UseStockSplitKit) {
-            StockSE_->reset(LRE, llvm::SplitEditor::SM_Partition);
+            const char *sm_env = std::getenv("PYLLVM_SPLIT_SPILL_MODE");
+            auto RegionSM = (sm_env && sm_env[0] == 'p')
+                                ? llvm::SplitEditor::SM_Partition
+                                : llvm::SplitEditor::SM_Size;
+            StockSE_->reset(LRE, RegionSM);
             const unsigned Intv = StockSE_->openIntv();
             for (const auto &BI : StockSA_->getUseBlocks()) {
               const unsigned Num = BI.MBB->getNumber();
@@ -830,6 +836,13 @@ private:
           }
           IsRegionBundlesSplit = DidSplit;
         } else if (UseStockSplitKit) {
+          // Mirror LLVM 15 RAGreedy::tryBlockSplit (SplitSpillMode, default
+          // SM_Size), then fall back to tryInstructionSplit (SingleInstrs=true,
+          // always SM_Size per RegAllocGreedy.cpp.o).
+          const char *sm_env = std::getenv("PYLLVM_SPLIT_SPILL_MODE");
+          auto BlockSM = (sm_env && sm_env[0] == 'p')
+                             ? llvm::SplitEditor::SM_Partition
+                             : llvm::SplitEditor::SM_Size;
           bool AnyBlockSplit = false;
           for (const auto &BI : StockSA_->getUseBlocks()) {
             if (StockSA_->shouldSplitSingleBlock(BI, false)) {
@@ -838,7 +851,7 @@ private:
             }
           }
           if (AnyBlockSplit) {
-            StockSE_->reset(LRE, llvm::SplitEditor::SM_Partition);
+            StockSE_->reset(LRE, BlockSM);
             for (const auto &BI : StockSA_->getUseBlocks()) {
               if (StockSA_->shouldSplitSingleBlock(BI, false))
                 StockSE_->splitSingleBlock(BI);
@@ -850,6 +863,32 @@ private:
               if (LRMap[i] == 0) BlockCompRegs.insert(LRE.get(i));
             }
             IsBlockLLVM15Split = DidSplit;
+          }
+          const bool EnableInstrSplit =
+              !(std::getenv("PYLLVM_INSTR_SPLIT") != nullptr &&
+                std::getenv("PYLLVM_INSTR_SPLIT")[0] == '0');
+          if (!DidSplit && EnableInstrSplit) {
+            bool AnyInstrSplit = false;
+            for (const auto &BI : StockSA_->getUseBlocks()) {
+              if (StockSA_->shouldSplitSingleBlock(BI, true)) {
+                AnyInstrSplit = true;
+                break;
+              }
+            }
+            if (AnyInstrSplit) {
+              StockSE_->reset(LRE, llvm::SplitEditor::SM_Size);
+              for (const auto &BI : StockSA_->getUseBlocks()) {
+                if (StockSA_->shouldSplitSingleBlock(BI, true))
+                  StockSE_->splitSingleBlock(BI);
+              }
+              SmallVector<unsigned, 8> LRMap;
+              StockSE_->finish(&LRMap);
+              DidSplit = !LRE.empty();
+              for (unsigned i = 0; i < LRE.size() && i < LRMap.size(); ++i) {
+                if (LRMap[i] == 0) BlockCompRegs.insert(LRE.get(i));
+              }
+              IsBlockLLVM15Split = DidSplit;
+            }
           }
         } else if (SE_->splitSingleBlocks(LRE, BlockCompRegs,
                                           /*OnlyIfSubregNarrows=*/false)) {
@@ -1207,6 +1246,7 @@ private:
   std::unique_ptr<Spiller> Spiller_;
   std::unique_ptr<ValhallSplitAnalysis> SA_;
   std::unique_ptr<ValhallSplitEditor> SE_;
+  llvm::InterferenceCache ICache_;
   std::unique_ptr<llvm::SplitAnalysis> StockSA_;
   std::unique_ptr<llvm::SplitEditor> StockSE_;
   SmallPtrSet<MachineInstr *, 32> DeadRemats_;

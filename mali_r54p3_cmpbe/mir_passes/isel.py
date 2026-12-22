@@ -2356,7 +2356,7 @@ class ValhallDAGToDAGISel:
                                 [_vreg_op(u_v, "gpregs"), _subreg_op("subreg_0"), _vreg_op(v_v, "gpregs"), _subreg_op("subreg_1")],
                             )
                             self.reg_seq_vreg[_ckey] = coord_v
-                    elif len(args) == 6 or zero_lod_folded_3d or (len(args) == 7 and fl_val == 71332096):
+                    elif len(args) == 6 or zero_lod_folded_3d or (len(args) == 7 and fl_val in (71332096, 74543360)):
                         _, r_s = _strip_type_prefix(args[5])
                         r_v = self._lower_val(mbb, r_s)
                         v_v = self._lower_val(mbb, v_s)
@@ -2470,6 +2470,7 @@ class ValhallDAGToDAGISel:
                         75002112: ("TEX_SINGLE_CONV_i128_i64", "gp128regs", tex_conv_i64_mod),
                         75264256: ("TEX_SINGLE_CONV_i128_i96", "gp128regs", tex_conv_i96_arr_mod),
                         74477824: ("TEX_SINGLE_CONV_i128_i64", "gp128regs", 21243715587 if needs_helpers else 10876782692356),
+                        74543360: ("TEX_SINGLE_CONV_i128_i96", "gp128regs", 5568770622146565),
                     }
                     if zero_lod_folded:
                         if is_conv:
@@ -2654,6 +2655,20 @@ class ValhallDAGToDAGISel:
                     mbb,
                     "F16_TO_F32_XH",
                     [_vreg_op(v_out, "gpregs", is_def=True)],
+                    [_vreg_op(sv, sv_rc), _imm_op(0), _imm_op(0)],
+                )
+                return v_out
+
+        if op == "fptrunc":
+            m = re.match(r"^fptrunc\s+float\s+(%\d+)\s+to\s+half$", inst.raw_rhs)
+            if m:
+                sv = self._lower_val(mbb, m.group(1))
+                v_out = self.mf.new_vreg("gp16loregs")
+                sv_rc = self.mf.vreg_classes.get(sv, "gpregs")
+                self._emit(
+                    mbb,
+                    "F32_TO_F16_HX",
+                    [_vreg_op(v_out, "gp16loregs", is_def=True)],
                     [_vreg_op(sv, sv_rc), _imm_op(0), _imm_op(0)],
                 )
                 return v_out

@@ -2001,3 +2001,84 @@ class TestV172StockLLVM15SplitKit(unittest.TestCase):
                     res.diff_signature or "",
                     f"{prefix} regressed to Frame Objects spill diff",
                 )
+
+
+class TestV173InterferenceCacheAndFragErrors(unittest.TestCase):
+    """Verify v173 stock LLVM 15 InterferenceCache linkage, SM_Size default, and sweep-200[100:200] fixes."""
+
+    def test_v173_interference_cache_abi_and_symbols(self):
+        import subprocess
+        from pathlib import Path
+
+        hdr = Path("mali_r54p3_cmpbe/pyllvm/cpp/llvm15_codegen_private.h").read_text()
+        self.assertIn("sizeof(InterferenceCache::BlockInterference) == 0x18", hdr)
+        self.assertIn("sizeof(InterferenceCache::Entry) == 0x2d0", hdr)
+        self.assertIn("sizeof(InterferenceCache) == 0x5a30", hdr)
+        self.assertIn("Entry Entries[CacheEntries];", hdr)
+
+        ra = Path("mali_r54p3_cmpbe/pyllvm/cpp/valhall_ragreedy.cpp").read_text()
+        self.assertIn("ICache_.init(", ra)
+        self.assertIn("SA_->setInterferenceCache(&ICache_)", ra)
+        self.assertIn('PYLLVM_SPLIT_SPILL_MODE', ra)
+        self.assertIn("llvm::SplitEditor::SM_Size", ra)
+
+        nm = subprocess.check_output(
+            ["nm", "-C", "--defined-only", "build/libpyllvm15.so"], text=True
+        )
+        self.assertIn("llvm::InterferenceCache::init(", nm)
+        self.assertIn("llvm::InterferenceCache::get(", nm)
+
+    def test_v173_isel_fptrunc_and_cubemap_tex96(self):
+        from pathlib import Path
+
+        isel = Path("mali_r54p3_cmpbe/mir_passes/isel.py").read_text()
+        self.assertIn('if op == "fptrunc":', isel)
+        self.assertIn('"F32_TO_F16_HX"', isel)
+        self.assertIn('"gp16loregs"', isel)
+        self.assertIn("74543360", isel)
+        self.assertIn("5568770622146565", isel)
+
+    def test_v173_sweep200_frag_errors_fixed(self):
+        import glob
+        from pathlib import Path
+        from mali_r54p3_cmpbe.tools.gap_finder import triage_shader_lir, OracleDumpCache
+
+        cache_dir = Path("../artifacts/oracle_cache")
+        if not cache_dir.exists():
+            self.skipTest("warm oracle cache not present")
+        cache = OracleDumpCache(str(cache_dir))
+
+        for prefix, require_exact in (
+            ("f381dba7", True),
+            ("f990cb4f", False),
+        ):
+            matches = glob.glob(f"shaders/sweep-200/{prefix}*.spv")
+            if not matches:
+                self.skipTest(f"sweep-200 shader {prefix} not present")
+            res = triage_shader_lir(
+                matches[0],
+                start_from="mir",
+                stop_at="ValhallUnspiller",
+                cache=cache,
+            )
+            self.assertIsNone(res.error, f"{prefix} errored: {res.error}")
+            if require_exact:
+                self.assertTrue(
+                    res.final_exact,
+                    f"{prefix} did not reach Final-Stage Exact at ValhallUnspiller",
+                )
+
+
+class TestV174TryInstructionSplit(unittest.TestCase):
+    """Verify v174 tryInstructionSplit + SM_Size block split wiring."""
+
+    def test_v174_try_instruction_split_source_invariants(self):
+        from pathlib import Path
+
+        ra = Path("mali_r54p3_cmpbe/pyllvm/cpp/valhall_ragreedy.cpp").read_text()
+        self.assertIn("shouldSplitSingleBlock(BI, false)", ra)
+        self.assertIn("shouldSplitSingleBlock(BI, true)", ra)
+        self.assertIn("PYLLVM_INSTR_SPLIT", ra)
+        self.assertIn("StockSE_->reset(LRE, BlockSM);", ra)
+        self.assertIn("StockSE_->reset(LRE, llvm::SplitEditor::SM_Size);", ra)
+        self.assertIn("StockSE_->splitSingleBlock(BI);", ra)

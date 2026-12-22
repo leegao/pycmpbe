@@ -4,6 +4,7 @@
 #include "llvm/ADT/BitVector.h"
 #include "llvm/CodeGen/EdgeBundles.h"
 #include "llvm_spill_placement_shim.h"
+#include "llvm15_codegen_private.h"
 #include "llvm/ADT/SmallPtrSet.h"
 #include "llvm/ADT/SmallVector.h"
 #include "llvm/CodeGen/LiveInterval.h"
@@ -77,6 +78,7 @@ public:
 
   /// Analyze a single virtual register interval prior to splitting.
   void analyze(const llvm::LiveInterval &LI);
+  void setInterferenceCache(llvm::InterferenceCache *IC) { ICache_ = IC; }
 
   /// Returns true if PhysReg has no interference (fixed units, regmasks, or
   /// assigned vregs overlapping CurLI) within [Start, End).
@@ -175,6 +177,7 @@ private:
   const llvm::TargetRegisterInfo &TRI_;
   const llvm::TargetInstrInfo &TII_;
 
+  llvm::InterferenceCache *ICache_ = nullptr;
   const llvm::LiveInterval *CurLI_ = nullptr;
   bool SingleVNI_ = false;
   bool InOneMBB_ = false;

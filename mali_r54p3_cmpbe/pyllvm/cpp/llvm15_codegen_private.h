@@ -8,6 +8,7 @@
 // RegAllocGreedy.cpp.o) via static_assert.
 
 #include <cstddef>
+#include <cstdlib>
 #include <utility>
 
 #include "llvm/ADT/ArrayRef.h"
@@ -18,6 +19,7 @@
 #include "llvm/ADT/SmallVector.h"
 #include "llvm/CodeGen/CalcSpillWeights.h"
 #include "llvm/CodeGen/LiveInterval.h"
+#include "llvm/CodeGen/LiveIntervalUnion.h"
 #include "llvm/CodeGen/LiveIntervalCalc.h"
 #include "llvm/CodeGen/LiveIntervals.h"
 #include "llvm/CodeGen/LiveRangeEdit.h"
@@ -193,5 +195,116 @@ static_assert(sizeof(SplitAnalysis) == 0x2c0,
               "SplitAnalysis ABI size mismatch vs libLLVMCodeGen.a");
 static_assert(sizeof(SplitEditor) == 0x720,
               "SplitEditor ABI size mismatch vs libLLVMCodeGen.a");
+
+
+// ABI-verified private LLVM 15.0.6 InterferenceCache (InterferenceCache.cpp.o
+// in third_party/prebuilts/llvm-15/lib/libLLVMCodeGen.a).
+class InterferenceCache {
+public:
+  struct BlockInterference {
+    unsigned Tag = 0;
+    SlotIndex First;
+    SlotIndex Last;
+  };
+
+  struct Entry {
+    struct RegUnitInfo {
+      LiveIntervalUnion::SegmentIter VirtI;
+      unsigned VirtTag = 0;
+      LiveRange::const_iterator Fixed;
+      LiveRange::const_iterator FixedEnd;
+    };
+    MCRegister PhysReg;
+    unsigned Tag = 0;
+    unsigned RefCount = 0;
+    const TargetRegisterInfo *TRI = nullptr;
+    SlotIndexes *Indexes = nullptr;
+    LiveIntervalUnion *LIUArray = nullptr;
+    SlotIndex PrevPos;
+    SmallVector<RegUnitInfo, 4> RegUnits;
+    SmallVector<BlockInterference, 8> Blocks;
+
+    void reset(MCRegister physReg, LiveIntervalUnion *LIUArray,
+               const TargetRegisterInfo *TRI, const MachineFunction *MF);
+    bool valid(LiveIntervalUnion *LIUArray, const TargetRegisterInfo *TRI);
+    void revalidate(LiveIntervalUnion *LIUArray, const TargetRegisterInfo *TRI);
+    void update(unsigned MBBNum);
+    void addRef(int Delta) { RefCount += Delta; }
+    bool hasRefs() const { return RefCount > 0; }
+    BlockInterference *get(unsigned MBBNum) {
+      if (Blocks[MBBNum].Tag != Tag)
+        update(MBBNum);
+      return &Blocks[MBBNum];
+    }
+  };
+
+private:
+  enum { CacheEntries = 32 };
+  const TargetRegisterInfo *TRI = nullptr;
+  LiveIntervalUnion *LIUArray = nullptr;
+  MachineFunction *MF = nullptr;
+  unsigned char *PhysRegEntries = nullptr;
+  size_t PhysRegEntriesCount = 0;
+  unsigned RoundRobin = 0;
+  Entry Entries[CacheEntries];
+
+  Entry *get(MCRegister PhysReg);
+
+public:
+  InterferenceCache() = default;
+  ~InterferenceCache() { free(PhysRegEntries); }
+
+  void reinitPhysRegEntries();
+  void init(MachineFunction *mf, LiveIntervalUnion *liuarray,
+            SlotIndexes *indexes, LiveIntervals *lis,
+            const TargetRegisterInfo *tri);
+
+  class Cursor {
+    Entry *CacheEntry = nullptr;
+    BlockInterference *Current = nullptr;
+
+    void setEntry(Entry *E) {
+      CacheEntry = E;
+      Current = nullptr;
+    }
+
+  public:
+    Cursor() = default;
+    ~Cursor() {
+      if (CacheEntry)
+        CacheEntry->addRef(-1);
+    }
+
+    void setPhysReg(InterferenceCache &Cache, MCRegister PhysReg) {
+      if (CacheEntry) {
+        if (CacheEntry->PhysReg == PhysReg)
+          return;
+        CacheEntry->addRef(-1);
+      }
+      Entry *E = Cache.get(PhysReg);
+      if (E)
+        E->addRef(+1);
+      setEntry(E);
+    }
+
+    void moveToBlock(unsigned MBBNum) {
+      Current = CacheEntry ? CacheEntry->get(MBBNum) : nullptr;
+    }
+
+    bool hasInterference() const {
+      return Current && Current->First.isValid();
+    }
+
+    SlotIndex first() const { return Current ? Current->First : SlotIndex(); }
+    SlotIndex last() const { return Current ? Current->Last : SlotIndex(); }
+  };
+};
+
+static_assert(sizeof(InterferenceCache::BlockInterference) == 0x18,
+              "BlockInterference ABI size mismatch vs libLLVMCodeGen.a");
+static_assert(sizeof(InterferenceCache::Entry) == 0x2d0,
+              "InterferenceCache::Entry ABI size mismatch vs libLLVMCodeGen.a");
+static_assert(sizeof(InterferenceCache) == 0x5a30,
+              "InterferenceCache ABI size mismatch vs libLLVMCodeGen.a");
 
 } // namespace llvm

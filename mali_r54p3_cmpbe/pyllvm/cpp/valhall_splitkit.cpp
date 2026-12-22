@@ -838,18 +838,40 @@ bool ValhallSplitAnalysis::findBestLocalSplitLLVM15(
     MCRegister PhysReg(Cand);
 
     for (MCRegUnitIterator Units(PhysReg, &TRI_); Units.isValid(); ++Units) {
-      // 1. Assigned virtual register interference from LiveRegMatrix.
+      // 1. Assigned virtual register interference from LiveRegMatrix (subrange-aware).
       LiveIntervalUnion::Query &Q = Matrix_.query(*CurLI_, *Units);
       for (const LiveInterval *Intf : Q.interferingVRegs(~0u)) {
         const float W = Intf->weight();
-        for (const LiveRange::Segment &Seg : *Intf) {
-          if (Seg.end <= FirstSlot) continue;
-          if (Seg.start > LastSlot) break;
+        auto applySeg = [&](const LiveRange::Segment &Seg) {
+          if (Seg.end <= FirstSlot) return;
+          if (Seg.start > LastSlot) return;
           for (unsigned g = 0; g < NumGaps; ++g) {
             if (LocalUseSlots_[g + 1].getDeadSlot() < Seg.start) continue;
             if (LocalUseSlots_[g].getBaseIndex() >= Seg.end) break;
             if (W > GapWeight[g]) GapWeight[g] = W;
           }
+        };
+        if (Intf->hasSubRanges() && VRM_.hasPhys(Intf->reg())) {
+          MCRegister AssignedPhys = VRM_.getPhys(Intf->reg());
+          LaneBitmask UnitMask = LaneBitmask::getNone();
+          for (MCRegUnitMaskIterator MUnits(AssignedPhys, &TRI_); MUnits.isValid(); ++MUnits) {
+            if ((*MUnits).first == *Units) {
+              UnitMask = (*MUnits).second;
+              break;
+            }
+          }
+          if (UnitMask.any()) {
+            for (const LiveInterval::SubRange &SR : Intf->subranges()) {
+              if ((SR.LaneMask & UnitMask).any()) {
+                for (const LiveRange::Segment &Seg : SR) applySeg(Seg);
+              }
+            }
+            continue;
+          }
+        }
+        for (const LiveRange::Segment &Seg : *Intf) {
+          if (Seg.start > LastSlot) break;
+          applySeg(Seg);
         }
       }
 
@@ -1058,11 +1080,27 @@ bool ValhallSplitAnalysis::findBestRegionSplitLLVM15(
     Constraints.clear();
     ActiveLinks.clear();
 
+    // Query exact per-block [First, Last] interference bounds via stock
+    // LLVM 15 InterferenceCache (linked from libLLVMCodeGen.a).
+    InterferenceCache::Cursor IntfCursor;
+    if (ICache_) IntfCursor.setPhysReg(*ICache_, PhysReg);
+
     // Build per-block BorderConstraints for SpillPlacement Hopfield network.
     SmallVector<bool, 16> UseBlockAllOK;
     UseBlockAllOK.reserve(UseBlocks.size());
 
     for (const BlockUseInfo &BI : UseBlocks) {
+      bool CursorNoIntf = false;
+      SlotIndex CursorFirst, CursorLast;
+      if (ICache_) {
+        IntfCursor.moveToBlock(BI.Number);
+        if (!IntfCursor.hasInterference()) {
+          CursorNoIntf = true;
+        } else {
+          CursorFirst = IntfCursor.first();
+          CursorLast = IntfCursor.last();
+        }
+      }
       // Compute FirstSplitPoint (after PHIs) and LastSplitPoint (before first terminator).
       auto *MBB = const_cast<MachineBasicBlock *>(BI.MBB);
       auto FirstIt = MBB->SkipPHIsLabelsAndDebug(MBB->begin());
@@ -1075,14 +1113,22 @@ bool ValhallSplitAnalysis::findBestRegionSplitLLVM15(
                                   : BI.End;
 
       bool BoundaryEntryFree =
-          !BI.LiveIn || isPhysRegFreeInRange(PhysReg, BI.Start, FirstSplitPt.getRegSlot());
-      bool EntryOK = !BI.LiveIn ||
-                     isPhysRegFreeInRange(PhysReg, BI.Start, BI.FirstInstr.getDeadSlot());
+          CursorNoIntf || !BI.LiveIn ||
+          (CursorFirst.isValid() && CursorFirst >= FirstSplitPt.getRegSlot()) ||
+          isPhysRegFreeInRange(PhysReg, BI.Start, FirstSplitPt.getRegSlot());
+      bool EntryOK =
+          CursorNoIntf || !BI.LiveIn ||
+          (CursorFirst.isValid() && CursorFirst >= BI.FirstInstr.getDeadSlot()) ||
+          isPhysRegFreeInRange(PhysReg, BI.Start, BI.FirstInstr.getDeadSlot());
       bool BoundaryExitFree =
-          !BI.LiveOut || isPhysRegFreeInRange(PhysReg, LastSplitPt, BI.End);
-      bool ExitOK = !BI.LiveOut ||
-                    isPhysRegFreeInRange(PhysReg, BI.LastInstr.getBaseIndex(), BI.End);
-      bool AllOK = isPhysRegFreeInRange(PhysReg, BI.Start, BI.End);
+          CursorNoIntf || !BI.LiveOut ||
+          (CursorLast.isValid() && CursorLast <= LastSplitPt) ||
+          isPhysRegFreeInRange(PhysReg, LastSplitPt, BI.End);
+      bool ExitOK =
+          CursorNoIntf || !BI.LiveOut ||
+          (CursorLast.isValid() && CursorLast <= BI.LastInstr.getBaseIndex()) ||
+          isPhysRegFreeInRange(PhysReg, BI.LastInstr.getBaseIndex(), BI.End);
+      bool AllOK = CursorNoIntf || isPhysRegFreeInRange(PhysReg, BI.Start, BI.End);
       UseBlockAllOK.push_back(AllOK);
 
       SpillPlacement::BlockConstraint BC;
