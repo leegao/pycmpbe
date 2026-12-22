@@ -847,6 +847,7 @@ def main(argv: Optional[list[str]] = None) -> int:
     parser = argparse.ArgumentParser(description="Early-exit LIR triage & unhooked-pass detector.")
     parser.add_argument("--corpus", default="sweep-200", help="Shader directory under shaders/")
     parser.add_argument("--limit", type=int, default=0, help="Optional cap on shader count")
+    parser.add_argument("--offset", type=int, default=0, help="Optional start offset into sorted shader list")
     parser.add_argument("--cache-dir", default=None, help="Directory for persistent oracle dump cache")
     parser.add_argument("--stop-at", default="vectorizer", help="Stop pass (e.g. mem2reg:1, ValhallGlobalConstProp, ValhallFinalize)")
     parser.add_argument("--start-from", default=None, help="Optional fast-start stage (e.g. 'mir' to seed from cached oracle NewPM output)")
@@ -887,6 +888,8 @@ def main(argv: Optional[list[str]] = None) -> int:
         spvs = list(GOLDEN_SHADERS)
     else:
         spvs = sorted(glob.glob(os.path.join("shaders", args.corpus, "*.spv")))
+    if args.offset > 0:
+        spvs = spvs[args.offset :]
     if args.limit > 0:
         spvs = spvs[: args.limit]
     rep = triage_corpus(

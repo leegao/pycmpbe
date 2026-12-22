@@ -90,6 +90,10 @@ public:
   llvm::SlotIndex findFirstInterferenceInRange(llvm::MCRegister PhysReg,
                                                llvm::SlotIndex Start,
                                                llvm::SlotIndex End) const;
+
+  /// Returns the latest SlotIndex in [Start, End] where PhysReg has
+  /// interference (fixed units or assigned vregs overlapping CurLI), or an
+  /// invalid SlotIndex if PhysReg is free across [Start, End).
   llvm::SlotIndex findLastInterferenceInRange(llvm::MCRegister PhysReg,
                                               llvm::SlotIndex Start,
                                               llvm::SlotIndex End) const;
@@ -236,14 +240,15 @@ public:
   /// intra-block entry/exit COPYs and LiveIntervals::splitSeparateComponents.
   bool splitRegionBundles(llvm::LiveRangeEdit &LRE,
                           const RegionSplitPlan &Plan,
-                          const llvm::EdgeBundles &Bundles);
+                          const llvm::EdgeBundles &Bundles,
+                          llvm::DenseSet<llvm::Register> *OutCompRegs = nullptr);
 
   /// Materialize LLVM 15 RAGreedy::tryBlockSplit (SplitEditor::splitSingleBlocks):
   /// split every multi-instruction UseBlock of a multi-MBB interval into its own
   /// local single-MBB vreg with entry/exit COPYs, leaving CompReg for cross-MBB
   /// traffic (which InlineSpiller rematerializes or spills).
   bool splitSingleBlocks(llvm::LiveRangeEdit &LRE,
-                         llvm::Register &OutCompReg,
+                         llvm::DenseSet<llvm::Register> &OutCompRegs,
                          bool OnlyIfSubregNarrows = false);
 
   /// Split a non-rematerializable multi-MBB interval across non-critical exit

@@ -21,7 +21,7 @@ from typing import Optional
 from .mir_ir import MachineBasicBlock, MachineFunction, MachineInstr, MachineOperand
 
 
-_GP_PHYS_RE = re.compile(r"^\$([hrdpqt])(\d+)$")
+_GP_PHYS_RE = re.compile(r"^\$(sep|[hrdpqtso])(\d+)$")
 _STACK_FI_RE = re.compile(r"%(?:fixed-)?stack\.(\d+)")
 _SUCC_BB_RE = re.compile(r"%bb\.(\d+)")
 
@@ -76,7 +76,12 @@ class UnspillPlan:
 
 def _strip_tied(text: str) -> str:
     idx = text.find("(")
-    return text[:idx] if idx != -1 else text
+    if idx != -1:
+        text = text[:idx]
+    colon = text.find(":")
+    if colon != -1:
+        text = text[:colon]
+    return text.strip()
 
 
 def _parse_gp_phys(name: str) -> Optional[tuple[str, int]]:
@@ -102,7 +107,7 @@ def _phys_covered_halves(name: str) -> list[int]:
         base = idx * 2
         return [h for h in (base, base + 1) if 0 <= h < 128]
     # Vector GP classes ($d/$p/$q/$t): index `idx` starts at `$r{2*idx}`.
-    width_r = {"d": 2, "p": 3, "q": 4, "t": 5}[kind]
+    width_r = {"d": 2, "p": 3, "q": 4, "t": 5, "s": 6, "sep": 7, "o": 8}[kind]
     base_h = idx * 4
     return [h for h in range(base_h, base_h + width_r * 2) if 0 <= h < 128]
 
@@ -348,11 +353,11 @@ def _make_relay_move(opc: str, dst_reg: str, src_reg: str) -> MachineInstr:
                 kind="physreg",
                 text=dst_reg,
                 is_def=True,
-                is_renamable=True,
+                is_renamable=False,
             )
         ],
         uses=[
-            MachineOperand(kind="physreg", text=src_reg, is_renamable=True),
+            MachineOperand(kind="physreg", text=src_reg, is_renamable=False),
             MachineOperand(kind="imm", text="0"),
             MachineOperand(kind="imm", text="0"),
         ],

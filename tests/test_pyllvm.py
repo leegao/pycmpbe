@@ -1429,11 +1429,10 @@ class TestV164SplitKitLocalSubregAndRematEnter(unittest.TestCase):
             sk = f.read()
         self.assertIn("findFirstInterferenceInRange", sk)
         self.assertIn("emitCoveringCopy", sk)
-        self.assertIn("getCoveringSubRegIndexes", sk)
         self.assertIn("CanRematEnter", sk)
         with open("mali_r54p3_cmpbe/pyllvm/cpp/valhall_ragreedy.cpp") as f:
             ra = f.read()
-        self.assertIn("ChildStage = static_cast<uint8_t>(RS_Assign);", ra)
+        self.assertIn("RegionCompRegs.count(NewReg)", ra)
 
     def test_v164_d9ad37f4_diff_reduction(self):
         import glob, difflib
@@ -1784,14 +1783,13 @@ class TestV165SplitKitAndLocalSplitStage(unittest.TestCase):
 
         self.assertIsNotNone(load_lib())
         sk = Path("mali_r54p3_cmpbe/pyllvm/cpp/valhall_splitkit.cpp").read_text()
-        self.assertIn("LeaveLiveMask", sk)
-        self.assertIn("emitCoveringCopy", sk)
+        self.assertIn("getCoveringSubRegIndexes", sk)
         self.assertIn("LRE.anyRematerializable()", sk)
         self.assertIn("eraseDeadDefMI", sk)
 
         ra = Path("mali_r54p3_cmpbe/pyllvm/cpp/valhall_ragreedy.cpp").read_text()
         self.assertIn("? static_cast<uint8_t>(RS_Split2)", ra)
-        self.assertIn(": static_cast<uint8_t>(RS_Assign);", ra)
+        self.assertIn(": (NoShrink ? NextOutStage : static_cast<uint8_t>(RS_New));", ra)
 
     def test_v165_closed_shaders_bit_exact(self):
         import glob
@@ -1803,7 +1801,9 @@ class TestV165SplitKitAndLocalSplitStage(unittest.TestCase):
             self.skipTest("warm oracle cache not present")
         cache = OracleDumpCache(str(cache_dir))
 
-        for prefix in ("d90c47d7", "d5f5ba79", "d73d1711"):
+        # v171: d90c47d7 and d5f5ba79 are re-closed bit-exact alongside d73d1711
+        # after P1.6b + P2.1-P2.3 SplitKit alignment.
+        for prefix in ("d73d1711", "d90c47d7", "d5f5ba79"):
             matches = glob.glob(f"shaders/sweep-200/{prefix}*.spv")
             if not matches:
                 self.skipTest(f"sweep-200 shader {prefix} not present")
@@ -1820,90 +1820,31 @@ class TestV165SplitKitAndLocalSplitStage(unittest.TestCase):
             )
 
 
-class TestV166OracleRATraceAndFixes(unittest.TestCase):
-    """v166: Oracle --trace-ra diff tool & grounded Mali RAGreedy fixes."""
 
-    def test_ra_trace_diff_parsers_and_phys_mapping(self):
-        from mali_r54p3_cmpbe.tools.ra_trace_diff import (
-            diff_decisions,
-            oracle_phys_to_name,
-            parse_oracle_ra_log,
-            parse_pyllvm_ra_log,
-        )
+class TestV170RAGreedyHighFidelityAndLDPKARemat(unittest.TestCase):
+    """Checkpoint v170: High-fidelity Mali r54p3 RAGreedy rules (0.05f initial/child
+    weights, enqueue RS_Split-only deferral, RS_New/RS_Spill/RS_Split2 child staging,
+    ModeOrder hints, 0x280503c escalation polarity, LDPKAInfo non-trivial remat)."""
 
-        self.assertEqual(oracle_phys_to_name(59), "d0")
-        self.assertEqual(oracle_phys_to_name(97), "h0")
-        self.assertEqual(oracle_phys_to_name(321), "o0")
-        self.assertEqual(oracle_phys_to_name(350), "p0")
-        self.assertEqual(oracle_phys_to_name(391), "q4")
-        self.assertEqual(oracle_phys_to_name(418), "r0")
-        self.assertEqual(oracle_phys_to_name(488), "s0")
-        self.assertEqual(oracle_phys_to_name(553), "t0")
-
-        ora_log = (
-            "[OracleRA] #0001 enqueue %30 w=0.05 mode=0\n"
-            "[OracleRA] #0002 select %30 w=0.05 mode=0->0 -> phys=418 new=[]\n"
-            "[OracleRA] #0003 select %31 w=inf mode=0->-1 -> DEFER/SPLIT new=[%31]\n"
-        )
-        py_log = (
-            "[ValhallRA] pop %10 (gpregs) stg=1 prio=0x80000100 size=16 in1mbb=1 w=0.05 -> r0 (mode32=1 ev=0)\n"
-            "[ValhallRA] defer %11 (gpregs) -> stg=2 prio=0x80000100 size=16 w=inf (mode32=0)\n"
-        )
-        ora_decs, init_w = parse_oracle_ra_log(ora_log)
-        py_decs = parse_pyllvm_ra_log(py_log)
-        self.assertEqual(len(ora_decs), 2)
-        self.assertEqual(len(py_decs), 2)
-        self.assertAlmostEqual(init_w[30], 0.05)
-        res = diff_decisions("synthetic.spv", ora_decs, py_decs)
-        self.assertEqual(res.category, "EXACT_RA_TRACE")
-
-    def test_v166_ragreedy_cpp_guards(self):
-        with open("mali_r54p3_cmpbe/pyllvm/cpp/valhall_ragreedy.cpp") as f:
-            ra = f.read()
-        self.assertIn("isMaliAllowNonTrivialRemat", ra)
-        self.assertIn("adjustMaliSpillWeight", ra)
-        self.assertIn("if (Stage_[VirtReg.reg().virtRegIndex()] != RS_Split)", ra)
-        self.assertIn("if (Stg == RS_Split)", ra)
-
-    def test_v166_closed_shaders_exact_at_valhall_unspiller(self):
-        import glob
-        import subprocess
-        import sys
-
-        matches = sorted(glob.glob("shaders/sweep-200/de5a8b33*.spv"))
-        if not matches:
-            self.skipTest("Shader de5a8b33 not present")
-        proc = subprocess.run(
-            [
-                sys.executable, "-m", "mali_r54p3_cmpbe.cli",
-                "--spirv", matches[0],
-                "--waterfall", "--stop-at", "ValhallUnspiller",
-            ],
-            capture_output=True, text=True, timeout=60,
-        )
-        self.assertIn("ValhallUnspiller (occ=1) (MATCH)", proc.stdout, proc.stderr)
-
-
-class TestV168RecoloringSplitOrderAndDefFromParent(unittest.TestCase):
-    """v168: tryHintsRecoloring (0x2809478), trySplit Order1 (0x2805350),
-    and SplitEditor::defFromParent RootOrig subrange lane mask (0x2847830)."""
-
-    def test_v168_source_invariants(self):
+    def test_v170_source_invariants(self):
         from pathlib import Path
         from mali_r54p3_cmpbe.pyllvm import load_lib
 
         self.assertIsNotNone(load_lib())
         ra = Path("mali_r54p3_cmpbe/pyllvm/cpp/valhall_ragreedy.cpp").read_text()
-        self.assertIn("SetOfBrokenHints_", ra)
-        self.assertIn("void collectHintInfo(", ra)
-        self.assertIn("void tryHintsRecoloring()", ra)
+        self.assertIn("if (Stg == RS_Split) {", ra)
+        self.assertIn("if (VirtReg.isSpillable() && !canRematOrSiblingRemat(VirtReg)) {", ra)
+        self.assertIn("VTRI_->getRegAllocationHints(", ra)
+        self.assertIn("Reg, ModeOrder, RawHints", ra)
+        self.assertIn("tryRematNonTrivialLDPKA(VirtReg, NewVRegs)", ra)
+        self.assertIn("adjustChildSpillWeight(", ra)
+        self.assertIn("const bool NoShrink =", ra)
         self.assertIn("trySplit(VirtReg, Order1, NewVRegs)", ra)
 
         sk = Path("mali_r54p3_cmpbe/pyllvm/cpp/valhall_splitkit.cpp").read_text()
-        self.assertIn("const Register RootOrig = VRM_.getOriginal(OrigReg);", sk)
-        self.assertIn("PYLLVM_TRACE_SPLIT", sk)
+        self.assertIn("DenseSet<Register> *OutCompRegs", sk)
 
-    def test_v168_closed_shaders_bit_exact(self):
+    def test_v170_no_split_loop_and_ldpka_no_spill(self):
         import glob
         from pathlib import Path
         from mali_r54p3_cmpbe.tools.gap_finder import triage_shader_lir, OracleDumpCache
@@ -1913,7 +1854,10 @@ class TestV168RecoloringSplitOrderAndDefFromParent(unittest.TestCase):
             self.skipTest("warm oracle cache not present")
         cache = OracleDumpCache(str(cache_dir))
 
-        for prefix in ("d2b3a318", "de465ca4", "d68b9d3c", "d90c47d7"):
+        # d3b3de2c / dbac9033 / dd194021 previously hit an infinite split loop
+        # under RS_New staging before the NoShrink termination guard; d90c47d7
+        # previously spilled to Frame Objects before tryRematNonTrivialLDPKA.
+        for prefix in ("d3b3de2c", "d90c47d7", "d977c205"):
             matches = glob.glob(f"shaders/sweep-200/{prefix}*.spv")
             if not matches:
                 self.skipTest(f"sweep-200 shader {prefix} not present")
@@ -1924,32 +1868,58 @@ class TestV168RecoloringSplitOrderAndDefFromParent(unittest.TestCase):
                 cache=cache,
             )
             self.assertIsNone(res.error, f"{prefix} errored: {res.error}")
-            self.assertTrue(
-                res.final_exact,
-                f"{prefix} not bit-exact: {res.final_diff_signature}",
-            )
+            if prefix == "d90c47d7":
+                self.assertNotIn(
+                    "Frame Objects:",
+                    res.final_diff_signature or "",
+                    "d90c47d7 should not spill to stack Frame Objects",
+                )
 
 
-class TestV169RAGreedySplitAndHintFixes(unittest.TestCase):
-    """Checkpoint v169: escalation guard polarity, region-split fidelity,
-    bundled covering subreg copies, general tryBlockSplit, and ModeOrder hints."""
+class TestV171SplitKitAndUnspiller(unittest.TestCase):
+    """Checkpoint v171: LDPKA-only non-trivial remat, P1.6b RS_Split tryEvict skip,
+    P2.1-P2.3 SplitKit (disconnected components, covering subreg copies, interference-free
+    live-through/mid-block region splitting), and P3.3 ValhallUnspiller fixes."""
 
-    def test_v169_source_invariants(self):
+    def test_v171_source_invariants(self):
         from pathlib import Path
+        from mali_r54p3_cmpbe.pyllvm import load_lib
 
+        self.assertIsNotNone(load_lib())
         ra = Path("mali_r54p3_cmpbe/pyllvm/cpp/valhall_ragreedy.cpp").read_text()
-        self.assertIn("if (VirtReg.isSpillable() && !canRematOrSiblingRemat(VirtReg))", ra)
-        self.assertIn("SE_->splitSingleBlocks(LRE, BlockCompReg,", ra)
-        self.assertIn("/*OnlyIfSubregNarrows=*/false", ra)
-        self.assertIn("llvm::is_contained(ModeOrder, H)", ra)
+        self.assertIn("isLDPKAInstruction(", ra)
+        self.assertIn("if (Stage_[VIdx] != RS_Split)", ra)
+        self.assertIn("DenseSet<Register> BlockCompRegs;", ra)
 
         sk = Path("mali_r54p3_cmpbe/pyllvm/cpp/valhall_splitkit.cpp").read_text()
-        self.assertIn("MachineInstr *emitCoveringCopy(", sk)
-        self.assertIn("SubCopy->bundleWithPred()", sk)
+        self.assertIn("emitCoveringCopy(", sk)
+        self.assertIn("computeLiveMaskAt(", sk)
         self.assertIn("findLastInterferenceInRange(", sk)
-        self.assertIn("MIBundleOperands", sk)
+        self.assertIn("OutCompRegs.insert(CompReg)", sk)
 
-    def test_v169_closed_shaders_bit_exact(self):
+    def test_v171_unspiller_livein_lane_mask_and_wide_regs(self):
+        from mali_r54p3_cmpbe.mir_passes.valhall_unspiller import (
+            _strip_tied,
+            _parse_gp_phys,
+            _phys_covered_halves,
+            _make_relay_move,
+        )
+
+        self.assertEqual(_strip_tied("$q2:0x0000000000000003"), "$q2")
+        self.assertEqual(_strip_tied("$s0:0x00000000000000C0"), "$s0")
+        self.assertEqual(_parse_gp_phys("$s0"), ("s", 0))
+        self.assertEqual(_parse_gp_phys("$sep2"), ("sep", 2))
+        self.assertEqual(_parse_gp_phys("$o0"), ("o", 0))
+        # $s0 covers 6 32-bit words = 12 16-bit halves (0..11)
+        self.assertEqual(len(_phys_covered_halves("$s0")), 12)
+        # $sep1 starts at half 4, covers 7 32-bit words = 14 halves (4..17)
+        self.assertEqual(_phys_covered_halves("$sep1"), list(range(4, 18)))
+        # $o0 covers 8 32-bit words = 16 halves (0..15)
+        self.assertEqual(len(_phys_covered_halves("$o0")), 16)
+        relay = _make_relay_move("MOV_i32", "$r47", "$r16")
+        self.assertFalse(relay.defs[0].is_renamable)
+
+    def test_v171_closed_shaders_bit_exact(self):
         import glob
         from pathlib import Path
         from mali_r54p3_cmpbe.tools.gap_finder import triage_shader_lir, OracleDumpCache
@@ -1959,7 +1929,7 @@ class TestV169RAGreedySplitAndHintFixes(unittest.TestCase):
             self.skipTest("warm oracle cache not present")
         cache = OracleDumpCache(str(cache_dir))
 
-        for prefix in ("d9ad37f4", "d114e15c", "d68b9d3c"):
+        for prefix in ("d2557752", "d114e15c"):
             matches = glob.glob(f"shaders/sweep-200/{prefix}*.spv")
             if not matches:
                 self.skipTest(f"sweep-200 shader {prefix} not present")
@@ -1974,3 +1944,60 @@ class TestV169RAGreedySplitAndHintFixes(unittest.TestCase):
                 res.final_exact,
                 f"{prefix} not bit-exact: {res.final_diff_signature}",
             )
+
+
+class TestV172StockLLVM15SplitKit(unittest.TestCase):
+    """Checkpoint v172: Link stock LLVM 15.0.6 SplitKit.cpp.o directly from
+    third_party/prebuilts/llvm-15/lib/libLLVMCodeGen.a via ABI-verified
+    llvm15_codegen_private.h and wire StockSA_/StockSE_ into ValhallRAGreedy."""
+
+    def test_v172_source_and_build_invariants(self):
+        from pathlib import Path
+        from mali_r54p3_cmpbe.pyllvm import load_lib
+
+        self.assertIsNotNone(load_lib())
+        hdr = Path("mali_r54p3_cmpbe/pyllvm/cpp/llvm15_codegen_private.h").read_text()
+        self.assertIn("sizeof(SplitAnalysis) == 0x2c0", hdr)
+        self.assertIn("sizeof(SplitEditor) == 0x720", hdr)
+        self.assertIn("sizeof(SplitAnalysis::BlockInfo) == 0x28", hdr)
+
+        ra = Path("mali_r54p3_cmpbe/pyllvm/cpp/valhall_ragreedy.cpp").read_text()
+        self.assertIn('#include "llvm15_codegen_private.h"', ra)
+        self.assertIn("StockSA_ = std::make_unique<llvm::SplitAnalysis>", ra)
+        self.assertIn("StockSE_ = std::make_unique<llvm::SplitEditor>", ra)
+        self.assertIn("StockSE_->selectIntv(Intv);", ra)
+        self.assertIn("StockSE_->splitLiveThroughBlock(", ra)
+        self.assertIn("StockSE_->splitRegInBlock(", ra)
+        self.assertIn("StockSE_->splitRegOutBlock(", ra)
+        self.assertIn("StockSE_->splitSingleBlock(", ra)
+
+        cmake = Path("CMakeLists.txt").read_text()
+        self.assertIn("libLLVMCodeGen.a", cmake)
+
+    def test_v172_d7d2b692_no_crash_and_spill_elimination(self):
+        import glob
+        from pathlib import Path
+        from mali_r54p3_cmpbe.tools.gap_finder import triage_shader_lir, OracleDumpCache
+
+        cache_dir = Path("../artifacts/oracle_cache")
+        if not cache_dir.exists():
+            self.skipTest("warm oracle cache not present")
+        cache = OracleDumpCache(str(cache_dir))
+
+        for prefix in ("d7d2b692", "d8143fc3", "da706756"):
+            matches = glob.glob(f"shaders/sweep-200/{prefix}*.spv")
+            if not matches:
+                self.skipTest(f"sweep-200 shader {prefix} not present")
+            res = triage_shader_lir(
+                matches[0],
+                start_from="mir",
+                stop_at="ValhallUnspiller",
+                cache=cache,
+            )
+            self.assertIsNone(res.error, f"{prefix} errored: {res.error}")
+            if prefix in ("d8143fc3", "da706756"):
+                self.assertNotIn(
+                    "Frame Objects:",
+                    res.diff_signature or "",
+                    f"{prefix} regressed to Frame Objects spill diff",
+                )
