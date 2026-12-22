@@ -944,7 +944,7 @@ def decode_machine_function(
                             and (
                                 orig_mi is None
                                 or not orig_mi.mem_operands
-                                or f"%stack.{stack_fi}" not in orig_mi.mem_operands
+                                or ("%stack." in orig_mi.mem_operands and f"%stack.{stack_fi}" not in orig_mi.mem_operands)
                             )
                         )
                         else (orig_mi.mem_operands if orig_mi is not None else "")

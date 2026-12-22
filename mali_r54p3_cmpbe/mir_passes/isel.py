@@ -2961,27 +2961,14 @@ class ValhallDAGToDAGISel:
                         or (t_s == "0" and f_s == "1065353216")
                     ))
                 )
-                _f1_only_eff = self.use_counts.get(cond_ll, 0) == 1
-                if not _f1_only_eff and _is_f1_sel and cond_inst and cond_inst.opcode == "fcmp":
-                    _c_users = [
-                        (bi_u, u) for bi_u, b_u in enumerate(self.fn.blocks) for u in b_u.insts
-                        if re.search(rf"{re.escape(cond_ll)}\b", u.raw_rhs)
-                    ]
-                    _c_eff = [
-                        u for bi_u, u in _c_users
-                        if not (
-                            u.opcode == "br"
-                            and (mb := re.match(r"^br\s+i1\s+(%\d+),\s+label\s+%([^,\s]+),\s+label\s+%([^,\s]+)$", u.raw_rhs))
-                            and mb.group(1) == cond_ll
-                            and self.label_to_mbb.get(mb.group(2), -1) == bi_u + 1
-                        )
-                    ]
-                    _f1_only_eff = len(_c_eff) == 1
+                # In Valhall SelectionDAG, Pat<(select (setcc a, b, cc), 1.0f, 0.0f)>
+                # -> FCMP_f32.f1 has no hasOneUse() check on the setcc node: it fires
+                # whenever the fcmp is in the same basic block, even if the fcmp is
+                # also materialized for other selects/branches.
                 if (
                     _is_f1_sel
                     and cond_inst and cond_inst.opcode == "fcmp"
-                    and cond_ll not in self.val_vreg
-                    and _f1_only_eff
+                    and self.val_bb.get(cond_ll, self.cur_bb_idx) == self.cur_bb_idx
                 ):
                     mf = re.match(r"^fcmp\s+(?:(?:" + "|".join(_LL_FLAGS) + r")\s+)*(\w+)\s+float\s+([^,]+),\s+(.+)$", cond_inst.raw_rhs)
                     if mf:
@@ -5267,9 +5254,10 @@ class ValhallDAGToDAGISel:
             for idx_inst, inst in enumerate(ll_bb.insts):
                 if (
                     inst.lhs
-                    and inst.opcode == "call"
-                    and inst.intrinsic
-                    and inst.intrinsic.startswith("llvm.bifrost.ld.attr.")
+                    and (
+                        (inst.opcode == "call" and inst.intrinsic and inst.intrinsic.startswith("llvm.bifrost.ld.attr."))
+                        or (inst.opcode == "load" and "!invariant.load" not in inst.raw_rhs and inst.mem_addrspace == 1)
+                    )
                     and self._val_is_used(inst.lhs)
                 ):
                     pending_ll_loads.append(inst.lhs)
@@ -5436,6 +5424,7 @@ class ValhallDAGToDAGISel:
                                 mem="(store (s8) into Dependency)",
                             )
                 elif inst.opcode == "call" and inst.intrinsic == "llvm.bifrost.atest.f16" and inst.lhs:
+                    _flush_pending_loads()
                     self._lower_val(mbb, inst.lhs)
                 elif inst.opcode == "call" and inst.intrinsic and inst.intrinsic.startswith(("llvm.bifrost.st.cvt.", "llvm.bifrost.st.ucvt.", "llvm.bifrost.st.scvt.")):
                     args = _split_top_level_commas(inst.args_str)
@@ -5512,7 +5501,22 @@ class ValhallDAGToDAGISel:
                     _, color_ll = _strip_type_prefix(args[0])
                     _, desc_ll = _strip_type_prefix(args[1])
                     _, cov_ll = _strip_type_prefix(args[2])
-                    color_v = self._lower_val(mbb, color_ll)
+                    if color_ll == "zeroinitializer":
+                        z_v = self._emit_mov_imm32(mbb, 0, is_fp=True)
+                        color_v = self.mf.new_vreg("gp128regs")
+                        self._emit(
+                            mbb,
+                            "REG_SEQUENCE",
+                            [_vreg_op(color_v, "gp128regs", is_def=True)],
+                            [
+                                _vreg_op(z_v, "gpregs"), _subreg_op("subreg_0"),
+                                _vreg_op(z_v, "gpregs"), _subreg_op("subreg_1"),
+                                _vreg_op(z_v, "gpregs"), _subreg_op("subreg_2"),
+                                _vreg_op(z_v, "gpregs"), _subreg_op("subreg_3"),
+                            ],
+                        )
+                    else:
+                        color_v = self._lower_val(mbb, color_ll)
                     cov_v = self._lower_val(mbb, cov_ll)
                     desc_v = self._lower_val(mbb, desc_ll)
                     h123_v = self._ensure_livein("$h123", "gp16hiregs")

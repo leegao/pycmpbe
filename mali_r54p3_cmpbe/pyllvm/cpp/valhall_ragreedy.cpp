@@ -615,7 +615,10 @@ private:
         unsigned IntfCascade = (Intf->reg().virtRegIndex() < Cascade_.size())
                                    ? Cascade_[Intf->reg().virtRegIndex()] : 0u;
         if (VirtReg.isSpillable()) {
-          if (!Intf->isSpillable()) return false;
+          // 0x27fc67c..0x27fc698: LLVM 15 only checks Cascade > IntfCascade here;
+          // unspillable Intf (w=inf) is still blocked for non-hint eviction by
+          // VirtReg.weight() <= Intf->weight() below, while IsHint eviction of a
+          // non-preferred Intf (IntfStage < RS_Spill) is allowed to evict w=inf.
           if (IntfCascade >= Cascade) return false;
         } else {
           if (!Intf->isSpillable()) {

@@ -1852,6 +1852,15 @@ def _tex_combine_dual(mf: MachineFunction) -> bool:
     changed = False
     # Map MOV_IMM_i32 vreg -> imm, and REG_SEQUENCE(desc_lo, 0) vreg -> desc_lo imm.
     imm32: dict[int, int] = {}
+    # Mali cl::opt `max-tex-before-disabling-fusion` (default 27, 0x24d341c / 0x1fa3f28):
+    # disable TEX_DUAL fusion when total TEX_* instructions in the function exceed 27.
+    _MAX_TEX_BEFORE_DISABLING_FUSION = 27
+    total_tex_count = sum(
+        1 for bb in mf.blocks for mi in bb.instrs if mi.opcode.startswith("TEX_")
+    )
+    if total_tex_count > _MAX_TEX_BEFORE_DISABLING_FUSION:
+        return False
+
     desc_lo_map: dict[int, int] = {}
     uses_by_vreg: dict[int, list[tuple[MachineInstr, MachineOperand]]] = {}
     for bb in mf.blocks:
@@ -3861,39 +3870,59 @@ def run_valhall_propagate_input_modifiers(mir_text: str) -> tuple[str, bool]:
                 fabs_defs[mi.defs[0].vreg] = mi.uses[0].clone()
 
     if fabs_defs:
-        fabs_folded = False
+        # Mali ValhallPropagateInputModifiers (0x1e95bf0) is all-or-nothing across all
+        # uses of a modifier-producing def: only fold FABS_f32 when every use can absorb
+        # .abs so the FABS_f32 instruction itself can be eliminated.
+        foldable_uses: dict[int, int] = {}
+        total_uses: dict[int, int] = {}
         for bb in mf.blocks:
             for mi in bb.instrs:
-                if mi.opcode in _FABS_SIGN_INVARIANT:
-                    if len(mi.uses) >= 2 and mi.uses[0].kind == "vreg" and mi.uses[0].vreg in fabs_defs:
-                        mi.uses[0] = fabs_defs[mi.uses[0].vreg].clone()
-                        fabs_folded = True
-                        changed = True
-                    continue
-                if mi.opcode not in _FABS_CONSUMERS:
-                    continue
-                max_pair = 6 if mi.opcode == "FMA_f32" else (2 if mi.opcode in ("FLOGD_f32", "FADD_IMM_f32", "FRCP_f32") else 4)
-                for idx in range(0, min(max_pair, len(mi.uses) - 1), 2):
-                    u = mi.uses[idx]
-                    mod = mi.uses[idx + 1]
-                    if u.kind == "vreg" and u.vreg in fabs_defs and mod.kind in ("imm", "raw"):
-                        try:
+                for idx, u in enumerate(mi.uses):
+                    if u.kind != "vreg" or u.vreg not in fabs_defs:
+                        continue
+                    total_uses[u.vreg] = total_uses.get(u.vreg, 0) + 1
+                    if mi.opcode in _FABS_SIGN_INVARIANT:
+                        if idx == 0 and len(mi.uses) >= 2:
+                            foldable_uses[u.vreg] = foldable_uses.get(u.vreg, 0) + 1
+                    elif mi.opcode in _FABS_CONSUMERS:
+                        max_pair = 6 if mi.opcode == "FMA_f32" else (2 if mi.opcode in ("FLOGD_f32", "FADD_IMM_f32", "FRCP_f32") else 4)
+                        if idx < min(max_pair, len(mi.uses) - 1) and idx % 2 == 0 and mi.uses[idx + 1].kind in ("imm", "raw"):
+                            try:
+                                _unpack_mod_wrapper(mi.uses[idx + 1].text)
+                                foldable_uses[u.vreg] = foldable_uses.get(u.vreg, 0) + 1
+                            except ValueError:
+                                pass
+        eligible_fabs = {
+            v: src for v, src in fabs_defs.items()
+            if total_uses.get(v, 0) > 0 and foldable_uses.get(v, 0) == total_uses[v]
+        }
+        if eligible_fabs:
+            for bb in mf.blocks:
+                for mi in bb.instrs:
+                    if mi.opcode in _FABS_SIGN_INVARIANT:
+                        if len(mi.uses) >= 2 and mi.uses[0].kind == "vreg" and mi.uses[0].vreg in eligible_fabs:
+                            mi.uses[0] = eligible_fabs[mi.uses[0].vreg].clone()
+                            changed = True
+                        continue
+                    if mi.opcode not in _FABS_CONSUMERS:
+                        continue
+                    max_pair = 6 if mi.opcode == "FMA_f32" else (2 if mi.opcode in ("FLOGD_f32", "FADD_IMM_f32", "FRCP_f32") else 4)
+                    for idx in range(0, min(max_pair, len(mi.uses) - 1), 2):
+                        u = mi.uses[idx]
+                        mod = mi.uses[idx + 1]
+                        if u.kind == "vreg" and u.vreg in eligible_fabs and mod.kind in ("imm", "raw"):
                             mods = _unpack_mod_wrapper(mod.text)
-                        except ValueError:
-                            continue
-                        if 7 not in mods:
-                            mods.append(7)
-                        new_imm, new_text = _pack_mod_wrapper(mods)
-                        mi.uses[idx] = fabs_defs[u.vreg].clone()
-                        mi.uses[idx + 1] = MachineOperand(kind="imm" if new_imm is not None else "raw", imm=new_imm, text=new_text)
-                        fabs_folded = True
-                        changed = True
-        if fabs_folded:
+                            if 7 not in mods:
+                                mods.append(7)
+                            new_imm, new_text = _pack_mod_wrapper(mods)
+                            mi.uses[idx] = eligible_fabs[u.vreg].clone()
+                            mi.uses[idx + 1] = MachineOperand(kind="imm" if new_imm is not None else "raw", imm=new_imm, text=new_text)
+                            changed = True
             post_uses = _vreg_use_counts(mf)
             for bb in mf.blocks:
                 bb.instrs = [
                     mi for mi in bb.instrs
-                    if not (mi.opcode == "FABS_f32" and mi.defs and mi.defs[0].vreg in fabs_defs and post_uses.get(mi.defs[0].vreg, 0) == 0)
+                    if not (mi.opcode == "FABS_f32" and mi.defs and mi.defs[0].vreg in eligible_fabs and post_uses.get(mi.defs[0].vreg, 0) == 0)
                 ]
 
     # Fold AND_i32(REG_SEQUENCE(lo:gp16regs, halfreg_0, IMPLICIT_DEF, halfreg_1), rhs) -> AND_XHX_i32
@@ -4164,6 +4193,7 @@ _VALHALL_SMALL_CONST_32 = frozenset({
     0x3F000000,  # 0.5f
     0xBF000000,  # -0.5f
     0x3E800000,  # 0.25f
+    0xBE800000,  # -0.25f
     0x2E660000, 0x34000000, 0x38000000, 0x3C000000,  # 0xff18..0xff1b
     0x3DCCCCCD, 0x3EA2F983, 0x3F317218, 0x40490FDB,  # 0.1f, 1/pi, ln(2), pi (0xff11..0xff14)
     0xBDCCCCCD,  # -0.1f (negated 0xff11 in Valhall FAU small-constant table 0x540610)
@@ -4314,7 +4344,7 @@ def _get_total_bits_from_tex_users(
             continue
         if mi.opcode == "REG_SEQUENCE" and mi.defs[0].vreg is not None:
             total += _get_total_bits_from_tex_users(mi.defs[0].vreg, uses_by_vreg, visited)
-        elif mi.opcode.startswith("TEX_"):
+        elif mi.opcode.startswith(("TEX_SINGLE", "TEX_DUAL")):
             total += _vreg_class_bits(mi.defs[0].reg_class)
     return total
 
@@ -5163,6 +5193,22 @@ def run_valhall_global_const_prop(mir_text: str) -> tuple[str, bool]:
                                 dup_ur = _alloc_ur32()
                                 if dup_ur is not None:
                                     bank_const_to_ur[(bank, partner_c)] = dup_ur
+                                    # If partner_c's only use is this bank-crossing LD_PKA pair,
+                                    # evict its unused bank-0 slot so subsequent bank-0 constants
+                                    # (like LD_PKA offsets paired with $ur0) can reuse it.
+                                    old_ur = const_to_ur[partner_c]
+                                    if old_ur.startswith("$ur") and cval_total_uses.get(partner_c, 0) <= 1:
+                                        old_slot = int(old_ur[3:])
+                                        used_ur.discard(old_slot)
+                                        bank_const_to_ur.pop((old_slot // 64, partner_c), None)
+                                        const_to_ur[partner_c] = dup_ur
+                                        for prev_v, prev_c in imm_defs.items():
+                                            if prev_c == partner_c and prev_v in vreg_to_ur:
+                                                vreg_to_ur[prev_v] = (
+                                                    f"$uh{2 * int(dup_ur[3:])}"
+                                                    if prev_v in half_imm_vregs
+                                                    else dup_ur
+                                                )
             ur_reg = const_to_ur[cval]
             if ur_reg.startswith("$ur"):
                 bank_const_to_ur.setdefault((int(ur_reg[3:]) // 64, cval), ur_reg)
