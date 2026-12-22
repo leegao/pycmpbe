@@ -257,18 +257,29 @@ def run_regalloc_llvm15(
     verify: bool = False,
     rp_limit: int = 128,
     return_ra_snapshot: bool = False,
+    return_vr_snapshot: bool = False,
 ):
     """Run upstream LLVM 15 RAGreedy + VirtRegRewriter + StackSlotColoring on ``mf``.
 
-    When ``return_ra_snapshot`` is True, returns ``(mf_after_ra, mf_after_ssc)``.
+    When ``return_vr_snapshot`` is True, returns ``(mf_after_ra, mf_after_vr, mf_after_ssc)``.
+    When ``return_ra_snapshot`` is True (and ``return_vr_snapshot`` is False), returns ``(mf_after_ra, mf_after_ssc)``.
     """
     lib = load_lib()
     encoded = encode_machine_function(mf, rp_limit=rp_limit, verify=verify)
     ra_res = C_PyLLVMMIRResult()
+    vr_res = C_PyLLVMMIRResult()
     res = C_PyLLVMMIRResult()
     err = ctypes.c_void_p(0)
     try:
-        if return_ra_snapshot:
+        if return_vr_snapshot:
+            rc = lib.pyllvm_run_regalloc_with_snapshots(
+                ctypes.byref(encoded.c_func),
+                ctypes.byref(ra_res),
+                ctypes.byref(vr_res),
+                ctypes.byref(res),
+                ctypes.byref(err),
+            )
+        elif return_ra_snapshot:
             rc = lib.pyllvm_run_regalloc_with_ra_snapshot(
                 ctypes.byref(encoded.c_func),
                 ctypes.byref(ra_res),
@@ -283,14 +294,22 @@ def run_regalloc_llvm15(
             raise PyLLVMError(rc, _consume_err(lib, err))
         mf_out = decode_machine_function(mf, encoded, res)
         _normalize_post_ssc_mf(mf_out, sort_liveins=True)
+        if return_vr_snapshot:
+            mf_ra = decode_machine_function(mf, encoded, ra_res)
+            _normalize_ra_snapshot_mf(mf_ra)
+            mf_vr = decode_machine_function(mf, encoded, vr_res)
+            _normalize_post_ssc_mf(mf_vr, sort_liveins=True)
+            return mf_ra, mf_vr, mf_out
         if return_ra_snapshot:
             mf_ra = decode_machine_function(mf, encoded, ra_res)
             _normalize_ra_snapshot_mf(mf_ra)
             return mf_ra, mf_out
         return mf_out
     finally:
-        if return_ra_snapshot:
+        if return_vr_snapshot or return_ra_snapshot:
             lib.pyllvm_free_mir_result(ctypes.byref(ra_res))
+        if return_vr_snapshot:
+            lib.pyllvm_free_mir_result(ctypes.byref(vr_res))
         lib.pyllvm_free_mir_result(ctypes.byref(res))
 
 
@@ -424,21 +443,32 @@ def run_pipeline_35_to_46_llvm15(
     rp_limit: int = 0,
     verify: bool = False,
     return_ra_snapshot: bool = False,
+    return_vr_snapshot: bool = False,
 ):
     """Run passes #35 (DetectDeadLanes) through #46 (StackSlotColoring) in a single
     LLVM 15 `legacy::PassManager` without per-pass FFI round-trips.
 
     Input `mf` must be SSA MIR (the state immediately before `DetectDeadLanes`).
     Returns the post-`StackSlotColoring` `MachineFunction` with physical registers,
-    or ``(mf_after_ra, mf_after_ssc)`` when ``return_ra_snapshot`` is True.
+    ``(mf_after_ra, mf_after_ssc)`` when ``return_ra_snapshot`` is True, or
+    ``(mf_after_ra, mf_after_vr, mf_after_ssc)`` when ``return_vr_snapshot`` is True.
     """
     lib = load_lib()
     encoded = encode_machine_function(mf, rp_limit=rp_limit, verify=verify)
     ra_res = C_PyLLVMMIRResult()
+    vr_res = C_PyLLVMMIRResult()
     res = C_PyLLVMMIRResult()
     err = ctypes.c_void_p(0)
     try:
-        if return_ra_snapshot:
+        if return_vr_snapshot:
+            rc = lib.pyllvm_run_pipeline_35_to_46_with_snapshots(
+                ctypes.byref(encoded.c_func),
+                ctypes.byref(ra_res),
+                ctypes.byref(vr_res),
+                ctypes.byref(res),
+                ctypes.byref(err),
+            )
+        elif return_ra_snapshot:
             rc = lib.pyllvm_run_pipeline_35_to_46_with_ra_snapshot(
                 ctypes.byref(encoded.c_func),
                 ctypes.byref(ra_res),
@@ -455,14 +485,22 @@ def run_pipeline_35_to_46_llvm15(
             raise PyLLVMError(rc, _consume_err(lib, err))
         mf_out = decode_machine_function(mf, encoded, res)
         _normalize_post_ssc_mf(mf_out, sort_liveins=False)
+        if return_vr_snapshot:
+            mf_ra = decode_machine_function(mf, encoded, ra_res)
+            _normalize_ra_snapshot_mf(mf_ra)
+            mf_vr = decode_machine_function(mf, encoded, vr_res)
+            _normalize_post_ssc_mf(mf_vr, sort_liveins=False)
+            return mf_ra, mf_vr, mf_out
         if return_ra_snapshot:
             mf_ra = decode_machine_function(mf, encoded, ra_res)
             _normalize_ra_snapshot_mf(mf_ra)
             return mf_ra, mf_out
         return mf_out
     finally:
-        if return_ra_snapshot:
+        if return_vr_snapshot or return_ra_snapshot:
             lib.pyllvm_free_mir_result(ctypes.byref(ra_res))
+        if return_vr_snapshot:
+            lib.pyllvm_free_mir_result(ctypes.byref(vr_res))
         lib.pyllvm_free_mir_result(ctypes.byref(res))
 
 

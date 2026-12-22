@@ -949,6 +949,8 @@ def decode_machine_function(
                         )
                         else (orig_mi.mem_operands if orig_mi is not None else "")
                     ),
+                    bundled_with_pred=bool(int(ci.mi_flags) & (1 << 30)),
+                    bundled_with_succ=bool(int(ci.mi_flags) & (1 << 31)),
                 )
             )
 

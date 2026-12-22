@@ -562,17 +562,18 @@ PyLLVMStatus exportMachineFunction(const PyLLVMFunction &fn,
   for (unsigned idx = 0; idx < num_llvm_vregs; ++idx) {
     Register reg = Register::index2VirtReg(idx);
     const TargetRegisterClass *RC = MRI.getRegClassOrNull(reg);
-    if (!RC) continue;
-    // Skip dead/unused vregs that were not in the original function and have no uses/defs
+    // Advance next_vid for every newly created LLVM vreg (even if subsequently
+    // coalesced/erased and reg_empty) to match LLVM MIRPrinter's monotonic
+    // Register::virtReg2Index numbering.
     auto it = llvm_to_mir.find(reg);
     if (it == llvm_to_mir.end()) {
-      if (MRI.reg_empty(reg)) continue;
       uint32_t nid = next_vid++;
+      if (!RC || MRI.reg_empty(reg)) continue;
       llvm_to_mir[reg] = nid;
       vreg_entries.push_back({nid, arena.add(TRI->getRegClassName(RC))});
     } else {
       // Keep original vregs if they still have uses/defs OR if unchanged
-      if (!MRI.reg_empty(reg) || !changed) {
+      if (RC && (!MRI.reg_empty(reg) || !changed)) {
         vreg_entries.push_back({it->second, arena.add(TRI->getRegClassName(RC))});
       }
     }
@@ -677,7 +678,9 @@ PyLLVMStatus exportMachineFunction(const PyLLVMFunction &fn,
       }
     }
 
-    for (const MachineInstr &MI : MBB) {
+    for (auto IT = MBB.instr_begin(), E = MBB.instr_end(); IT != E; ++IT) {
+      const MachineInstr &MI = *IT;
+      if (MI.isBundle()) continue;
       InstrTmp itmp{};
       auto oit = mapping.mi_to_orig_idx.find(&MI);
       itmp.orig_index = (oit != mapping.mi_to_orig_idx.end())
@@ -688,7 +691,10 @@ PyLLVMStatus exportMachineFunction(const PyLLVMFunction &fn,
       itmp.num_defs = MI.getDesc().getNumDefs();
       itmp.mem_addrspace = 0xFFFFFFFFu;
       itmp.mem_flags = 0u;
-      itmp.mi_flags = MI.getFlags();
+      uint32_t mf_bits = MI.getFlags();
+      if (MI.isBundledWithPred()) mf_bits |= (1u << 30);
+      if (MI.isBundledWithSucc()) mf_bits |= (1u << 31);
+      itmp.mi_flags = mf_bits;
 
       if (!MI.memoperands_empty()) {
         const MachineMemOperand *MMO = *MI.memoperands_begin();

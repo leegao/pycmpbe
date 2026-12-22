@@ -1081,6 +1081,7 @@ struct PassSharedState {
   PyLLVMLiveInfoResult *live_out = nullptr;
   PyLLVMMIRResult *mir_out = nullptr;
   PyLLVMMIRResult *ra_mir_out = nullptr;
+  PyLLVMMIRResult *vr_mir_out = nullptr;
   bool needs_split_fallback = false;
 };
 
@@ -1312,11 +1313,13 @@ class PyLLVMCaptureRASnapshotPass final : public MachineFunctionPass {
 public:
   static char ID;
   PassSharedState *State = nullptr;
+  PyLLVMMIRResult *TargetOut = nullptr;
 
-  explicit PyLLVMCaptureRASnapshotPass(PassSharedState *S = nullptr)
-      : MachineFunctionPass(ID), State(S) {}
+  explicit PyLLVMCaptureRASnapshotPass(PassSharedState *S = nullptr,
+                                       PyLLVMMIRResult *Out = nullptr)
+      : MachineFunctionPass(ID), State(S), TargetOut(Out) {}
 
-  StringRef getPassName() const override { return "PyLLVM Capture RA Snapshot Pass"; }
+  StringRef getPassName() const override { return "PyLLVM Capture Snapshot Pass"; }
 
   void getAnalysisUsage(AnalysisUsage &AU) const override {
     AU.setPreservesAll();
@@ -1324,14 +1327,15 @@ public:
   }
 
   bool runOnMachineFunction(MachineFunction &MF) override {
-    if (!State || !State->ra_mir_out || State->status != PYLLVM_OK ||
+    PyLLVMMIRResult *Out = TargetOut ? TargetOut : (State ? State->ra_mir_out : nullptr);
+    if (!State || !Out || State->status != PYLLVM_OK ||
         State->needs_split_fallback) {
       return false;
     }
     bool use_llvm_mbb_nums = (State->mode == RunMode::Pipeline35To46);
     State->status = exportMachineFunction(*State->fn, MF, *State->TM,
                                           State->mapping, /*mutated=*/true,
-                                          *State->ra_mir_out, State->err_msg,
+                                          *Out, State->err_msg,
                                           use_llvm_mbb_nums);
     return false;
   }
@@ -1473,7 +1477,8 @@ PyLLVMStatus runPipeline(const PyLLVMFunction *fn,
                          PyLLVMMIRResult *mir_out,
                          char **err_out,
                          uint32_t codegen_pass_id = 0,
-                         PyLLVMMIRResult *ra_mir_out = nullptr) {
+                         PyLLVMMIRResult *ra_mir_out = nullptr,
+                         PyLLVMMIRResult *vr_mir_out = nullptr) {
   if (!fn) {
     setErr(err_out, "PyLLVMFunction pointer is null");
     return PYLLVM_ERR_INVALID_INPUT;
@@ -1483,6 +1488,7 @@ PyLLVMStatus runPipeline(const PyLLVMFunction *fn,
     if (live_out) std::memset(live_out, 0, sizeof(*live_out));
     if (mir_out) std::memset(mir_out, 0, sizeof(*mir_out));
     if (ra_mir_out) std::memset(ra_mir_out, 0, sizeof(*ra_mir_out));
+    if (vr_mir_out) std::memset(vr_mir_out, 0, sizeof(*vr_mir_out));
     return PYLLVM_OK;
   }
   static std::mutex g_pipeline_mutex;
@@ -1530,6 +1536,7 @@ PyLLVMStatus runPipeline(const PyLLVMFunction *fn,
     State.live_out = live_out;
     State.mir_out = mir_out;
     State.ra_mir_out = ra_mir_out;
+    State.vr_mir_out = vr_mir_out;
 
     legacy::PassManager PM;
     PM.add(createTypeBasedAAWrapperPass());
@@ -1564,8 +1571,9 @@ PyLLVMStatus runPipeline(const PyLLVMFunction *fn,
           PM.add(new PyLLVMCheckSpillEscalationPass(&State));
         }
       }
-      if (ra_mir_out) PM.add(new PyLLVMCaptureRASnapshotPass(&State));
+      if (ra_mir_out) PM.add(new PyLLVMCaptureRASnapshotPass(&State, ra_mir_out));
       PM.add(createVirtRegRewriter(/*ClearVirtRegs=*/true));
+      if (vr_mir_out) PM.add(new PyLLVMCaptureRASnapshotPass(&State, vr_mir_out));
       const PassInfo *SSC = PassRegistry::getPassRegistry()->getPassInfo(&StackSlotColoringID);
       if (SSC) PM.add(SSC->createPass());
     } else if (mode == RunMode::CodeGenPass) {
@@ -1651,8 +1659,9 @@ PyLLVMStatus runPipeline(const PyLLVMFunction *fn,
         PM.add(new PyLLVMCheckSpillEscalationPass(&State));
       }
     }
-    if (ra_mir_out) PM.add(new PyLLVMCaptureRASnapshotPass(&State));
+    if (ra_mir_out) PM.add(new PyLLVMCaptureRASnapshotPass(&State, ra_mir_out));
     PM.add(createVirtRegRewriter(/*ClearVirtRegs=*/true));
+    if (vr_mir_out) PM.add(new PyLLVMCaptureRASnapshotPass(&State, vr_mir_out));
     const PassInfo *SSC = PassRegistry::getPassRegistry()->getPassInfo(&StackSlotColoringID);
     if (SSC) PM.add(SSC->createPass());
   }
@@ -1661,6 +1670,7 @@ PyLLVMStatus runPipeline(const PyLLVMFunction *fn,
 
   if (State.needs_split_fallback && attempt + 1 < max_attempts) {
     if (ra_mir_out) pyllvm_free_mir_result(ra_mir_out);
+    if (vr_mir_out) pyllvm_free_mir_result(vr_mir_out);
     if (mir_out) pyllvm_free_mir_result(mir_out);
     continue;
   }
@@ -1833,6 +1843,32 @@ int pyllvm_run_pipeline_35_to_46_with_ra_snapshot(const PyLLVMFunction *fn,
   }
   return pyllvm::runPipeline(fn, pyllvm::RunMode::Pipeline35To46, nullptr,
                              nullptr, out, err_out, 0, ra_out);
+}
+
+int pyllvm_run_regalloc_with_snapshots(const PyLLVMFunction *fn,
+                                       PyLLVMMIRResult *ra_out,
+                                       PyLLVMMIRResult *vr_out,
+                                       PyLLVMMIRResult *out,
+                                       char **err_out) {
+  if (!ra_out || !vr_out || !out) {
+    pyllvm::setErr(err_out, "PyLLVMMIRResult output pointer is null");
+    return PYLLVM_ERR_INVALID_INPUT;
+  }
+  return pyllvm::runPipeline(fn, pyllvm::RunMode::RegAlloc, nullptr,
+                             nullptr, out, err_out, 0, ra_out, vr_out);
+}
+
+int pyllvm_run_pipeline_35_to_46_with_snapshots(const PyLLVMFunction *fn,
+                                                PyLLVMMIRResult *ra_out,
+                                                PyLLVMMIRResult *vr_out,
+                                                PyLLVMMIRResult *out,
+                                                char **err_out) {
+  if (!ra_out || !vr_out || !out) {
+    pyllvm::setErr(err_out, "PyLLVMMIRResult output pointer is null");
+    return PYLLVM_ERR_INVALID_INPUT;
+  }
+  return pyllvm::runPipeline(fn, pyllvm::RunMode::Pipeline35To46, nullptr,
+                             nullptr, out, err_out, 0, ra_out, vr_out);
 }
 
 void pyllvm_free_sched_result(PyLLVMSchedResult *res) {

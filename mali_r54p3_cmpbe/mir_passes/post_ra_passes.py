@@ -5002,6 +5002,7 @@ def run_ra_greedy(
     mir_text: str,
     *,
     pre_35_mir: Optional[str] = None,
+    min_next_vreg: Optional[int] = None,
 ) -> tuple[str, bool]:
     """`RAGreedy` (`0x281e560`): greedy register allocation + InlineSpiller (keeps vregs until VirtRegRewriter).
 
@@ -5027,12 +5028,17 @@ def run_ra_greedy(
             pre_35_mir is not None
             and os.environ.get("PYCMPBE_USE_PYLLVM_PIPELINE35", "1") != "0"
         ):
-            mf_ra, mf_out = run_pipeline_35_to_46_llvm15(
-                parse_mir(pre_35_mir), verify=verify, return_ra_snapshot=True
+            mf_pre35 = parse_mir(pre_35_mir)
+            if min_next_vreg is not None and min_next_vreg > mf_pre35.next_vreg:
+                mf_pre35.next_vreg = min_next_vreg
+            mf_ra, mf_vr, mf_ssc = run_pipeline_35_to_46_llvm15(
+                mf_pre35, verify=verify, return_vr_snapshot=True
             )
         else:
-            mf_ra, mf_out = run_regalloc_llvm15(
-                mf, verify=verify, return_ra_snapshot=True
+            if min_next_vreg is not None and min_next_vreg > mf.next_vreg:
+                mf.next_vreg = min_next_vreg
+            mf_ra, mf_vr, mf_ssc = run_regalloc_llvm15(
+                mf, verify=verify, return_vr_snapshot=True
             )
         if "TracksDebugUserValues" not in mf_ra.properties:
             mf_ra.properties = (
@@ -5041,7 +5047,7 @@ def run_ra_greedy(
                 else "TracksDebugUserValues"
             )
         ra_out = format_mir(mf_ra)
-        _RAGREEDY_STATE_CACHE[hash(ra_out)] = ("__PYLLVM_RA__", mf_out)
+        _RAGREEDY_STATE_CACHE[hash(ra_out)] = ("__PYLLVM_RA__", mf_vr, mf_ssc)
         return ra_out, True
     h_in = hash(mir_text)
     state = _run_greedy_ra_core(
@@ -5069,12 +5075,14 @@ def run_virt_reg_rewriter(mir_text: str) -> tuple[str, bool]:
     if "NoVRegs" in mf.properties:
         return mir_text, False
     state = _RAGREEDY_STATE_CACHE.pop(hash(mir_text), None)
-    if isinstance(state, tuple) and len(state) == 2 and state[0] == "__PYLLVM_RA__":
-        mf_pyllvm = state[1]
+    if isinstance(state, tuple) and len(state) == 3 and state[0] == "__PYLLVM_RA__":
+        mf_vr, mf_ssc = state[1], state[2]
         # VirtRegRewriter output does not yet have NoVRegs (added by StackSlotColoring).
-        props = [p.strip() for p in mf_pyllvm.properties.split(",") if p.strip() and p.strip() != "NoVRegs"]
-        mf_pyllvm.properties = ", ".join(props)
-        return format_mir(mf_pyllvm), True
+        props = [p.strip() for p in mf_vr.properties.split(",") if p.strip() and p.strip() != "NoVRegs"]
+        mf_vr.properties = ", ".join(props)
+        vr_out = format_mir(mf_vr)
+        _RAGREEDY_STATE_CACHE[hash(vr_out)] = ("__PYLLVM_SSC__", mf_ssc)
+        return vr_out, True
     if state is None:
         state = _run_greedy_ra_core(mf, run_phi_elim=False, run_sched=False)
     vreg_to_phys, spilled_vregs, reg_seqs, coalesced_reg_seqs, implicit_defs = state
@@ -5092,6 +5100,17 @@ def run_virt_reg_rewriter(mir_text: str) -> tuple[str, bool]:
 
 def run_stack_slot_coloring(mir_text: str) -> tuple[str, bool]:
     """`StackSlotColoring` (`0x28588f0`): finalize `NoVRegs` property and color non-overlapping spill slots."""
+    state = _RAGREEDY_STATE_CACHE.pop(hash(mir_text), None)
+    if isinstance(state, tuple) and len(state) == 2 and state[0] == "__PYLLVM_SSC__":
+        mf_ssc = state[1]
+        if "NoVRegs" not in mf_ssc.properties:
+            props = [p.strip() for p in mf_ssc.properties.split(",") if p.strip()]
+            if "TracksLiveness" in props:
+                props.insert(props.index("TracksLiveness") + 1, "NoVRegs")
+            else:
+                props.append("NoVRegs")
+            mf_ssc.properties = ", ".join(props)
+        return format_mir(mf_ssc), True
     mf = parse_mir(mir_text)
     if "NoVRegs" in mf.properties:
         return mir_text, False

@@ -103,6 +103,8 @@ class MachineInstr:
     uses: list[MachineOperand] = field(default_factory=list)
     flags: list[str] = field(default_factory=list)
     mem_operands: str = ""  # verbatim text after ' :: '
+    bundled_with_pred: bool = False
+    bundled_with_succ: bool = False
 
     def format(self, vreg_classes: Optional[dict[int, str]] = None) -> str:
         lhs = ""
@@ -146,7 +148,15 @@ class MachineBasicBlock:
         if self.liveins:
             lines.append(f"  liveins: {', '.join(self.liveins)}")
         for mi in self.instrs:
-            lines.append(mi.format(vreg_classes))
+            line = mi.format(vreg_classes)
+            if mi.bundled_with_pred:
+                lines.append("    internal " + line.lstrip())
+                if not mi.bundled_with_succ:
+                    lines.append("  }")
+            elif mi.bundled_with_succ:
+                lines.append(line + " {")
+            else:
+                lines.append(line)
         return lines
 
 
@@ -400,9 +410,23 @@ def parse_mir(mir_text: str) -> MachineFunction:
             cur_bb.liveins = [x.strip() for x in lis.split(",") if x.strip()]
             continue
 
-        # Instruction line
-        mem_ops = ""
+        # Bundle closing brace
+        if stripped == "}":
+            continue
+
+        # Instruction line (supporting LLVM MIR bundle syntax: `{` / `internal ...`)
+        bundled_with_pred = False
+        bundled_with_succ = False
         body = stripped
+        if body.startswith("internal "):
+            bundled_with_pred = True
+            body = body[len("internal "):].lstrip()
+            if cur_bb.instrs:
+                cur_bb.instrs[-1].bundled_with_succ = True
+        if body.endswith(" {"):
+            bundled_with_succ = True
+            body = body[:-2].rstrip()
+        mem_ops = ""
         if " :: " in body:
             body, mem_ops = body.split(" :: ", 1)
 
@@ -442,7 +466,15 @@ def parse_mir(mir_text: str) -> MachineFunction:
                 uses.append(op)
 
         cur_bb.instrs.append(
-            MachineInstr(opcode=opcode, defs=defs, uses=uses, flags=flags, mem_operands=mem_ops)
+            MachineInstr(
+                opcode=opcode,
+                defs=defs,
+                uses=uses,
+                flags=flags,
+                mem_operands=mem_ops,
+                bundled_with_pred=bundled_with_pred,
+                bundled_with_succ=bundled_with_succ,
+            )
         )
 
     mf.next_vreg = max_vreg + 1
