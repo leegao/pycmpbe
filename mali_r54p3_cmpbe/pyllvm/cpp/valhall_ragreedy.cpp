@@ -803,6 +803,20 @@ private:
     if (VirtReg.isSpillable() && Spiller_) {
       LiveRangeEdit LRE(&VirtReg, NewVRegs, *MF_, *LIS_, VRM_, this, &DeadRemats_);
       Spiller_->spill(LRE);
+      if (TraceSplit_) {
+        auto ParentHint = MRI_->getRegAllocationHint(VirtReg.reg());
+        std::fprintf(stderr, "[ValhallSpill] %%%u hint=(%u,%u) -> %zu children\n",
+                     VirtReg.reg().virtRegIndex(),
+                     ParentHint.first, ParentHint.second.id(), NewVRegs.size());
+        for (Register SR : NewVRegs) {
+          auto SH = MRI_->getRegAllocationHint(SR);
+          unsigned ssz = LIS_->hasInterval(SR) ? LIS_->getInterval(SR).getSize() : 0;
+          float sw = LIS_->hasInterval(SR) ? LIS_->getInterval(SR).weight() : 0.0f;
+          std::fprintf(stderr, "  spill_child %%%u size=%u w=%g hasPref=%d hint=(%u,%u)\n",
+                       SR.virtRegIndex(), ssz, sw, (int)VRM_->hasKnownPreference(SR),
+                       SH.first, SH.second.id());
+        }
+      }
       for (Register NewReg : LRE.regs()) {
         ensureVRegCapacity(NewReg);
         Stage_[NewReg.virtRegIndex()] = RS_Spill;
@@ -1351,6 +1365,18 @@ private:
               if (LRMap[i] == 0) BlockCompRegs.insert(LRE.get(i));
             }
             IsBlockLLVM15Split = DidSplit;
+            if (TraceSplit_) {
+              std::fprintf(stderr, "[ValhallSplit] %%%u block origSize=%u origLiveBlks=%u -> %u children\n",
+                           VirtReg.reg().virtRegIndex(), OrigSize, OrigLiveBlocks, LRE.size());
+              for (unsigned ci = 0; ci < LRE.size(); ++ci) {
+                Register CR = LRE.get(ci);
+                unsigned clb = LIS_->hasInterval(CR) ? StockSA_->countLiveBlocks(&LIS_->getInterval(CR)) : 0;
+                unsigned csz = LIS_->hasInterval(CR) ? LIS_->getInterval(CR).getSize() : 0;
+                unsigned clrm = (ci < LRMap.size()) ? LRMap[ci] : 999;
+                std::fprintf(stderr, "  child %%%u lrMap=%u size=%u liveBlks=%u\n",
+                             CR.virtRegIndex(), clrm, csz, clb);
+              }
+            }
           }
           const bool EnableInstrSplit =
               !(std::getenv("PYLLVM_INSTR_SPLIT") != nullptr &&
@@ -1376,6 +1402,18 @@ private:
                 if (LRMap[i] == 0) BlockCompRegs.insert(LRE.get(i));
               }
               IsBlockLLVM15Split = DidSplit;
+              if (TraceSplit_) {
+                std::fprintf(stderr, "[ValhallSplit] %%%u instr origSize=%u origLiveBlks=%u -> %u children\n",
+                             VirtReg.reg().virtRegIndex(), OrigSize, OrigLiveBlocks, LRE.size());
+                for (unsigned ci = 0; ci < LRE.size(); ++ci) {
+                  Register CR = LRE.get(ci);
+                  unsigned clb = LIS_->hasInterval(CR) ? StockSA_->countLiveBlocks(&LIS_->getInterval(CR)) : 0;
+                  unsigned csz = LIS_->hasInterval(CR) ? LIS_->getInterval(CR).getSize() : 0;
+                  unsigned clrm = (ci < LRMap.size()) ? LRMap[ci] : 999;
+                  std::fprintf(stderr, "  child %%%u lrMap=%u size=%u liveBlks=%u\n",
+                               CR.virtRegIndex(), clrm, csz, clb);
+                }
+              }
             }
           }
         } else if (SE_->splitSingleBlocks(LRE, BlockCompRegs,
