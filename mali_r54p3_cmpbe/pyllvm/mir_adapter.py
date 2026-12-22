@@ -619,6 +619,10 @@ _SPILL_OP_BYTES = {
     "LOAD_i64": 8, "STORE_i64": 8,
     "LOAD_i96": 12, "STORE_i96": 12,
     "LOAD_i128": 16, "STORE_i128": 16,
+    "PSEUDO_LOAD_i160": 20, "PSEUDO_STORE_i160": 20,
+    "PSEUDO_LOAD_i192": 24, "PSEUDO_STORE_i192": 24,
+    "PSEUDO_LOAD_i224": 28, "PSEUDO_STORE_i224": 28,
+    "PSEUDO_LOAD_i256": 32, "PSEUDO_STORE_i256": 32,
 }
 
 
@@ -631,8 +635,8 @@ def _synthesize_stack_mmo(
     """Reconstruct LLVM MIR MachineMemOperand text for spill/reload ops targeting %stack.K."""
     if stack_fi is None:
         return ""
-    is_store = bool(mem_flags & 2) or opcode.startswith("STORE_i")
-    is_load = bool(mem_flags & 1) or opcode.startswith("LOAD_i")
+    is_store = bool(mem_flags & 2) or opcode.startswith(("STORE_i", "PSEUDO_STORE_i"))
+    is_load = bool(mem_flags & 1) or opcode.startswith(("LOAD_i", "PSEUDO_LOAD_i"))
     if not (is_store or is_load):
         return ""
     fo = fo_by_fi.get(stack_fi)
@@ -642,7 +646,7 @@ def _synthesize_stack_mmo(
         # larger colored slot (%stack.K of size 16) while preserving the
         # original spill MMO size and alignment (16B->2, 32B->4, 64B->8, 96B/128B->16).
         size_bytes = op_bytes
-        align_bytes = 16 if op_bytes == 12 else op_bytes
+        align_bytes = 16 if op_bytes >= 12 else op_bytes
     else:
         size_bytes = fo.size if (fo is not None and fo.size > 0) else 0
         if size_bytes <= 0:

@@ -556,22 +556,32 @@ private:
     return MCRegister();
   }
 
-  /// LLVM 15 RegAllocEvictionAdvisor::canReassign (0x27ff7c0):
+  /// LLVM 15 RegAllocEvictionAdvisor::canReassign (libGLES_mali.so @ 0x27ff7c0):
   /// Returns true if VirtReg has a free physical register other than PrevReg
-  /// in its Pass-1 allocation order.
+  /// in its Pass-1 allocation order. Matches 0x27ff8d0..0x27ff954 verbatim:
+  /// checks main-range interference per regunit via LiveIntervalUnion::Query
+  /// (not subrange-aware LiveRegMatrix::checkInterference).
   bool canReassign(const LiveInterval &VirtReg, MCRegister PrevReg) const {
+    auto isPhysRegFreeMainRange = [&](MCPhysReg R) -> bool {
+      for (MCRegUnitIterator Units(R, VTRI_); Units.isValid(); ++Units) {
+        if (Matrix_->query(VirtReg, *Units).checkInterference()) {
+          return false;
+        }
+      }
+      return true;
+    };
     ValhallAllocationOrder AO =
         buildAllocationOrder(VirtReg.reg(), /*UseDynamicOrder=*/true);
     for (MCPhysReg H : AO.Hints) {
       if (MCRegister(H) == PrevReg) continue;
-      if (Matrix_->checkInterference(VirtReg, H) == LiveRegMatrix::IK_Free) {
+      if (isPhysRegFreeMainRange(H)) {
         return true;
       }
     }
     for (MCPhysReg R : AO.Order) {
       if (AO.isHint(R)) continue;
       if (MCRegister(R) == PrevReg) continue;
-      if (Matrix_->checkInterference(VirtReg, R) == LiveRegMatrix::IK_Free) {
+      if (isPhysRegFreeMainRange(R)) {
         return true;
       }
     }
@@ -652,9 +662,14 @@ private:
           // have a candidate (!MaxCost.isMax()), do not let a local VirtReg
           // evict another local Intf unless Intf can be freely reassigned.
           if (IsLocal && !MaxCost.isMax() &&
-              LIS_->intervalIsInOneMBB(*Intf) &&
-              !canReassign(*Intf, PhysReg)) {
-            return false;
+              LIS_->intervalIsInOneMBB(*Intf)) {
+            bool CanR = canReassign(*Intf, PhysReg);
+            if (TraceRA_ >= 2) {
+              std::fprintf(stderr, "    [local-reassign] %%%u -> %s intf=%%%u canReassign=%d\n",
+                           VirtReg.reg().virtRegIndex(), VTRI_->getName(PhysReg),
+                           Intf->reg().virtRegIndex(), (int)CanR);
+            }
+            if (!CanR) return false;
           }
         }
       }
@@ -1288,6 +1303,18 @@ private:
         }
         IsLocalLLVM15Split = DidSplit;
         MarkInnerSplit2 = Plan.MarkInnerSplit2;
+        if (TraceSplit_ && DidSplit) {
+          ArrayRef<SlotIndex> LS = SA_->getLocalUseSlots();
+          std::fprintf(stderr, "[ValhallSplit] %%%u local phys=%s before=%u after=%u nslots=%zu markSplit2=%d -> %u children\n",
+                       VirtReg.reg().virtRegIndex(), VTRI_->getName(Plan.PhysReg),
+                       Plan.BestBefore, Plan.BestAfter, LS.size(),
+                       (int)Plan.MarkInnerSplit2, LRE.size());
+          for (size_t si = 0; si < LS.size(); ++si) {
+            std::fprintf(stderr, "  slot[%zu]=%ld", si,
+                         (long)Indexes_->getZeroIndex().distance(LS[si]));
+          }
+          std::fprintf(stderr, "\n");
+        }
       }
     } else {
       // Faithful LLVM 15 RAGreedy::tryRegionSplit using libLLVM-15 EdgeBundles

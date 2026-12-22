@@ -829,27 +829,40 @@ bool ValhallSplitAnalysis::findBestLocalSplitLLVM15(
   unsigned BestAfter = 0;
   MCRegister BestPhys;
 
-  const SlotIndex FirstSlot = LocalUseSlots_[0].getBaseIndex();
-  const SlotIndex LastSlot = LocalUseSlots_[NumGaps].getDeadSlot();
+  // Mirror libGLES_mali.so RAGreedy::tryLocalSplit (0x2803028..0x2803048):
+  // FirstSlot = LiveIn ? Uses[0].getBaseIndex() : Uses[0]
+  // LastSlot  = LiveOut ? Uses[NumGaps].getDeadSlot() : Uses[NumGaps]
+  const SlotIndex FirstSlot =
+      LocalLiveIn_ ? LocalUseSlots_[0].getBaseIndex() : LocalUseSlots_[0];
+  const SlotIndex LastSlot =
+      LocalLiveOut_ ? LocalUseSlots_[NumGaps].getDeadSlot() : LocalUseSlots_[NumGaps];
 
+  struct UnitSeg {
+    SlotIndex Start;
+    SlotIndex End;
+    float Weight;
+  };
+  SmallVector<UnitSeg, 32> UnitSegs;
+
+  const char *tsplit_env = std::getenv("PYLLVM_TRACE_SPLIT");
+  const bool TraceLocalDetail = (tsplit_env != nullptr && tsplit_env[0] >= '2');
   SmallVector<float, 32> GapWeight;
   for (MCPhysReg Cand : Order) {
     GapWeight.assign(NumGaps, 0.0f);
     MCRegister PhysReg(Cand);
 
     for (MCRegUnitIterator Units(PhysReg, &TRI_); Units.isValid(); ++Units) {
-      // 1. Assigned virtual register interference from LiveRegMatrix (subrange-aware).
+      // 1. Assigned virtual register interference from LiveRegMatrix, walked in
+      //    sorted LiveIntervalUnion segment order with a monotonic Gap cursor
+      //    matching libGLES_mali.so RAGreedy::tryLocalSplit (0x2803178..0x28032a4).
       LiveIntervalUnion::Query &Q = Matrix_.query(*CurLI_, *Units);
+      UnitSegs.clear();
       for (const LiveInterval *Intf : Q.interferingVRegs(~0u)) {
         const float W = Intf->weight();
-        auto applySeg = [&](const LiveRange::Segment &Seg) {
+        auto collectSeg = [&](const LiveRange::Segment &Seg) {
           if (Seg.end <= FirstSlot) return;
-          if (Seg.start > LastSlot) return;
-          for (unsigned g = 0; g < NumGaps; ++g) {
-            if (LocalUseSlots_[g + 1].getDeadSlot() < Seg.start) continue;
-            if (LocalUseSlots_[g].getBaseIndex() >= Seg.end) break;
-            if (W > GapWeight[g]) GapWeight[g] = W;
-          }
+          if (Seg.start >= LastSlot) return;
+          UnitSegs.push_back({Seg.start, Seg.end, W});
         };
         if (Intf->hasSubRanges() && VRM_.hasPhys(Intf->reg())) {
           MCRegister AssignedPhys = VRM_.getPhys(Intf->reg());
@@ -863,28 +876,51 @@ bool ValhallSplitAnalysis::findBestLocalSplitLLVM15(
           if (UnitMask.any()) {
             for (const LiveInterval::SubRange &SR : Intf->subranges()) {
               if ((SR.LaneMask & UnitMask).any()) {
-                for (const LiveRange::Segment &Seg : SR) applySeg(Seg);
+                for (const LiveRange::Segment &Seg : SR) collectSeg(Seg);
               }
             }
             continue;
           }
         }
         for (const LiveRange::Segment &Seg : *Intf) {
-          if (Seg.start > LastSlot) break;
-          applySeg(Seg);
+          if (Seg.start >= LastSlot) break;
+          collectSeg(Seg);
+        }
+      }
+      if (!UnitSegs.empty()) {
+        std::sort(UnitSegs.begin(), UnitSegs.end(),
+                  [](const UnitSeg &A, const UnitSeg &B) {
+                    return A.Start < B.Start;
+                  });
+        unsigned Gap = 0;
+        for (const UnitSeg &S : UnitSegs) {
+          if (S.Start >= LastSlot) break;
+          while (LocalUseSlots_[Gap + 1].getDeadSlot() < S.Start) {
+            if (++Gap == NumGaps) break;
+          }
+          if (Gap == NumGaps) break;
+          do {
+            if (S.Weight > GapWeight[Gap]) GapWeight[Gap] = S.Weight;
+          } while (++Gap < NumGaps && LocalUseSlots_[Gap].getBaseIndex() < S.End);
+          --Gap;
         }
       }
 
-      // 2. Fixed physical register unit interference.
+      // 2. Fixed physical register unit interference (monotonic Gap cursor,
+      //    matching libGLES_mali.so 0x28033a0..0x280348c).
       const LiveRange &UnitLR = LIS_.getRegUnit(*Units);
+      unsigned FGap = 0;
       for (const LiveRange::Segment &Seg : UnitLR) {
         if (Seg.end <= FirstSlot) continue;
-        if (Seg.start > LastSlot) break;
-        for (unsigned g = 0; g < NumGaps; ++g) {
-          if (LocalUseSlots_[g + 1].getDeadSlot() < Seg.start) continue;
-          if (LocalUseSlots_[g].getBaseIndex() >= Seg.end) break;
-          GapWeight[g] = HUGE_VALF;
+        if (Seg.start >= LastSlot) break;
+        while (LocalUseSlots_[FGap + 1].getDeadSlot() < Seg.start) {
+          if (++FGap == NumGaps) break;
         }
+        if (FGap == NumGaps) break;
+        do {
+          GapWeight[FGap] = HUGE_VALF;
+        } while (++FGap < NumGaps && LocalUseSlots_[FGap].getBaseIndex() < Seg.end);
+        --FGap;
       }
     }
 
@@ -920,6 +956,15 @@ bool ValhallSplitAnalysis::findBestLocalSplitLLVM15(
         if (MaxWeight <= Weight * Hysteresis) {
           const float Diff = Weight - MaxWeight;
           if (Diff > BestDiff) {
+            if (TraceLocalDetail) {
+              std::fprintf(stderr, "  [local-cand] %%%u phys=%s [%u..%u] dist=%ld W=%.8f maxW=%.8f diff=%.8f prevBest=%.8f gaps=[",
+                           CurLI_->reg().virtRegIndex(), TRI_.getName(PhysReg), a, b, (long)Dist,
+                           Weight, MaxWeight, Diff, BestDiff);
+              for (unsigned gi = 0; gi < NumGaps; ++gi) {
+                std::fprintf(stderr, "%s%.6f", gi ? "," : "", GapWeight[gi]);
+              }
+              std::fprintf(stderr, "]\n");
+            }
             BestDiff = Diff * Hysteresis;
             BestBefore = a;
             BestAfter = b;

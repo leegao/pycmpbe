@@ -2165,3 +2165,50 @@ class TestV174TryInstructionSplit(unittest.TestCase):
         self.assertIn("llvm::SplitEditor::SM_Speed", ra)
         self.assertIn("StockSE_->reset(LRE, BlockSM);", ra)
         self.assertIn("StockSE_->splitSingleBlock(BI);", ra)
+
+
+class TestCheckpointV181(unittest.TestCase):
+    """Checkpoint v181: wide spill opcodes, monotonic tryLocalSplit cursor, and canReassign."""
+
+    def test_wide_pseudo_spill_opcodes_and_mmo_alignment(self):
+        """MIR adapter maps PSEUDO_LOAD/STORE_i{160,192,224,256} with 16-byte MMO align."""
+        from mali_r54p3_cmpbe.pyllvm.mir_adapter import _SPILL_OP_BYTES
+
+        expected = {
+            "PSEUDO_LOAD_i160": 20, "PSEUDO_STORE_i160": 20,
+            "PSEUDO_LOAD_i192": 24, "PSEUDO_STORE_i192": 24,
+            "PSEUDO_LOAD_i224": 28, "PSEUDO_STORE_i224": 28,
+            "PSEUDO_LOAD_i256": 32, "PSEUDO_STORE_i256": 32,
+        }
+        for op, nbytes in expected.items():
+            self.assertEqual(_SPILL_OP_BYTES.get(op), nbytes, f"Missing/wrong width for {op}")
+
+    def test_d7da6b6c_exact_ra_trace_and_no_split_divergence(self):
+        """d7da6b6c achieves EXACT_RA_TRACE (780/780) after monotonic tryLocalSplit Gap cursor."""
+        from pathlib import Path
+        import subprocess, sys
+
+        spv = Path("shaders/sweep-200/d7da6b6ccece3ef064df158f9df54f4f93a33ed2c81728dcdd6ada26427db4b1.spv")
+        if not spv.exists():
+            self.skipTest("d7da6b6c shader not present")
+        res = subprocess.run(
+            [sys.executable, "-m", "mali_r54p3_cmpbe.tools.ra_trace_diff", "--spirv", str(spv)],
+            capture_output=True, text=True, timeout=120,
+        )
+        out = res.stdout + res.stderr
+        self.assertIn("EXACT_RA_TRACE", out, f"Expected EXACT_RA_TRACE for d7da6b6c:\n{out[-800:]}")
+
+    def test_f6cdc7a7_exact_ra_trace_can_reassign_main_range(self):
+        """f6cdc7a7 achieves EXACT_RA_TRACE (1484/1484) after main-range canReassign parity."""
+        from pathlib import Path
+        import subprocess, sys
+
+        spv = Path("shaders/sweep-200/f6cdc7a73ce0060468aff709c169e57c9dc8b1808c92afcea01048d2f04c09e4.spv")
+        if not spv.exists():
+            self.skipTest("f6cdc7a7 shader not present")
+        res = subprocess.run(
+            [sys.executable, "-m", "mali_r54p3_cmpbe.tools.ra_trace_diff", "--spirv", str(spv)],
+            capture_output=True, text=True, timeout=180,
+        )
+        out = res.stdout + res.stderr
+        self.assertIn("EXACT_RA_TRACE", out, f"Expected EXACT_RA_TRACE for f6cdc7a7:\n{out[-800:]}")

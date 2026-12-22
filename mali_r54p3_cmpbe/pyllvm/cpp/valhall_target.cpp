@@ -1171,10 +1171,10 @@ ValhallInstrInfo::registerOpcodes(const PyLLVMOpcodeDesc *descs,
       {8,  "LOAD_i64",  "STORE_i64"},
       {12, "LOAD_i96",  "STORE_i96"},
       {16, "LOAD_i128", "STORE_i128"},
-      {20, "LOAD_i160", "STORE_i160"},
-      {24, "LOAD_i192", "STORE_i192"},
-      {28, "LOAD_i224", "STORE_i224"},
-      {32, "LOAD_i256", "STORE_i256"},
+      {20, "PSEUDO_LOAD_i160", "PSEUDO_STORE_i160"},
+      {24, "PSEUDO_LOAD_i192", "PSEUDO_STORE_i192"},
+      {28, "PSEUDO_LOAD_i224", "PSEUDO_STORE_i224"},
+      {32, "PSEUDO_LOAD_i256", "PSEUDO_STORE_i256"},
   };
   auto ensureSpillOp = [&](const char *opname, bool is_load) -> unsigned {
     auto it = name_to_op.find(opname);
