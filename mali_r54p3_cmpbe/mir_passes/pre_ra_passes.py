@@ -3925,7 +3925,56 @@ def run_valhall_propagate_input_modifiers(mir_text: str) -> tuple[str, bool]:
                     if not (mi.opcode == "FABS_f32" and mi.defs and mi.defs[0].vreg in eligible_fabs and post_uses.get(mi.defs[0].vreg, 0) == 0)
                 ]
 
-    # Fold AND_i32(REG_SEQUENCE(lo:gp16regs, halfreg_0, IMPLICIT_DEF, halfreg_1), rhs) -> AND_XHX_i32
+    # Fold single-use F16_TO_F32_XH %src:gp16loregs, 0, 0 into FMUL_f32 -> FMUL_XHX_f32 / FMUL_XXH_f32.
+    f16_to_f32_defs: dict[int, MachineOperand] = {}
+    for bb in mf.blocks:
+        for mi in bb.instrs:
+            if (
+                mi.opcode == "F16_TO_F32_XH"
+                and len(mi.defs) == 1
+                and mi.defs[0].vreg is not None
+                and len(mi.uses) == 3
+                and mi.uses[0].kind == "vreg"
+                and mi.uses[0].vreg is not None
+                and mi.uses[1].kind == "imm" and mi.uses[1].imm == 0
+                and mi.uses[2].kind == "imm" and mi.uses[2].imm == 0
+            ):
+                f16_to_f32_defs[mi.defs[0].vreg] = mi.uses[0]
+    if f16_to_f32_defs:
+        f16_uses = _vreg_use_counts(mf)
+        f16_folded = False
+        for bb in mf.blocks:
+            for mi in bb.instrs:
+                if mi.opcode == "FMUL_f32" and len(mi.uses) == 5:
+                    if (
+                        mi.uses[0].kind == "vreg"
+                        and mi.uses[0].vreg in f16_to_f32_defs
+                        and f16_uses.get(mi.uses[0].vreg, 0) == 1
+                        and mi.uses[1].kind == "imm" and mi.uses[1].imm == 0
+                    ):
+                        mi.opcode = "FMUL_XHX_f32"
+                        mi.uses[0] = f16_to_f32_defs[mi.uses[0].vreg].clone()
+                        f16_folded = True
+                        changed = True
+                    elif (
+                        mi.uses[2].kind == "vreg"
+                        and mi.uses[2].vreg in f16_to_f32_defs
+                        and f16_uses.get(mi.uses[2].vreg, 0) == 1
+                        and mi.uses[3].kind == "imm" and mi.uses[3].imm == 0
+                    ):
+                        mi.opcode = "FMUL_XXH_f32"
+                        mi.uses[2] = f16_to_f32_defs[mi.uses[2].vreg].clone()
+                        f16_folded = True
+                        changed = True
+        if f16_folded:
+            post_uses = _vreg_use_counts(mf)
+            for bb in mf.blocks:
+                bb.instrs = [
+                    mi for mi in bb.instrs
+                    if not (mi.opcode == "F16_TO_F32_XH" and mi.defs and mi.defs[0].vreg in f16_to_f32_defs and post_uses.get(mi.defs[0].vreg, 0) == 0)
+                ]
+
+        # Fold AND_i32(REG_SEQUENCE(lo:gp16regs, halfreg_0, IMPLICIT_DEF, halfreg_1), rhs) -> AND_XHX_i32
     imp_defs: set[int] = {
         mi.defs[0].vreg
         for bb in mf.blocks
@@ -4352,11 +4401,12 @@ def _get_total_bits_from_tex_users(
 def _is_varying_barrier_op(opcode: str) -> bool:
     """Return True for barrier ops that partition varying barrier epochs in `ValhallUpdateMode` (`0x1fc6310`).
 
-    Matches base opcodes 8 (ATEST), 0x28 (BLEND), 0x107 (ZS_EMIT), and 0xfa/0xfb (DISCARD).
+    Matches 0x1fc64ec..0x1fc6530: direct opcodes 0xfa/0xfb (PSEUDO_ATEST) and base opcodes
+    0x8 (ATEST), 0x28 (DISCARD), and 0x107 (ZS_EMIT). BLEND_* is not a barrier epoch.
     """
     return (
         opcode.startswith("ATEST")
-        or opcode.startswith("BLEND")
+        or opcode.startswith("PSEUDO_ATEST")
         or opcode.startswith("DISCARD")
         or opcode.startswith("ZS_EMIT")
     )
@@ -4852,11 +4902,6 @@ def run_valhall_global_const_prop(mir_text: str) -> tuple[str, bool]:
         for mi in bb.instrs:
             if mi.opcode in ("REG_SEQUENCE", "PHI") or mi.opcode.startswith(("ST_", "STORE_", "BLEND_", "ATEST_")):
                 continue
-            if mi.opcode == "CSEL_f32" and any(
-                idx < len(mi.uses) and mi.uses[idx].kind == "imm" and mi.uses[idx].imm not in (None, 0)
-                for idx in (0, 2, 4, 6)
-            ):
-                continue
             csel_inline_imms = (
                 len({mi.uses[idx].imm for idx in (0, 2, 4, 6) if idx < len(mi.uses) and mi.uses[idx].kind == "imm"})
                 if mi.opcode.startswith("CSEL_") else 0
@@ -5299,11 +5344,6 @@ def run_valhall_global_const_prop(mir_text: str) -> tuple[str, bool]:
         for bb in mf.blocks:
             for mi in bb.instrs:
                 if mi.opcode in ("REG_SEQUENCE", "PHI") or mi.opcode.startswith(("ST_", "STORE_", "BLEND_", "ATEST_")):
-                    continue
-                if mi.opcode == "CSEL_f32" and any(
-                    idx < len(mi.uses) and mi.uses[idx].kind == "imm" and mi.uses[idx].imm not in (None, 0)
-                    for idx in (0, 2, 4, 6)
-                ):
                     continue
                 if mi.opcode.startswith("CSEL_") and len({
                     mi.uses[idx].imm for idx in (0, 2, 4, 6) if idx < len(mi.uses) and mi.uses[idx].kind == "imm"

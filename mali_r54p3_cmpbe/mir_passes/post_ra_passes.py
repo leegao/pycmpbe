@@ -617,24 +617,27 @@ def run_valhall_break_live_range(mir_text: str) -> tuple[str, bool]:
 
 
 _IMM_SEQ_OPCODE: dict[str, str] = {
-    "gp64regs": "IMM_SEQUENCE_i64",
     "gp96regs": "IMM_SEQUENCE_i96",
     "gp128regs": "IMM_SEQUENCE_i128",
-    "gp160regs": "IMM_SEQUENCE_i160",
 }
 
 
 def run_valhall_create_imm_sequence(mir_text: str) -> tuple[str, bool]:
-    """ValhallCreateImmSequence: fold all-immediate REG_SEQUENCE into IMM_SEQUENCE_i*."""
+    """ValhallCreateImmSequence (`0x1e62af0`): fold cross-MBB-used all-immediate REG_SEQUENCE into IMM_SEQUENCE_i96/i128."""
     mf = parse_mir(mir_text)
     if "NoVRegs" in mf.properties:
         return mir_text, False
 
-    # Map vreg -> (imm_value, defining_bb) for plain MOV_IMM_i32 <imm>, 0, 0.
+    # Map vreg -> imm_value for plain MOV_IMM_i32 <imm>, 0, 0, and record
+    # which MBBs use each vreg (0x1e62c0c..0x1e62e10).
     imm_defs: dict[int, int] = {}
-    imm_def_bb: dict[int, MachineBasicBlock] = {}
+    vreg_use_bbs: dict[int, set[int]] = {}
     for bb in mf.blocks:
+        bb_id = id(bb)
         for mi in bb.instrs:
+            for u in mi.uses:
+                if u.kind == "vreg" and u.vreg is not None:
+                    vreg_use_bbs.setdefault(u.vreg, set()).add(bb_id)
             if (
                 mi.opcode == "MOV_IMM_i32"
                 and len(mi.defs) == 1
@@ -649,29 +652,29 @@ def run_valhall_create_imm_sequence(mir_text: str) -> tuple[str, bool]:
                 and mi.uses[2].imm == 0
             ):
                 imm_defs[mi.defs[0].vreg] = mi.uses[0].imm
-                imm_def_bb[mi.defs[0].vreg] = bb
 
     if not imm_defs:
         return mir_text, False
 
-    total_uses = _count_vreg_uses(mf)
     changed = False
     for bb in mf.blocks:
+        bb_id = id(bb)
         for mi in bb.instrs:
             if mi.opcode != "REG_SEQUENCE" or len(mi.defs) != 1:
                 continue
             def_op = mi.defs[0]
             if def_op.kind != "vreg" or def_op.vreg is None:
                 continue
+            # 0x1e62c30..0x1e62e10: skip if REG_SEQUENCE's def is used exclusively in the same MBB.
+            use_bbs = vreg_use_bbs.get(def_op.vreg)
+            if use_bbs and use_bbs == {bb_id}:
+                continue
+            # 0x1e62e54..0x1e62e8c: only 96-bit (gp96regs) and 128-bit (gp128regs) REG_SEQUENCE.
             rc = mf.vreg_classes.get(def_op.vreg, def_op.reg_class)
             imm_op = _IMM_SEQ_OPCODE.get(rc)
             if imm_op is None or len(mi.uses) < 4 or (len(mi.uses) % 2) != 0:
                 continue
-            # Check that every (src, subreg) pair is a plain vreg defined by MOV_IMM_i32
-            # whose uses occur exclusively inside this REG_SEQUENCE (so folding eliminates
-            # every source MOV_IMM_i32 without duplicating immediates).
             imm_vals: list[int] = []
-            local_counts: dict[int, int] = {}
             all_imm = True
             for i in range(0, len(mi.uses), 2):
                 src = mi.uses[i]
@@ -682,17 +685,10 @@ def run_valhall_create_imm_sequence(mir_text: str) -> tuple[str, bool]:
                     and src.vreg in imm_defs
                 ):
                     imm_vals.append(imm_defs[src.vreg])
-                    local_counts[src.vreg] = local_counts.get(src.vreg, 0) + 1
                 else:
                     all_imm = False
                     break
             if not all_imm:
-                continue
-            if any(total_uses.get(v, 0) != cnt for v, cnt in local_counts.items()):
-                continue
-            # Only fold when at least one source MOV_IMM_i32 comes from another MBB
-            # (eliminating cross-block constant live ranges).
-            if not any(imm_def_bb[v] is not bb for v in local_counts):
                 continue
             mi.opcode = imm_op
             for idx_pair, val in enumerate(imm_vals):

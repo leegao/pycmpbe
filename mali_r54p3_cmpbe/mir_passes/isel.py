@@ -656,18 +656,18 @@ class ValhallDAGToDAGISel:
         """
         if not ll_val.startswith("%"):
             return False
-        if ll_val in self.val_vreg or ll_val in self.exported_vregs:
-            return False
-        if self.val_bb.get(ll_val, -1) != self.cur_bb_idx:
+        if self.val_bb.get(ll_val, self.cur_bb_idx) != self.cur_bb_idx:
             return False
         inst = self.fn.inst_by_lhs.get(ll_val)
         if inst is None:
             return False
         if inst.opcode == "fneg":
             return bool(re.match(r"^fneg\s+(?:(?:" + "|".join(_LL_FLAGS) + r")\s+)*float\s+(%\d+)$", inst.raw_rhs))
+        if ll_val in self.val_vreg or ll_val in self.exported_vregs:
+            return False
         if depth > 6:
             return False
-        if self.use_counts.get(ll_val, 0) != 1:
+        if self.use_counts.get(ll_val, 0) != 1 and not (depth == 0 and self._all_users_negate(ll_val)):
             return False
         if inst.opcode == "fmul":
             mm = re.match(r"^fmul\s+(?:(?:" + "|".join(_LL_FLAGS) + r")\s+)*float\s+([^,]+),\s+(.+)$", inst.raw_rhs)
@@ -688,7 +688,7 @@ class ValhallDAGToDAGISel:
                 def _is_neutral_fsub(v_ll: str) -> bool:
                     if not v_ll.startswith("%") or v_ll in self.val_vreg or v_ll in self.exported_vregs:
                         return False
-                    if self.val_bb.get(v_ll, -1) != self.cur_bb_idx or self.use_counts.get(v_ll, 0) != 1:
+                    if self.val_bb.get(v_ll, self.cur_bb_idx) != self.cur_bb_idx or self.use_counts.get(v_ll, 0) != 1:
                         return False
                     vi = self.fn.inst_by_lhs.get(v_ll)
                     if vi is None or vi.opcode != "fsub" or "nsz" not in vi.flags:
@@ -778,11 +778,23 @@ class ValhallDAGToDAGISel:
             _, x1 = _strip_type_prefix(args[1])
             _, x2 = _strip_type_prefix(args[2])
             x0_i = self.fn.inst_by_lhs.get(x0) if x0.startswith("%") else None
+            def _emit_neg_fp_lit(lit: str) -> int:
+                nc = (_float_to_u32(lit) ^ 0x80000000) & 0xFFFFFFFF
+                return self._emit_mov_imm32(mbb, nc - 0x100000000 if nc >= 0x80000000 else nc, is_fp=True)
             if self._can_cheaply_negate_f32(x0, depth + 1) or (x0_i is not None and x0_i.opcode == "fsub" and "nsz" in x0_i.flags and self.use_counts.get(x0, 0) == 1 and not self._can_cheaply_negate_f32(x1, depth + 1)):
                 v0 = self._lower_negated_f32(mbb, x0, depth + 1)
                 v1 = self._lower_val(mbb, x1) if x1.startswith("%") else self._emit_mov_imm32(mbb, _float_to_u32(x1), is_fp=True)
-            else:
+            elif self._can_cheaply_negate_f32(x1, depth + 1):
                 v0 = self._lower_val(mbb, x0) if x0.startswith("%") else self._emit_mov_imm32(mbb, _float_to_u32(x0), is_fp=True)
+                v1 = self._lower_negated_f32(mbb, x1, depth + 1)
+            elif not x1.startswith("%"):
+                v0 = self._lower_val(mbb, x0) if x0.startswith("%") else self._emit_mov_imm32(mbb, _float_to_u32(x0), is_fp=True)
+                v1 = _emit_neg_fp_lit(x1)
+            elif not x0.startswith("%"):
+                v0 = _emit_neg_fp_lit(x0)
+                v1 = self._lower_val(mbb, x1)
+            else:
+                v0 = self._lower_val(mbb, x0)
                 v1 = self._lower_negated_f32(mbb, x1, depth + 1)
             v2 = self._lower_negated_f32(mbb, x2, depth + 1)
             v_out = self.mf.new_vreg("gpregs")
@@ -2069,27 +2081,35 @@ class ValhallDAGToDAGISel:
                 def _neg_fp_literal(lit: str) -> str:
                     u = (_float_to_u32(lit) ^ 0x80000000) & 0xFFFFFFFF
                     return f"__u32_fp__:{u}"
+                neg_a0_expr = False
+                neg_a1_expr = False
                 if (
                     a0.startswith("%") and not a1.startswith("%")
-                    and a0 not in self.val_vreg and a0 not in self.exported_vregs
-                    and self.val_bb.get(a0, -1) == self.cur_bb_idx
                     and self.use_counts.get(a0, 0) == 1
-                    and a0_i and a0_i.opcode == "fneg"
+                    and self._can_cheaply_negate_f32(a0)
                 ):
-                    mn0 = re.match(r"^fneg\s+(?:(?:" + "|".join(_LL_FLAGS) + r")\s+)*float\s+(%\d+)$", a0_i.raw_rhs)
-                    if mn0:
-                        a0 = mn0.group(1)
+                    if a0_i and a0_i.opcode == "fneg":
+                        if a0 not in self.val_vreg and a0 not in self.exported_vregs:
+                            mn0 = re.match(r"^fneg\s+(?:(?:" + "|".join(_LL_FLAGS) + r")\s+)*float\s+(%\d+)$", a0_i.raw_rhs)
+                            if mn0:
+                                a0 = mn0.group(1)
+                                a1 = _neg_fp_literal(a1)
+                    elif sum(bi.raw_rhs.count(a1) for bi in self.fn.blocks[self.cur_bb_idx].insts) <= 1:
+                        neg_a0_expr = True
                         a1 = _neg_fp_literal(a1)
                 elif (
                     a1.startswith("%") and not a0.startswith("%")
-                    and a1 not in self.val_vreg and a1 not in self.exported_vregs
-                    and self.val_bb.get(a1, -1) == self.cur_bb_idx
                     and self.use_counts.get(a1, 0) == 1
-                    and a1_i and a1_i.opcode == "fneg"
+                    and self._can_cheaply_negate_f32(a1)
                 ):
-                    mn1 = re.match(r"^fneg\s+(?:(?:" + "|".join(_LL_FLAGS) + r")\s+)*float\s+(%\d+)$", a1_i.raw_rhs)
-                    if mn1:
-                        a1 = mn1.group(1)
+                    if a1_i and a1_i.opcode == "fneg":
+                        if a1 not in self.val_vreg and a1 not in self.exported_vregs:
+                            mn1 = re.match(r"^fneg\s+(?:(?:" + "|".join(_LL_FLAGS) + r")\s+)*float\s+(%\d+)$", a1_i.raw_rhs)
+                            if mn1:
+                                a1 = mn1.group(1)
+                                a0 = _neg_fp_literal(a0)
+                    elif sum(bi.raw_rhs.count(a0) for bi in self.fn.blocks[self.cur_bb_idx].insts) <= 1:
+                        neg_a1_expr = True
                         a0 = _neg_fp_literal(a0)
                 def _emit_fp_arg(arg_s: str) -> int:
                     if arg_s.startswith("__u32_fp__:"):
@@ -2100,7 +2120,15 @@ class ValhallDAGToDAGISel:
                         return self._lower_val(mbb, arg_s)
                     return self._emit_mov_imm32(mbb, _float_to_u32(arg_s), is_fp=True)
                 a2_i = self.fn.inst_by_lhs.get(a2)
-                if a2_i and a2_i.opcode == "call" and a2_i.intrinsic == "llvm.bifrost.allocate.fau.f32":
+                if neg_a0_expr:
+                    v0 = self._lower_negated_f32(mbb, a0)
+                    v2 = _emit_fp_arg(a2)
+                    v1 = _emit_fp_arg(a1)
+                elif neg_a1_expr:
+                    v1 = self._lower_negated_f32(mbb, a1)
+                    v2 = _emit_fp_arg(a2)
+                    v0 = _emit_fp_arg(a0)
+                elif a2_i and a2_i.opcode == "call" and a2_i.intrinsic == "llvm.bifrost.allocate.fau.f32":
                     v0 = self._lower_val(mbb, a0) if a0.startswith("%") else self._emit_mov_imm32(mbb, _float_to_u32(a0), is_fp=True)
                     v2 = self._lower_val(mbb, a2)
                     v1 = self._lower_val(mbb, a1) if a1.startswith("%") else self._emit_mov_imm32(mbb, _float_to_u32(a1), is_fp=True)
@@ -2406,7 +2434,7 @@ class ValhallDAGToDAGISel:
                             e0_v = self._lower_val(mbb, e0_s)
                             u_v = self._lower_val(mbb, u_s)
                             c_ops = [u_v, e0_v, v_v, e1_v]
-                        elif fl_val == 75198720:
+                        elif fl_val in (75198720, 74150144):
                             e1_v = self._lower_val(mbb, e1_s)
                             e0_v = self._lower_val(mbb, e0_s)
                             v_v = self._lower_val(mbb, v_s)
@@ -2463,6 +2491,7 @@ class ValhallDAGToDAGISel:
                         72052992: ("TEX_SINGLE_NOCONV_i128_i160", "gp128regs", -6628233474320578554),
                         73953536: ("TEX_SINGLE_NOCONV_i128_i64", "gp128regs", 88093280259 if (self._is_fragment_shader() and not needs_helpers) else 172056578),
                         74084608: ("TEX_SINGLE_NOCONV_i128_i96", "gp128regs", 88054784515 if needs_helpers else 45084049721348),
+                        74150144: ("TEX_SINGLE_NOCONV_i128_i128", "gp128regs", 45084040060932),
                         73941248: ("TEX_GRADIENT_NOCONV_i64_i128", "gp64regs", 45102133239812),
                         73945344: ("TEX_GRADIENT_CONV_i64_i64", "gp64regs", tex_grad_i64_mod),
                         70807808: ("TEX_SINGLE_NOCONV_i128_i128", "gp128regs", 45113040750596),
@@ -2694,9 +2723,10 @@ class ValhallDAGToDAGISel:
                 return v_out
 
         if op == "ashr":
-            m = re.match(r"^ashr\s+(?:exact\s+)?i32\s+([^,]+),\s+(.+)$", inst.raw_rhs)
+            m = re.match(r"^ashr\s+(exact\s+)?i32\s+([^,]+),\s+(.+)$", inst.raw_rhs)
             if m:
-                a_s, b_s = m.group(1).strip(), m.group(2).strip()
+                is_exact = bool(m.group(1))
+                a_s, b_s = m.group(2).strip(), m.group(3).strip()
                 if b_s == "31":
                     av = self._lower_val(mbb, a_s) if a_s.startswith("%") else self._emit_mov_imm32(mbb, int(a_s))
                     v_out = self.mf.new_vreg("gpregs")
@@ -2705,6 +2735,7 @@ class ValhallDAGToDAGISel:
                         "ICMP_s32",
                         [_vreg_op(v_out, "gpregs", is_def=True)],
                         [_vreg_op(av, "gpregs"), _imm_op(0), _imm_op(0), _imm_op(0), _imm_op(117143554)],
+                        flags=["exact"] if is_exact else [],
                     )
                     return v_out
                 if a_s.startswith("%") and b_s.startswith("%"):
@@ -3658,6 +3689,12 @@ class ValhallDAGToDAGISel:
                 v_nfm = self._try_fold_negated_fmul(mbb, src_ll)
                 if v_nfm is not None:
                     return v_nfm
+                if src_ll in self._bb_fneg_cache:
+                    return self._bb_fneg_cache[src_ll][0]
+                if self._can_cheaply_negate_f32(src_ll):
+                    v_neg = self._lower_negated_f32(mbb, src_ll)
+                    self._bb_fneg_cache[src_ll] = (v_neg, mbb.instrs[-1])
+                    return v_neg
                 sv = self._lower_val(mbb, src_ll)
                 new_fl = _mir_flags(inst.flags)
                 cached = self._bb_fneg_cache.get(sv)
@@ -3883,6 +3920,11 @@ class ValhallDAGToDAGISel:
 
                 if op == "fsub" and b_s.startswith("%"):
                     v_nfm = self._try_fold_negated_fmul(mbb, b_s)
+                    if v_nfm is None and b_s in self._bb_fneg_cache:
+                        v_nfm = self._bb_fneg_cache[b_s][0]
+                    if v_nfm is None and self._can_cheaply_negate_f32(b_s):
+                        v_nfm = self._lower_negated_f32(mbb, b_s)
+                        self._bb_fneg_cache[b_s] = (v_nfm, mbb.instrs[-1])
                     if v_nfm is not None:
                         av = self._lower_val(mbb, a_s) if a_s.startswith("%") else self._emit_mov_imm32(mbb, _float_to_u32(a_s), is_fp=True)
                         v_out = self.mf.new_vreg("gpregs")
@@ -4758,11 +4800,12 @@ class ValhallDAGToDAGISel:
                         "ogt": "ule", "ule": "ogt", "ole": "ugt", "ugt": "ole",
                     }.get(pred)
                 if inv_pred is not None:
-                    # Cross-BB sunk fcmp ogt/oge (with nnan/malinnan) under an inverted branch
-                    # lowers to 1-modifier i1-result FCMP_f32 (126977/124929) + BRANCH.eq (237569)
-                    # rather than inverting to ole/olt + BRANCH.ne (df118580, dbac9033, d8dc896d, ddd2441f).
-                    if self.val_bb.get(cond_ll) != bb_idx and has_nnan and pred in ("ogt", "oge"):
-                        cc_imm_i1 = 126977 if pred == "ogt" else 124929
+                    # Cross-BB sunk fcmp ogt/oge/olt/ole (with nnan/malinnan) under an inverted branch
+                    # lowers to 1-modifier i1-result FCMP_f32 + BRANCH.eq (237569)
+                    # rather than inverting + BRANCH.ne (df118580, dbac9033, d8dc896d, ddd2441f, f80a1e2b).
+                    _sunk_i1_cc = {"ogt": 126977, "oge": 124929, "olt": 227329, "ole": 223233}
+                    if self.val_bb.get(cond_ll) != bb_idx and has_nnan and pred in _sunk_i1_cc:
+                        cc_imm_i1 = _sunk_i1_cc[pred]
                         bv = self._lower_val(mbb, b_s) if b_s.startswith("%") else self._emit_mov_imm32(mbb, _float_to_u32(b_s), is_fp=True)
                         av = self._lower_val(mbb, a_s) if a_s.startswith("%") else self._emit_mov_imm32(mbb, _float_to_u32(a_s), is_fp=True)
                         v_out = self.mf.new_vreg("gpregs")

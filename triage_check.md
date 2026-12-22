@@ -1,6 +1,6 @@
 # Early-Exit Divergence Triage (`sweep-200`, stop-at `ValhallUnspiller`)
 
-**Total:** 100 | **Runnable:** 100 | **Early-Exit Exact (`ValhallUnspiller`):** 33/100 (33.0%) | **Diffs:** 67 | **Errors:** 0 | **Elapsed:** 143.80s
+**Total:** 100 | **Runnable:** 100 | **Early-Exit Exact (`ValhallUnspiller`):** 33/100 (33.0%) | **Diffs:** 67 | **Errors:** 0 | **Elapsed:** 144.78s
 **Final-Stage Exact (`ValhallUnspiller`):** 96/100 (96.0%) | **Benign Pre-Final Shifts:** 63 | **Final-Stage Diffs:** 1
 
 ## First-Divergence Clusters
