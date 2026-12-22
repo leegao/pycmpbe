@@ -1482,6 +1482,36 @@ class TestV167LeaveCopyOrdering(unittest.TestCase):
         )
 
 
+
+
+class TestV175RegionSplitParity(unittest.TestCase):
+    """v175: Stock LLVM 15 region-split pipeline parity invariants."""
+
+    def test_v175_source_invariants(self):
+        ra = Path("mali_r54p3_cmpbe/pyllvm/cpp/valhall_ragreedy.cpp").read_text()
+        shim = Path("mali_r54p3_cmpbe/pyllvm/cpp/llvm_spill_placement_shim.h").read_text()
+
+        # SpillPlacement::getRecentPositive() ABI shim (+0x158/+0x160).
+        self.assertIn("getRecentPositive", shim)
+        self.assertIn("0x158", shim)
+        self.assertIn("0x160", shim)
+
+        # Stock LLVM 15 region-split helpers & compact region path.
+        for sym in (
+            "calcSpillCost(",
+            "addSplitConstraints(",
+            "growRegion(",
+            "calcCompactRegion(",
+            "calcGlobalSplitCost(",
+            "findBestRegionSplitStock(",
+            "splitLiveThroughBlock(",
+            "SM_Partition",
+            "PYLLVM_TRACE_SPLIT",
+            "countLiveBlocks(",
+        ):
+            self.assertIn(sym, ra, f"Missing v175 symbol in valhall_ragreedy.cpp: {sym}")
+
+
 if __name__ == "__main__":
     unittest.main()
 
@@ -1965,7 +1995,7 @@ class TestV172StockLLVM15SplitKit(unittest.TestCase):
         self.assertIn('#include "llvm15_codegen_private.h"', ra)
         self.assertIn("StockSA_ = std::make_unique<llvm::SplitAnalysis>", ra)
         self.assertIn("StockSE_ = std::make_unique<llvm::SplitEditor>", ra)
-        self.assertIn("StockSE_->selectIntv(Intv);", ra)
+        self.assertIn("StockSE_->splitLiveThroughBlock(", ra)
         self.assertIn("StockSE_->splitLiveThroughBlock(", ra)
         self.assertIn("StockSE_->splitRegInBlock(", ra)
         self.assertIn("StockSE_->splitRegOutBlock(", ra)

@@ -172,6 +172,8 @@ public:
     NextCascade_ = 1u;
     In32RegMode_ = StartIn32RegMode_;
     const char *trace_env = std::getenv("PYLLVM_TRACE_RA");
+    const char *tsplit_env = std::getenv("PYLLVM_TRACE_SPLIT");
+    TraceSplit_ = (tsplit_env != nullptr && tsplit_env[0] != '0');
     TraceRA_ = (trace_env != nullptr && trace_env[0] >= '1' && trace_env[0] <= '9')
                    ? (trace_env[0] - '0')
                    : 0;
@@ -687,6 +689,283 @@ private:
     return MCRegister();
   }
 
+  /// Stock LLVM 15 RAGreedy::calcSpillCost (RegAllocGreedy.cpp).
+  BlockFrequency calcSpillCost() const {
+    BlockFrequency Cost;
+    for (const auto &BI : StockSA_->getUseBlocks()) {
+      Cost += MBFI_->getBlockFreq(BI.MBB);
+      if (BI.LiveIn && BI.LiveOut && BI.FirstDef.isValid())
+        Cost += MBFI_->getBlockFreq(BI.MBB);
+    }
+    return Cost;
+  }
+
+  /// Stock LLVM 15 RAGreedy::addSplitConstraints (libGLES_mali.so @ 0x27ffc90).
+  /// Populates SplitConstraints and outputs the minimum local copy/spill cost
+  /// (MinCost) across UseBlocks, including MustSpill, PrefSpill, and mid-block
+  /// interference between FirstInstr and LastInstr.
+  bool addSplitConstraints(
+      llvm::InterferenceCache::Cursor &Intf,
+      BlockFrequency &MinCost,
+      SmallVectorImpl<SpillPlacement::BlockConstraint> &SplitConstraints) const {
+    ArrayRef<llvm::SplitAnalysis::BlockInfo> UseBlocks =
+        StockSA_->getUseBlocks();
+    SplitConstraints.resize(UseBlocks.size());
+    BlockFrequency Cost;
+    for (unsigned i = 0; i != UseBlocks.size(); ++i) {
+      const auto &BI = UseBlocks[i];
+      SpillPlacement::BlockConstraint &BC = SplitConstraints[i];
+      BC.Number = BI.MBB->getNumber();
+      Intf.moveToBlock(BC.Number);
+      BC.Entry = BI.LiveIn ? SpillPlacement::PrefReg : SpillPlacement::DontCare;
+      BC.Exit = SpillPlacement::DontCare;
+      if (BI.LiveOut) {
+        const MachineInstr *LastMI = LIS_->getInstructionFromIndex(BI.LastInstr);
+        if (!LastMI || !LastMI->isImplicitDef())
+          BC.Exit = SpillPlacement::PrefReg;
+      }
+      BC.ChangesValue = BI.FirstDef.isValid();
+      if (!Intf.hasInterference())
+        continue;
+      unsigned Copies = 0;
+      if (BI.LiveIn) {
+        if (Intf.first() <= LIS_->getMBBStartIdx(BI.MBB)) {
+          BC.Entry = SpillPlacement::MustSpill;
+          ++Copies;
+        } else if (Intf.first() < BI.FirstInstr) {
+          BC.Entry = SpillPlacement::PrefSpill;
+          ++Copies;
+        } else if (Intf.first() < BI.LastInstr) {
+          ++Copies;
+        }
+      }
+      if (BI.LiveOut) {
+        if (Intf.last() >= StockSA_->getLastSplitPoint(BC.Number)) {
+          BC.Exit = SpillPlacement::MustSpill;
+          ++Copies;
+        } else if (Intf.last() > BI.LastInstr) {
+          BC.Exit = SpillPlacement::PrefSpill;
+          ++Copies;
+        } else if (Intf.last() > BI.FirstInstr) {
+          ++Copies;
+        }
+      }
+      if (Copies) {
+        BlockFrequency Freq = MBFI_->getBlockFreq(BI.MBB);
+        for (unsigned c = 0; c < Copies; ++c)
+          Cost += Freq;
+      }
+    }
+    MinCost = Cost;
+    return true;
+  }
+
+  /// Stock LLVM 15 RAGreedy::growRegion (libGLES_mali.so @ 0x28000f0):
+  /// - When !PhysReg.isValid() (compact region GlobalCand[0]), marks every
+  ///   reached live-through block via SpillPlacer->addPrefSpill(Add, true).
+  /// - When PhysReg.isValid(), adds non-interfering through-blocks via
+  ///   addLinks() and interfering through-blocks via addConstraints() only.
+  void growRegion(MCRegister PhysReg,
+                  llvm::InterferenceCache::Cursor &Intf,
+                  SmallVectorImpl<unsigned> &ActiveBlocks) const {
+    BitVector Todo = StockSA_->getThroughBlocks();
+    unsigned AddedTo = 0;
+    SmallVector<unsigned, 8> NewBundles;
+    const unsigned GroupSize = 8;
+    for (;;) {
+      ArrayRef<unsigned> Recent = SpillPlacer_->getRecentPositive();
+      if (Recent.empty())
+        break;
+      NewBundles.assign(Recent.begin(), Recent.end());
+      for (unsigned Bundle : NewBundles) {
+        for (unsigned MBBNum : Bundles_->getBlocks(Bundle)) {
+          if (!Todo.test(MBBNum))
+            continue;
+          Todo.reset(MBBNum);
+          ActiveBlocks.push_back(MBBNum);
+        }
+      }
+      if (ActiveBlocks.size() == AddedTo)
+        break;
+      ArrayRef<unsigned> Add = makeArrayRef(ActiveBlocks).slice(AddedTo);
+      AddedTo = ActiveBlocks.size();
+      if (!PhysReg.isValid()) {
+        SpillPlacer_->addPrefSpill(Add, /*Strong=*/true);
+      } else {
+        unsigned Links[GroupSize];
+        unsigned NumLinks = 0;
+        SpillPlacement::BlockConstraint BCS[GroupSize];
+        unsigned NumBCS = 0;
+        for (unsigned Number : Add) {
+          Intf.moveToBlock(Number);
+          if (!Intf.hasInterference()) {
+            if (NumLinks == GroupSize) {
+              SpillPlacer_->addLinks(makeArrayRef(Links, NumLinks));
+              NumLinks = 0;
+            }
+            Links[NumLinks++] = Number;
+          } else {
+            if (NumBCS == GroupSize) {
+              SpillPlacer_->addConstraints(makeArrayRef(BCS, NumBCS));
+              NumBCS = 0;
+            }
+            SpillPlacement::BlockConstraint &BC = BCS[NumBCS++];
+            BC.Number = Number;
+            BC.ChangesValue = false;
+            const MachineBasicBlock *MBB = MF_->getBlockNumbered(Number);
+            BC.Entry = (Intf.first() <= LIS_->getMBBStartIdx(MBB))
+                           ? SpillPlacement::MustSpill
+                           : SpillPlacement::PrefSpill;
+            BC.Exit = (Intf.last() >= StockSA_->getLastSplitPoint(Number))
+                          ? SpillPlacement::MustSpill
+                          : SpillPlacement::PrefSpill;
+          }
+        }
+        if (NumLinks > 0)
+          SpillPlacer_->addLinks(makeArrayRef(Links, NumLinks));
+        if (NumBCS > 0)
+          SpillPlacer_->addConstraints(makeArrayRef(BCS, NumBCS));
+      }
+      SpillPlacer_->iterate();
+    }
+  }
+
+  /// Stock LLVM 15 RAGreedy::calcGlobalSplitCost (libGLES_mali.so @ 0x2800cc0).
+  BlockFrequency calcGlobalSplitCost(
+      llvm::InterferenceCache::Cursor &Intf,
+      const BitVector &LiveBundles,
+      ArrayRef<unsigned> ActiveBlocks,
+      ArrayRef<SpillPlacement::BlockConstraint> SplitConstraints) const {
+    BlockFrequency GlobalCost;
+    for (const auto &BC : SplitConstraints) {
+      const unsigned Number = BC.Number;
+      const bool In = LiveBundles.test(Bundles_->getBundle(Number, false));
+      const bool Out = LiveBundles.test(Bundles_->getBundle(Number, true));
+      unsigned Copies = 0;
+      if (BC.Entry != SpillPlacement::DontCare)
+        Copies += (In != (BC.Entry == SpillPlacement::PrefReg));
+      if (BC.Exit != SpillPlacement::DontCare)
+        Copies += (Out != (BC.Exit == SpillPlacement::PrefReg));
+      if (Copies) {
+        BlockFrequency Freq = MBFI_->getBlockFreq(MF_->getBlockNumbered(Number));
+        GlobalCost += Freq;
+        if (Copies > 1)
+          GlobalCost += Freq;
+      }
+    }
+    for (unsigned Number : ActiveBlocks) {
+      const bool In = LiveBundles.test(Bundles_->getBundle(Number, false));
+      const bool Out = LiveBundles.test(Bundles_->getBundle(Number, true));
+      if (!In && !Out)
+        continue;
+      BlockFrequency Freq = MBFI_->getBlockFreq(MF_->getBlockNumbered(Number));
+      if (!In || !Out) {
+        GlobalCost += Freq;
+      } else {
+        Intf.moveToBlock(Number);
+        if (Intf.hasInterference()) {
+          GlobalCost += Freq;
+          GlobalCost += Freq;
+        }
+      }
+    }
+    return GlobalCost;
+  }
+
+  /// Stock LLVM 15 RAGreedy::calcCompactRegion (RegAllocGreedy.cpp):
+  /// Computes a compact region (GlobalCand[0]) covering UseBlocks without
+  /// register interference constraints. Returns true iff a non-trivial compact
+  /// region exists (SpillPlacer->finish() == false and LiveBundles.any()).
+  bool calcCompactRegion(BitVector &CompactBundles,
+                         SmallVectorImpl<unsigned> &CompactActiveBlocks) const {
+    ArrayRef<llvm::SplitAnalysis::BlockInfo> UseBlocks =
+        StockSA_->getUseBlocks();
+    if (UseBlocks.empty())
+      return false;
+
+    SmallVector<SpillPlacement::BlockConstraint, 16> SplitConstraints;
+    SplitConstraints.resize(UseBlocks.size());
+    for (unsigned i = 0; i != UseBlocks.size(); ++i) {
+      const auto &BI = UseBlocks[i];
+      SpillPlacement::BlockConstraint &BC = SplitConstraints[i];
+      BC.Number = BI.MBB->getNumber();
+      BC.Entry = BI.LiveIn ? SpillPlacement::PrefReg : SpillPlacement::DontCare;
+      BC.Exit = BI.LiveOut ? SpillPlacement::PrefReg : SpillPlacement::DontCare;
+      BC.ChangesValue = BI.FirstDef.isValid();
+    }
+
+    CompactBundles.clear();
+    CompactActiveBlocks.clear();
+    SpillPlacer_->prepare(CompactBundles);
+    SpillPlacer_->addConstraints(SplitConstraints);
+    if (!SpillPlacer_->scanActiveBundles())
+      return false;
+
+    llvm::InterferenceCache::Cursor EmptyIntf;
+    growRegion(MCRegister(), EmptyIntf, CompactActiveBlocks);
+    bool Perfect = SpillPlacer_->finish();
+    return !Perfect && CompactBundles.any();
+  }
+
+  /// Stock LLVM 15 RAGreedy::calculateRegionSplitCost (libGLES_mali.so @ 0x2800cc0).
+  bool findBestRegionSplitStock(ArrayRef<MCPhysReg> Order,
+                                bool HasCompact,
+                                MCRegister &BestPhys,
+                                BitVector &BestBundles,
+                                SmallVectorImpl<unsigned> &BestActiveBlocks) const {
+    if (StockSA_->getUseBlocks().empty())
+      return false;
+
+    BlockFrequency BestCost =
+        HasCompact ? BlockFrequency::getMaxFrequency() : calcSpillCost();
+    if (BestCost.getFrequency() == 0)
+      return false;
+
+    bool Found = false;
+    SmallVector<SpillPlacement::BlockConstraint, 16> SplitConstraints;
+    BitVector LiveBundles;
+    SmallVector<unsigned, 16> ActiveBlocks;
+
+    for (MCPhysReg Cand : Order) {
+      MCRegister PhysReg(Cand);
+      llvm::InterferenceCache::Cursor Intf;
+      Intf.setPhysReg(const_cast<llvm::InterferenceCache &>(ICache_), PhysReg);
+
+      BlockFrequency MinCost = BestCost;
+      if (!addSplitConstraints(Intf, MinCost, SplitConstraints))
+        continue;
+
+      LiveBundles.clear();
+      ActiveBlocks.clear();
+      SpillPlacer_->prepare(LiveBundles);
+      SpillPlacer_->addConstraints(SplitConstraints);
+      if (!SpillPlacer_->scanActiveBundles())
+        continue;
+      growRegion(PhysReg, Intf, ActiveBlocks);
+      SpillPlacer_->finish();
+      if (!LiveBundles.any())
+        continue;
+
+      BlockFrequency Cost = MinCost;
+      Cost += calcGlobalSplitCost(
+          Intf, LiveBundles, ActiveBlocks, SplitConstraints);
+      if (TraceSplit_) {
+        std::fprintf(stderr, "  [RegSplitCand] phys=%s cost=%llu best=%llu liveBundles=%d activeBlks=%zu\n",
+                     VTRI_->getName(PhysReg), (unsigned long long)Cost.getFrequency(),
+                     (unsigned long long)BestCost.getFrequency(),
+                     LiveBundles.count(), ActiveBlocks.size());
+      }
+      if (Cost < BestCost) {
+        BestCost = Cost;
+        BestPhys = PhysReg;
+        BestBundles = LiveBundles;
+        BestActiveBlocks.assign(ActiveBlocks.begin(), ActiveBlocks.end());
+        Found = true;
+      }
+    }
+    return Found;
+  }
+
   /// Mali RAGreedy::trySplit (0x2802a10): attempt local or region split via
   /// ValhallSplitAnalysis + ValhallSplitEditor before falling back to spilling.
   bool trySplit(LiveInterval &VirtReg,
@@ -695,6 +974,7 @@ private:
     const unsigned OrigSize = VirtReg.getSize();
     SA_->analyze(VirtReg);
     StockSA_->analyze(&VirtReg);
+    const unsigned OrigLiveBlocks = StockSA_->countLiveBlocks(&VirtReg);
 
     const uint8_t CurStage = Stage_[VirtReg.reg().virtRegIndex()];
     const uint8_t NextOutStage =
@@ -764,85 +1044,157 @@ private:
           !(std::getenv("PYLLVM_REGION_SPLIT") != nullptr &&
             std::getenv("PYLLVM_REGION_SPLIT")[0] == '0');
       if (EnableRegionSplit && Bundles_ && SpillPlacer_) {
-        bool IsRemat = canRematOrSiblingRemat(VirtReg);
-        RegionSplitPlan RPlan;
-        if (SA_->findBestRegionSplitLLVM15(CandOrder, *Bundles_, *SpillPlacer_,
-                                           IsRemat, RPlan)) {
-          if (UseStockSplitKit) {
+        if (UseStockSplitKit) {
+          SpillPlacer_->setThreshold(BlockFrequency(MBFI_->getEntryFreq()));
+          BitVector CompactBundles;
+          SmallVector<unsigned, 16> CompactActiveBlocks;
+          bool HasCompact = calcCompactRegion(CompactBundles, CompactActiveBlocks);
+
+          MCRegister BestPhys;
+          BitVector BestBundles;
+          SmallVector<unsigned, 16> BestActiveBlocks;
+          bool HasBest = findBestRegionSplitStock(
+              CandOrder, HasCompact, BestPhys, BestBundles, BestActiveBlocks);
+
+          if (HasBest || HasCompact) {
             const char *sm_env = std::getenv("PYLLVM_SPLIT_SPILL_MODE");
-            auto RegionSM = (sm_env && sm_env[0] == 'p')
-                                ? llvm::SplitEditor::SM_Partition
-                                : llvm::SplitEditor::SM_Size;
+            auto RegionSM = (sm_env && sm_env[0] == 's')
+                                ? llvm::SplitEditor::SM_Size
+                                : llvm::SplitEditor::SM_Partition;
             StockSE_->reset(LRE, RegionSM);
-            const unsigned Intv = StockSE_->openIntv();
+
+            // Mirror RAGreedy::doRegionSplit (libGLES_mali.so @ 0x2801b90):
+            // Map each EdgeBundle to its claiming candidate (0=none, 1=Best, 2=Compact).
+            SmallVector<unsigned, 32> BundleOwner(Bundles_->getNumBundles(), 0u);
+            unsigned BestIntv = 0;
+            unsigned CompactIntv = 0;
+            if (HasBest) {
+              bool Claimed = false;
+              for (int B : BestBundles.set_bits()) {
+                if (BundleOwner[B] == 0) {
+                  BundleOwner[B] = 1u;
+                  Claimed = true;
+                }
+              }
+              if (Claimed)
+                BestIntv = StockSE_->openIntv();
+            }
+            if (HasCompact) {
+              bool Claimed = false;
+              for (int B : CompactBundles.set_bits()) {
+                if (BundleOwner[B] == 0) {
+                  BundleOwner[B] = 2u;
+                  Claimed = true;
+                }
+              }
+              if (Claimed)
+                CompactIntv = StockSE_->openIntv();
+            }
+
+            llvm::InterferenceCache::Cursor BestIntf;
+            if (HasBest && BestIntv != 0)
+              BestIntf.setPhysReg(ICache_, BestPhys);
+
+            auto ownerToIntv = [&](unsigned Owner) -> unsigned {
+              if (Owner == 1u) return BestIntv;
+              if (Owner == 2u) return CompactIntv;
+              return 0u;
+            };
+            auto ownerFirstIntf = [&](unsigned Owner, unsigned MBBNum) -> SlotIndex {
+              if (Owner == 1u) {
+                BestIntf.moveToBlock(MBBNum);
+                return BestIntf.first();
+              }
+              return SlotIndex();
+            };
+            auto ownerLastIntf = [&](unsigned Owner, unsigned MBBNum) -> SlotIndex {
+              if (Owner == 1u) {
+                BestIntf.moveToBlock(MBBNum);
+                return BestIntf.last();
+              }
+              return SlotIndex();
+            };
+
             for (const auto &BI : StockSA_->getUseBlocks()) {
               const unsigned Num = BI.MBB->getNumber();
-              const bool In =
-                  BI.LiveIn &&
-                  RPlan.LiveBundles.test(Bundles_->getBundle(Num, false));
-              const bool Out =
-                  BI.LiveOut &&
-                  RPlan.LiveBundles.test(Bundles_->getBundle(Num, true));
-              const SlotIndex MBBStart = LIS_->getMBBStartIdx(BI.MBB);
-              const SlotIndex MBBEnd = LIS_->getMBBEndIdx(BI.MBB);
-              if (In && Out) {
-                SlotIndex FirstIntf = SA_->findFirstInterferenceInRange(
-                    RPlan.PhysReg, MBBStart, MBBEnd);
-                if (!FirstIntf.isValid()) {
-                  StockSE_->selectIntv(Intv);
-                  StockSE_->useIntv(*BI.MBB);
-                } else {
-                  SlotIndex LastIntf = SA_->findLastInterferenceInRange(
-                      RPlan.PhysReg, MBBStart, MBBEnd);
-                  StockSE_->splitLiveThroughBlock(
-                      Num, Intv, FirstIntf, Intv, LastIntf);
-                }
-              } else if (In) {
-                SlotIndex FirstIntf = SA_->findFirstInterferenceInRange(
-                    RPlan.PhysReg, MBBStart, MBBEnd);
-                StockSE_->splitRegInBlock(BI, Intv, FirstIntf);
-              } else if (Out) {
-                SlotIndex LastIntf = SA_->findLastInterferenceInRange(
-                    RPlan.PhysReg, MBBStart, MBBEnd);
-                StockSE_->splitRegOutBlock(BI, Intv, LastIntf);
+              const unsigned OwnIn =
+                  BI.LiveIn ? BundleOwner[Bundles_->getBundle(Num, false)] : 0u;
+              const unsigned OwnOut =
+                  BI.LiveOut ? BundleOwner[Bundles_->getBundle(Num, true)] : 0u;
+              const unsigned IntvIn = ownerToIntv(OwnIn);
+              const unsigned IntvOut = ownerToIntv(OwnOut);
+              if (IntvIn == 0 && IntvOut == 0) {
+                if (StockSA_->shouldSplitSingleBlock(BI, false))
+                  StockSE_->splitSingleBlock(BI);
+                continue;
+              }
+              SlotIndex LeaveBefore = ownerFirstIntf(OwnIn, Num);
+              SlotIndex EnterAfter = ownerLastIntf(OwnOut, Num);
+              if (IntvIn != 0 && IntvOut != 0) {
+                StockSE_->splitLiveThroughBlock(
+                    Num, IntvIn, LeaveBefore, IntvOut, EnterAfter);
+              } else if (IntvIn != 0) {
+                StockSE_->splitRegInBlock(BI, IntvIn, LeaveBefore);
+              } else {
+                StockSE_->splitRegOutBlock(BI, IntvOut, EnterAfter);
               }
             }
+
             for (int MBBNum : StockSA_->getThroughBlocks().set_bits()) {
-              const bool In =
-                  RPlan.LiveBundles.test(Bundles_->getBundle(MBBNum, false));
-              const bool Out =
-                  RPlan.LiveBundles.test(Bundles_->getBundle(MBBNum, true));
-              if (!In && !Out) continue;
-              MachineBasicBlock *MBB = MF_->getBlockNumbered(MBBNum);
-              const SlotIndex MBBStart = LIS_->getMBBStartIdx(MBB);
-              const SlotIndex MBBEnd = LIS_->getMBBEndIdx(MBB);
-              SlotIndex FirstIntf = SA_->findFirstInterferenceInRange(
-                  RPlan.PhysReg, MBBStart, MBBEnd);
-              SlotIndex LastIntf = FirstIntf.isValid()
-                  ? SA_->findLastInterferenceInRange(
-                        RPlan.PhysReg, MBBStart, MBBEnd)
-                  : SlotIndex();
+              const unsigned OwnIn =
+                  BundleOwner[Bundles_->getBundle(MBBNum, false)];
+              const unsigned OwnOut =
+                  BundleOwner[Bundles_->getBundle(MBBNum, true)];
+              const unsigned IntvIn = ownerToIntv(OwnIn);
+              const unsigned IntvOut = ownerToIntv(OwnOut);
+              if (IntvIn == 0 && IntvOut == 0)
+                continue;
+              SlotIndex LeaveBefore = ownerFirstIntf(OwnIn, MBBNum);
+              SlotIndex EnterAfter = ownerLastIntf(OwnOut, MBBNum);
               StockSE_->splitLiveThroughBlock(
-                  MBBNum, In ? Intv : 0, FirstIntf, Out ? Intv : 0, LastIntf);
+                  MBBNum, IntvIn, LeaveBefore, IntvOut, EnterAfter);
             }
+
             SmallVector<unsigned, 8> LRMap;
             StockSE_->finish(&LRMap);
             DidSplit = !LRE.empty();
             for (unsigned i = 0; i < LRE.size() && i < LRMap.size(); ++i) {
               if (LRMap[i] == 0) RegionCompRegs.insert(LRE.get(i));
             }
-          } else {
-            DidSplit = SE_->splitRegionBundles(LRE, RPlan, *Bundles_, &RegionCompRegs);
+            IsRegionBundlesSplit = DidSplit;
+            if (TraceSplit_) {
+              std::fprintf(stderr, "[ValhallSplit] %%%u region phys=%s hasCompact=%d bestIntv=%u compactIntv=%u useBlks=%zu origLiveBlks=%u -> %u children\n",
+                           VirtReg.reg().virtRegIndex(),
+                           HasBest ? VTRI_->getName(BestPhys) : "none",
+                           (int)HasCompact, BestIntv, CompactIntv,
+                           StockSA_->getUseBlocks().size(), OrigLiveBlocks, LRE.size());
+              for (unsigned ci = 0; ci < LRE.size(); ++ci) {
+                Register CR = LRE.get(ci);
+                unsigned clb = LIS_->hasInterval(CR) ? StockSA_->countLiveBlocks(&LIS_->getInterval(CR)) : 0;
+                unsigned csz = LIS_->hasInterval(CR) ? LIS_->getInterval(CR).getSize() : 0;
+                unsigned clrm = (ci < LRMap.size()) ? LRMap[ci] : 999;
+                std::fprintf(stderr, "  child %%%u lrMap=%u size=%u liveBlks=%u\n",
+                             CR.virtRegIndex(), clrm, csz, clb);
+              }
+            }
           }
-          IsRegionBundlesSplit = DidSplit;
-        } else if (UseStockSplitKit) {
+        } else if (!UseStockSplitKit) {
+          bool IsRemat = canRematOrSiblingRemat(VirtReg);
+          RegionSplitPlan RPlan;
+          if (SA_->findBestRegionSplitLLVM15(CandOrder, *Bundles_, *SpillPlacer_,
+                                             IsRemat, RPlan)) {
+            DidSplit = SE_->splitRegionBundles(LRE, RPlan, *Bundles_, &RegionCompRegs);
+            IsRegionBundlesSplit = DidSplit;
+          }
+        }
+        if (!DidSplit && UseStockSplitKit) {
           // Mirror LLVM 15 RAGreedy::tryBlockSplit (SplitSpillMode, default
           // SM_Size), then fall back to tryInstructionSplit (SingleInstrs=true,
           // always SM_Size per RegAllocGreedy.cpp.o).
           const char *sm_env = std::getenv("PYLLVM_SPLIT_SPILL_MODE");
-          auto BlockSM = (sm_env && sm_env[0] == 'p')
-                             ? llvm::SplitEditor::SM_Partition
-                             : llvm::SplitEditor::SM_Size;
+          auto BlockSM = (sm_env && sm_env[0] == 's')
+                             ? llvm::SplitEditor::SM_Size
+                             : llvm::SplitEditor::SM_Partition;
           bool AnyBlockSplit = false;
           for (const auto &BI : StockSA_->getUseBlocks()) {
             if (StockSA_->shouldSplitSingleBlock(BI, false)) {
@@ -951,14 +1303,21 @@ private:
                 ? static_cast<uint8_t>(RS_Spill)
                 : (NoShrink ? NextOutStage : static_cast<uint8_t>(RS_New));
       } else if (IsRegionBundlesSplit) {
-        // Mirror LLVM 15 RAGreedy::doRegionSplit (0x28027c0):
+        // Mirror LLVM 15 RAGreedy::doRegionSplit (libGLES_mali.so @ 0x2801b90):
         // complement interval(s) (LRMap == 0, including splitSeparateComponents)
-        // advance to RS_Spill; region intervals start at RS_New (-> RS_Assign),
-        // advancing to NextOutStage if the child did not strictly shrink.
+        // advance to RS_Spill; non-complement region children advance to
+        // RS_Split2 when countLiveBlocks(NewLI) >= OrigLiveBlocks, else RS_New.
+        const bool RegionNoShrink =
+            UseStockSplitKit
+                ? (LIS_->hasInterval(NewReg) &&
+                   StockSA_->countLiveBlocks(&LIS_->getInterval(NewReg)) >=
+                       OrigLiveBlocks)
+                : NoShrink;
         Stage_[NewReg.virtRegIndex()] =
             RegionCompRegs.count(NewReg)
                 ? static_cast<uint8_t>(RS_Spill)
-                : (NoShrink ? NextOutStage : static_cast<uint8_t>(RS_New));
+                : (RegionNoShrink ? NextOutStage
+                                  : static_cast<uint8_t>(RS_New));
       } else {
         bool SingleUseRemat =
             (IsRematSplit && i < OutIsSingleUse.size() && OutIsSingleUse[i]);
@@ -1227,6 +1586,7 @@ private:
   bool *OutNeedsSplitFallback_ = nullptr;
   bool In32RegMode_ = true;
   int TraceRA_ = 0;
+  bool TraceSplit_ = false;
 
   MachineFunction *MF_ = nullptr;
   MachineRegisterInfo *MRI_ = nullptr;

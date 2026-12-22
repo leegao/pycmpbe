@@ -8,6 +8,13 @@
 //   +0x4: BorderConstraint Entry (int8_t: 0=DontCare, 1=PrefReg, 2=PrefSpill, 3=PrefBoth, 4=MustSpill)
 //   +0x5: BorderConstraint Exit  (int8_t)
 //   +0x6: bool ChangesValue
+// Layout of RecentPositive (SmallVector<unsigned, ...>) verified against
+// libLLVM-15.so SpillPlacement::{prepare,scanActiveBundles,iterate}
+// (@ 0x14d28b0, 0x14d22c0, 0x14d2770):
+//   +0x158: unsigned *BeginX
+//   +0x160: uint32_t Size
+
+#include <cstdint>
 
 #include "llvm/ADT/ArrayRef.h"
 #include "llvm/ADT/BitVector.h"
@@ -54,6 +61,14 @@ public:
   bool scanActiveBundles();
   void iterate();
   bool finish();
+
+  ArrayRef<unsigned> getRecentPositive() const {
+    const auto *Base = reinterpret_cast<const char *>(this);
+    const unsigned *Data =
+        *reinterpret_cast<const unsigned *const *>(Base + 0x158);
+    uint32_t Size = *reinterpret_cast<const uint32_t *>(Base + 0x160);
+    return ArrayRef<unsigned>(Data, Size);
+  }
 };
 
 void initializeSpillPlacementPass(PassRegistry &);
