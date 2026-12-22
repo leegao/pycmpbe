@@ -374,5 +374,66 @@ class TestCheckpointV182Unspiller(unittest.TestCase):
         self.assertEqual(_find_instr_identity(instrs, first), 0)
         self.assertEqual(_find_instr_identity(instrs, second), 1)
 
+
+class TestCheckpointV185Unspiller(unittest.TestCase):
+    """Checkpoint v185: backward free-segment scan stops before instr[0] (0x01fc2860..0x01fc3064)."""
+
+    def test_store_at_instr_zero_preserves_free_segment(self) -> None:
+        """STORE_i32 at MBB.begin() (cur == 0) must not close its source reg's free segment."""
+        lines = [
+            "# Machine code for function __start: NoPHIs, TracksLiveness, NoVRegs, TiedOpsRewritten, TracksDebugUserValues",
+            "Frame Objects:",
+            "  fi#0: size=4, align=4, at location [SP]",
+            "",
+            "bb.0 (%ir-block.0):",
+            "  successors: %bb.1(0x80000000)",
+            "  liveins: $r0",
+            "  STORE_i32 killed renamable $r0, 0, %stack.0, 0, 0, 0, 0 :: (store (s32) into %stack.0)",
+            "  renamable $r1 = MOV_IMM_i32 5, 0, 0",
+            "  renamable $r0 = LOAD_i32 %stack.0, 0, 0, 0, 0 :: (load (s32) from %stack.0)",
+            "",
+            "bb.1 (%ir-block.1):",
+            "  liveins: " + ", ".join(f"$r{k}" for k in range(1, 32)),
+            "",
+            "# End machine code for function __start.",
+        ]
+        mf = parse_mir("\n".join(lines))
+        # In 32-reg mode, $r1..$r31 are live-out into bb.1, so only $r0 is free across [0, 2].
+        # Oracle stops its backward scan before cur==0 so $r0 remains free across [0, 2] and
+        # the spill+reload is eliminated in place without a redundant MOV.
+        changed = run_valhall_unspiller_pass(mf, reg_mode=2)
+        self.assertTrue(changed)
+        self.assertTrue(mf.frame_objects[0].is_dead)
+        opcodes = [mi.opcode for mi in mf.blocks[0].instrs]
+        self.assertNotIn("STORE_i32", opcodes)
+        self.assertNotIn("LOAD_i32", opcodes)
+
+    def test_fe5267cd_valhall_unspiller_exact(self) -> None:
+        """fe5267cd matches Oracle bit-for-bit at ValhallUnspiller after cur==0 scan fix."""
+        import glob
+        import subprocess
+        import sys
+        from pathlib import Path
+
+        if not Path("third_party/prebuilts/ddk/libGLES_mali.so").exists():
+            self.skipTest("Oracle DDK not present")
+        matches = glob.glob("shaders/sweep-200/fe5267cd*.spv")
+        if not matches:
+            self.skipTest("fe5267cd shader not present")
+        res = subprocess.run(
+            [
+                sys.executable, "-m", "mali_r54p3_cmpbe.cli",
+                matches[0], "--start-from", "mir", "--stop-at", "ValhallUnspiller",
+                "--waterfall",
+            ],
+            capture_output=True, text=True, timeout=120,
+        )
+        out = res.stdout + res.stderr
+        self.assertIn(
+            "ValhallUnspiller (occ=1) (MATCH)",
+            out,
+            f"fe5267cd failed ValhallUnspiller MATCH:\n{out[-800:]}",
+        )
+
 if __name__ == "__main__":
     unittest.main()

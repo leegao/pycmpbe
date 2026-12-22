@@ -330,8 +330,13 @@ def _build_free_segments(
                 if free_segs[h] and free_segs[h][-1].available:
                     free_segs[h].clear()
 
-    # Backward scan over instructions in MBB.
-    for cur in range(num_insts - 1, -1, -1):
+    # Backward scan over instructions in MBB (`cur = num_insts - 1` down to `1`).
+    # Verified against libGLES_mali.so (`0x01fc28b0..0x01fc28cc`): the loop
+    # terminates when `x22 == MBB.begin()` (`cur == 0`), then appends
+    # `MBB.begin()` to `inst_ptrs` at `0x01fc3008` without running Pass A/B on
+    # instruction 0 (so a spill STORE at `cur == 0` keeps its source register
+    # available starting at `pos == 0`).
+    for cur in range(num_insts - 1, 0, -1):
         mi = bb.instrs[cur]
         nxt = cur + 1
 

@@ -2263,3 +2263,67 @@ class TestCheckpointV183(unittest.TestCase):
                 out,
                 f"{prefix} failed ValhallUnspiller MATCH:\n{out[-800:]}",
             )
+
+
+class TestCheckpointV185(unittest.TestCase):
+    """Checkpoint v185: TraceRA_ pre-selectOrSplit snapshot, sep physreg mapping, INLINE_SPILLER_SWAP."""
+
+    def test_oracle_phys_to_name_s_and_sep_ranges(self) -> None:
+        from mali_r54p3_cmpbe.tools.ra_trace_diff import oracle_phys_to_name
+
+        self.assertEqual(oracle_phys_to_name(488), "s0")
+        self.assertEqual(oracle_phys_to_name(517), "s29")
+        self.assertEqual(oracle_phys_to_name(518), "sep0")
+        self.assertEqual(oracle_phys_to_name(522), "sep4")
+        self.assertEqual(oracle_phys_to_name(529), "sep11")
+        self.assertEqual(oracle_phys_to_name(546), "sep28")
+
+    def test_diff_decisions_inline_spiller_swap_and_no_masking(self) -> None:
+        from mali_r54p3_cmpbe.tools.ra_trace_diff import RADecision, diff_decisions
+
+        ora = [
+            RADecision(1, 10, float("inf"), "ASSIGN", phys="r2", stage=None, size=4, evictions=0),
+            RADecision(2, 11, float("inf"), "ASSIGN", phys="r48", stage=None, size=4, evictions=0),
+            RADecision(3, 12, 0.5, "ASSIGN", phys="r5", stage=1, size=20, evictions=0),
+        ]
+        py = [
+            RADecision(1, 20, float("inf"), "ASSIGN", phys="r48", stage=4, size=4, evictions=0),
+            RADecision(2, 21, float("inf"), "ASSIGN", phys="r2", stage=4, size=4, evictions=0),
+            RADecision(3, 22, 0.5, "ASSIGN", phys="r5", stage=1, size=20, evictions=0),
+        ]
+        res = diff_decisions("synth.spv", ora, py)
+        self.assertEqual(res.category, "INLINE_SPILLER_SWAP")
+        self.assertEqual(res.first_diff_idx, 0)
+
+        # Must NOT mask a real downstream mismatch after the swap.
+        py_bad = list(py)
+        py_bad[2] = RADecision(3, 22, 0.5, "ASSIGN", phys="r6", stage=1, size=20, evictions=0)
+        res_bad = diff_decisions("synth.spv", ora, py_bad)
+        self.assertEqual(res_bad.category, "PHYS_MISMATCH")
+        self.assertEqual(res_bad.first_diff_idx, 2)
+
+    def test_fb3fa06f_and_fc036a2c_exact_ra_trace(self) -> None:
+        """fb3fa06f (TraceRA_ UAF fix on remat-ldpka) and fc036a2c (sep11) are EXACT_RA_TRACE."""
+        import glob
+        import subprocess
+        import sys
+
+        if not Path("third_party/prebuilts/ddk/libGLES_mali.so").exists():
+            self.skipTest("Oracle DDK not present")
+        for prefix in ("fb3fa06f", "fc036a2c"):
+            matches = glob.glob(f"shaders/sweep-200/{prefix}*.spv")
+            if not matches:
+                self.skipTest(f"{prefix} shader not present")
+            res = subprocess.run(
+                [
+                    sys.executable, "-m", "mali_r54p3_cmpbe.tools.ra_trace_diff",
+                    "--spirv", matches[0], "--start-from", "mir",
+                ],
+                capture_output=True, text=True, timeout=120,
+            )
+            out = res.stdout + res.stderr
+            self.assertIn(
+                "EXACT_RA_TRACE",
+                out,
+                f"Expected EXACT_RA_TRACE for {prefix}:\n{out[-800:]}",
+            )

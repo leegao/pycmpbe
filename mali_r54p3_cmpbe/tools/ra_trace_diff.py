@@ -30,11 +30,12 @@ _ORACLE_PHYS_RANGES: list[tuple[int, int, str]] = [
     (59, 59 + 32, "d"),
     (97, 97 + 128, "h"),
     (321, 321 + 29, "o"),
-    (350, 350 + 32, "p"),
-    (387, 418, "q"),
+    (350, 350 + 31, "p"),
+    (387, 387 + 31, "q"),
     (418, 418 + 64, "r"),
-    (488, 488 + 32, "s"),
-    (553, 553 + 32, "t"),
+    (488, 488 + 30, "s"),
+    (518, 518 + 29, "sep"),
+    (553, 553 + 30, "t"),
 ]
 
 
@@ -326,6 +327,19 @@ def _format_weight_delta(ora_w: float, py_w: float) -> str:
     return f"ora={ora_w:g},py={py_w:g} (py/ora={ratio:.3g}x)"
 
 
+def _is_spill_child_assign(dec: RADecision, require_known_stage: bool = False) -> bool:
+    """True for a single-use InlineSpiller child (RS_Spill/RS_Memory, size=4, w=inf, ev=0)."""
+    stage_ok = dec.stage == 4 if require_known_stage else dec.stage in (4, None)
+    return (
+        dec.action == "ASSIGN"
+        and stage_ok
+        and dec.size is not None and dec.size <= 16
+        and math.isinf(dec.weight)
+        and dec.weight > 0
+        and (dec.evictions or 0) == 0
+    )
+
+
 def diff_decisions(
     shader: str,
     ora: list[RADecision],
@@ -333,7 +347,10 @@ def diff_decisions(
 ) -> TraceDiffResult:
     """Compare Oracle and PyLLVM select streams and return the first divergence."""
     n = min(len(ora), len(py))
-    for i in range(n):
+    swap_count = 0
+    first_swap: Optional[tuple[int, str, RADecision, RADecision]] = None
+    i = 0
+    while i < n:
         od = ora[i]
         pd = py[i]
 
@@ -394,6 +411,35 @@ def diff_decisions(
 
         # 5. Physical register assignment check
         if od.action == "ASSIGN" and od.phys != pd.phys:
+            # Check for benign InlineSpiller equal-priority child-order permutation:
+            # a contiguous run of (stage=4, size=4, w=inf, ev=0) children assigned the
+            # exact same multiset of physical registers in a different MRI use-list order.
+            if _is_spill_child_assign(od) and _is_spill_child_assign(pd, require_known_stage=True):
+                j = i
+                ora_phys_run: Counter[Optional[str]] = Counter()
+                py_phys_run: Counter[Optional[str]] = Counter()
+                matched_end: Optional[int] = None
+                while j < n and _is_spill_child_assign(ora[j]) and _is_spill_child_assign(py[j], require_known_stage=True):
+                    ora_phys_run[ora[j].phys] += 1
+                    py_phys_run[py[j].phys] += 1
+                    j += 1
+                    if j > i + 1 and ora_phys_run == py_phys_run:
+                        matched_end = j
+                        break
+                if matched_end is not None:
+                    swap_count += 1
+                    if first_swap is None:
+                        ora_seq = [ora[k].phys for k in range(i, matched_end)]
+                        py_seq = [py[k].phys for k in range(i, matched_end)]
+                        first_swap = (
+                            i,
+                            f"idx={i}..{matched_end - 1} equal-prio spill children swapped: "
+                            f"ora={ora_seq} vs py={py_seq}",
+                            od,
+                            pd,
+                        )
+                    i = matched_end
+                    continue
             oe = od.evictions or 0
             pe = pd.evictions or 0
             bucket = "PHYS_MISMATCH (FREE)" if (oe == 0 and pe == 0) else "PHYS_MISMATCH (EVICT)"
@@ -416,6 +462,7 @@ def diff_decisions(
                 shader, len(ora), len(py), i, "SPLIT_NEW_COUNT_MISMATCH", detail, od, pd,
                 weight_delta=w_delta, bucket="SPLIT_DECISION",
             )
+        i += 1
 
     if len(ora) != len(py):
         return TraceDiffResult(
@@ -427,6 +474,13 @@ def diff_decisions(
             f"prefix matched {n}, ora_len={len(ora)} vs py_len={len(py)}",
             weight_delta="eq",
             bucket="SELECT_COUNT_ONLY",
+        )
+    if first_swap is not None:
+        s_idx, s_detail, s_od, s_pd = first_swap
+        suffix = f" ({swap_count} swap(s), rest exact)"
+        return TraceDiffResult(
+            shader, len(ora), len(py), s_idx, "INLINE_SPILLER_SWAP", s_detail + suffix,
+            s_od, s_pd, weight_delta="eq", bucket="INLINE_SPILLER_SWAP",
         )
     return TraceDiffResult(
         shader, len(ora), len(py), None, "EXACT_RA_TRACE", "all decisions match",
@@ -470,7 +524,11 @@ def run_oracle_ra_trace(spirv_path: str, stage: str = "auto", timeout: int = 30)
             os.unlink(out_path)
 
 
-def run_pyllvm_ra_trace(spirv_path: str, timeout: int = 60) -> str:
+def run_pyllvm_ra_trace(
+    spirv_path: str,
+    timeout: int = 60,
+    start_from: Optional[str] = None,
+) -> str:
     """Run PyLLVM waterfall up to ValhallUnspiller with PYLLVM_TRACE_RA=1 and return stderr."""
     env = os.environ.copy()
     env["PYLLVM_TRACE_RA"] = "1"
@@ -481,8 +539,10 @@ def run_pyllvm_ra_trace(spirv_path: str, timeout: int = 60) -> str:
         "--waterfall",
         "--stop-at",
         "ValhallUnspiller",
-        spirv_path,
     ]
+    if start_from:
+        cmd.extend(["--start-from", start_from])
+    cmd.append(spirv_path)
     res = subprocess.run(cmd, env=env, capture_output=True, text=True, timeout=timeout, check=False)
     return res.stderr
 
@@ -492,10 +552,11 @@ def diff_shader(
     context: int = 5,
     oracle_timeout: int = 60,
     pyllvm_timeout: int = 120,
+    start_from: Optional[str] = None,
 ) -> tuple[TraceDiffResult, list[RADecision], list[RADecision]]:
     shader = os.path.basename(spirv_path)
     ora_txt = run_oracle_ra_trace(spirv_path, timeout=oracle_timeout)
-    py_txt = run_pyllvm_ra_trace(spirv_path, timeout=pyllvm_timeout)
+    py_txt = run_pyllvm_ra_trace(spirv_path, timeout=pyllvm_timeout, start_from=start_from)
     ora_decs, _ = parse_oracle_ra_log(ora_txt)
     py_decs = parse_pyllvm_ra_log(py_txt)
     res = diff_decisions(shader, ora_decs, py_decs)
@@ -526,6 +587,12 @@ def main(argv: Optional[list[str]] = None) -> int:
     ap.add_argument("--shaders", nargs="*", help="Optional list of shader filename prefixes to filter")
     ap.add_argument("--context", type=int, default=4, help="Context lines around first diff")
     ap.add_argument("--timeout", type=int, default=120, help="Per-shader PyLLVM subprocess timeout (s)")
+    ap.add_argument(
+        "--start-from",
+        dest="start_from",
+        default=None,
+        help="Optional cli --start-from stage (e.g. 'mir' to isolate MIR/RA from upstream LIR/LLVM diffs)",
+    )
     ap.add_argument("--json", dest="json_out", help="Optional path to write JSON cluster report")
     args = ap.parse_args(argv)
 
@@ -535,6 +602,7 @@ def main(argv: Optional[list[str]] = None) -> int:
             context=args.context,
             oracle_timeout=max(60, args.timeout // 2),
             pyllvm_timeout=args.timeout,
+            start_from=args.start_from,
         )
         print(f"Shader: {res.shader}")
         print(f"Selects: Oracle={res.oracle_selects}, PyLLVM={res.pyllvm_selects}")
@@ -573,6 +641,7 @@ def main(argv: Optional[list[str]] = None) -> int:
                     spv,
                     oracle_timeout=max(60, args.timeout // 2),
                     pyllvm_timeout=args.timeout,
+                    start_from=args.start_from,
                 )
             except Exception as e:
                 res = TraceDiffResult(

@@ -212,6 +212,14 @@ public:
       if (LI.empty()) continue;
       ensureVRegCapacity(Reg);
 
+      // Snapshot pre-selectOrSplit metrics so TraceRA_ never dereferences
+      // a LiveInterval removed by tryRematNonTrivialLDPKA / InlineSpiller
+      // and logs pre-split size matching Oracle's select trace.
+      const unsigned PreSize = TraceRA_ ? LI.getSize() : 0u;
+      const float PreWeight = TraceRA_ ? LI.weight() : 0.0f;
+      const int PreIn1MBB =
+          (TraceRA_ && LIS_->intervalIsInOneMBB(LI) != nullptr) ? 1 : 0;
+
       NewVRegs.clear();
       MCRegister PhysReg = selectOrSplit(LI, NewVRegs);
       if (OutNeedsSplitFallback_ && *OutNeedsSplitFallback_) {
@@ -219,7 +227,7 @@ public:
           std::fprintf(stderr, "[ValhallRA] FALLBACK triggered on %%%u (%s) size=%u w=%.3f\n",
                        Reg.virtRegIndex(),
                        VTRI_->getRegClassName(MRI_->getRegClass(Reg)),
-                       LI.getSize(), LI.weight());
+                       PreSize, PreWeight);
         }
         // Satisfy VirtRegRewriter invariants so the pipeline unwinds cleanly;
         // PyLLVMExecutePass will skip export and caller will re-run stock RAGreedy.
@@ -240,8 +248,8 @@ public:
                        Reg.virtRegIndex(),
                        VTRI_->getRegClassName(MRI_->getRegClass(Reg)),
                        (unsigned)Stage_[Reg.virtRegIndex()],
-                       Top.first, LI.getSize(), (int)(LIS_->intervalIsInOneMBB(LI) != nullptr),
-                       LI.weight(), VTRI_->getName(PhysReg), (int)In32RegMode_,
+                       Top.first, PreSize, PreIn1MBB,
+                       PreWeight, VTRI_->getName(PhysReg), (int)In32RegMode_,
                        NewVRegs.size());
         }
         Matrix_->assign(LI, PhysReg);
@@ -250,7 +258,7 @@ public:
                      Reg.virtRegIndex(),
                      VTRI_->getRegClassName(MRI_->getRegClass(Reg)),
                      (unsigned)Stage_[Reg.virtRegIndex()],
-                     Top.first, LI.getSize(), LI.weight(), (int)In32RegMode_);
+                     Top.first, PreSize, PreWeight, (int)In32RegMode_);
       }
       for (Register NewReg : NewVRegs) {
         if (LIS_->hasInterval(NewReg)) {
