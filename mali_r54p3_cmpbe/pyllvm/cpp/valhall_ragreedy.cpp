@@ -1206,6 +1206,14 @@ private:
           bool HasBest = findBestRegionSplitStock(
               CandOrder, HasCompact, BestPhys, BestBundles, BestActiveBlocks);
 
+          if (TraceSplit_ && !HasBest && !HasCompact) {
+            std::fprintf(stderr, "[ValhallSplit] %%%u NO region split: useBlks=%zu throughBlks=%u spillCost=%llu origLiveBlks=%u\n",
+                         VirtReg.reg().virtRegIndex(),
+                         StockSA_->getUseBlocks().size(),
+                         StockSA_->getThroughBlocks().count(),
+                         (unsigned long long)calcSpillCost().getFrequency(),
+                         OrigLiveBlocks);
+          }
           if (HasBest || HasCompact) {
             const char *sm_env = std::getenv("PYLLVM_SPLIT_SPILL_MODE");
             auto RegionSM = (sm_env && sm_env[0] == 's')
@@ -1323,8 +1331,18 @@ private:
                 unsigned clb = LIS_->hasInterval(CR) ? StockSA_->countLiveBlocks(&LIS_->getInterval(CR)) : 0;
                 unsigned csz = LIS_->hasInterval(CR) ? LIS_->getInterval(CR).getSize() : 0;
                 unsigned clrm = (ci < LRMap.size()) ? LRMap[ci] : 999;
-                std::fprintf(stderr, "  child %%%u lrMap=%u size=%u liveBlks=%u\n",
+                std::fprintf(stderr, "  child %%%u lrMap=%u size=%u liveBlks=%u",
                              CR.virtRegIndex(), clrm, csz, clb);
+                if (LIS_->hasInterval(CR)) {
+                  const auto &CLI = LIS_->getInterval(CR);
+                  std::fprintf(stderr, " segs(%zu)=[", CLI.size());
+                  for (size_t si = 0; si < CLI.segments.size(); ++si) {
+                    if (si) std::fprintf(stderr, ",");
+                    std::fprintf(stderr, "%ld..%ld", (long)Indexes_->getZeroIndex().distance(CLI.segments[si].start), (long)Indexes_->getZeroIndex().distance(CLI.segments[si].end));
+                  }
+                  std::fprintf(stderr, "]");
+                }
+                std::fprintf(stderr, "\n");
               }
             }
           }
