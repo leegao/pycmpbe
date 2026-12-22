@@ -545,7 +545,7 @@ def triage_corpus(
     )
 
 
-def format_triage_markdown(report: CorpusTriageReport) -> str:
+def format_triage_markdown(report: CorpusTriageReport, *, only_final_diffs: bool = False) -> str:
     """Render a clustered first-divergence summary table in Markdown."""
     total = len(report.results)
     errors = [r for r in report.results if r.error]
@@ -556,6 +556,8 @@ def format_triage_markdown(report: CorpusTriageReport) -> str:
     has_final_metric = any(r.final_exact is not None for r in report.results if not r.error)
     final_exact_list = [r for r in report.results if not r.error and r.final_exact is True]
     benign_shifts = [r for r in diffs if r.final_exact is True]
+    final_diffs = [r for r in diffs if r.final_exact is False]
+    shown_diffs = final_diffs if (only_final_diffs and has_final_metric) else diffs
 
     lines = [
         f"# Early-Exit Divergence Triage (`{report.corpus}`, stop-at `{report.stop_at}`)",
@@ -564,33 +566,52 @@ def format_triage_markdown(report: CorpusTriageReport) -> str:
     ]
     if has_final_metric:
         lines.append(
-            f"**Final-Stage Exact (`{report.stop_at}`):** {len(final_exact_list)}/{max(runnable,1)} ({100.0*len(final_exact_list)/max(runnable,1):.1f}%) | **Benign Pre-Final Shifts:** {len(benign_shifts)}"
+            f"**Final-Stage Exact (`{report.stop_at}`):** {len(final_exact_list)}/{max(runnable,1)} ({100.0*len(final_exact_list)/max(runnable,1):.1f}%) | **Benign Pre-Final Shifts:** {len(benign_shifts)} | **Final-Stage Diffs:** {len(final_diffs)}"
         )
+    if has_final_metric:
+        cluster_hdr = "| Count | Final-Diff | Pass (occ) | Signature | Example Shaders |"
+        cluster_sep = "| ---: | ---: | :--- | :--- | :--- |"
+    else:
+        cluster_hdr = "| Count | Pass (occ) | Signature | Example Shaders |"
+        cluster_sep = "| ---: | :--- | :--- | :--- |"
     lines.extend([
         "",
-        "## First-Divergence Clusters",
+        "## First-Divergence Clusters" + (" (Final-Stage Diffs Only)" if (only_final_diffs and has_final_metric) else ""),
         "",
-        "| Count | Pass (occ) | Signature | Example Shaders |",
-        "| ---: | :--- | :--- | :--- |",
+        cluster_hdr,
+        cluster_sep,
     ])
-    by_cluster: dict[tuple[str, int, str], list[str]] = defaultdict(list)
+    by_cluster: dict[tuple[str, int, str], list[ShaderTriageResult]] = defaultdict(list)
     by_pass: Counter[tuple[str, int]] = Counter()
-    for r in diffs:
+    by_pass_final_diff: Counter[tuple[str, int]] = Counter()
+    for r in shown_diffs:
         key = (r.first_pass or "unknown", r.first_occ, r.diff_signature)
-        by_cluster[key].append(r.shader)
+        by_cluster[key].append(r)
         by_pass[(r.first_pass or "unknown", r.first_occ)] += 1
+        if r.final_exact is False:
+            by_pass_final_diff[(r.first_pass or "unknown", r.first_occ)] += 1
 
-    for (pname, occ, sig), shaders in sorted(by_cluster.items(), key=lambda kv: (-len(kv[1]), kv[0])):
-        ex = ", ".join(f"`{s[:20]}`" for s in shaders[:3])
-        lines.append(f"| {len(shaders)} | `{pname}` (occ={occ}) | `{sig}` | {ex} |")
+    for (pname, occ, sig), items in sorted(by_cluster.items(), key=lambda kv: (-len(kv[1]), kv[0])):
+        ex = ", ".join(f"`{r.shader[:20]}`" for r in items[:3])
+        if has_final_metric:
+            fd_cnt = sum(1 for r in items if r.final_exact is False)
+            lines.append(f"| {len(items)} | {fd_cnt} | `{pname}` (occ={occ}) | `{sig}` | {ex} |")
+        else:
+            lines.append(f"| {len(items)} | `{pname}` (occ={occ}) | `{sig}` | {ex} |")
 
     lines.append("")
     lines.append("## Per-Pass First-Divergence Totals")
     lines.append("")
-    lines.append("| Pass (occ) | First-Divergence Count |")
-    lines.append("| :--- | ---: |")
-    for (pname, occ), cnt in by_pass.most_common():
-        lines.append(f"| `{pname}` (occ={occ}) | {cnt} |")
+    if has_final_metric:
+        lines.append("| Pass (occ) | First-Divergence Count | Final-Stage Diffs |")
+        lines.append("| :--- | ---: | ---: |")
+        for (pname, occ), cnt in by_pass.most_common():
+            lines.append(f"| `{pname}` (occ={occ}) | {cnt} | {by_pass_final_diff[(pname, occ)]} |")
+    else:
+        lines.append("| Pass (occ) | First-Divergence Count |")
+        lines.append("| :--- | ---: |")
+        for (pname, occ), cnt in by_pass.most_common():
+            lines.append(f"| `{pname}` (occ={occ}) | {cnt} |")
     lines.append("")
     if errors:
         lines.append("## Error Breakdown")
@@ -855,6 +876,7 @@ def main(argv: Optional[list[str]] = None) -> int:
     parser.add_argument("--timeout", type=int, default=15, help="Per-shader timeout in seconds")
     parser.add_argument("--unhooked", default=None, help="Single SPIR-V file to check for unhooked NewPM passes")
     parser.add_argument("--replay-from", default=None, help="Replay MIR pass(es) from cached oracle dumps starting at this pass")
+    parser.add_argument("--only-final-diffs", action="store_true", help="Filter clusters to shaders where final_exact is False")
     parser.add_argument("--out", default=None, help="Write Markdown report to this path")
     args = parser.parse_args(argv)
 
@@ -901,7 +923,7 @@ def main(argv: Optional[list[str]] = None) -> int:
         max_workers=args.workers,
         timeout=args.timeout,
     )
-    md = format_triage_markdown(rep)
+    md = format_triage_markdown(rep, only_final_diffs=args.only_final_diffs)
     if args.out:
         os.makedirs(os.path.dirname(os.path.abspath(args.out)), exist_ok=True)
         with open(args.out, "w", encoding="utf-8") as f:

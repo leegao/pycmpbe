@@ -331,5 +331,48 @@ bb.0 (%ir-block.0):
         # FMUL_f32 must stay ahead of S16_TO_F32_XH (not overtaken via has_mem_store base_h)
         self.assertLess(ops.index("FMUL_f32"), ops.index("S16_TO_F32_XH"))
 
+
+
+class TestCheckpointV182Unspiller(unittest.TestCase):
+    def test_livein_covered_halves_respects_lanemask(self) -> None:
+        from mali_r54p3_cmpbe.mir_passes.valhall_unspiller import _livein_covered_halves
+
+        # $q10 covers $r20..$r23 ($h40..$h47). Mask 0xCF = 0b1100_1111 leaves $r22 ($h44,$h45) dead.
+        self.assertEqual(
+            _livein_covered_halves("$q10:0x00000000000000CF"),
+            [40, 41, 42, 43, 46, 47],
+        )
+        # Without a lane mask, all 8 half-registers are live.
+        self.assertEqual(
+            _livein_covered_halves("$q10"),
+            [40, 41, 42, 43, 44, 45, 46, 47],
+        )
+        # Scalar live-in without mask returns its 2 half-registers.
+        self.assertEqual(_livein_covered_halves("$r52"), [104, 105])
+
+    def test_find_instr_identity_ignores_equal_duplicates(self) -> None:
+        from mali_r54p3_cmpbe.mir_passes.mir_ir import MachineInstr, MachineOperand
+        from mali_r54p3_cmpbe.mir_passes.valhall_unspiller import _find_instr_identity
+
+        def make_ld() -> MachineInstr:
+            return MachineInstr(
+                opcode="LD_PKA_i128",
+                defs=[MachineOperand(kind="physreg", text="$q22", is_def=True)],
+                uses=[
+                    MachineOperand(kind="physreg", text="$ur25"),
+                    MachineOperand(kind="imm", text="0"),
+                    MachineOperand(kind="physreg", text="$ur8"),
+                    MachineOperand(kind="imm", text="0"),
+                    MachineOperand(kind="imm", text="0"),
+                ],
+            )
+
+        first = make_ld()
+        second = make_ld()
+        self.assertEqual(first, second)
+        instrs = [first, second]
+        self.assertEqual(_find_instr_identity(instrs, first), 0)
+        self.assertEqual(_find_instr_identity(instrs, second), 1)
+
 if __name__ == "__main__":
     unittest.main()

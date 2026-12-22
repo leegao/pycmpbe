@@ -614,6 +614,7 @@ def _decode_cstr(ptr: Optional[bytes]) -> str:
 
 
 _SPILL_OP_BYTES = {
+    "LOAD_HXX_i16": 2, "STORE_HXX_i16": 2,
     "LOAD_i16": 2, "STORE_i16": 2,
     "LOAD_i32": 4, "STORE_i32": 4,
     "LOAD_i64": 8, "STORE_i64": 8,

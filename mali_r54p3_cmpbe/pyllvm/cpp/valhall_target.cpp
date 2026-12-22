@@ -1165,7 +1165,7 @@ ValhallInstrInfo::registerOpcodes(const PyLLVMOpcodeDesc *descs,
   }
   struct SpillSpec { unsigned bytes; const char *ld; const char *st; };
   static const SpillSpec kSpillSpecs[] = {
-      {2,  "LOAD_i16",  "STORE_i16"},
+      {2,  "LOAD_HXX_i16",  "STORE_HXX_i16"},
       {4,  "LOAD_i32",  "STORE_i32"},
       {6,  "LOAD_i48",  "STORE_i48"},
       {8,  "LOAD_i64",  "STORE_i64"},

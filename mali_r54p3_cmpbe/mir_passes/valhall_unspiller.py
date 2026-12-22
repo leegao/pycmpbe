@@ -112,6 +112,36 @@ def _phys_covered_halves(name: str) -> list[int]:
     return [h for h in range(base_h, base_h + width_r * 2) if 0 <= h < 128]
 
 
+def _livein_covered_halves(livein: str) -> list[int]:
+    """Return 16-bit half-register indices marked live by a successor live-in token.
+
+    MIR successor live-ins carry an optional LLVM `LaneBitmask` suffix such as
+    `$q10:0x00000000000000CF` (one bit per 16-bit half-register from LSB).
+    Ignoring the mask over-clobbers dead lanes (e.g. `$r22` inside `$q10`).
+    """
+    halves = _phys_covered_halves(livein)
+    if not halves:
+        return []
+    stripped = livein.strip()
+    colon = stripped.find(":")
+    if colon == -1:
+        return halves
+    mask_str = stripped[colon + 1 :].split()[0].rstrip(",;")
+    try:
+        mask = int(mask_str, 0)
+    except ValueError:
+        return halves
+    return [h for offset, h in enumerate(halves) if (mask >> offset) & 1]
+
+
+def _find_instr_identity(instrs: list[MachineInstr], target: MachineInstr) -> int:
+    """Find the index of `target` by object identity (`is`), not dataclass equality."""
+    for i, mi in enumerate(instrs):
+        if mi is target:
+            return i
+    raise ValueError("Target MachineInstr not found in basic block by identity")
+
+
 def _phys_covered_r_regs(name: str) -> list[int]:
     """Return all 32-bit GPR indices `0..63` covered by a GP physreg."""
     halves = _phys_covered_halves(name)
@@ -296,7 +326,7 @@ def _build_free_segments(
         if succ_bb is None:
             continue
         for li in succ_bb.liveins:
-            for h in _phys_covered_halves(li):
+            for h in _livein_covered_halves(li):
                 if free_segs[h] and free_segs[h][-1].available:
                     free_segs[h].clear()
 
@@ -510,7 +540,7 @@ def run_valhall_unspiller_pass(
             opc = "MOV_i32" if plan.obj_size == 4 else "SWZ_HH_v2i16"
             for mv in plan.moves:
                 target_mi = inst_ptrs[mv.at_pos]
-                pos_in_bb = bb.instrs.index(target_mi)
+                pos_in_bb = _find_instr_identity(bb.instrs, target_mi)
                 inserted_mi: Optional[MachineInstr] = None
                 if mv.src_reg != mv.dst_reg:
                     inserted_mi = _make_relay_move(opc, mv.dst_reg, mv.src_reg)
