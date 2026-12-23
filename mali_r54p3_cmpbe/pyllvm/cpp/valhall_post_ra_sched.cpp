@@ -216,6 +216,11 @@ public:
     UnitToReg_.clear();
   }
 
+  Register getActiveRegForUnit(unsigned Unit) const {
+    auto It = UnitToReg_.find(Unit);
+    return (It != UnitToReg_.end()) ? It->second : Register();
+  }
+
   void clear() {
     ActiveUnits_.reset();
     UnitToReg_.clear();
@@ -394,31 +399,25 @@ public:
     resetStagingForRegion();
     if (!MBB || MBB->pred_empty() || MBB->livein_empty()) return;
     // Mirror ScheduleDAGMIValhall::enterRegion (0x1f8ede0 lines 124-260):
-    // if a live-in register was defined by an unwaited message-passing
-    // instruction in a predecessor block, seed it in StagingTracker_.
-    for (const auto &LI : MBB->liveins()) {
-      Register LIReg = LI.PhysReg;
-      if (!LIReg.isPhysical()) continue;
-      for (const MachineBasicBlock *Pred : MBB->predecessors()) {
-        for (auto It = Pred->rbegin(), End = Pred->rend(); It != End; ++It) {
-          const MachineInstr &MI = *It;
-          if (MI.isDebugInstr() || MI.isMetaInstruction()) continue;
-          bool foundDef = false;
-          bool foundUse = false;
-          for (unsigned oi = 0, oe = MI.getNumOperands(); oi < oe; ++oi) {
-            const MachineOperand &MO = MI.getOperand(oi);
-            if (!MO.isReg() || !MO.getReg().isPhysical()) continue;
-            if (!VTRI_->regsOverlap(MO.getReg(), LIReg)) continue;
-            if (MO.isDef()) {
-              if (isStagingDefOperand(MI, oi, VTII_, VTRI_)) {
-                StagingTracker_.addStagingReg(MO.getReg(), VTRI_);
-              }
-              foundDef = true;
-            } else if (MO.readsReg()) {
-              foundUse = true;
-            }
+    // simulate StagingRegisterTracker forward through each predecessor block
+    // so any read/write of ANY sub-register of a wide staging def (e.g. $r15
+    // draining $q6) properly clears the entire staging register before MBB entry.
+    for (const MachineBasicBlock *Pred : MBB->predecessors()) {
+      StagingRegisterTracker PredTracker;
+      PredTracker.init(VTRI_->getNumRegUnits());
+      for (const MachineInstr &MI : *Pred) {
+        if (MI.isDebugInstr() || MI.isMetaInstruction()) continue;
+        PredTracker.updateAfterSched(MI, VTII_, VTRI_);
+      }
+      for (const auto &LI : MBB->liveins()) {
+        Register LIReg = LI.PhysReg;
+        if (!LIReg.isPhysical()) continue;
+        // If any active staging reg at Pred->end() overlaps LIReg, seed it.
+        for (MCRegUnitIterator U(LIReg, VTRI_); U.isValid(); ++U) {
+          Register SReg = PredTracker.getActiveRegForUnit(*U);
+          if (SReg.isValid()) {
+            StagingTracker_.addStagingReg(SReg, VTRI_);
           }
-          if (foundDef || foundUse) break;
         }
       }
     }

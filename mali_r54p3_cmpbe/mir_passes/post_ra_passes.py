@@ -5407,8 +5407,10 @@ def run_valhall_finalize(mir_text: str, *, bundled: bool = True) -> tuple[str, b
         from mali_r54p3_cmpbe.pyllvm.passes import run_valhall_finalize_llvm15
         verify = os.environ.get("PYCMPBE_PYLLVM_VERIFY", "1") != "0"
         mf_out = run_valhall_finalize_llvm15(mf, verify=verify)
+        widened_use_ops: set[int] = set()
         for bb in mf_out.blocks:
             for mi in bb.instrs:
+                orig_use_regs = [u.text for u in mi.uses]
                 if mi.opcode == "MOV_IMM_HX_v2i16" and mi.defs and mi.defs[0].text.startswith("$h"):
                     hidx = int(mi.defs[0].text[2:])
                     mi.opcode = "MOV_IMM_i32"
@@ -5458,8 +5460,72 @@ def run_valhall_finalize(mir_text: str, *, bundled: bool = True) -> tuple[str, b
                             nv = pack_valhall_mods(cur)
                             mi.uses[1].imm = nv
                             mi.uses[1].text = str(nv)
+                elif mi.opcode == "SWZ_HH_v2i16" and mi.defs and mi.defs[0].text.startswith("$h"):
+                    hd = int(mi.defs[0].text[2:])
+                    mi.opcode = "SWZ_v2i16"
+                    mi.defs[0].text = f"$r{hd // 2}"
+                    mi.defs[0].is_renamable = False
+                    if mi.uses and mi.uses[0].text.startswith("$h"):
+                        hu = int(mi.uses[0].text[2:])
+                        mi.uses[0].text = f"$r{hu // 2}"
+                        mi.uses[0].is_renamable = False
+                        _append_mods(mi, [MOD_HALF_H1 if (hu & 1) else MOD_HALF_H0])
                 else:
                     _canonicalize_subreg_op(mi)
+                for idx_u, u in enumerate(mi.uses):
+                    if idx_u < len(orig_use_regs) and u.text != orig_use_regs[idx_u]:
+                        widened_use_ops.add(id(u))
+
+        # Recompute killed flags on widened register uses ($rK -> $d(K//2), $hK -> $r(K//2))
+        # because widening a subreg operand after C++ LivePhysRegs can leave a stale
+        # `killed` flag when the sibling sub-register is still live after this instruction.
+        bb_by_id = {b.mbb_id: b for b in mf_out.blocks}
+        def _reg_h_range(reg: str) -> set[int]:
+            if not reg.startswith("$") or len(reg) < 3:
+                return set()
+            pfx = reg[1]
+            if not reg[2:].isdigit():
+                return set()
+            idx = int(reg[2:])
+            if pfx == "h":
+                return {idx}
+            if pfx == "r":
+                return {2 * idx, 2 * idx + 1}
+            if pfx == "d":
+                return set(range(4 * idx, 4 * idx + 4))
+            if pfx == "p":
+                return set(range(4 * idx, 4 * idx + 6))
+            if pfx == "q":
+                return set(range(4 * idx, 4 * idx + 8))
+            if pfx == "s":
+                return set(range(4 * idx, 4 * idx + 16))
+            return set()
+
+        for bb in mf_out.blocks:
+            live_h: set[int] = set()
+            for succ_entry in bb.successors:
+                for m_sid in re.findall(r"%bb\.(\d+)", str(succ_entry)):
+                    sbb = bb_by_id.get(int(m_sid))
+                    if sbb is None:
+                        continue
+                    for li in sbb.liveins:
+                        rname = li.split(":")[0].strip()
+                        live_h.update(_reg_h_range(rname))
+            for mi in reversed(bb.instrs):
+                # Remove defs
+                for d in mi.defs:
+                    if not d.is_dead:
+                        live_h.difference_update(_reg_h_range(d.text))
+                # Clear stale killed flag if any sub-unit of the widened register is still live
+                for u in mi.uses:
+                    if id(u) in widened_use_ops and u.is_kill and not u.is_undef and u.text.startswith(("$r", "$d")):
+                        units = _reg_h_range(u.text)
+                        if units and (units & live_h):
+                            u.is_kill = False
+                # Add uses
+                for u in mi.uses:
+                    if not u.is_undef:
+                        live_h.update(_reg_h_range(u.text))
         after = format_mir(mf_out)
         return after, (after != mir_text)
 

@@ -349,6 +349,10 @@ struct ValhallRegTables {
     for (const auto &sp : gp_spans) {
       auto &supers = super_lists[sp.reg_id];
       if (!supers.empty()) {
+        // Exact TableGen ValhallRegDiffLists SuperRegs order (verified 436/436 vs
+        // libGLES_mali.so 0x51a418): R32 first, then registers within the initial
+        // O0 span (end_h <= 16) ordered by (width_h, start_h), then remaining
+        // super-registers ordered by (end_h, width_h, start_h).
         std::sort(supers.begin(), supers.end(), [&](MCPhysReg a, MCPhysReg b) {
           auto sa = span_by_id[a];
           auto sb = span_by_id[b];
@@ -357,8 +361,17 @@ struct ValhallRegTables {
           if (a_r32 != b_r32) return a_r32;
           unsigned end_a = sa.first + sa.second;
           unsigned end_b = sb.first + sb.second;
+          bool a_lo = (end_a <= 16);
+          bool b_lo = (end_b <= 16);
+          if (a_lo != b_lo) return a_lo;
+          if (a_lo) {
+            if (sa.second != sb.second) return sa.second < sb.second;
+            if (sa.first != sb.first) return sa.first < sb.first;
+            return a < b;
+          }
           if (end_a != end_b) return end_a < end_b;
           if (sa.second != sb.second) return sa.second < sb.second;
+          if (sa.first != sb.first) return sa.first < sb.first;
           return a < b;
         });
         reg_descs[sp.reg_id].SuperRegs = appendRegDiffList(sp.reg_id, supers);
