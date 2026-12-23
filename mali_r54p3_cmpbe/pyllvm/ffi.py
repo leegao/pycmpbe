@@ -30,6 +30,12 @@ PYLLVM_PASS_PEEPHOLE_OPT = 13
 PYLLVM_PASS_EARLY_TAIL_DUPLICATE = 14
 PYLLVM_PASS_MACHINE_BLOCK_PLACEMENT = 15
 PYLLVM_PASS_POST_MACHINE_SCHEDULER = 16
+PYLLVM_PASS_POST_RA_MACHINE_SINKING = 17
+PYLLVM_PASS_SHRINK_WRAP = 18
+PYLLVM_PASS_PEI = 19
+PYLLVM_PASS_MACHINE_COPY_PROPAGATION = 20
+PYLLVM_PASS_EXPAND_POST_RA = 21
+PYLLVM_PASS_BRANCH_FOLDER = 22
 
 _REPO_ROOT = Path(__file__).resolve().parents[2]
 _CMAKE_SO_PATH = _REPO_ROOT / "build" / "libpyllvm15.so"
@@ -140,6 +146,8 @@ class C_PyLLVMFrameObject(ctypes.Structure):
         ("align", ctypes.c_uint32),
         ("is_spill_slot", ctypes.c_uint32),
         ("is_dead", ctypes.c_uint32),
+        ("stack_offset", ctypes.c_int64),
+        ("has_stack_offset", ctypes.c_uint32),
     ]
 
 

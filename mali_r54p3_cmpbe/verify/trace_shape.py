@@ -1819,6 +1819,16 @@ KNOWN_PASS_SHAPES: dict[str, PassShapeSpec] = {
             "TryFoldSeq<": "pseudo sequence folding",
             "Valhall::Sequence::FRECIP_FAST_f32<...>": "FRECIP_FAST_f32 expansion",
             "Valhall::Sequence::FRSQRT_FAST_f32<...>": "FRSQRT_FAST_f32 expansion",
+            "Valhall::OperandMapping::OperandMapping": "Valhall operand mapping helper (0x23e21b0)",
+            "Valhall::ValhallMIBuilder::operator": "Valhall MI builder helper (0x1e65f80)",
+            "Valhall::ValhallMIBuilder::build": "Valhall MI builder helper (0x1e65620)",
+            "Valhall::OperandMapping::iterator::seek": "Valhall operand mapping iterator (0x1e214b0)",
+            "Valhall::OperandMapping::iterator::advance": "Valhall operand mapping iterator (0x1e216c0)",
+            "Valhall::ValhallRegisterInfo::getReservedRegs": "reserved reg query (0x1ff1810)",
+            "Valhall::ValhallMachineFunctionInfo::getRegMode": "register mode query (0x1feb860)",
+            "Valhall::ValhallRegisterInfo::getDynamicRegisterUsage...": "dynamic reg usage query (0x1ff0fb0)",
+            "Valhall::ValhallRegisterInfo::needsStackPointer": "stack pointer query (0x1ff1590)",
+            "Valhall::ValhallRegisterInfo::hasDynamicStackFrame": "dynamic stack frame query (0x1ff3db0)",
         },
     ),
     "ValhallPilotOffset": PassShapeSpec(
@@ -1831,7 +1841,11 @@ KNOWN_PASS_SHAPES: dict[str, PassShapeSpec] = {
         pass_name="ValhallQuadDivergentTex",
         py_symbol="mali_r54p3_cmpbe.mir_passes.pre_ra_passes:run_valhall_machine_optimize_node",
         oracle_entry_rva="0x1f3ba10",
-        expected_helpers={"ValhallQuadDivergentTex::runOnMachineFunction": "quad-divergent tex pre-pass (0x1f3ba10)"},
+        expected_helpers={
+            "ValhallQuadDivergentTex::runOnMachineFunction": "quad-divergent tex pre-pass (0x1f3ba10)",
+            "Valhall::getBaseOpcode": "Valhall opcode table query (0x23d82b0)",
+            "Valhall::InstructionDB::getTargetOpcodeIndex": "Valhall opcode table query (0x23df140)",
+        },
     ),
     "MachineBlockPlacement": PassShapeSpec(
         pass_name="MachineBlockPlacement",
@@ -1841,9 +1855,12 @@ KNOWN_PASS_SHAPES: dict[str, PassShapeSpec] = {
     ),
     "TailDuplicateBase": PassShapeSpec(
         pass_name="TailDuplicateBase",
-        py_symbol="mali_r54p3_cmpbe.mir_passes.pre_ra_passes:run_valhall_machine_optimize_node",
+        py_symbol="mali_r54p3_cmpbe.pyllvm.passes:run_early_tail_duplicate_llvm15",
         oracle_entry_rva="0x2864070",
-        expected_helpers={"TailDuplicateBase::runOnMachineFunction": "tail duplication (0x2864070)"},
+        expected_helpers={
+            "TailDuplicateBase::runOnMachineFunction": "pyllvm EarlyTailDuplicate (0x2864070)",
+            "MaliAnalysisResolver::findImplPass": "LLVM pass analysis plumbing (0x2419120)",
+        },
     ),
     "OptimizePHIs": PassShapeSpec(
         pass_name="OptimizePHIs",
@@ -1853,9 +1870,12 @@ KNOWN_PASS_SHAPES: dict[str, PassShapeSpec] = {
     ),
     "StackColoring": PassShapeSpec(
         pass_name="StackColoring",
-        py_symbol="mali_r54p3_cmpbe.mir_passes.pre_ra_passes:run_valhall_machine_optimize_node",
+        py_symbol="mali_r54p3_cmpbe.pyllvm.passes:run_stack_coloring_llvm15",
         oracle_entry_rva="0x2854010",
-        expected_helpers={"StackColoring::runOnMachineFunction": "stack slot coloring (0x2854010)"},
+        expected_helpers={
+            "StackColoring::runOnMachineFunction": "pyllvm StackColoring (0x2854010)",
+            "MaliAnalysisResolver::findImplPass": "LLVM pass analysis plumbing (0x2419120)",
+        },
     ),
     "LocalStackSlotPass": PassShapeSpec(
         pass_name="LocalStackSlotPass",
@@ -1876,25 +1896,44 @@ KNOWN_PASS_SHAPES: dict[str, PassShapeSpec] = {
         pass_name="MaliVRegLiveOverLoops",
         py_symbol="mali_r54p3_cmpbe.mir_passes.pre_ra_passes:run_valhall_machine_optimize_node",
         oracle_entry_rva="0x27e3c80",
-        expected_helpers={"MaliVRegLiveOverLoops::runOnMachineFunction": "vreg live-over-loops analysis (0x27e3c80)"},
+        expected_helpers={
+            "MaliVRegLiveOverLoops::runOnMachineFunction": "vreg live-over-loops analysis (0x27e3c80)",
+            "MaliAnalysisResolver::findImplPass": "LLVM pass analysis plumbing (0x2419120)",
+        },
     ),
     "MachineLICMBase": PassShapeSpec(
         pass_name="MachineLICMBase",
-        py_symbol="mali_r54p3_cmpbe.mir_passes.pre_ra_passes:run_valhall_machine_optimize_node",
+        py_symbol="mali_r54p3_cmpbe.mir_passes.pre_ra_passes:run_machine_licm_base",
         oracle_entry_rva="0x27a8d90",
-        expected_helpers={"MachineLICMBase::runOnMachineFunction": "early MachineLICM (0x27a8d90)"},
+        expected_helpers={
+            "MachineLICMBase::runOnMachineFunction": "early MachineLICM (0x27a8d90)",
+            "mcl_gpu_device::max_constant_args": "GPU constant arg limit query (0xa7a740)",
+            "MaliAnalysisResolver::findImplPass": "LLVM pass analysis plumbing (0x2419120)",
+        },
     ),
     "ValhallTruncateImmediates": PassShapeSpec(
         pass_name="ValhallTruncateImmediates",
         py_symbol="mali_r54p3_cmpbe.mir_passes.pre_ra_passes:_truncate_immediates",
         oracle_entry_rva="0x1fb7f60",
-        expected_helpers={"ValhallTruncateImmediates::runOnMachineFunction": "immediate truncation (0x1fb7f60)"},
+        expected_helpers={
+            "ValhallTruncateImmediates::runOnMachineFunction": "immediate truncation (0x1fb7f60)",
+            "Valhall::OperandMapping::getSrcOpdInfo": "Valhall operand info query (0x23e16e0)",
+            "Valhall::OperandMapping::iterator::seek": "Valhall operand mapping iterator (0x1e214b0)",
+        },
     ),
     "PeepholeOptimizer": PassShapeSpec(
         pass_name="PeepholeOptimizer",
-        py_symbol="mali_r54p3_cmpbe.mir_passes.pre_ra_passes:run_valhall_machine_optimize_node",
+        py_symbol="mali_r54p3_cmpbe.pyllvm.passes:run_peephole_opt_llvm15",
         oracle_entry_rva="0x27ec860",
-        expected_helpers={"PeepholeOptimizer::runOnMachineFunction": "LLVM PeepholeOptimizer (0x27ec860)"},
+        expected_helpers={
+            "PeepholeOptimizer::runOnMachineFunction": "pyllvm PeepholeOptimizer (0x27ec860)",
+            "MaliAnalysisResolver::findImplPass": "LLVM pass analysis plumbing (0x2419120)",
+            "CopyRewriter::getNextRewritableSource": "LLVM PeepholeOptimizer copy rewriter (0x27f1930)",
+            "PeepholeOptimizer::findNextSource": "LLVM PeepholeOptimizer source finder (0x27f0370)",
+            "VEABIInfo::~VEABIInfo": "LLVM ValueTrackerRewriter dtor (0x9255c0)",
+            "getNewSource": "LLVM PeepholeOptimizer new source helper (0x27f15c0)",
+            "RegSequenceRewriter::getNextRewritableSource": "LLVM PeepholeOptimizer regseq rewriter (0x27f1ba0)",
+        },
     ),
     "MaliRemoveKillFlag": PassShapeSpec(
         pass_name="MaliRemoveKillFlag",
@@ -1916,6 +1955,8 @@ KNOWN_PASS_SHAPES: dict[str, PassShapeSpec] = {
             "performSink": "_machine_sink instruction move (0x27dd790)",
             "Valhall::ValhallInstrInfo::isProfitableToSink": "_machine_sink Valhall profitability (0x1eff120)",
             "Valhall::ValhallInstrInfo::isWorthBreakingCriticalEdge": "_machine_sink critical-edge filter (0x1efb2d0)",
+            "MaliAnalysisResolver::findImplPass": "LLVM pass analysis plumbing (0x2419120)",
+            "Valhall::ValhallRegisterInfo::getCalleeSavedRegs": "callee-saved reg query (0x1ff4b30)",
         },
     ),
     "MaliPreRegAlloc": PassShapeSpec(
@@ -2184,6 +2225,7 @@ KNOWN_PASS_SHAPES: dict[str, PassShapeSpec] = {
             "Valhall::ModWrapper::getModIds": "Valhall modifier id list query (0x23ee0c0)",
             "Valhall::ModifierFamily::getModId": "Valhall modifier id query (0x23eee40)",
             "Valhall::ModifierFamily::find": "Valhall modifier family lookup (0x23eedf0)",
+            "Valhall::OperandMapping::isValidImmediate": "Valhall immediate validity check (0x1e21840)",
         },
     ),
     "ValhallGlobalConstProp": PassShapeSpec(
@@ -2286,13 +2328,45 @@ KNOWN_PASS_SHAPES: dict[str, PassShapeSpec] = {
         expected_helpers={
             "ValhallBreakLiveRange": "run_valhall_break_live_range (0x1e50980)",
             "ValhallBreakLiveRange::runOnMachineFunction": "run_valhall_break_live_range (0x1e50980)",
+            "Valhall::InstructionDB::getMsgPassInstrInfo": "Valhall message-passing info query (0x23e0410)",
             "_is_tex_msg_instr": "_is_tex_msg_instr",
         },
     ),
     "ValhallCreateImmSequence": PassShapeSpec(
         pass_name="ValhallCreateImmSequence",
         py_symbol="mali_r54p3_cmpbe.mir_passes.post_ra_passes:run_valhall_create_imm_sequence",
-        expected_helpers={"ValhallCreateImmSequence": "run_valhall_create_imm_sequence"},
+        oracle_entry_rva="0x1e62af0",
+        expected_helpers={
+            "ValhallCreateImmSequence": "run_valhall_create_imm_sequence",
+            "ValhallCreateImmSequence::runOnMachineFunction": "run_valhall_create_imm_sequence (0x1e62af0)",
+        },
+    ),
+    "DetectDeadLanes": PassShapeSpec(
+        pass_name="DetectDeadLanes",
+        py_symbol="mali_r54p3_cmpbe.pyllvm.passes:run_detect_dead_lanes_llvm15",
+        oracle_entry_rva="0x2719d00",
+        expected_helpers={
+            "DetectDeadLanes::runOnMachineFunction": "pyllvm DetectDeadLanes (0x2719d00)",
+            "MaliAnalysisResolver::findImplPass": "LLVM pass analysis plumbing (0x2419120)",
+        },
+    ),
+    "ProcessImplicitDefs": PassShapeSpec(
+        pass_name="ProcessImplicitDefs",
+        py_symbol="mali_r54p3_cmpbe.pyllvm.passes:run_process_implicit_defs_llvm15",
+        oracle_entry_rva="0x27f4430",
+        expected_helpers={
+            "ProcessImplicitDefs::runOnMachineFunction": "pyllvm ProcessImplicitDefs (0x27f4430)",
+            "MaliAnalysisResolver::findImplPass": "LLVM pass analysis plumbing (0x2419120)",
+        },
+    ),
+    "UnreachableMachineBlockElim": PassShapeSpec(
+        pass_name="UnreachableMachineBlockElim",
+        py_symbol="mali_r54p3_cmpbe.pyllvm.passes:run_unreachable_mbb_elim_llvm15",
+        oracle_entry_rva="0x286cb80",
+        expected_helpers={
+            "UnreachableMachineBlockElim::runOnMachineFunction": "pyllvm UnreachableMachineBlockElim (0x286cb80)",
+            "MaliAnalysisResolver::findImplPass": "LLVM pass analysis plumbing (0x2419120)",
+        },
     ),
     "SlotIndexes": PassShapeSpec(
         pass_name="SlotIndexes",
@@ -2301,19 +2375,113 @@ KNOWN_PASS_SHAPES: dict[str, PassShapeSpec] = {
     ),
     "PHIElimination": PassShapeSpec(
         pass_name="PHIElimination",
-        py_symbol="mali_r54p3_cmpbe.mir_passes.post_ra_passes:_eliminate_phis",
-        expected_helpers={"PHIElimination": "_eliminate_phis"},
+        py_symbol="mali_r54p3_cmpbe.pyllvm.passes:run_phi_elimination_llvm15",
+        oracle_entry_rva="0x27e6bf0",
+        expected_helpers={
+            "PHIElimination": "run_phi_elimination_llvm15",
+            "PHIElimination::runOnMachineFunction": "pyllvm PHIElimination (0x27e6bf0)",
+            "MaliAnalysisResolver::getAnalysisIfAvailable": "LLVM pass analysis plumbing (0x2419250)",
+        },
+    ),
+    "TwoAddressInstructionPass": PassShapeSpec(
+        pass_name="TwoAddressInstructionPass",
+        py_symbol="mali_r54p3_cmpbe.pyllvm.passes:run_two_address_instruction_llvm15",
+        oracle_entry_rva="0x28687a0",
+        expected_helpers={
+            "TwoAddressInstructionPass::runOnMachineFunction": "pyllvm TwoAddressInstructionPass (0x28687a0)",
+            "MaliAnalysisResolver::findImplPass": "LLVM pass analysis plumbing (0x2419120)",
+            "MaliAnalysisResolver::getAnalysisIfAvailable": "LLVM pass analysis plumbing (0x2419250)",
+        },
+    ),
+    "LiveIntervals": PassShapeSpec(
+        pass_name="LiveIntervals",
+        py_symbol="mali_r54p3_cmpbe.pyllvm.passes:run_live_intervals_llvm15",
+        oracle_entry_rva="0x274f7e0",
+        expected_helpers={
+            "LiveIntervals::runOnMachineFunction": "pyllvm LiveIntervals (0x274f7e0)",
+            "MaliAnalysisResolver::findImplPass": "LLVM pass analysis plumbing (0x2419120)",
+        },
     ),
     "RegisterCoalescer": PassShapeSpec(
         pass_name="RegisterCoalescer",
-        py_symbol="mali_r54p3_cmpbe.mir_passes.post_ra_passes:run_valhall_unspiller",
+        py_symbol="mali_r54p3_cmpbe.pyllvm.passes:run_register_coalescer_llvm15",
         oracle_entry_rva="0x281dbc0",
         expected_helpers={
-            "RegisterCoalescer": "run_valhall_unspiller (0x281dbc0)",
-            "RegisterCoalescer::runOnMachineFunction": "run_valhall_unspiller (0x281dbc0)",
-            "RegisterCoalescer::joinCopy": "run_valhall_unspiller copy/subreg pair coalescing (0x2823270)",
-            "RegisterCoalescer::copyCoalesceWorkList": "run_valhall_unspiller coalescing worklist (0x2821f30)",
-            "RegisterCoalescer::updateRegDefsUses": "run_valhall_unspiller rs_coalesce_lanes/rs_coalesce_pairs (0x2829400)",
+            "RegisterCoalescer": "run_register_coalescer_llvm15 (0x281dbc0)",
+            "RegisterCoalescer::runOnMachineFunction": "pyllvm RegisterCoalescer (0x281dbc0)",
+            "RegisterCoalescer::joinCopy": "pyllvm RegisterCoalescer copy coalescing (0x2823270)",
+            "RegisterCoalescer::copyCoalesceWorkList": "pyllvm RegisterCoalescer coalescing worklist (0x2821f30)",
+            "RegisterCoalescer::updateRegDefsUses": "pyllvm RegisterCoalescer def/use update (0x2829400)",
+            "RegisterCoalescer::buildVRegToDbgValueMap": "LLVM dbg value map helper (0x2820420)",
+            "MaliAnalysisResolver::findImplPass": "LLVM pass analysis plumbing (0x2419120)",
+            "Valhall::ValhallRegisterInfo::getCalleeSavedRegs": "callee-saved reg query (0x1ff4b30)",
+        },
+    ),
+    "PostRAMachineSinking": PassShapeSpec(
+        pass_name="PostRAMachineSinking",
+        py_symbol="mali_r54p3_cmpbe.pyllvm.passes:run_post_ra_machine_sinking_llvm15",
+        oracle_entry_rva="0x27dffa0",
+        expected_helpers={
+            "PostRAMachineSinking::runOnMachineFunction": "pyllvm PostRAMachineSinking (0x27dffa0)",
+            "MaliAnalysisResolver::findImplPass": "LLVM pass analysis plumbing (0x2419120)",
+        },
+    ),
+    "ShrinkWrap": PassShapeSpec(
+        pass_name="ShrinkWrap",
+        py_symbol="mali_r54p3_cmpbe.pyllvm.passes:run_shrink_wrap_llvm15",
+        oracle_entry_rva="0x2840240",
+        expected_helpers={
+            "ShrinkWrap::runOnMachineFunction": "pyllvm ShrinkWrap (0x2840240)",
+            "ValhallSubtarget::getFrameLowering": "ValhallFrameLowering lookup (0x1f71a70)",
+        },
+    ),
+    "PEI": PassShapeSpec(
+        pass_name="PEI",
+        py_symbol="mali_r54p3_cmpbe.pyllvm.passes:run_pei_llvm15",
+        oracle_entry_rva="0x27f51d0",
+        expected_helpers={
+            "PEI::runOnMachineFunction": "pyllvm PrologEpilogInserter (0x27f51d0)",
+            "ValhallSubtarget::getFrameLowering": "ValhallFrameLowering lookup (0x1f71a70)",
+            "ValhallFrameLowering::determineCalleeSaves": "callee-save hook (0x1f06b40)",
+            "ValhallFrameLowering::processFunctionBeforeFrameFinal...": "pre-finalize frame hook (0x1f072b0)",
+            "ValhallFrameLowering::saveStackObjects": "save stack objects hook (0x1f06440)",
+            "ValhallFrameLowering::orderFrameObjects": "ValhallFrameLowering::orderFrameObjects (0x1f064f0)",
+            "ValhallFrameLowering::emitPrologue": "ValhallFrameLowering::emitPrologue (0x1f051b0)",
+            "ValhallFrameLowering::emitEpilogue": "ValhallFrameLowering::emitEpilogue (0x1f06810)",
+            "PEI::replaceFrameIndices": "PEI::replaceFrameIndices (0x27f4e40)",
+            "ValhallFrameLowering::needsFrameIndexResolution": "ValhallFrameLowering::needsFrameIndexResolution (0x1f07470)",
+        },
+    ),
+    "MachineCopyPropagation": PassShapeSpec(
+        pass_name="MachineCopyPropagation",
+        py_symbol="mali_r54p3_cmpbe.pyllvm.passes:run_machine_copy_propagation_llvm15",
+        oracle_entry_rva="0x2789ef0",
+        expected_helpers={
+            "MachineCopyPropagation::runOnMachineFunction": "pyllvm MachineCopyPropagation (0x2789ef0)",
+            "MachineCopyPropagation::forwardUses": "pyllvm MachineCopyPropagation::forwardUses (0x278e710)",
+            "MachineCopyPropagation::ReadRegister": "pyllvm MachineCopyPropagation::ReadRegister (0x278ea60)",
+            "MachineCopyPropagation::eraseIfRedundant": "pyllvm MachineCopyPropagation::eraseIfRedundant (0x278e480)",
+        },
+    ),
+    "ExpandPostRA": PassShapeSpec(
+        pass_name="ExpandPostRA",
+        py_symbol="mali_r54p3_cmpbe.pyllvm.passes:run_expand_post_ra_llvm15",
+        oracle_entry_rva="0x271c500",
+        expected_helpers={
+            "ExpandPostRA::runOnMachineFunction": "pyllvm ExpandPostRAPseudos (0x271c500)",
+            "Valhall::ValhallInstrInfo::copyPhysReg": "ValhallInstrInfo::copyPhysReg (0x1efb420/0x1efbc70)",
+        },
+    ),
+    "BranchFolderPass": PassShapeSpec(
+        pass_name="BranchFolderPass",
+        py_symbol="mali_r54p3_cmpbe.pyllvm.passes:run_branch_folder_llvm15",
+        oracle_entry_rva="0x26f07d0",
+        expected_helpers={
+            "BranchFolderPass::runOnMachineFunction": "pyllvm BranchFolderPass (0x26f07d0)",
+            "BranchFolder::OptimizeFunction": "LLVM BranchFolder::OptimizeFunction (0x26e9960)",
+            "ValhallSubtarget::getFrameLowering": "ValhallFrameLowering lookup (0x1f71a70)",
+            "PEI::replaceFrameIndices": "PEI::replaceFrameIndices (0x27f4e40)",
+            "ValhallFrameLowering::needsFrameIndexResolution": "ValhallFrameLowering::needsFrameIndexResolution (0x1f07470)",
         },
     ),
     "MachineScheduler": PassShapeSpec(

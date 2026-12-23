@@ -986,6 +986,76 @@ ValhallRegisterInfo::getCommonSubClass(const TargetRegisterClass *A,
 
 ValhallInstrInfo::ValhallInstrInfo() : TargetInstrInfo() {}
 
+void ValhallInstrInfo::populatePostRAOperandRegClasses(
+    const MachineFunction &MF, const ValhallRegisterInfo *TRI) {
+  // For post-RA passes (e.g., MachineCopyPropagation::forwardUses @ 0x278e710),
+  // MachineInstr::getRegClassConstraint(OpIdx, TII, TRI) returns nullptr when
+  // OpIdx >= Desc.NumOperands or OpInfo[OpIdx].RegClass < 0, blocking copy
+  // forwarding into variadic Valhall instructions. Populate per-opcode
+  // MCOperandInfo::RegClass from the observed physical register operands.
+  std::unordered_map<unsigned, std::vector<int16_t>> op_rcs;
+  for (const MachineBasicBlock &MBB : MF) {
+    for (const MachineInstr &MI : MBB) {
+      unsigned opc = MI.getOpcode();
+      if (opc < TargetOpcode::GENERIC_OP_END || opc >= desc_table_.size()) continue;
+      unsigned n_exp = MI.getNumExplicitOperands();
+      auto &vec = op_rcs[opc];
+      if (vec.size() < n_exp) vec.resize(n_exp, -1);
+      for (unsigned oi = 0; oi < n_exp; ++oi) {
+        const MachineOperand &MO = MI.getOperand(oi);
+        if (!MO.isReg() || !MO.getReg().isPhysical()) continue;
+        const TargetRegisterClass *RC = TRI->getMinimalRegClassForPhysReg(MO.getReg());
+        if (!RC) continue;
+        int16_t rcid = static_cast<int16_t>(RC->getID());
+        if (vec[oi] == -1) {
+          vec[oi] = rcid;
+        } else if (vec[oi] != rcid) {
+          const TargetRegisterClass *prev = TRI->getRegClass(static_cast<unsigned>(vec[oi]));
+          if (TRI->getRegSizeInBits(*prev) == TRI->getRegSizeInBits(*RC)) {
+            if (TRI->getRegSizeInBits(*RC) == 16) vec[oi] = RC_gp16regs;
+            else if (TRI->getRegSizeInBits(*RC) == 32) vec[oi] = RC_gpregs;
+          }
+        }
+      }
+    }
+  }
+  if (op_rcs.empty()) return;
+  size_t extra = 0;
+  for (const auto &kv : op_rcs) extra += kv.second.size();
+  std::vector<intptr_t> old_offsets(desc_table_.size(), -1);
+  const MCOperandInfo *old_base = op_info_pool_.data();
+  for (size_t i = 0; i < desc_table_.size(); ++i) {
+    if (desc_table_[i].OpInfo) {
+      old_offsets[i] = desc_table_[i].OpInfo - old_base;
+    }
+  }
+  size_t cursor = op_info_pool_.size();
+  op_info_pool_.resize(cursor + extra);
+  const MCOperandInfo *new_base = op_info_pool_.data();
+  for (size_t i = 0; i < desc_table_.size(); ++i) {
+    if (old_offsets[i] >= 0) {
+      desc_table_[i].OpInfo = new_base + old_offsets[i];
+    }
+  }
+  for (const auto &kv : op_rcs) {
+    unsigned opc = kv.first;
+    const auto &rcs = kv.second;
+    MCInstrDesc &d = desc_table_[opc];
+    MCOperandInfo *dst = &op_info_pool_[cursor];
+    for (size_t k = 0; k < rcs.size(); ++k) {
+      dst[k].RegClass = rcs[k];
+      dst[k].Flags = 0;
+      dst[k].OperandType = (rcs[k] >= 0) ? MCOI::OPERAND_REGISTER : MCOI::OPERAND_UNKNOWN;
+      dst[k].Constraints = 0;
+    }
+    d.OpInfo = dst;
+    d.NumOperands = static_cast<unsigned short>(rcs.size());
+    cursor += rcs.size();
+  }
+  InitMCInstrInfo(desc_table_.data(), nullptr, nullptr, nullptr, nullptr,
+                  static_cast<unsigned>(desc_table_.size()));
+}
+
 void ValhallInstrInfo::setOpcodeDef0RegClass(unsigned llvm_op, int16_t rc_id) {
   if (llvm_op <= TargetOpcode::GENERIC_OP_END || llvm_op >= desc_table_.size())
     return;
@@ -1251,6 +1321,26 @@ ValhallInstrInfo::registerOpcodes(const PyLLVMOpcodeDesc *descs,
   branch_op_     = ensureBranchOp("BRANCH",     /*is_uncond=*/false);
   branch_hx_op_  = ensureBranchOp("BRANCH_HX",  /*is_uncond=*/false);
 
+  // Pre-register MOV_i32 and SWZ_HH_v2i16 for ValhallInstrInfo::copyPhysReg (RE 0x1efb420).
+  auto ensureCopyOp = [&](const char *opname) -> unsigned {
+    auto it = name_to_op.find(opname);
+    if (it != name_to_op.end()) return it->second;
+    unsigned llvm_op = static_cast<unsigned>(desc_table_.size());
+    MCInstrDesc d{};
+    d.Opcode = static_cast<unsigned short>(llvm_op);
+    d.SchedClass = 2;
+    d.NumDefs = 1;
+    d.NumOperands = 1;
+    d.OpInfo = &op_info_pool_[0];
+    d.Flags = (1ULL << MCID::Variadic);
+    desc_table_.push_back(d);
+    meta_[llvm_op] = ValhallOpcodeMeta{std::string(opname), 0u, 1};
+    name_to_op[opname] = llvm_op;
+    return llvm_op;
+  };
+  mov_i32_op_      = ensureCopyOp("MOV_i32");
+  swz_hh_v2i16_op_ = ensureCopyOp("SWZ_HH_v2i16");
+
   InitMCInstrInfo(desc_table_.data(), nullptr, nullptr, nullptr, nullptr,
                   static_cast<unsigned>(desc_table_.size()));
   return mapped;
@@ -1375,13 +1465,132 @@ unsigned ValhallInstrInfo::isStoreToStackSlot(const MachineInstr &MI,
   return 0;
 }
 
+void ValhallFrameLowering::orderFrameObjects(
+    const MachineFunction &MF,
+    SmallVectorImpl<int> &ObjectsToAllocate) const {
+  // Exact match to ValhallFrameLowering::orderFrameObjects (0x1f064f0 + 0x1f07610):
+  // stable_sort descending by stack object alignment.
+  const MachineFrameInfo &MFI = MF.getFrameInfo();
+  std::stable_sort(ObjectsToAllocate.begin(), ObjectsToAllocate.end(),
+                   [&MFI](int A, int B) {
+                     return MFI.getObjectAlign(A) > MFI.getObjectAlign(B);
+                   });
+}
+
 void ValhallInstrInfo::copyPhysReg(MachineBasicBlock &MBB,
                                    MachineBasicBlock::iterator MI,
                                    const DebugLoc &DL,
                                    MCRegister DestReg, MCRegister SrcReg,
                                    bool KillSrc) const {
-  BuildMI(MBB, MI, DL, get(TargetOpcode::COPY), DestReg)
-      .addReg(SrcReg, getKillRegState(KillSrc));
+  // Exact match to Valhall::ValhallInstrInfo::copyPhysReg (0x1efb420 + 0x1efbc70).
+  const MachineFunction &MF = *MBB.getParent();
+  const auto *TRI = static_cast<const ValhallRegisterInfo *>(
+      MF.getSubtarget().getRegisterInfo());
+
+  auto emitCopy = [&](unsigned opc, MCRegister subDst, MCRegister subSrc) {
+    auto MIB = BuildMI(MBB, MI, DL, get(opc), subDst)
+                   .addReg(subSrc, getKillRegState(KillSrc))
+                   .addImm(0)
+                   .addImm(0);
+    if (subDst != DestReg) {
+      MIB.addReg(DestReg, RegState::ImplicitDefine);
+    }
+  };
+
+  const TargetRegisterClass *SrcRC = TRI->getMinimalRegClassForPhysReg(SrcReg);
+  const TargetRegisterClass *DstRC = TRI->getMinimalRegClassForPhysReg(DestReg);
+  if (!SrcRC || !DstRC) {
+    emitCopy(mov_i32_op_, DestReg, SrcReg);
+    return;
+  }
+
+  auto isGP16 = [](const TargetRegisterClass *RC) {
+    unsigned id = RC->getID();
+    return id == RC_gp16regs || id == RC_gp16loregs ||
+           id == RC_gp16hiregs || id == RC_gp16even32regs;
+  };
+  auto isGP32 = [](const TargetRegisterClass *RC) {
+    unsigned id = RC->getID();
+    return id == RC_gpregs || id == RC_gploregs || id == RC_gphiregs;
+  };
+  auto num32SubRegs = [](const TargetRegisterClass *RC) -> unsigned {
+    switch (RC->getID()) {
+      case RC_gp64regs:  return 2;
+      case RC_gp96regs:  return 3;
+      case RC_gp128regs: return 4;
+      case RC_gp160regs: return 5;
+      case RC_gp192regs: return 6;
+      case RC_gp224regs: return 7;
+      case RC_gp256regs: return 8;
+      default: return 0;
+    }
+  };
+
+  if (isGP16(SrcRC) && isGP16(DstRC)) {
+    emitCopy(swz_hh_v2i16_op_, DestReg, SrcReg);
+    return;
+  }
+  if (isGP32(SrcRC) && isGP32(DstRC)) {
+    emitCopy(mov_i32_op_, DestReg, SrcReg);
+    return;
+  }
+
+  unsigned srcN = num32SubRegs(SrcRC);
+  unsigned dstN = num32SubRegs(DstRC);
+
+  if (SrcRC->getID() == RC_gp48regs && DstRC->getID() == RC_gp48regs &&
+      !TRI->regsOverlap(DestReg, SrcReg)) {
+    emitCopy(swz_hh_v2i16_op_,
+             TRI->getSubReg(DestReg, SubReg_halfreg_0 + 2),
+             TRI->getSubReg(SrcReg, SubReg_halfreg_0 + 2));
+    emitCopy(mov_i32_op_,
+             TRI->getSubReg(DestReg, SubReg_subreg_0),
+             TRI->getSubReg(SrcReg, SubReg_subreg_0));
+    return;
+  }
+
+  if (srcN > 0 && srcN == dstN && !TRI->regsOverlap(DestReg, SrcReg)) {
+    // Non-overlapping same-width multi-32-bit copy: emit highest subreg down to 0.
+    for (int k = static_cast<int>(srcN) - 1; k >= 0; --k) {
+      MCRegister sDst = TRI->getSubReg(DestReg, SubReg_subreg_0 + k);
+      MCRegister sSrc = TRI->getSubReg(SrcReg, SubReg_subreg_0 + k);
+      emitCopy(mov_i32_op_, sDst, sSrc);
+    }
+    return;
+  }
+
+  // Fallback / overlapping or cross-class multi-32-bit copy (0x1efb5a0).
+  auto collect32 = [&](MCRegister R, const TargetRegisterClass *RC) {
+    SmallVector<MCRegister, 8> out;
+    if (isGP32(RC)) {
+      out.push_back(R);
+    } else {
+      unsigned n = num32SubRegs(RC);
+      for (unsigned k = 0; k < n; ++k) {
+        MCRegister s = TRI->getSubReg(R, SubReg_subreg_0 + k);
+        if (s) out.push_back(s);
+      }
+    }
+    return out;
+  };
+  auto dstSubs = collect32(DestReg, DstRC);
+  auto srcSubs = collect32(SrcReg, SrcRC);
+  unsigned n = std::min(dstSubs.size(), srcSubs.size());
+  if (n == 0) {
+    emitCopy(mov_i32_op_, DestReg, SrcReg);
+    return;
+  }
+  bool backwards = TRI->regsOverlap(DestReg, SrcReg) &&
+                   srcSubs[0].id() < dstSubs[0].id();
+  if (backwards) {
+    for (int k = static_cast<int>(n) - 1; k >= 0; --k) {
+      emitCopy(mov_i32_op_, dstSubs[k], srcSubs[k]);
+    }
+  } else {
+    for (unsigned k = 0; k < n; ++k) {
+      emitCopy(mov_i32_op_, dstSubs[k], srcSubs[k]);
+    }
+  }
 }
 
 void ValhallInstrInfo::storeRegToStackSlot(MachineBasicBlock &MBB,

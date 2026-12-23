@@ -24,7 +24,13 @@ from mali_r54p3_cmpbe.pyllvm.ffi import (
     PYLLVM_PASS_MACHINE_SINKING,
     PYLLVM_PASS_OPTIMIZE_PHIS,
     PYLLVM_PASS_PEEPHOLE_OPT,
+    PYLLVM_PASS_BRANCH_FOLDER,
+    PYLLVM_PASS_EXPAND_POST_RA,
+    PYLLVM_PASS_MACHINE_COPY_PROPAGATION,
+    PYLLVM_PASS_PEI,
     PYLLVM_PASS_POST_MACHINE_SCHEDULER,
+    PYLLVM_PASS_POST_RA_MACHINE_SINKING,
+    PYLLVM_PASS_SHRINK_WRAP,
     PYLLVM_PASS_STACK_COLORING,
     PYLLVM_PASS_TWO_ADDRESS_INSTRUCTION,
     PYLLVM_PASS_UNREACHABLE_MBB_ELIM,
@@ -435,6 +441,48 @@ def run_post_machine_scheduler_llvm15(
 ) -> MachineFunction:
     """Run upstream LLVM 15 PostMachineScheduler on post-RA ``mf``."""
     return _run_codegen_pass_llvm15(mf, PYLLVM_PASS_POST_MACHINE_SCHEDULER, verify=verify)
+
+
+def run_post_ra_machine_sinking_llvm15(
+    mf: MachineFunction, *, verify: bool = False
+) -> MachineFunction:
+    """Run upstream LLVM 15 PostRAMachineSinking on post-RA ``mf``."""
+    return _run_codegen_pass_llvm15(mf, PYLLVM_PASS_POST_RA_MACHINE_SINKING, verify=verify)
+
+
+def run_shrink_wrap_llvm15(
+    mf: MachineFunction, *, verify: bool = False
+) -> MachineFunction:
+    """Run upstream LLVM 15 ShrinkWrap on post-RA ``mf``."""
+    return _run_codegen_pass_llvm15(mf, PYLLVM_PASS_SHRINK_WRAP, verify=verify)
+
+
+def run_pei_llvm15(
+    mf: MachineFunction, *, verify: bool = False
+) -> MachineFunction:
+    """Run upstream LLVM 15 PrologEpilogInserter (PEI) on post-RA ``mf``."""
+    return _run_codegen_pass_llvm15(mf, PYLLVM_PASS_PEI, verify=verify)
+
+
+def run_machine_copy_propagation_llvm15(
+    mf: MachineFunction, *, verify: bool = False
+) -> MachineFunction:
+    """Run upstream LLVM 15 MachineCopyPropagation on post-RA ``mf``."""
+    return _run_codegen_pass_llvm15(mf, PYLLVM_PASS_MACHINE_COPY_PROPAGATION, verify=verify)
+
+
+def run_expand_post_ra_llvm15(
+    mf: MachineFunction, *, verify: bool = False
+) -> MachineFunction:
+    """Run upstream LLVM 15 ExpandPostRAPseudos on post-RA ``mf``."""
+    return _run_codegen_pass_llvm15(mf, PYLLVM_PASS_EXPAND_POST_RA, verify=verify)
+
+
+def run_branch_folder_llvm15(
+    mf: MachineFunction, *, verify: bool = False
+) -> MachineFunction:
+    """Run upstream LLVM 15 BranchFolderPass on post-RA ``mf``."""
+    return _run_codegen_pass_llvm15(mf, PYLLVM_PASS_BRANCH_FOLDER, verify=verify)
 
 
 def run_pipeline_35_to_46_llvm15(

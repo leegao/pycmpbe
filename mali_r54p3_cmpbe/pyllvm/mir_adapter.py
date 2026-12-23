@@ -260,6 +260,19 @@ def encode_machine_function(
     fo_list_c: list[C_PyLLVMFrameObject] = []
     for fo in mf.frame_objects:
         orig_fo_by_fi[fo.index] = fo
+        loc = (fo.location or "").strip()
+        has_off = 0
+        stk_off = 0
+        if loc == "[SP]":
+            has_off = 1
+            stk_off = 0
+        elif loc.startswith("[SP") and loc.endswith("]"):
+            inner = loc[3:-1].strip()
+            try:
+                stk_off = int(inner)
+                has_off = 1
+            except ValueError:
+                pass
         fo_list_c.append(
             C_PyLLVMFrameObject(
                 frame_index=int(fo.index),
@@ -267,6 +280,8 @@ def encode_machine_function(
                 align=int(fo.align) if fo.align else 4,
                 is_spill_slot=1 if fo.is_spill_slot else 0,
                 is_dead=1 if fo.size < 0 else 0,
+                stack_offset=stk_off,
+                has_stack_offset=has_off,
             )
         )
     fo_arr = (C_PyLLVMFrameObject * max(len(fo_list_c), 1))(*fo_list_c)
@@ -718,12 +733,22 @@ def decode_machine_function(
         cfo = res.frame_objects[i]
         fi = int(cfo.frame_index)
         orig_fo = encoded.orig_frame_objects_by_fi.get(fi)
+        if cfo.has_stack_offset and not cfo.is_dead:
+            off = int(cfo.stack_offset)
+            if off == 0:
+                loc = "[SP]"
+            elif off > 0:
+                loc = f"[SP+{off}]"
+            else:
+                loc = f"[SP{off}]"
+        else:
+            loc = orig_fo.location if orig_fo else "[SP]"
         frame_objects.append(
             FrameObject(
                 index=fi,
                 size=-1 if cfo.is_dead else int(cfo.size),
                 align=int(cfo.align) if cfo.align else 4,
-                location=orig_fo.location if orig_fo else "[SP]",
+                location=loc,
                 is_spill_slot=bool(cfo.is_spill_slot),
             )
         )

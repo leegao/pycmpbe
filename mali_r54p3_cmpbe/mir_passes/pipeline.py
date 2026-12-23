@@ -9,7 +9,13 @@ from typing import Callable, Optional
 
 from mali_r54p3_cmpbe.mir_passes.isel import run_valhall_dag_to_dag_isel
 from mali_r54p3_cmpbe.mir_passes.post_ra_passes import (
+    run_branch_folder,
     run_detect_dead_lanes,
+    run_expand_post_ra,
+    run_machine_copy_propagation,
+    run_pei,
+    run_post_ra_machine_sinking,
+    run_shrink_wrap,
     run_live_intervals,
     run_machine_scheduler,
     run_phi_elimination,
@@ -201,7 +207,13 @@ VALHALL_MIR_PASS_REGISTRY.update(
         "VirtRegRewriter": run_virt_reg_rewriter,
         "StackSlotColoring": run_stack_slot_coloring,
         "ValhallUnspiller": run_valhall_unspiller,
+        "PostRAMachineSinking": run_post_ra_machine_sinking,
+        "ShrinkWrap": run_shrink_wrap,
+        "PEI": run_pei,
+        "MachineCopyPropagation": run_machine_copy_propagation,
+        "ExpandPostRA": run_expand_post_ra,
         "ValhallInstructionPatcher": run_valhall_instruction_patcher,
+        "BranchFolderPass": run_branch_folder,
         "PostMachineScheduler": run_post_machine_scheduler,
         "ValhallFinalize": lambda mir: run_valhall_finalize(mir, bundled=False),
     }

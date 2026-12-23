@@ -154,6 +154,8 @@ public:
   std::vector<unsigned>
   registerOpcodes(const PyLLVMOpcodeDesc *descs, uint32_t count);
   void setOpcodeDef0RegClass(unsigned llvm_op, int16_t rc_id);
+  void populatePostRAOperandRegClasses(const llvm::MachineFunction &MF,
+                                       const ValhallRegisterInfo *TRI);
 
   const ValhallOpcodeMeta *getOpcodeMeta(unsigned llvm_opcode) const;
   const char *getOpcodeName(unsigned llvm_opcode) const;
@@ -226,15 +228,23 @@ private:
   unsigned jump_local_op_ = 0;
   unsigned branch_op_ = 0;
   unsigned branch_hx_op_ = 0;
+  // Pre-registered Valhall copy opcodes for copyPhysReg (RE 0x1efb420).
+  unsigned mov_i32_op_ = 0;
+  unsigned swz_hh_v2i16_op_ = 0;
 };
 
 class ValhallFrameLowering final : public llvm::TargetFrameLowering {
 public:
   ValhallFrameLowering()
-      : llvm::TargetFrameLowering(StackGrowsDown, llvm::Align(4), 0) {}
+      : llvm::TargetFrameLowering(StackGrowsUp, llvm::Align(16), 0) {}
   void emitPrologue(llvm::MachineFunction &, llvm::MachineBasicBlock &) const override {}
   void emitEpilogue(llvm::MachineFunction &, llvm::MachineBasicBlock &) const override {}
   bool hasFP(const llvm::MachineFunction &) const override { return false; }
+  void orderFrameObjects(const llvm::MachineFunction &MF,
+                         llvm::SmallVectorImpl<int> &ObjectsToAllocate) const override;
+  bool needsFrameIndexResolution(const llvm::MachineFunction &) const override {
+    return false;
+  }
 };
 
 class ValhallTargetLowering final : public llvm::TargetLowering {

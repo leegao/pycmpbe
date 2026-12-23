@@ -81,6 +81,9 @@ PyLLVMStatus buildMachineFunction(const PyLLVMFunction &fn,
       uint64_t sz = (fo.size > 0) ? static_cast<uint64_t>(fo.size) : 4u;
       Align al(fo.align ? fo.align : 4u);
       int llvm_fi = MFI.CreateStackObject(sz, al, fo.is_spill_slot != 0);
+      if (fo.has_stack_offset) {
+        MFI.setObjectOffset(llvm_fi, fo.stack_offset);
+      }
       if (fo.is_dead || fo.size < 0) {
         MFI.RemoveStackObject(llvm_fi);
       }
@@ -459,6 +462,10 @@ PyLLVMStatus buildMachineFunction(const PyLLVMFunction &fn,
     MF.getProperties().set(MachineFunctionProperties::Property::IsSSA);
   } else {
     MF.getProperties().reset(MachineFunctionProperties::Property::IsSSA);
+    if (fn.num_vregs == 0) {
+      MF.getProperties().set(MachineFunctionProperties::Property::NoVRegs);
+      MF.getProperties().set(MachineFunctionProperties::Property::TiedOpsRewritten);
+    }
   }
   MRI.freezeReservedRegs(MF);
 
@@ -632,6 +639,8 @@ PyLLVMStatus exportMachineFunction(const PyLLVMFunction &fn,
     fo.size = fo.is_dead ? -1 : static_cast<int64_t>(MFI.getObjectSize(fi));
     fo.align = static_cast<uint32_t>(MFI.getObjectAlign(fi).value());
     fo.is_spill_slot = MFI.isSpillSlotObjectIndex(fi) ? 1u : 0u;
+    fo.stack_offset = MFI.getObjectOffset(fi);
+    fo.has_stack_offset = 1u;
     frame_objs.push_back(fo);
   }
 

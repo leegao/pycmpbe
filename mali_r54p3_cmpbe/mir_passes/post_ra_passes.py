@@ -5697,3 +5697,47 @@ def run_valhall_finalize(mir_text: str, *, bundled: bool = True) -> tuple[str, b
                         u.is_kill = True
 
     return format_mir(mf), True
+
+
+def _run_post_ra_pyllvm_pass(mir_text: str, runner_fn) -> tuple[str, bool]:
+    """Run an upstream LLVM 15 post-RA pass via pyllvm and format back to MIR text."""
+    mf = parse_mir(mir_text)
+    mf_out = runner_fn(mf)
+    out_text = format_mir(mf_out)
+    return out_text, out_text != mir_text
+
+
+def run_post_ra_machine_sinking(mir_text: str) -> tuple[str, bool]:
+    """`PostRAMachineSinking`: delegate to upstream LLVM 15 via pyllvm."""
+    from mali_r54p3_cmpbe.pyllvm.passes import run_post_ra_machine_sinking_llvm15
+    return _run_post_ra_pyllvm_pass(mir_text, run_post_ra_machine_sinking_llvm15)
+
+
+def run_shrink_wrap(mir_text: str) -> tuple[str, bool]:
+    """`ShrinkWrap`: delegate to upstream LLVM 15 via pyllvm."""
+    from mali_r54p3_cmpbe.pyllvm.passes import run_shrink_wrap_llvm15
+    return _run_post_ra_pyllvm_pass(mir_text, run_shrink_wrap_llvm15)
+
+
+def run_pei(mir_text: str) -> tuple[str, bool]:
+    """`PEI`: delegate to upstream LLVM 15 PrologEpilogInserter via pyllvm."""
+    from mali_r54p3_cmpbe.pyllvm.passes import run_pei_llvm15
+    return _run_post_ra_pyllvm_pass(mir_text, run_pei_llvm15)
+
+
+def run_machine_copy_propagation(mir_text: str) -> tuple[str, bool]:
+    """`MachineCopyPropagation`: delegate to upstream LLVM 15 via pyllvm."""
+    from mali_r54p3_cmpbe.pyllvm.passes import run_machine_copy_propagation_llvm15
+    return _run_post_ra_pyllvm_pass(mir_text, run_machine_copy_propagation_llvm15)
+
+
+def run_expand_post_ra(mir_text: str) -> tuple[str, bool]:
+    """`ExpandPostRA`: delegate to upstream LLVM 15 ExpandPostRAPseudos via pyllvm."""
+    from mali_r54p3_cmpbe.pyllvm.passes import run_expand_post_ra_llvm15
+    return _run_post_ra_pyllvm_pass(mir_text, run_expand_post_ra_llvm15)
+
+
+def run_branch_folder(mir_text: str) -> tuple[str, bool]:
+    """`BranchFolderPass`: delegate to upstream LLVM 15 BranchFolderPass via pyllvm."""
+    from mali_r54p3_cmpbe.pyllvm.passes import run_branch_folder_llvm15
+    return _run_post_ra_pyllvm_pass(mir_text, run_branch_folder_llvm15)

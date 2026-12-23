@@ -90,6 +90,8 @@ typedef struct PyLLVMFrameObject {
   uint32_t align;
   uint32_t is_spill_slot;
   uint32_t is_dead;
+  int64_t  stack_offset;
+  uint32_t has_stack_offset;
 } PyLLVMFrameObject;
 
 typedef struct PyLLVMOperand {
@@ -272,6 +274,12 @@ typedef enum PyLLVMCodeGenPass {
   PYLLVM_PASS_EARLY_TAIL_DUPLICATE    = 14,
   PYLLVM_PASS_MACHINE_BLOCK_PLACEMENT = 15,
   PYLLVM_PASS_POST_MACHINE_SCHEDULER  = 16,
+  PYLLVM_PASS_POST_RA_MACHINE_SINKING = 17,
+  PYLLVM_PASS_SHRINK_WRAP             = 18,
+  PYLLVM_PASS_PEI                     = 19,
+  PYLLVM_PASS_MACHINE_COPY_PROPAGATION = 20,
+  PYLLVM_PASS_EXPAND_POST_RA          = 21,
+  PYLLVM_PASS_BRANCH_FOLDER           = 22,
 } PyLLVMCodeGenPass;
 
 int pyllvm_run_regalloc(const PyLLVMFunction *fn,

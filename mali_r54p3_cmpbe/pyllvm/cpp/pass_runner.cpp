@@ -1105,10 +1105,25 @@ public:
         (State->mode == RunMode::Pipeline35To46) ||
         (State->mode == RunMode::CodeGenPass &&
          State->codegen_pass_id != PYLLVM_PASS_TWO_ADDRESS_INSTRUCTION &&
-         State->codegen_pass_id != PYLLVM_PASS_POST_MACHINE_SCHEDULER);
+         State->codegen_pass_id != PYLLVM_PASS_POST_MACHINE_SCHEDULER &&
+         State->codegen_pass_id != PYLLVM_PASS_POST_RA_MACHINE_SINKING &&
+         State->codegen_pass_id != PYLLVM_PASS_SHRINK_WRAP &&
+         State->codegen_pass_id != PYLLVM_PASS_PEI &&
+         State->codegen_pass_id != PYLLVM_PASS_MACHINE_COPY_PROPAGATION &&
+         State->codegen_pass_id != PYLLVM_PASS_EXPAND_POST_RA &&
+         State->codegen_pass_id != PYLLVM_PASS_BRANCH_FOLDER);
     State->status = buildMachineFunction(*State->fn, *State->TM, MF,
                                          State->mapping, State->err_msg,
                                          preserve_ssa);
+    if (State->status == PYLLVM_OK &&
+        State->mode == RunMode::CodeGenPass &&
+        State->codegen_pass_id == PYLLVM_PASS_MACHINE_COPY_PROPAGATION) {
+      auto *TII = const_cast<ValhallInstrInfo *>(
+          static_cast<const ValhallInstrInfo *>(MF.getSubtarget().getInstrInfo()));
+      const auto *TRI =
+          static_cast<const ValhallRegisterInfo *>(MF.getSubtarget().getRegisterInfo());
+      TII->populatePostRAOperandRegClasses(MF, TRI);
+    }
     if (State->status != PYLLVM_OK && MF.empty()) {
       // Prevent downstream MachineDominatorTree / LiveIntervals from dereferencing
       // an empty MachineFunction before PyLLVMExecutePass aborts on State->status.
@@ -1399,7 +1414,8 @@ public:
       bool use_llvm_mbb_nums =
           (State->mode == RunMode::Pipeline35To46) ||
           (State->mode == RunMode::CodeGenPass &&
-           State->codegen_pass_id == PYLLVM_PASS_UNREACHABLE_MBB_ELIM);
+           (State->codegen_pass_id == PYLLVM_PASS_UNREACHABLE_MBB_ELIM ||
+            State->codegen_pass_id == PYLLVM_PASS_BRANCH_FOLDER));
       State->status = exportMachineFunction(*State->fn, MF, *State->TM,
                                             State->mapping, mutated,
                                             *State->mir_out, State->err_msg,
@@ -1621,6 +1637,18 @@ PyLLVMStatus runPipeline(const PyLLVMFunction *fn,
         pid = &MachineBlockPlacementID; pname = "MachineBlockPlacement"; break;
       case PYLLVM_PASS_POST_MACHINE_SCHEDULER:
         pid = &PostMachineSchedulerID; pname = "PostMachineScheduler"; break;
+      case PYLLVM_PASS_POST_RA_MACHINE_SINKING:
+        pid = &PostRAMachineSinkingID; pname = "PostRAMachineSinking"; break;
+      case PYLLVM_PASS_SHRINK_WRAP:
+        pid = &ShrinkWrapID; pname = "ShrinkWrap"; break;
+      case PYLLVM_PASS_PEI:
+        pid = &PrologEpilogCodeInserterID; pname = "PEI"; break;
+      case PYLLVM_PASS_MACHINE_COPY_PROPAGATION:
+        pid = &MachineCopyPropagationID; pname = "MachineCopyPropagation"; break;
+      case PYLLVM_PASS_EXPAND_POST_RA:
+        pid = &ExpandPostRAPseudosID; pname = "ExpandPostRA"; break;
+      case PYLLVM_PASS_BRANCH_FOLDER:
+        pid = &BranchFolderPassID; pname = "BranchFolderPass"; break;
       default:
         setErr(err_out, "Unknown PyLLVMCodeGenPass ID");
         return PYLLVM_ERR_INVALID_INPUT;
