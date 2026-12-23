@@ -185,6 +185,9 @@ def _extract_mem_info(mi: MachineInstr) -> tuple[int, int, int, int, int]:
         m = _RE_ADDRSPACE.search(txt)
         if m:
             as_val = int(m.group(1))
+        elif "Dependency" in txt and as_val == 0xFFFFFFFF:
+            # Valhall Dependency PseudoSourceValue (ATEST/DISCARD/BLEND/ZS_EMIT).
+            as_val = 999
         mt = _RE_TBAA.search(txt)
         if mt:
             tbaa_id = int(mt.group(1)) + 1

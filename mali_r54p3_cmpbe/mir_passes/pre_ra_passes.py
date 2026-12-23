@@ -1042,7 +1042,7 @@ def _instr_cse_key(mi: MachineInstr) -> Optional[tuple]:
     # Only pure ALU/CMP/MOV_IMM/REG_SEQUENCE and uniform LD_PKA_* loads
     is_pure = (
         op in ("MOV_IMM_i32", "MOV_IMM_HX_v2i16", "REG_SEQUENCE", "PSEUDO_FI_i64")
-        or op.startswith(("LD_PKA_", "ICMP_", "FCMP_", "IADD_", "ISUB_", "IMUL_", "AND_", "OR_", "XOR_", "LSHIFT_", "RSHIFT_"))
+        or op.startswith(("LD_PKA_", "ICMP_", "FCMP_", "IADD_", "ISUB_", "IMUL_", "AND_", "OR_", "XOR_", "LSHIFT_", "RSHIFT_", "FRCP_"))
     )
     if not is_pure:
         return None
@@ -1125,9 +1125,32 @@ def _early_machine_licm(mf: MachineFunction) -> bool:
         if len(ext_preds) != 1:
             continue
         pre_idx = ext_preds[0]
-        if len(succs[pre_idx]) != 1:
+        split_pre_orig_idx: Optional[int] = None
+        if len(succs[pre_idx]) == 1:
+            pre_bb = mf.blocks[pre_idx]
+        elif len(succs[pre_idx]) == 2 and hdr == pre_idx + 1:
+            # Mirror MachineLICMBase::getCurPreheader -> SplitCriticalEdge for a
+            # conditional-branch fallthrough edge into the loop header (e.g. f6c7a36c).
+            orig_pre = mf.blocks[pre_idx]
+            hdr_bb = mf.blocks[hdr]
+            term_ops = [ins for ins in orig_pre.instrs if ins.opcode in ("BRANCH", "BRANCH_HX", "JUMP_LOCAL", "JUMP")]
+            hdr_tag = f"%bb.{hdr_bb.mbb_id}"
+            if (
+                len(term_ops) == 1
+                and term_ops[0].opcode in ("BRANCH", "BRANCH_HX")
+                and not any(u.kind == "mbb" and u.text == hdr_tag for u in term_ops[0].uses)
+            ):
+                new_mbb_id = max(b.mbb_id for b in mf.blocks) + 1
+                pre_bb = MachineBasicBlock(
+                    mbb_id=new_mbb_id,
+                    predecessors=[f"%bb.{orig_pre.mbb_id}"],
+                    successors=[f"{hdr_tag}(0x80000000); {hdr_tag}(100.00%)"],
+                )
+                split_pre_orig_idx = pre_idx
+            else:
+                continue
+        else:
             continue
-        pre_bb = mf.blocks[pre_idx]
 
         # Build def_bb map and user map
         def_bb: dict[int, int] = {}
@@ -1151,11 +1174,12 @@ def _early_machine_licm(mf: MachineFunction) -> bool:
             for ins in mf.blocks[di].instrs:
                 k = _instr_cse_key(ins)
                 if k is not None and k not in bb_seen_k:
-                    if di == pre_idx or ins.opcode != "MOV_IMM_i32":
+                    is_cur_pre = (di == pre_idx and split_pre_orig_idx is None)
+                    if is_cur_pre or ins.opcode != "MOV_IMM_i32":
                         dom_exprs[k] = ins.defs[0].vreg
                         bb_seen_k.add(k)
                 iv = _imm_val_u32(ins)
-                if di == pre_idx and iv is not None and ins.defs and ins.defs[0].vreg is not None and iv not in bb_seen_iv:
+                if di == pre_idx and split_pre_orig_idx is None and iv is not None and ins.defs and ins.defs[0].vreg is not None and iv not in bb_seen_iv:
                     dom_imm_u32[iv] = ins.defs[0].vreg
                     bb_seen_iv.add(iv)
 
@@ -1210,6 +1234,15 @@ def _early_machine_licm(mf: MachineFunction) -> bool:
                     if u.kind == "vreg" and u.vreg is not None and def_bb.get(u.vreg, -1) not in body:
                         loop_live_ins.add(u.vreg)
 
+        # Track hoisted 32-bit register units (approximating MachineLICMBase RegPressure vs RegLimit=32).
+        _RC_UNITS = {"gpregs": 1, "gp16regs": 1, "gp64regs": 2, "gp96regs": 3, "gp128regs": 4}
+        hoisted_vregs: set[int] = set()
+        hoisted_reg_units = sum(
+            _RC_UNITS.get(ins.defs[0].reg_class, 1)
+            for ins in pre_bb.instrs
+            if len(ins.defs) == 1 and ins.defs[0].kind == "vreg"
+        )
+
         # Fixed-point hoisting within this loop
         loop_changed = True
         while loop_changed:
@@ -1231,6 +1264,32 @@ def _early_machine_licm(mf: MachineFunction) -> bool:
                             changed = True
                             loop_changed = True
                             continue
+                    # Subreg COPY extracting a lane from a vreg hoisted into this preheader
+                    if (
+                        ins.opcode == "COPY"
+                        and len(ins.defs) == 1
+                        and ins.defs[0].kind == "vreg"
+                        and ins.defs[0].vreg is not None
+                        and len(ins.uses) == 1
+                        and ins.uses[0].kind == "vreg"
+                        and ins.uses[0].vreg in hoisted_vregs
+                        and ins.uses[0].subreg
+                    ):
+                        v_def = ins.defs[0].vreg
+                        for u in ins.uses:
+                            u.is_kill = False
+                        for _, u_mi in users_of.get(v_def, []):
+                            for uu in u_mi.uses:
+                                if uu.kind == "vreg" and uu.vreg == v_def:
+                                    uu.is_kill = False
+                        pre_bb.instrs.insert(insert_pos, ins)
+                        insert_pos += 1
+                        def_bb[v_def] = pre_idx
+                        hoisted_vregs.add(v_def)
+                        hoisted_reg_units += _RC_UNITS.get(ins.defs[0].reg_class, 1)
+                        changed = True
+                        loop_changed = True
+                        continue
                     k = _instr_cse_key(ins)
                     if k is None:
                         new_instrs.append(ins)
@@ -1334,7 +1393,9 @@ def _early_machine_licm(mf: MachineFunction) -> bool:
                         # Non-cheap invariant (ICMP, LD_PKA, IADD): hoist if not phi-only,
                         # except duplicate mayLoad ops in non-inner blocks when an identical load
                         # is already in the preheader (pressure-capped in LLVM MachineLICMBase).
-                        profitable = not (ins.opcode.startswith("LD_") and cse_v is not None and not in_inner)
+                        rc_u = _RC_UNITS.get(ins.defs[0].reg_class, 1)
+                        over_pressure = (not in_inner and ins.opcode.startswith("LD_") and rc_u >= 3 and hoisted_reg_units >= 32)
+                        profitable = not (ins.opcode.startswith("LD_") and cse_v is not None and not in_inner) and not over_pressure
                     elif not any(umi.opcode == "PHI" for _, umi in us):
                         # Cheap MOV_IMM_i32: hoist if in inner loop, or feeds another hoistable invariant instruction
                         feeds_invar = any(
@@ -1384,6 +1445,8 @@ def _early_machine_licm(mf: MachineFunction) -> bool:
                         pre_bb.instrs.insert(insert_pos, ins)
                         insert_pos += 1
                         def_bb[v_def] = pre_idx
+                        hoisted_vregs.add(v_def)
+                        hoisted_reg_units += _RC_UNITS.get(ins.defs[0].reg_class, 1)
                         dom_exprs[k] = v_def
                         iv = _imm_val_u32(ins)
                         if iv is not None:
@@ -1394,6 +1457,27 @@ def _early_machine_licm(mf: MachineFunction) -> bool:
 
                     new_instrs.append(ins)
                 bb.instrs = new_instrs
+        if split_pre_orig_idx is not None and pre_bb.instrs:
+            orig_pre = mf.blocks[split_pre_orig_idx]
+            hdr_bb = mf.blocks[hdr]
+            orig_tag = f"%bb.{orig_pre.mbb_id}"
+            hdr_tag = f"%bb.{hdr_bb.mbb_id}"
+            new_tag = f"%bb.{pre_bb.mbb_id}"
+            orig_pre.successors = [
+                re.sub(rf"%bb\.{hdr_bb.mbb_id}\b", new_tag, s)
+                for s in orig_pre.successors
+            ]
+            hdr_bb.predecessors = [p for p in hdr_bb.predecessors if p != orig_tag] + [new_tag]
+            for ins in hdr_bb.instrs:
+                if ins.opcode != "PHI":
+                    break
+                for u in ins.uses:
+                    if u.kind == "mbb" and u.text == orig_tag:
+                        u.text = new_tag
+            mf.blocks.insert(split_pre_orig_idx + 1, pre_bb)
+            # Re-run with updated block indices so inner/remaining loops are processed cleanly.
+            _early_machine_licm(mf)
+            return True
     return changed
 
 
@@ -1627,6 +1711,8 @@ def _machine_cse(mf: MachineFunction) -> bool:
                 continue
             # All vreg operands must be defined in blocks dominating NCD (SSA safety)
             ncd_doms = doms.get(ncd, set())
+            if any(u.kind == "vreg" and u.subreg for u in ins.uses):
+                continue
             if not all(
                 def_bb.get(u.vreg) in ncd_doms
                 for u in ins.uses
@@ -1707,13 +1793,14 @@ def _machine_cse(mf: MachineFunction) -> bool:
                 if cs_v != v_def:
                     is_cheap = (ins.opcode == "MOV_IMM_i32")
                     has_phi_use = any(umi.opcode == "PHI" for _, umi in us)
+                    cs_has_phi_use = cs_phi_only or any(umi.opcode == "PHI" for _, umi in users_of.get(cs_v, []))
                     # MachineCSE::isProfitableToCSE (0x27892a0)
                     profitable = False
                     if not us:
                         profitable = True
                     elif not is_cheap:
                         profitable = True
-                    elif not has_phi_use and not cs_phi_only:
+                    elif not has_phi_use and not cs_has_phi_use:
                         if cs_bb == bi:
                             if us and all(umi.opcode == "REG_SEQUENCE" for _, umi in us):
                                 profitable = True
@@ -1972,7 +2059,11 @@ def _tex_combine_dual(mf: MachineFunction) -> bool:
             pairs.sort(key=lambda p: p[0][0])
             for (_, t1, d1, m1, l1), (_, mi, desc_lo, mods, lanes) in pairs:
                 anchor_t = t1
-                # ValhallTexCombine (0x1fa39c0): primary accepts any 4-bit write mask while
+                # ValhallTexCombine (0x1fa47b4 -> 0x1faa250): candidate textures are sorted by
+                # key (low bits carry `.skip` = ModId 306), placing non-`.skip` before `.skip`.
+                if 306 in m1 and 306 not in mods:
+                    t1, d1, m1, l1, mi, desc_lo, mods, lanes = mi, desc_lo, mods, lanes, t1, d1, m1, l1
+                # ValhallTexCombine (0x1fa39c0 / 0x1fad440): primary accepts any 4-bit write mask while
                 # secondary requires a contiguous prefix 0..max_lane. Swap (primary, secondary)
                 # when doing so reduces total output registers (e.g. sparse lane mask in t2).
                 regs_fwd = len(l1) + (max(lanes) + 1)

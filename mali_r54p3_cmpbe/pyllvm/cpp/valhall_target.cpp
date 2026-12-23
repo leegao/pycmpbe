@@ -1119,7 +1119,20 @@ ValhallInstrInfo::registerOpcodes(const PyLLVMOpcodeDesc *descs,
       MCInstrDesc &d = desc_table_[llvm_op];
       std::memset(&d, 0, sizeof(d));
       d.Opcode = static_cast<unsigned short>(llvm_op);
-      d.SchedClass = 2;
+      // Grounded in libGLES_mali.so ValhallInsts @ 0x300fd18:
+      // SchedClass 1 ({0,0,0,0,0}, NumMicroOps=0) applies to IMM_SEQUENCE_i96/i128,
+      // ALLOCATE_FAU_i32/i64, C_CALL_*, and non-call/jump PSEUDO_* instructions.
+      unsigned sc = 2;
+      if (src.name) {
+        llvm::StringRef nm(src.name);
+        if (nm.startswith("IMM_SEQUENCE_") || nm.startswith("ALLOCATE_FAU_") ||
+            nm.startswith("C_CALL_") ||
+            (nm.startswith("PSEUDO_") && !nm.startswith("PSEUDO_CALL") &&
+             !nm.startswith("PSEUDO_JUMP") && nm != "PSEUDO_RET")) {
+          sc = 1;
+        }
+      }
+      d.SchedClass = static_cast<unsigned short>(sc);
       d.NumDefs = static_cast<unsigned char>(std::min<uint32_t>(src.num_defs, 255));
       unsigned min_ops = d.NumDefs;
       if ((src.flags & PYLLVM_OPF_TIED_USE1_TO_DEF0) && d.NumDefs >= 1) {
@@ -1311,7 +1324,17 @@ bool ValhallInstrInfo::areMemAccessesTriviallyDisjoint(
   };
   unsigned ASa = getAS(MIa, MMOa);
   unsigned ASb = getAS(MIb, MMOb);
-  if (ASa != 0 && ASb != 0 && ASa != ASb) return true;
+  constexpr unsigned kDependencyAS = 999u;
+  if (ASa == kDependencyAS || ASb == kDependencyAS) {
+    if (ASa != ASb) {
+      const MachineMemOperand *OtherMMO = (ASa == kDependencyAS) ? MMOb : MMOa;
+      // Valhall Dependency PseudoSourceValue (ATEST/DISCARD/BLEND/ZS_EMIT) is disjoint
+      // from read-only non-volatile loads, but stays ordered against stores/atomics.
+      return OtherMMO->isLoad() && !OtherMMO->isStore() && !OtherMMO->isVolatile();
+    }
+  } else if (ASa != 0 && ASb != 0 && ASa != ASb) {
+    return true;
+  }
   // Two DISCARD_* instructions (base opcode 0x28, store into Dependency) are
   // commutative; Mali's DiscardPathTracker + checkEarly SubDAGSize orders them
   // without a store-store chain edge.

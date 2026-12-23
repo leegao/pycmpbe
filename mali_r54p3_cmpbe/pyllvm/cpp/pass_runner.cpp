@@ -1025,6 +1025,7 @@ uint32_t computeRegionMaxGP16Pressure(const MachineBasicBlock &MBB,
   RegPressureTracker Tracker(RP);
   Tracker.init(MBB.getParent(), &RCI, &LIS, &MBB, RegionEnd,
                /*TrackLaneMasks=*/true, /*TrackUntiedDefs=*/true);
+  Tracker.closeBottom();
   for (auto I = RegionEnd; I != RegionBegin;) {
     --I;
     if (I->isDebugInstr()) continue;
@@ -1186,9 +1187,11 @@ static void runValhallScheduleOnMF(MachineFunction &MF,
 
       if (NumRegionInstrs > 1) {
         if (State.fn->rp_limit == 0) {
-          uint32_t reg_rp = computeRegionMaxGP16Pressure(
-              MBB, RegionBegin, RegionEnd, LIS, *Ctx.RegClassInfo);
-          unsigned target_lim = (reg_rp >= 124u) ? 128u : 64u;
+          uint32_t reg_rp = std::max(
+              computeRegionMaxGP16Pressure(
+                  MBB, RegionBegin, RegionEnd, LIS, *Ctx.RegClassInfo),
+              computeBlockMaxGP16Pressure(MBB, LIS, *Ctx.RegClassInfo));
+          unsigned target_lim = (reg_rp >= 122u) ? 128u : 64u;
           if (target_lim != TRI->getRPLimit()) {
             const_cast<ValhallRegisterInfo *>(TRI)->setRPLimit(target_lim);
             *Ctx.RegClassInfo = RegisterClassInfo();
