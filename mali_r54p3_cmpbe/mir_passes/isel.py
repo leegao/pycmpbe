@@ -1917,6 +1917,7 @@ class ValhallDAGToDAGISel:
                 # requires hasNUsesOfValue(1) on the FMA node itself before hoisting FNEG.
                 if (
                     self.use_counts.get(inst.lhs, 0) == 1
+                    and inst.lhs not in self.exported_vregs
                     and a2_i and a2_i.opcode == "fneg"
                     and a2 not in self.val_vreg
                     and self.use_counts.get(a2, 0) == 1
@@ -2077,6 +2078,54 @@ class ValhallDAGToDAGISel:
                             flags=_mir_flags(inst.flags),
                         )
                         return v_out
+                if (
+                    a0_i and a0_i.opcode == "call" and a0_i.intrinsic == "llvm.fma.f32"
+                    and self.use_counts.get(a0, 0) == 1
+                    and a0 not in self.val_vreg
+                    and not a1.startswith("%")
+                    and not a1.startswith("__u32_fp__:")
+                ):
+                    ia = _split_top_level_commas(a0_i.args_str)
+                    _, ix = _strip_type_prefix(ia[0])
+                    _, ic1 = _strip_type_prefix(ia[1])
+                    _, ic2 = _strip_type_prefix(ia[2])
+                    ic2_i = self.fn.inst_by_lhs.get(ic2) if (ic2.startswith("%") and self.val_bb.get(ic2, self.cur_bb_idx) == self.cur_bb_idx) else None
+                    if (
+                        ix.startswith("%")
+                        and not ic1.startswith("%")
+                        and ic2_i and ic2_i.opcode == "fneg"
+                        and ic2 not in self.val_vreg
+                        and self.use_counts.get(ic2, 0) == 1
+                    ):
+                        m_ic2neg = re.match(r"^fneg\s+(?:(?:" + "|".join(_LL_FLAGS) + r")\s+)*float\s+(%\d+)$", ic2_i.raw_rhs)
+                        u_c1 = _float_to_u32(ic1)
+                        u_a1 = _float_to_u32(a1)
+                        if m_ic2neg and (u_c1 & 0x80000000) and not (u_a1 & 0x80000000):
+                            def _to_s32_g(x: int) -> int:
+                                x &= 0xFFFFFFFF
+                                return x - 0x100000000 if x >= 0x80000000 else x
+                            vx = self._lower_val(mbb, ix)
+                            vc1_pos = self._emit_mov_imm32(mbb, _to_s32_g(u_c1 ^ 0x80000000), is_fp=True)
+                            vy = self._lower_val(mbb, m_ic2neg.group(1))
+                            v_neg_a0 = self.mf.new_vreg("gpregs")
+                            self._emit(
+                                mbb,
+                                "FMA_f32",
+                                [_vreg_op(v_neg_a0, "gpregs", is_def=True)],
+                                [_vreg_op(vx, "gpregs"), _imm_op(0), _vreg_op(vc1_pos, "gpregs"), _imm_op(0), _vreg_op(vy, "gpregs"), _imm_op(0), _imm_op(0)],
+                                flags=_mir_flags(a0_i.flags),
+                            )
+                            va1_neg = self._emit_mov_imm32(mbb, _to_s32_g(u_a1 ^ 0x80000000), is_fp=True)
+                            v2 = self._lower_val(mbb, a2) if a2.startswith("%") else self._emit_mov_imm32(mbb, _float_to_u32(a2), is_fp=True)
+                            v_out = self.mf.new_vreg("gpregs")
+                            self._emit(
+                                mbb,
+                                "FMA_f32",
+                                [_vreg_op(v_out, "gpregs", is_def=True)],
+                                [_vreg_op(v_neg_a0, "gpregs"), _imm_op(0), _vreg_op(va1_neg, "gpregs"), _imm_op(0), _vreg_op(v2, "gpregs"), _imm_op(0), _imm_op(0)],
+                                flags=_mir_flags(inst.flags),
+                            )
+                            return v_out
                 # DAGCombiner::visitFMA (0x25eed80): fold single-use same-BB fneg into ConstantFP mul operand
                 def _neg_fp_literal(lit: str) -> str:
                     u = (_float_to_u32(lit) ^ 0x80000000) & 0xFFFFFFFF
@@ -3570,9 +3619,17 @@ class ValhallDAGToDAGISel:
                         fc_or_pair = (c2_i, c1_ll)
                     else:
                         fc_or_pair = (c1_i, c2_ll)
-                elif c1_fc and c2_i and (c2_i.opcode == "or" or (c2_i.opcode == "fcmp" and c2_ll in self.val_vreg and _can_fold_fcmp_or(c2_i, "__chk__"))):
+                elif c1_fc and c2_i and (
+                    c2_i.opcode == "or"
+                    or (c2_i.opcode == "xor" and c2_i.raw_rhs.endswith(", true"))
+                    or (c2_i.opcode == "fcmp" and c2_ll in self.val_vreg and _can_fold_fcmp_or(c2_i, "__chk__"))
+                ):
                     fc_or_pair = (c1_i, c2_ll)
-                elif c2_fc and c1_i and (c1_i.opcode == "or" or (c1_i.opcode == "fcmp" and c1_ll in self.val_vreg and _can_fold_fcmp_or(c1_i, "__chk__"))):
+                elif c2_fc and c1_i and (
+                    c1_i.opcode == "or"
+                    or (c1_i.opcode == "xor" and c1_i.raw_rhs.endswith(", true"))
+                    or (c1_i.opcode == "fcmp" and c1_ll in self.val_vreg and _can_fold_fcmp_or(c1_i, "__chk__"))
+                ):
                     fc_or_pair = (c2_i, c1_ll)
                 if fc_or_pair is not None:
                     fc_i, other_ll = fc_or_pair
