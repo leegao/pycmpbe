@@ -2594,10 +2594,10 @@ KNOWN_PASS_SHAPES: dict[str, PassShapeSpec] = {
     ),
     "ValhallSpillVectorizer": PassShapeSpec(
         pass_name="ValhallSpillVectorizer",
+        py_symbol="mali_r54p3_cmpbe.mir_passes.post_ra_passes:run_valhall_spill_vectorizer",
         expected_helpers={
             "ValhallSpillVectorizer::runOnMachineFunction": "pyllvm ValhallSpillVectorizer (0x1f448c0)",
         },
-        status="implemented",
     ),
     "ValhallInstructionPatcher": PassShapeSpec(
         pass_name="ValhallInstructionPatcher",
