@@ -91,6 +91,9 @@ PyLLVMStatus buildMachineFunction(const PyLLVMFunction &fn,
       mapping.llvm_fi_to_mir_fi[llvm_fi] = fo.frame_index;
     }
   }
+  if (fn.pei_stack_size > 0) {
+    MFI.setStackSize(fn.pei_stack_size);
+  }
 
   // 1) Create virtual registers with exact TargetRegisterClass
   mapping.next_mir_vreg_id = fn.next_vreg_id;
@@ -117,9 +120,23 @@ PyLLVMStatus buildMachineFunction(const PyLLVMFunction &fn,
   std::vector<MachineBasicBlock *> mbb_list;
   mbb_list.reserve(fn.num_blocks);
 
+  Function &IRFunc = MF.getFunction();
+  LLVMContext &IRCtx = IRFunc.getContext();
+  std::unordered_map<std::string, BasicBlock *> ir_bb_map;
   for (uint32_t bi = 0; bi < fn.num_blocks; ++bi) {
     const PyLLVMBlock &blk = fn.blocks[bi];
-    MachineBasicBlock *MBB = MF.CreateMachineBasicBlock(nullptr);
+    BasicBlock *IRBB = nullptr;
+    if (blk.ir_block && blk.ir_block[0] != '\0') {
+      auto it = ir_bb_map.find(blk.ir_block);
+      if (it != ir_bb_map.end()) {
+        IRBB = it->second;
+      } else {
+        IRBB = BasicBlock::Create(IRCtx, blk.ir_block, &IRFunc);
+        new UnreachableInst(IRCtx, IRBB);
+        ir_bb_map.emplace(blk.ir_block, IRBB);
+      }
+    }
+    MachineBasicBlock *MBB = MF.CreateMachineBasicBlock(IRBB);
     MF.push_back(MBB);
     mapping.mbb_map[blk.mbb_id] = MBB;
     mapping.mbb_to_id[MBB] = blk.mbb_id;
@@ -135,21 +152,23 @@ PyLLVMStatus buildMachineFunction(const PyLLVMFunction &fn,
       err_msg = "Block successor slice out of bounds";
       return PYLLVM_ERR_INVALID_INPUT;
     }
-    for (uint32_t si = 0; si < blk.num_succs; ++si) {
-      uint32_t succ_id = fn.succs[blk.succ_offset + si];
-      auto it = mapping.mbb_map.find(succ_id);
-      if (it == mapping.mbb_map.end()) {
-        std::ostringstream os;
-        os << "Unknown successor mbb_id " << succ_id << " in bb." << blk.mbb_id;
-        err_msg = os.str();
-        return PYLLVM_ERR_INVALID_INPUT;
-      }
-      if (!MBB->isSuccessor(it->second)) {
-        uint32_t raw_prob = fn.succ_probs ? fn.succ_probs[blk.succ_offset + si] : 0u;
-        if (raw_prob != 0u) {
-          MBB->addSuccessor(it->second, BranchProbability::getRaw(raw_prob));
-        } else {
-          MBB->addSuccessor(it->second);
+    if (!fn.edge_order) {
+      for (uint32_t si = 0; si < blk.num_succs; ++si) {
+        uint32_t succ_id = fn.succs[blk.succ_offset + si];
+        auto it = mapping.mbb_map.find(succ_id);
+        if (it == mapping.mbb_map.end()) {
+          std::ostringstream os;
+          os << "Unknown successor mbb_id " << succ_id << " in bb." << blk.mbb_id;
+          err_msg = os.str();
+          return PYLLVM_ERR_INVALID_INPUT;
+        }
+        if (!MBB->isSuccessor(it->second)) {
+          uint32_t raw_prob = fn.succ_probs ? fn.succ_probs[blk.succ_offset + si] : 0u;
+          if (raw_prob != 0u) {
+            MBB->addSuccessor(it->second, BranchProbability::getRaw(raw_prob));
+          } else {
+            MBB->addSuccessor(it->second);
+          }
         }
       }
     }
@@ -181,6 +200,35 @@ PyLLVMStatus buildMachineFunction(const PyLLVMFunction &fn,
         return PYLLVM_ERR_UNKNOWN_PHYSREG;
       }
       MBB->addLiveIn(MachineBasicBlock::RegisterMaskPair(pr, mask));
+    }
+  }
+
+  // 3b) If edge_order is supplied, add CFG edges in topological order so both
+  //     each block's Successors AND each target's Predecessors match input MIR.
+  if (fn.edge_order && fn.num_succs > 0) {
+    for (uint32_t ei = 0; ei < fn.num_succs; ++ei) {
+      uint32_t bi = fn.edge_order[2 * ei];
+      uint32_t si = fn.edge_order[2 * ei + 1];
+      if (bi >= fn.num_blocks) continue;
+      const PyLLVMBlock &blk = fn.blocks[bi];
+      if (si >= blk.num_succs) continue;
+      MachineBasicBlock *MBB = mapping.mbb_map[blk.mbb_id];
+      uint32_t succ_id = fn.succs[blk.succ_offset + si];
+      auto it = mapping.mbb_map.find(succ_id);
+      if (it == mapping.mbb_map.end()) {
+        std::ostringstream os;
+        os << "Unknown successor mbb_id " << succ_id << " in bb." << blk.mbb_id;
+        err_msg = os.str();
+        return PYLLVM_ERR_INVALID_INPUT;
+      }
+      if (!MBB->isSuccessor(it->second)) {
+        uint32_t raw_prob = fn.succ_probs ? fn.succ_probs[blk.succ_offset + si] : 0u;
+        if (raw_prob != 0u) {
+          MBB->addSuccessor(it->second, BranchProbability::getRaw(raw_prob));
+        } else {
+          MBB->addSuccessor(it->second);
+        }
+      }
     }
   }
 
@@ -702,6 +750,8 @@ PyLLVMStatus exportMachineFunction(const PyLLVMFunction &fn,
   std::vector<uint32_t> succs_tmp;
   std::vector<uint32_t> succ_probs_tmp;
   std::vector<size_t> liveins_tmp;
+  std::vector<uint32_t> preds_tmp;
+  std::vector<size_t> block_ir_offs;
 
   for (const MachineBasicBlock &MBB : MF) {
     PyLLVMExportBlock eb{};
@@ -713,6 +763,21 @@ PyLLVMStatus exportMachineFunction(const PyLLVMFunction &fn,
     eb.instr_offset = static_cast<uint32_t>(instrs_tmp.size());
     eb.succ_offset = static_cast<uint32_t>(succs_tmp.size());
     eb.livein_offset = static_cast<uint32_t>(liveins_tmp.size());
+    eb.pred_offset = static_cast<uint32_t>(preds_tmp.size());
+    const BasicBlock *IRBB = MBB.getBasicBlock();
+    if (IRBB && !IRBB->getName().empty()) {
+      block_ir_offs.push_back(arena.add(IRBB->getName().str()));
+    } else {
+      block_ir_offs.push_back(kNullOff);
+    }
+
+    for (auto PI = MBB.pred_begin(), PE = MBB.pred_end(); PI != PE; ++PI) {
+      auto pit = mbb_ids.find(*PI);
+      if (pit != mbb_ids.end()) {
+        preds_tmp.push_back(pit->second);
+      }
+    }
+    eb.num_preds = static_cast<uint32_t>(preds_tmp.size()) - eb.pred_offset;
 
     for (auto SI = MBB.succ_begin(), SE = MBB.succ_end(); SI != SE; ++SI) {
       auto sit = mbb_ids.find(*SI);
@@ -867,6 +932,7 @@ PyLLVMStatus exportMachineFunction(const PyLLVMFunction &fn,
   out.num_blocks = static_cast<uint32_t>(blocks_tmp.size());
   out.num_succs = static_cast<uint32_t>(succs_tmp.size());
   out.num_liveins = static_cast<uint32_t>(liveins_tmp.size());
+  out.num_preds = static_cast<uint32_t>(preds_tmp.size());
 
   out.frame_objects = static_cast<PyLLVMFrameObject *>(
       std::calloc(std::max<size_t>(frame_objs.size(), 1), sizeof(PyLLVMFrameObject)));
@@ -884,9 +950,11 @@ PyLLVMStatus exportMachineFunction(const PyLLVMFunction &fn,
       std::calloc(std::max<size_t>(succ_probs_tmp.size(), 1), sizeof(uint32_t)));
   out.liveins = static_cast<const char **>(
       std::calloc(std::max<size_t>(liveins_tmp.size(), 1), sizeof(const char *)));
+  out.preds = static_cast<uint32_t *>(
+      std::calloc(std::max<size_t>(preds_tmp.size(), 1), sizeof(uint32_t)));
 
   if (!out.string_arena || !out.frame_objects || !out.vregs || !out.operands ||
-      !out.instrs || !out.blocks || !out.succs || !out.succ_probs || !out.liveins) {
+      !out.instrs || !out.blocks || !out.succs || !out.succ_probs || !out.liveins || !out.preds) {
     pyllvm_free_mir_result(&out);
     err_msg = "Out of memory allocating PyLLVMMIRResult";
     return PYLLVM_ERR_INTERNAL;
@@ -924,6 +992,10 @@ PyLLVMStatus exportMachineFunction(const PyLLVMFunction &fn,
   }
   for (size_t i = 0; i < blocks_tmp.size(); ++i) {
     out.blocks[i] = blocks_tmp[i];
+    out.blocks[i].ir_block = (block_ir_offs[i] != kNullOff) ? strPtr(block_ir_offs[i]) : nullptr;
+  }
+  if (!preds_tmp.empty()) {
+    std::memcpy(out.preds, preds_tmp.data(), preds_tmp.size() * sizeof(uint32_t));
   }
   for (size_t i = 0; i < succs_tmp.size(); ++i) {
     out.succs[i] = succs_tmp[i];

@@ -28,6 +28,8 @@ from mali_r54p3_cmpbe.pyllvm.ffi import (
     PYLLVM_PASS_POST_RA_TAIL_DUPLICATE,
     PYLLVM_PASS_VALHALL_INSTRUCTION_PATCHER,
     PYLLVM_PASS_VALHALL_SPILL_VECTORIZER,
+    PYLLVM_PASS_VALHALL_LEGALIZE_EMPTY_BLOCKS,
+    PYLLVM_PASS_VALHALL_PRE_ANTIDEP_SCHED,
     PYLLVM_PASS_EXPAND_POST_RA,
     PYLLVM_PASS_MACHINE_COPY_PROPAGATION,
     PYLLVM_PASS_PEI,
@@ -323,10 +325,15 @@ def run_regalloc_llvm15(
 
 
 def _run_codegen_pass_llvm15(
-    mf: MachineFunction, pass_id: int, *, verify: bool = False, sort_liveins: bool = True
+    mf: MachineFunction,
+    pass_id: int,
+    *,
+    verify: bool = False,
+    sort_liveins: bool = True,
+    pei_stack_size: int = 0,
 ) -> MachineFunction:
     lib = load_lib()
-    encoded = encode_machine_function(mf, rp_limit=128, verify=verify)
+    encoded = encode_machine_function(mf, rp_limit=128, verify=verify, pei_stack_size=pei_stack_size)
     res = C_PyLLVMMIRResult()
     err = ctypes.c_void_p(0)
     try:
@@ -489,10 +496,15 @@ def run_branch_folder_llvm15(
 
 
 def run_valhall_instruction_patcher_llvm15(
-    mf: MachineFunction, *, verify: bool = False
+    mf: MachineFunction, *, verify: bool = False, pei_stack_size: int = 0
 ) -> MachineFunction:
     """Run C++ ValhallInstructionPatcher (0x1f009e0) on post-RA ``mf``."""
-    return _run_codegen_pass_llvm15(mf, PYLLVM_PASS_VALHALL_INSTRUCTION_PATCHER, verify=verify)
+    return _run_codegen_pass_llvm15(
+        mf,
+        PYLLVM_PASS_VALHALL_INSTRUCTION_PATCHER,
+        verify=verify,
+        pei_stack_size=pei_stack_size,
+    )
 
 
 def run_post_ra_tail_duplicate_llvm15(
@@ -507,6 +519,24 @@ def run_valhall_spill_vectorizer_llvm15(
 ) -> MachineFunction:
     """Run C++ ValhallSpillVectorizer (0x1f448c0) on post-RA ``mf``."""
     return _run_codegen_pass_llvm15(mf, PYLLVM_PASS_VALHALL_SPILL_VECTORIZER, verify=verify)
+
+
+def run_valhall_legalize_empty_blocks_llvm15(
+    mf: MachineFunction, *, verify: bool = False
+) -> MachineFunction:
+    """Run C++ ValhallLegalizeEmptyBlocks (0x01f0a240) on post-RA ``mf``."""
+    return _run_codegen_pass_llvm15(
+        mf, PYLLVM_PASS_VALHALL_LEGALIZE_EMPTY_BLOCKS, verify=verify, sort_liveins=False
+    )
+
+
+def run_valhall_pre_antidep_sched_llvm15(
+    mf: MachineFunction, *, verify: bool = False
+) -> MachineFunction:
+    """Run C++ ValhallPreAntiDepSched (0x1f372f0) on post-RA ``mf``."""
+    return _run_codegen_pass_llvm15(
+        mf, PYLLVM_PASS_VALHALL_PRE_ANTIDEP_SCHED, verify=verify, sort_liveins=False
+    )
 
 
 def run_pipeline_35_to_46_llvm15(

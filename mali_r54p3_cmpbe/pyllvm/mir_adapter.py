@@ -244,6 +244,7 @@ def encode_machine_function(
     enable_tex_sched: bool = False,
     enable_tex_early: bool = False,
     verify: bool = False,
+    pei_stack_size: int = 0,
 ) -> EncodedMIR:
     """Serialize a Python mir_ir.MachineFunction into C_PyLLVMFunction (ABI v2)."""
     keepalive: list = []
@@ -517,6 +518,7 @@ def encode_machine_function(
                 num_succs=len(flat_succs) - succ_off,
                 livein_offset=livein_off,
                 num_liveins=len(flat_liveins) - livein_off,
+                ir_block=cstr(bb.ir_block) if bb.ir_block else None,
             )
         )
 
@@ -530,6 +532,66 @@ def encode_machine_function(
     instrs_arr = (C_PyLLVMInstr * max(len(flat_instrs_c), 1))(*flat_instrs_c)
     blocks_arr = (C_PyLLVMBlock * max(len(flat_blocks_c), 1))(*flat_blocks_c)
     succs_arr = (ctypes.c_uint32 * max(len(flat_succs), 1))(*flat_succs)
+    # Build topological edge_order (2 * num_succs: bi, si pairs) honoring both
+    # each block's successor order and each target block's `; predecessors:` order.
+    edge_order_flat: list[int] = []
+    if flat_succs:
+        import heapq as _heapq
+        _edge_nodes: list[tuple[int, int, int, int]] = []
+        _edge_by_pair: dict[tuple[int, int], int] = {}
+        for _bi, _cblk in enumerate(flat_blocks_c):
+            _src_id = int(_cblk.mbb_id)
+            _off = int(_cblk.succ_offset)
+            for _si in range(int(_cblk.num_succs)):
+                _dst_id = int(flat_succs[_off + _si])
+                _eid = len(_edge_nodes)
+                _edge_nodes.append((_bi, _si, _src_id, _dst_id))
+                _edge_by_pair[(_src_id, _dst_id)] = _eid
+        _n_edges = len(_edge_nodes)
+        _adj: list[list[int]] = [[] for _ in range(_n_edges)]
+        _indeg = [0] * _n_edges
+        for _bi, _cblk in enumerate(flat_blocks_c):
+            _off = int(_cblk.succ_offset)
+            _ns = int(_cblk.num_succs)
+            for _si in range(_ns - 1):
+                _u = _off + _si
+                _v = _off + _si + 1
+                _adj[_u].append(_v)
+                _indeg[_v] += 1
+        for _bb in mf.blocks:
+            _pred_eids: list[int] = []
+            for _pstr in _bb.predecessors:
+                _pm = _RE_MBB_ID.search(_pstr)
+                if _pm:
+                    _pid = int(_pm.group(1))
+                    _peid = _edge_by_pair.get((_pid, _bb.mbb_id))
+                    if _peid is not None and _peid not in _pred_eids:
+                        _pred_eids.append(_peid)
+            for _k in range(len(_pred_eids) - 1):
+                _u = _pred_eids[_k]
+                _v = _pred_eids[_k + 1]
+                _adj[_u].append(_v)
+                _indeg[_v] += 1
+        _heap = [_i for _i in range(_n_edges) if _indeg[_i] == 0]
+        _heapq.heapify(_heap)
+        _ordered: list[int] = []
+        while _heap:
+            _u = _heapq.heappop(_heap)
+            _ordered.append(_u)
+            for _v in _adj[_u]:
+                _indeg[_v] -= 1
+                if _indeg[_v] == 0:
+                    _heapq.heappush(_heap, _v)
+        if len(_ordered) == _n_edges:
+            for _eid in _ordered:
+                _bi, _si, _, _ = _edge_nodes[_eid]
+                edge_order_flat.extend((_bi, _si))
+    edge_order_arr = (
+        (ctypes.c_uint32 * len(edge_order_flat))(*edge_order_flat)
+        if edge_order_flat
+        else ctypes.POINTER(ctypes.c_uint32)()
+    )
+    keepalive.append(edge_order_arr)
     succ_probs_arr = (ctypes.c_uint32 * max(len(flat_succ_probs), 1))(*flat_succ_probs)
     liveins_arr = (ctypes.c_char_p * max(len(flat_liveins), 1))(*flat_liveins)
 
@@ -560,6 +622,8 @@ def encode_machine_function(
         num_liveins=len(flat_liveins),
         frame_objects=fo_arr,
         num_frame_objects=len(fo_list_c),
+        pei_stack_size=int(pei_stack_size),
+        edge_order=edge_order_arr,
     )
 
     return EncodedMIR(
@@ -1000,29 +1064,32 @@ def decode_machine_function(
                                 or (opcode.startswith("STORE_i") and len(uses) >= 5 and uses[4].kind == "imm" and uses[4].imm and f"+ {uses[4].imm}" not in orig_mi.mem_operands)
                             )
                         )
-                        else (orig_mi.mem_operands if orig_mi is not None else "")
+                        else (
+                            orig_mi.mem_operands
+                            if (
+                                orig_mi is not None
+                                and opcode not in ("IMPLICIT_DEF", "COPY", "KILL", "PHI")
+                                and (orig_mi.opcode == opcode or int(ci.mem_flags) != 0)
+                            )
+                            else ""
+                        )
                     ),
                     bundled_with_pred=bool(int(ci.mi_flags) & (1 << 30)),
                     bundled_with_succ=bool(int(ci.mi_flags) & (1 << 31)),
                 )
             )
 
+        exported_preds = [
+            f"%bb.{int(res.preds[int(cb.pred_offset) + pi])}"
+            for pi in range(int(cb.num_preds))
+        ]
+        exported_ir_block = _decode_cstr(cb.ir_block) if cb.ir_block else ""
         blocks.append(
             MachineBasicBlock(
                 mbb_id=mbb_id,
-                ir_block=orig_bb.ir_block if orig_bb is not None else "",
+                ir_block=exported_ir_block or (orig_bb.ir_block if orig_bb is not None else ""),
                 header_extra=orig_bb.header_extra if orig_bb is not None else "",
-                predecessors=(
-                    list(dict.fromkeys(
-                        _RE_MBB_ID.sub(
-                            lambda m: f"%bb.{old_to_new_mbb.get(int(m.group(1)), int(m.group(1)))}",
-                            str(pred),
-                        )
-                        for pred in orig_bb.predecessors
-                    ))
-                    if orig_bb is not None
-                    else []
-                ),
+                predecessors=exported_preds,
                 liveins=liveins,
                 instrs=instrs,
                 successors=succs if (orig_bb is None or orig_bb.successors) else [],

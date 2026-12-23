@@ -5165,13 +5165,17 @@ def run_valhall_unspiller(mir_text: str) -> tuple[str, bool]:
 # ---------------------------------------------------------------------------
 
 
-def run_valhall_instruction_patcher(mir_text: str) -> tuple[str, bool]:
+def run_valhall_instruction_patcher(
+    mir_text: str,
+    *,
+    pei_stack_size: int = 0,
+) -> tuple[str, bool]:
     """`ValhallInstructionPatcher`: delegate to C++ pyllvm implementation (0x1f009e0)."""
     mf = parse_mir(mir_text)
     if "NoVRegs" not in mf.properties:
         return mir_text, False
     from mali_r54p3_cmpbe.pyllvm.passes import run_valhall_instruction_patcher_llvm15
-    mf_out = run_valhall_instruction_patcher_llvm15(mf)
+    mf_out = run_valhall_instruction_patcher_llvm15(mf, pei_stack_size=pei_stack_size)
     out = format_mir(mf_out)
     return out, (out != mir_text)
 
@@ -5330,6 +5334,24 @@ def _instr_use_halves(mi: MachineInstr) -> set[int]:
             base, _ = _strip_tied_suffix(u.text)
             out |= phys_covered_halves(base)
     return out
+
+
+def run_valhall_legalize_empty_blocks(mir_text: str) -> tuple[str, bool]:
+    """`ValhallLegalizeEmptyBlocks` (`0x01f0a240`) via native C++17 `libpyllvm15.so`."""
+    from mali_r54p3_cmpbe.pyllvm.passes import run_valhall_legalize_empty_blocks_llvm15
+    mf = parse_mir(mir_text)
+    out_mf = run_valhall_legalize_empty_blocks_llvm15(mf)
+    out_text = format_mir(out_mf)
+    return out_text, (out_text != mir_text)
+
+
+def run_valhall_pre_antidep_sched(mir_text: str) -> tuple[str, bool]:
+    """`ValhallPreAntiDepSched` (`0x1f372f0`) via native C++17 `libpyllvm15.so`."""
+    from mali_r54p3_cmpbe.pyllvm.passes import run_valhall_pre_antidep_sched_llvm15
+    mf = parse_mir(mir_text)
+    out_mf = run_valhall_pre_antidep_sched_llvm15(mf)
+    out_text = format_mir(out_mf)
+    return out_text, (out_text != mir_text)
 
 
 def run_post_machine_scheduler(mir_text: str) -> tuple[str, bool]:

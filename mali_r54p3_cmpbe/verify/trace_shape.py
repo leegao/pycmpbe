@@ -2560,6 +2560,22 @@ KNOWN_PASS_SHAPES: dict[str, PassShapeSpec] = {
             "LiveIntervals::addKillFlags": "_mark_killed_flags (0x2743190)",
         },
     ),
+    "ValhallLegalizeEmptyBlocks": PassShapeSpec(
+        pass_name="ValhallLegalizeEmptyBlocks",
+        py_symbol="mali_r54p3_cmpbe.mir_passes.post_ra_passes:run_valhall_legalize_empty_blocks",
+        expected_helpers={
+            "ValhallLegalizeEmptyBlocks::runOnMachineFunction": "ValhallLegalizeEmptyBlocksPass (0x01f0a240)",
+        },
+    ),
+    "ValhallPreAntiDepSched": PassShapeSpec(
+        pass_name="ValhallPreAntiDepSched",
+        py_symbol="mali_r54p3_cmpbe.mir_passes.post_ra_passes:run_valhall_pre_antidep_sched",
+        expected_helpers={
+            "ValhallPreAntiDepSched::runOnMachineFunction": "ValhallPreAntiDepSchedPass (0x1f372f0)",
+            "Valhall::InstructionDB::getMsgPassInstrInfo": "MPKind 0xb/0xe filter (0x23e0410)",
+            "Valhall::getBaseOpcode": "ATEST/DISCARD/ZS_EMIT barrier check (0x23d82b0)",
+        },
+    ),
     "PostMachineScheduler": PassShapeSpec(
         pass_name="PostMachineScheduler",
         py_symbol="mali_r54p3_cmpbe.mir_passes.mi_scheduler:schedule_post_ra_and_rename",

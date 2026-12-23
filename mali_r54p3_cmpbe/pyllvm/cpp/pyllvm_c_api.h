@@ -125,6 +125,7 @@ typedef struct PyLLVMBlock {
   uint32_t num_succs;
   uint32_t livein_offset;
   uint32_t num_liveins;
+  const char *ir_block;    /* optional IR block name, e.g. "%ir-block.1056" */
 } PyLLVMBlock;
 
 typedef struct PyLLVMFunction {
@@ -145,6 +146,8 @@ typedef struct PyLLVMFunction {
   const uint32_t          *succ_probs;    /* optional, parallel to succs (0 = unspecified) */
   const char *const       *liveins;       uint32_t num_liveins;
   const PyLLVMFrameObject *frame_objects; uint32_t num_frame_objects;
+  uint64_t pei_stack_size; /* 0 = derive from frame_objects; >0 = PEI MFI.getStackSize() */
+  const uint32_t *edge_order; /* optional: 2 * num_succs (bi, si) pairs preserving pred & succ order */
 } PyLLVMFunction;
 
 typedef struct PyLLVMBlockResult {
@@ -209,6 +212,9 @@ typedef struct PyLLVMExportBlock {
   uint32_t num_succs;
   uint32_t livein_offset;
   uint32_t num_liveins;
+  uint32_t pred_offset;
+  uint32_t num_preds;
+  const char *ir_block;    /* exported IR block name from MBB->getBasicBlock(), or NULL */
 } PyLLVMExportBlock;
 
 typedef struct PyLLVMMIRResult {
@@ -222,6 +228,7 @@ typedef struct PyLLVMMIRResult {
   uint32_t            *succs;         uint32_t num_succs;
   uint32_t            *succ_probs;    /* parallel to succs: raw BranchProbability numerator */
   const char         **liveins;       uint32_t num_liveins;
+  uint32_t            *preds;         uint32_t num_preds;
 } PyLLVMMIRResult;
 
 uint32_t pyllvm_abi_version(void);
@@ -283,6 +290,8 @@ typedef enum PyLLVMCodeGenPass {
   PYLLVM_PASS_VALHALL_INSTRUCTION_PATCHER = 23,
   PYLLVM_PASS_POST_RA_TAIL_DUPLICATE  = 24,
   PYLLVM_PASS_VALHALL_SPILL_VECTORIZER = 25,
+  PYLLVM_PASS_VALHALL_LEGALIZE_EMPTY_BLOCKS = 26,
+  PYLLVM_PASS_VALHALL_PRE_ANTIDEP_SCHED = 27,
 } PyLLVMCodeGenPass;
 
 int pyllvm_run_regalloc(const PyLLVMFunction *fn,

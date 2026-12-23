@@ -4,6 +4,10 @@
 #include "valhall_ragreedy.h"
 #include "valhall_instruction_patcher.h"
 #include "valhall_spill_vectorizer.h"
+namespace pyllvm {
+llvm::MachineFunctionPass *createValhallLegalizeEmptyBlocksPass();
+llvm::MachineFunctionPass *createValhallPreAntiDepSchedPass();
+}
 #include "valhall_target.h"
 
 #include "llvm/Analysis/AliasAnalysis.h"
@@ -1661,6 +1665,14 @@ PyLLVMStatus runPipeline(const PyLLVMFunction *fn,
         PM.add(createValhallSpillVectorizerPass());
         pid = nullptr;
         break;
+      case PYLLVM_PASS_VALHALL_LEGALIZE_EMPTY_BLOCKS:
+        PM.add(createValhallLegalizeEmptyBlocksPass());
+        pid = nullptr;
+        break;
+      case PYLLVM_PASS_VALHALL_PRE_ANTIDEP_SCHED:
+        PM.add(createValhallPreAntiDepSchedPass());
+        pid = nullptr;
+        break;
       default:
         setErr(err_out, "Unknown PyLLVMCodeGenPass ID");
         return PYLLVM_ERR_INVALID_INPUT;
@@ -1942,6 +1954,7 @@ void pyllvm_free_mir_result(PyLLVMMIRResult *res) {
   std::free(res->succs);
   std::free(res->succ_probs);
   std::free(res->liveins);
+  std::free(res->preds);
   std::memset(res, 0, sizeof(*res));
 }
 

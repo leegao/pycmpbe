@@ -39,6 +39,8 @@ PYLLVM_PASS_BRANCH_FOLDER = 22
 PYLLVM_PASS_VALHALL_INSTRUCTION_PATCHER = 23
 PYLLVM_PASS_POST_RA_TAIL_DUPLICATE = 24
 PYLLVM_PASS_VALHALL_SPILL_VECTORIZER = 25
+PYLLVM_PASS_VALHALL_LEGALIZE_EMPTY_BLOCKS = 26
+PYLLVM_PASS_VALHALL_PRE_ANTIDEP_SCHED = 27
 
 _REPO_ROOT = Path(__file__).resolve().parents[2]
 _CMAKE_SO_PATH = _REPO_ROOT / "build" / "libpyllvm15.so"
@@ -190,6 +192,7 @@ class C_PyLLVMBlock(ctypes.Structure):
         ("num_succs", ctypes.c_uint32),
         ("livein_offset", ctypes.c_uint32),
         ("num_liveins", ctypes.c_uint32),
+        ("ir_block", ctypes.c_char_p),
     ]
 
 
@@ -219,6 +222,8 @@ class C_PyLLVMFunction(ctypes.Structure):
         ("num_liveins", ctypes.c_uint32),
         ("frame_objects", ctypes.POINTER(C_PyLLVMFrameObject)),
         ("num_frame_objects", ctypes.c_uint32),
+        ("pei_stack_size", ctypes.c_uint64),
+        ("edge_order", ctypes.POINTER(ctypes.c_uint32)),
     ]
 
 
@@ -296,6 +301,9 @@ class C_PyLLVMExportBlock(ctypes.Structure):
         ("num_succs", ctypes.c_uint32),
         ("livein_offset", ctypes.c_uint32),
         ("num_liveins", ctypes.c_uint32),
+        ("pred_offset", ctypes.c_uint32),
+        ("num_preds", ctypes.c_uint32),
+        ("ir_block", ctypes.c_char_p),
     ]
 
 
@@ -318,6 +326,8 @@ class C_PyLLVMMIRResult(ctypes.Structure):
         ("succ_probs", ctypes.POINTER(ctypes.c_uint32)),
         ("liveins", ctypes.POINTER(ctypes.c_char_p)),
         ("num_liveins", ctypes.c_uint32),
+        ("preds", ctypes.POINTER(ctypes.c_uint32)),
+        ("num_preds", ctypes.c_uint32),
     ]
 
 

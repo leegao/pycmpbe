@@ -190,12 +190,7 @@ struct ValhallRegTables {
         rc_regs[RC_gphiregs].push_back(static_cast<MCPhysReg>(r));
     }
 
-    // 3) gp48regs (3 halfregs)
-    for (unsigned i = 0; i + 3 <= kNumGP16Units && i < 96; ++i) {
-      unsigned r = addPhysReg("w3_" + std::to_string(i), {i, i + 1, i + 2}, true);
-      gp_spans.push_back({r, i, 3, false});
-      rc_regs[RC_gp48regs].push_back(static_cast<MCPhysReg>(r));
-    }
+    // 3) gp48regs ($hp0..$hp31) added after wide tuples to match libGLES_mali.so SubRegs order.
 
     // 4..7) All multi-word GP tuples (>= 64-bit) are 64-bit-pair-aligned:
     // index i starts at $r{2*i} (halfreg 4*i) and covers n32 consecutive 32-bit regs.
@@ -224,6 +219,15 @@ struct ValhallRegTables {
     addWideTuple(RC_gp192regs, "s",   6);
     addWideTuple(RC_gp224regs, "sep", 7);
     addWideTuple(RC_gp256regs, "o",   8);
+
+    // 48-bit HP registers ($hp0..$hp31: 3 halfregs starting at 4*i, covering
+    // $h{4i}, $h{4i+1}, $h{4i+2} and $r{2i}), matching ValhallRegDesc in libGLES_mali.so.
+    for (unsigned i = 0; i < 32; ++i) {
+      unsigned start_h = 4 * i;
+      unsigned r = addPhysReg("hp" + std::to_string(i), {start_h, start_h + 1, start_h + 2}, true);
+      gp_spans.push_back({r, start_h, 3, true});
+      rc_regs[RC_gp48regs].push_back(static_cast<MCPhysReg>(r));
+    }
 
     // Record Bank 2 GP registers (any GP reg overlapping $r16..$r47 = $h32..$h95)
     // so 32-reg mode (ValhallRegisterInfo::getReservedRegs @ 0x1ff1810) reserves them.
@@ -276,6 +280,8 @@ struct ValhallRegTables {
     auto lookupSubRegIdxForSpan = [](unsigned delta_h, unsigned width_h) -> uint16_t {
       if (width_h == 1 && delta_h < 16)
         return static_cast<uint16_t>(SubReg_halfreg_0 + delta_h);
+      if (width_h == 3 && (delta_h & 3u) == 0 && (delta_h >> 2) < 4)
+        return static_cast<uint16_t>(SubReg_hp0 + (delta_h >> 2));
       if ((delta_h & 1u) != 0) return 0;
       unsigned w_off = delta_h >> 1;
       if (width_h == 2 && w_off < 8)
@@ -286,6 +292,12 @@ struct ValhallRegTables {
         return static_cast<uint16_t>(SubReg_subreg_012 + w_off);
       if (width_h == 8 && w_off < 5)
         return static_cast<uint16_t>(SubReg_subreg_0123 + w_off);
+      if (width_h == 10 && w_off < 4)
+        return static_cast<uint16_t>(SubReg_subreg_01234 + w_off);
+      if (width_h == 12 && w_off < 3)
+        return static_cast<uint16_t>(SubReg_subreg_012345 + w_off);
+      if (width_h == 14 && w_off < 2)
+        return static_cast<uint16_t>(SubReg_subreg_0123456 + w_off);
       return 0;
     };
 
@@ -326,9 +338,29 @@ struct ValhallRegTables {
         reg_descs[parent.reg_id].SubRegIndices = si_off;
       }
     }
+    // Sort each SuperRegs list to match libGLES_mali.so ValhallRegDiffLists:
+    // 32-bit R regs first, then ascending (end_h, width_h). This ensures
+    // LivePhysRegs::removeReg (SparseSet swap-with-back) matches LLVM TableGen order.
+    std::unordered_map<unsigned, std::pair<unsigned, unsigned>> span_by_id;
+    span_by_id.reserve(gp_spans.size());
     for (const auto &sp : gp_spans) {
-      const auto &supers = super_lists[sp.reg_id];
+      span_by_id[sp.reg_id] = {sp.start_h, sp.width_h};
+    }
+    for (const auto &sp : gp_spans) {
+      auto &supers = super_lists[sp.reg_id];
       if (!supers.empty()) {
+        std::sort(supers.begin(), supers.end(), [&](MCPhysReg a, MCPhysReg b) {
+          auto sa = span_by_id[a];
+          auto sb = span_by_id[b];
+          bool a_r32 = (sa.second == 2);
+          bool b_r32 = (sb.second == 2);
+          if (a_r32 != b_r32) return a_r32;
+          unsigned end_a = sa.first + sa.second;
+          unsigned end_b = sb.first + sb.second;
+          if (end_a != end_b) return end_a < end_b;
+          if (sa.second != sb.second) return sa.second < sb.second;
+          return a < b;
+        });
         reg_descs[sp.reg_id].SuperRegs = appendRegDiffList(sp.reg_id, supers);
       }
     }
@@ -443,6 +475,22 @@ struct ValhallRegTables {
     for (unsigned i = 0; i < 7; ++i)  regSub(SubReg_subreg_01 + i, kSub2Names[i], 2 * i, 4);
     for (unsigned i = 0; i < 5; ++i)  regSub(SubReg_subreg_012 + i, kSub3Names[i], 2 * i, 6);
     for (unsigned i = 0; i < 5; ++i)  regSub(SubReg_subreg_0123 + i, kSub4Names[i], 2 * i, 8);
+    static const char *const kHPNames[4] = {
+      "halfreg_012", "halfreg_456", "halfreg_8910", "halfreg_121314"
+    };
+    for (unsigned i = 0; i < 4; ++i)  regSub(SubReg_hp0 + i, kHPNames[i], 4 * i, 3);
+    static const char *const kSub5Names[4] = {
+      "subreg_01234", "subreg_12345", "subreg_23456", "subreg_34567"
+    };
+    static const char *const kSub6Names[3] = {
+      "subreg_012345", "subreg_123456", "subreg_234567"
+    };
+    static const char *const kSub7Names[2] = {
+      "subreg_0123456", "subreg_1234567"
+    };
+    for (unsigned i = 0; i < 4; ++i)  regSub(SubReg_subreg_01234 + i, kSub5Names[i], 2 * i, 10);
+    for (unsigned i = 0; i < 3; ++i)  regSub(SubReg_subreg_012345 + i, kSub6Names[i], 2 * i, 12);
+    for (unsigned i = 0; i < 2; ++i)  regSub(SubReg_subreg_0123456 + i, kSub7Names[i], 2 * i, 14);
 
     // Also accept underscore variants as aliases (e.g., subreg_0_1 -> subreg_01)
     name_to_subreg["subreg_h0"] = SubReg_halfreg_0;
@@ -1345,6 +1393,23 @@ ValhallInstrInfo::registerOpcodes(const PyLLVMOpcodeDesc *descs,
   swz_hh_v2i16_op_ = ensureCopyOp("SWZ_HH_v2i16");
   iadd_imm_i32_op_ = ensureCopyOp("IADD_IMM_i32");
   mov_imm_i32_op_  = ensureCopyOp("MOV_IMM_i32");
+  auto ensureZeroDefOp = [&](const char *opname) -> unsigned {
+    auto it = name_to_op.find(opname);
+    if (it != name_to_op.end()) return it->second;
+    unsigned llvm_op = static_cast<unsigned>(desc_table_.size());
+    MCInstrDesc d{};
+    d.Opcode = static_cast<unsigned short>(llvm_op);
+    d.SchedClass = 2;
+    d.NumDefs = 0;
+    d.NumOperands = 1;
+    d.OpInfo = &op_info_pool_[0];
+    d.Flags = (1ULL << MCID::Variadic);
+    desc_table_.push_back(d);
+    meta_[llvm_op] = ValhallOpcodeMeta{std::string(opname), 0u, 1};
+    name_to_op[opname] = llvm_op;
+    return llvm_op;
+  };
+  nop_op_ = ensureZeroDefOp("NOP");
 
   auto ensureCallOp = [&](const char *opname) -> unsigned {
     auto it = name_to_op.find(opname);

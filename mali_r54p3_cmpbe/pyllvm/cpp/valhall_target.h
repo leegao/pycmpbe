@@ -61,7 +61,19 @@ enum ValhallSubRegIdx : uint16_t {
   // 128-bit contiguous quads: subreg_0123 .. subreg_4567 => 37 .. 41
   SubReg_subreg_0123 = 37,
   SubReg_subreg_4567 = 41,
-  SubReg_COUNT = 42,
+  // 48-bit 3-halfreg HP subregs: halfreg_012 .. halfreg_121314 => 42 .. 45
+  SubReg_hp0 = 42,
+  SubReg_hp3 = 45,
+  // 160-bit (5-word) subregs: subreg_01234 .. subreg_34567 => 46 .. 49
+  SubReg_subreg_01234 = 46,
+  SubReg_subreg_34567 = 49,
+  // 192-bit (6-word) subregs: subreg_012345 .. subreg_234567 => 50 .. 52
+  SubReg_subreg_012345 = 50,
+  SubReg_subreg_234567 = 52,
+  // 224-bit (7-word) subregs: subreg_0123456 .. subreg_1234567 => 53 .. 54
+  SubReg_subreg_0123456 = 53,
+  SubReg_subreg_1234567 = 54,
+  SubReg_COUNT = 55,
 };
 
 class ValhallRegisterInfo final : public llvm::TargetRegisterInfo {
@@ -217,6 +229,7 @@ public:
   unsigned getMovI32Opcode() const { return mov_i32_op_; }
   unsigned getIAddImmI32Opcode() const { return iadd_imm_i32_op_; }
   unsigned getMovImmI32Opcode() const { return mov_imm_i32_op_; }
+  unsigned getNopOpcode() const { return nop_op_; }
   unsigned getCallNoStackOpcode() const { return call_nostack_op_; }
   unsigned getCallNoStackNoRetBlendOpcode() const { return call_nostack_noret_blend_op_; }
   unsigned getSpillLoadOpcode(unsigned bytes) const {
@@ -247,6 +260,7 @@ private:
   unsigned swz_hh_v2i16_op_ = 0;
   unsigned iadd_imm_i32_op_ = 0;
   unsigned mov_imm_i32_op_ = 0;
+  unsigned nop_op_ = 0;
   unsigned call_nostack_op_ = 0;
   unsigned call_nostack_noret_blend_op_ = 0;
 };

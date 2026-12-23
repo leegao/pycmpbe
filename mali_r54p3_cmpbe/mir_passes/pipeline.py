@@ -21,6 +21,8 @@ from mali_r54p3_cmpbe.mir_passes.post_ra_passes import (
     run_live_intervals,
     run_machine_scheduler,
     run_phi_elimination,
+    run_valhall_legalize_empty_blocks,
+    run_valhall_pre_antidep_sched,
     run_post_machine_scheduler,
     run_process_implicit_defs,
     run_ra_greedy,
@@ -217,6 +219,8 @@ VALHALL_MIR_PASS_REGISTRY.update(
         "ExpandPostRA": run_expand_post_ra,
         "ValhallInstructionPatcher": run_valhall_instruction_patcher,
         "BranchFolderPass": run_branch_folder,
+        "ValhallLegalizeEmptyBlocks": run_valhall_legalize_empty_blocks,
+        "ValhallPreAntiDepSched": run_valhall_pre_antidep_sched,
         "PostMachineScheduler": run_post_machine_scheduler,
         "ValhallFinalize": lambda mir: run_valhall_finalize(mir, bundled=False),
     }
@@ -390,6 +394,7 @@ def run_mir_pipeline(
     pre_35_mir: Optional[str] = None
     pre_35_vreg_hwm: int = -1
     pre_35_use_order: Optional[dict[tuple[int, int, int], int]] = None
+    pei_stack_size: int = 0
     use_tracker: Optional[_MRIUseOrderTracker] = None
     if "DetectDeadLanes" in seq and "RAGreedy" in seq and cur.lstrip().startswith("# Machine code"):
         use_tracker = _MRIUseOrderTracker()
@@ -447,6 +452,26 @@ def run_mir_pipeline(
             cur, changed = run_early_tail_duplicate(cur)
         elif pname == "TailDuplicateBase" and occ >= 3:
             cur, changed = run_post_ra_tail_duplicate(cur)
+        elif pname == "PEI":
+            cur, changed = fn(cur)
+            _pei_mf = _parse_mir_for_use_order(cur)
+            _max_end = 0
+            for _fo in _pei_mf.frame_objects:
+                if _fo.size <= 0:
+                    continue
+                _off = 0
+                _loc = (_fo.location or "").strip()
+                if _loc.startswith("[SP+") and _loc.endswith("]"):
+                    try:
+                        _off = int(_loc[4:-1].strip())
+                    except ValueError:
+                        _off = 0
+                _end = _off + _fo.size
+                if _end > _max_end:
+                    _max_end = _end
+            pei_stack_size = ((_max_end + 15) & ~15) if _max_end > 0 else 0
+        elif pname == "ValhallInstructionPatcher":
+            cur, changed = run_valhall_instruction_patcher(cur, pei_stack_size=pei_stack_size)
         elif pname == "DetectDeadLanes":
             pre_35_mir = cur
             pre_35_vreg_hwm = vreg_hwm

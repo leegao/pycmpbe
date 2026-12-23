@@ -106,8 +106,11 @@ public:
     bool needFirstLdVar = false;
 
     // Compute 16-byte aligned frame size for emitStackInit (0x1f01a00).
-    uint64_t stackSize = 0;
+    // Prefer PEI's persisted MFI.getStackSize() (ValhallSpillVectorizer updates
+    // object offsets without shrinking MFI.getStackSize()).
     const MachineFrameInfo &MFI = MF.getFrameInfo();
+    uint64_t stackSize = MFI.getStackSize();
+    if (stackSize == 0)
     for (int fi = MFI.getObjectIndexBegin(); fi < MFI.getObjectIndexEnd(); ++fi) {
       if (MFI.isDeadObjectIndex(fi)) continue;
       int64_t sz = MFI.getObjectSize(fi);
