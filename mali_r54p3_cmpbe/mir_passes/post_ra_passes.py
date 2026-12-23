@@ -5345,6 +5345,15 @@ def run_valhall_legalize_empty_blocks(mir_text: str) -> tuple[str, bool]:
     return out_text, (out_text != mir_text)
 
 
+def run_valhall_convergence(mir_text: str) -> tuple[str, bool]:
+    """`ValhallConvergence` (`0x1e61490`): native C++17 ReversePostOrderBlocks."""
+    from mali_r54p3_cmpbe.pyllvm.passes import run_valhall_convergence_llvm15
+    mf = parse_mir(mir_text)
+    out_mf = run_valhall_convergence_llvm15(mf)
+    out_text = format_mir(out_mf)
+    return out_text, (out_text != mir_text)
+
+
 def run_valhall_pre_antidep_sched(mir_text: str) -> tuple[str, bool]:
     """`ValhallPreAntiDepSched` (`0x1f372f0`) via native C++17 `libpyllvm15.so`."""
     from mali_r54p3_cmpbe.pyllvm.passes import run_valhall_pre_antidep_sched_llvm15
@@ -5364,7 +5373,7 @@ def run_post_machine_scheduler(mir_text: str) -> tuple[str, bool]:
     mf = parse_mir(mir_text)
     if "NoVRegs" not in mf.properties:
         return mir_text, False
-    if os.environ.get("PYCMPBE_USE_PYLLVM_POSTRA_SCHED", "0") == "1":
+    if os.environ.get("PYCMPBE_USE_PYLLVM_POSTRA_SCHED", "1") != "0":
         from mali_r54p3_cmpbe.pyllvm.passes import run_post_machine_scheduler_llvm15
         verify = os.environ.get("PYCMPBE_PYLLVM_VERIFY", "1") != "0"
         mf_out = run_post_machine_scheduler_llvm15(mf, verify=verify)

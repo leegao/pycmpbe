@@ -2578,13 +2578,17 @@ KNOWN_PASS_SHAPES: dict[str, PassShapeSpec] = {
     ),
     "PostMachineScheduler": PassShapeSpec(
         pass_name="PostMachineScheduler",
-        py_symbol="mali_r54p3_cmpbe.mir_passes.mi_scheduler:schedule_post_ra_and_rename",
+        py_symbol="mali_r54p3_cmpbe.pyllvm.passes:run_post_machine_scheduler_llvm15",
+        oracle_entry_rva="0x1f84c80",
         expected_helpers={
-            "PostMachineScheduler": "schedule_post_ra_and_rename (0x27d1690)",
-            "PostMachineScheduler::runOnMachineFunction": "schedule_post_ra_and_rename (0x27d1690)",
-            "ValhallPassConfig::createPostMachineScheduler": "schedule_post_ra_and_rename (0x1f5a4b0)",
-            "Valhall::createValhallPostMachineScheduler": "schedule_post_ra_and_rename (0x1f84c80)",
-            "MachineSchedulerBase::scheduleRegions": "schedule_post_ra_and_rename (0x27d0ea0)",
+            "PostMachineScheduler": "pyllvm ValhallPostMachineScheduler (0x27d1690)",
+            "PostMachineScheduler::runOnMachineFunction": "pyllvm ValhallPostMachineScheduler (0x27d1690)",
+            "ValhallPassConfig::createPostMachineScheduler": "pyllvm ValhallPostMachineScheduler (0x1f5a4b0)",
+            "Valhall::createValhallPostMachineScheduler": "pyllvm ValhallPostMachineScheduler (0x1f84c80)",
+            "MachineSchedulerBase::scheduleRegions": "pyllvm ValhallPostMachineScheduler (0x27d0ea0)",
+            "ValhallMachineSchedStrategy::pickNode": "pyllvm ValhallPostRASchedStrategy::pickNode (0x1f85480)",
+            "ValhallVectorLoadOrderDAGMutation::apply": "pyllvm PostRAVectorLoadOrderMutation::apply (0x1f81420)",
+            "AggressiveAntiDepBreaker::BreakAntiDependencies": "pyllvm MaliAggressiveAntiDepBreaker::breakAntiDependencies",
         },
     ),
     "ValhallUnspiller": PassShapeSpec(
@@ -2619,6 +2623,16 @@ KNOWN_PASS_SHAPES: dict[str, PassShapeSpec] = {
         pass_name="ValhallInstructionPatcher",
         py_symbol="mali_r54p3_cmpbe.mir_passes.post_ra_passes:run_valhall_instruction_patcher",
         expected_helpers={"ValhallInstructionPatcher::runOnMachineFunction": "pyllvm ValhallInstructionPatcher (0x1f009e0)"},
+    ),
+    "ValhallConvergence": PassShapeSpec(
+        pass_name="ValhallConvergence",
+        py_symbol="mali_r54p3_cmpbe.pyllvm.passes:run_valhall_convergence_llvm15",
+        oracle_entry_rva="0x1e61490",
+        expected_helpers={
+            "ValhallConvergence::runOnMachineFunction": "pyllvm ValhallConvergencePass (0x1e61490)",
+            "Mali::ReversePostOrderBlocks": "pyllvm reversePostOrderBlocks (0x240fac0)",
+            "BlockOrder::recursivelySetupDummyEdges": "pyllvm recursivelySetupDummyEdges (0x24106f0)",
+        },
     ),
     "ValhallFinalize": PassShapeSpec(
         pass_name="ValhallFinalize",

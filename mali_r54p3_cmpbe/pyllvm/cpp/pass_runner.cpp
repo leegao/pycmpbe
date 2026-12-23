@@ -4,6 +4,8 @@
 #include "valhall_ragreedy.h"
 #include "valhall_instruction_patcher.h"
 #include "valhall_spill_vectorizer.h"
+#include "valhall_post_ra_sched.h"
+#include "valhall_convergence.h"
 namespace pyllvm {
 llvm::MachineFunctionPass *createValhallLegalizeEmptyBlocksPass();
 llvm::MachineFunctionPass *createValhallPreAntiDepSchedPass();
@@ -1642,7 +1644,9 @@ PyLLVMStatus runPipeline(const PyLLVMFunction *fn,
         F->addFnAttr(Attribute::MinSize);
         pid = &MachineBlockPlacementID; pname = "MachineBlockPlacement"; break;
       case PYLLVM_PASS_POST_MACHINE_SCHEDULER:
-        pid = &PostMachineSchedulerID; pname = "PostMachineScheduler"; break;
+        PM.add(createValhallPostMachineSchedulerPass());
+        pid = nullptr;
+        break;
       case PYLLVM_PASS_POST_RA_MACHINE_SINKING:
         pid = &PostRAMachineSinkingID; pname = "PostRAMachineSinking"; break;
       case PYLLVM_PASS_SHRINK_WRAP:
@@ -1671,6 +1675,10 @@ PyLLVMStatus runPipeline(const PyLLVMFunction *fn,
         break;
       case PYLLVM_PASS_VALHALL_PRE_ANTIDEP_SCHED:
         PM.add(createValhallPreAntiDepSchedPass());
+        pid = nullptr;
+        break;
+      case PYLLVM_PASS_VALHALL_CONVERGENCE:
+        PM.add(createValhallConvergencePass());
         pid = nullptr;
         break;
       default:

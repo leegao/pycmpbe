@@ -427,9 +427,29 @@ PyLLVMStatus buildMachineFunction(const PyLLVMFunction &fn,
           opaque_ptr_fn = Mod->getOrInsertFunction(
               "pyllvm_opaque_ptr", llvm::FunctionType::get(i8p, false));
         }
-        llvm::Value *ptr_val = mem_ir_builder->CreateCall(opaque_ptr_fn);
+        int stack_fi = -1;
+        for (const MachineOperand &MO : MI->operands()) {
+          if (MO.isFI()) {
+            stack_fi = MO.getIndex();
+            break;
+          }
+        }
         TII->setInstrAddrSpace(MI, as);
-        MachinePointerInfo MPI(ptr_val);
+        MachinePointerInfo MPI;
+        uint64_t mem_size = MemoryLocation::UnknownSize;
+        Align mem_align(4);
+        if (stack_fi >= 0) {
+          MPI = MachinePointerInfo::getFixedStack(MF, stack_fi);
+          const MachineFrameInfo &MFI = MF.getFrameInfo();
+          if (static_cast<unsigned>(stack_fi) < MFI.getNumObjects()) {
+            int64_t sz = MFI.getObjectSize(stack_fi);
+            if (sz > 0) mem_size = static_cast<uint64_t>(sz);
+            mem_align = MFI.getObjectAlign(stack_fi);
+          }
+        } else {
+          llvm::Value *ptr_val = mem_ir_builder->CreateCall(opaque_ptr_fn);
+          MPI = MachinePointerInfo(ptr_val);
+        }
         AAMDNodes AAInfo;
         if (ins.mem_tbaa_id != 0 || ins.mem_alias_scope_id != 0 || ins.mem_noalias_id != 0) {
           LLVMContext &LLVMCtx = MF.getFunction().getContext();
@@ -462,7 +482,7 @@ PyLLVMStatus buildMachineFunction(const PyLLVMFunction &fn,
           }
         }
         MachineMemOperand *MMO =
-            MF.getMachineMemOperand(MPI, mf, MemoryLocation::UnknownSize, Align(4), AAInfo);
+            MF.getMachineMemOperand(MPI, mf, mem_size, mem_align, AAInfo);
         MIB.addMemOperand(MMO);
       }
 

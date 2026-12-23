@@ -30,6 +30,7 @@ from mali_r54p3_cmpbe.pyllvm.ffi import (
     PYLLVM_PASS_VALHALL_SPILL_VECTORIZER,
     PYLLVM_PASS_VALHALL_LEGALIZE_EMPTY_BLOCKS,
     PYLLVM_PASS_VALHALL_PRE_ANTIDEP_SCHED,
+    PYLLVM_PASS_VALHALL_CONVERGENCE,
     PYLLVM_PASS_EXPAND_POST_RA,
     PYLLVM_PASS_MACHINE_COPY_PROPAGATION,
     PYLLVM_PASS_PEI,
@@ -449,8 +450,10 @@ def run_machine_block_placement_llvm15(mf: MachineFunction, *, verify: bool = Fa
 def run_post_machine_scheduler_llvm15(
     mf: MachineFunction, *, verify: bool = False
 ) -> MachineFunction:
-    """Run upstream LLVM 15 PostMachineScheduler on post-RA ``mf``."""
-    return _run_codegen_pass_llvm15(mf, PYLLVM_PASS_POST_MACHINE_SCHEDULER, verify=verify)
+    """Run native C++17 Valhall PostMachineScheduler on post-RA ``mf``."""
+    return _run_codegen_pass_llvm15(
+        mf, PYLLVM_PASS_POST_MACHINE_SCHEDULER, verify=verify, sort_liveins=False
+    )
 
 
 def run_post_ra_machine_sinking_llvm15(
@@ -518,7 +521,7 @@ def run_valhall_spill_vectorizer_llvm15(
     mf: MachineFunction, *, verify: bool = False
 ) -> MachineFunction:
     """Run C++ ValhallSpillVectorizer (0x1f448c0) on post-RA ``mf``."""
-    return _run_codegen_pass_llvm15(mf, PYLLVM_PASS_VALHALL_SPILL_VECTORIZER, verify=verify)
+    return _run_codegen_pass_llvm15(mf, PYLLVM_PASS_VALHALL_SPILL_VECTORIZER, verify=verify, sort_liveins=False)
 
 
 def run_valhall_legalize_empty_blocks_llvm15(
@@ -624,3 +627,12 @@ def run_pipeline_35_to_46_with_ra_snapshot_llvm15(
 ) -> tuple[MachineFunction, MachineFunction]:
     """Run fused Pipeline #35..#46, returning (mf_after_ra, mf_after_ssc)."""
     return run_pipeline_35_to_46_llvm15(mf, rp_limit=rp_limit, verify=verify, return_ra_snapshot=True)
+
+
+def run_valhall_convergence_llvm15(
+    mf: MachineFunction, *, verify: bool = False
+) -> MachineFunction:
+    """Run native C++17 ValhallConvergence (ReversePostOrderBlocks, 0x240fac0)."""
+    return _run_codegen_pass_llvm15(
+        mf, PYLLVM_PASS_VALHALL_CONVERGENCE, verify=verify, sort_liveins=False
+    )

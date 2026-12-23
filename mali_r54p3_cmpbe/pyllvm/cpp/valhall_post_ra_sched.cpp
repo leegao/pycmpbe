@@ -1,0 +1,934 @@
+// ValhallPostMachineScheduler: native C++17 MachineFunctionPass mirroring
+// Valhall::createValhallPostMachineScheduler (libGLES_mali.so RVA 0x1f84c80):
+//   - ScheduleDAGMIValhall (startBlock 0x1f8e140, enterRegion 0x1f8ede0,
+//     exitRegion 0x1f8f870, schedule 0x1f8fcd0) with AggressiveAntiDepBreaker
+//   - ValhallMachineSchedStrategy (initialize 0x1f85080, pickNode 0x1f87550,
+//     schedNode 0x1f87f30, releaseTopNode 0x1f89300, compareMessagePassing
+//     0x1f8bbb0, compareHeight 0x1f8bd60, delayFlushes 0x1f8bdc0,
+//     compareRecentDefOfUses 0x1f8be40, getDefCycles 0x1f8c610)
+//   - StagingRegisterTracker (needsWaitBefore 0x1f8c040)
+//   - ValhallVectorLoadOrderDAGMutation (0x1f81420)
+
+#include "valhall_post_ra_sched.h"
+#include "mali_antidep_breaker.h"
+#include "valhall_target.h"
+
+#include "llvm/ADT/BitVector.h"
+#include "llvm/ADT/DenseMap.h"
+#include "llvm/ADT/SmallVector.h"
+#include "llvm/ADT/StringRef.h"
+#include "llvm/Analysis/AliasAnalysis.h"
+#include "llvm/CodeGen/AntiDepBreaker.h"
+#include "llvm/CodeGen/MachineBasicBlock.h"
+#include "llvm/CodeGen/MachineDominators.h"
+#include "llvm/CodeGen/MachineFunction.h"
+#include "llvm/CodeGen/MachineFunctionPass.h"
+#include "llvm/CodeGen/MachineInstr.h"
+#include "llvm/CodeGen/MachineLoopInfo.h"
+#include "llvm/CodeGen/MachineOperand.h"
+#include "llvm/CodeGen/MachineRegisterInfo.h"
+#include "llvm/CodeGen/MachineScheduler.h"
+#include "llvm/CodeGen/RegisterClassInfo.h"
+#include "llvm/CodeGen/ScheduleDAG.h"
+#include "llvm/CodeGen/ScheduleDAGInstrs.h"
+#include "llvm/CodeGen/ScheduleDAGMutation.h"
+#include "llvm/CodeGen/TargetRegisterInfo.h"
+#include "llvm/CodeGen/TargetSubtargetInfo.h"
+
+#include <algorithm>
+#include <cstdint>
+#include <memory>
+#include <unordered_map>
+#include <utility>
+#include <vector>
+
+namespace llvm {
+// Exported by libLLVMCodeGen.a (AggressiveAntiDepBreaker.cpp.o).
+AntiDepBreaker *createAggressiveAntiDepBreaker(
+    MachineFunction &MFi, const RegisterClassInfo &RCI,
+    TargetSubtargetInfo::RegClassVector &CriticalPathRCs);
+}  // namespace llvm
+
+using namespace llvm;
+
+namespace pyllvm {
+
+namespace {
+
+// Exact default from libGLES_mali.so _GLOBAL__sub_I_ValhallTargetMachine.cpp
+// (0x1f70ea0: mov w10, 0x19 -> valhall-msg-latency = 25).
+static constexpr unsigned kValhallMsgLatency = 25u;
+static constexpr unsigned kValhallSfuLatency = 2u;
+
+// ---------------------------------------------------------------------------
+// Opcode classification helpers (matching InstructionDB::getMsgPassInstrInfo)
+// ---------------------------------------------------------------------------
+
+static bool isBlendInstr(const MachineInstr &MI, const ValhallInstrInfo *VTII) {
+  StringRef name = VTII->getOpcodeName(MI.getOpcode());
+  return name.startswith("BLEND_FRAG");
+}
+
+static bool isMsgPassInstr(const MachineInstr &MI, const ValhallInstrInfo *VTII) {
+  if (MI.isPseudo() || MI.isMetaInstruction()) return false;
+  const auto *meta = VTII->getOpcodeMeta(MI.getOpcode());
+  if (meta && (meta->flags & PYLLVM_OPF_IS_MSG_PASS)) return true;
+  StringRef name = VTII->getOpcodeName(MI.getOpcode());
+  if (name.startswith("LD_UBO") || name.startswith("LD_FAU") ||
+      name.startswith("LD_SHADER")) {
+    return false;
+  }
+  return name.startswith("LOAD_") || name.startswith("STORE_") ||
+         name.startswith("LD_") || name.startswith("ST_") ||
+         name.startswith("LEA_ATTR") || name.startswith("LEA_BUF") ||
+         name.startswith("LEA_TEX") || name.startswith("TEX_") ||
+         name.startswith("ATOM_") || name.startswith("ATOM1_") ||
+         name.startswith("BLEND_") || name.startswith("ATEST") ||
+         name.startswith("ZS_EMIT") || name.startswith("BARRIER") ||
+         name.startswith("SEG_ADD") || name.startswith("SEG_SUB");
+}
+
+static bool isSfuPipeInstr(const MachineInstr &MI, const ValhallInstrInfo *VTII) {
+  StringRef name = VTII->getOpcodeName(MI.getOpcode());
+  return name.startswith("FRCP_") || name.startswith("FRSQ_") ||
+         name.startswith("FLOGD_") || name.startswith("FEXP_") ||
+         name.startswith("FSIN_") || name.startswith("FCOS_") ||
+         name.startswith("FATAN_") || name.startswith("FREM_") ||
+         name.startswith("FREXPE_") || name.startswith("FREXPM_") ||
+         name.startswith("FSQRT_");
+}
+
+/// Returns true if operand `OpIdx` of `MI` is a Valhall staging register
+/// (explicit physical GPR/pair/quad/half def of a message-passing instruction).
+static bool isStagingDefOperand(const MachineInstr &MI, unsigned OpIdx,
+                                const ValhallInstrInfo *VTII,
+                                const ValhallRegisterInfo *VTRI) {
+  if (!isMsgPassInstr(MI, VTII)) return false;
+  if (OpIdx >= MI.getNumOperands()) return false;
+  const MachineOperand &MO = MI.getOperand(OpIdx);
+  if (!MO.isReg() || !MO.isDef() || MO.isImplicit()) return false;
+  Register R = MO.getReg();
+  if (!R.isPhysical()) return false;
+  const char *rname = VTRI->getName(R);
+  if (!rname) return false;
+  // GPRs ($r*, $d*, $p*, $q*, $h*, $hp*, $t*): exclude special/uniform regs.
+  return rname[0] == 'r' || rname[0] == 'd' || rname[0] == 'p' ||
+         rname[0] == 'q' || rname[0] == 'h' || rname[0] == 't';
+}
+
+/// Collects deduplicated RegUnits used (read) by `MI`.
+static void getRegUnitUses(const MachineInstr &MI,
+                           const TargetRegisterInfo *TRI,
+                           SmallVectorImpl<unsigned> &Out) {
+  Out.clear();
+  for (const MachineOperand &MO : MI.operands()) {
+    if (!MO.isReg() || !MO.readsReg()) continue;
+    Register R = MO.getReg();
+    if (!R.isPhysical()) continue;
+    for (MCRegUnitIterator U(R, TRI); U.isValid(); ++U) {
+      unsigned unit = *U;
+      if (std::find(Out.begin(), Out.end(), unit) == Out.end()) {
+        Out.push_back(unit);
+      }
+    }
+  }
+}
+
+/// Checks if a physical register touches Bank 2 ($r16..$r47) to determine
+/// 32-reg vs 64-reg mode (ValhallMachineFunctionInfo::adjustToMatchingRegMode).
+static bool touchesMidBank(Register R, const ValhallRegisterInfo *VTRI) {
+  if (!R.isPhysical()) return false;
+  for (MCRegUnitIterator U(R, VTRI); U.isValid(); ++U) {
+    // Check base GPR register names by checking subregs / name of R.
+    (void)U;
+  }
+  // Parse physical register index directly from Valhall register name.
+  const char *name = VTRI->getName(R);
+  if (!name || !name[0]) return false;
+  auto parseNum = [](const char *p) -> int {
+    if (!p || *p < '0' || *p > '9') return -1;
+    int v = 0;
+    while (*p >= '0' && *p <= '9') {
+      v = v * 10 + (*p - '0');
+      ++p;
+    }
+    return (*p == '\0') ? v : -1;
+  };
+  if (name[0] == 'r') {
+    int idx = parseNum(name + 1);
+    return idx >= 16 && idx <= 47;
+  }
+  if (name[0] == 'h' && name[1] == 'p') {
+    int idx = parseNum(name + 2);
+    // $hpK covers $rK (2x16b)
+    return idx >= 16 && idx <= 47;
+  }
+  if (name[0] == 'h') {
+    int idx = parseNum(name + 1);
+    int r = idx / 2;
+    return r >= 16 && r <= 47;
+  }
+  if (name[0] == 'd' || name[0] == 'p') {
+    int idx = parseNum(name + 1);
+    int lo = idx * 2;
+    int hi = lo + 1;
+    return (lo >= 16 && lo <= 47) || (hi >= 16 && hi <= 47);
+  }
+  if (name[0] == 't') {
+    int idx = parseNum(name + 1);
+    // $tK covers 3 regs starting at K
+    return idx >= 0 && (idx + 2 >= 16 && idx <= 47);
+  }
+  if (name[0] == 'q') {
+    int idx = parseNum(name + 1);
+    // $qK covers 4 regs starting at K*2 (or K*4? Check K*2..K*2+3)
+    int lo = idx * 2;
+    int hi = lo + 3;
+    return idx >= 0 && (hi >= 16 && lo <= 47);
+  }
+  return false;
+}
+
+static bool mfUsesMidBank(const MachineFunction &MF,
+                          const ValhallRegisterInfo *VTRI) {
+  for (const MachineBasicBlock &MBB : MF) {
+    for (const auto &LI : MBB.liveins()) {
+      if (touchesMidBank(LI.PhysReg, VTRI)) return true;
+    }
+    for (const MachineInstr &MI : MBB) {
+      for (const MachineOperand &MO : MI.operands()) {
+        if (MO.isReg() && touchesMidBank(MO.getReg(), VTRI)) return true;
+      }
+    }
+  }
+  return false;
+}
+
+// ---------------------------------------------------------------------------
+// StagingRegisterTracker (0x1f8c040 + schedNode 0x1f87f30)
+// ---------------------------------------------------------------------------
+
+class StagingRegisterTracker {
+public:
+  void init(unsigned NumRegUnits) {
+    ActiveUnits_.resize(NumRegUnits, false);
+    ActiveUnits_.reset();
+    UnitToReg_.clear();
+  }
+
+  void clear() {
+    ActiveUnits_.reset();
+    UnitToReg_.clear();
+  }
+
+  void addStagingReg(Register R, const TargetRegisterInfo *TRI) {
+    if (!R.isPhysical()) return;
+    for (MCRegUnitIterator U(R, TRI); U.isValid(); ++U) {
+      if (*U < ActiveUnits_.size()) {
+        ActiveUnits_.set(*U);
+        UnitToReg_[*U] = R;
+      }
+    }
+  }
+
+  /// Mirrors StagingRegisterTracker::needsWaitBefore (0x1f8c040).
+  bool needsWaitBefore(const MachineInstr &MI,
+                       const TargetRegisterInfo *TRI) const {
+    if (UnitToReg_.empty()) return false;
+    for (const MachineOperand &MO : MI.operands()) {
+      if (!MO.isReg()) continue;
+      Register R = MO.getReg();
+      if (!R.isPhysical()) continue;
+      for (MCRegUnitIterator U(R, TRI); U.isValid(); ++U) {
+        if (*U < ActiveUnits_.size() && ActiveUnits_.test(*U)) return true;
+      }
+    }
+    return false;
+  }
+
+  /// Updates tracker after scheduling `MI` (mirrors schedNode 0x1f87f30).
+  void updateAfterSched(const MachineInstr &MI, const ValhallInstrInfo *VTII,
+                        const ValhallRegisterInfo *VTRI) {
+    // 1. Any register operand touching an active staging RegUnit completes
+    //    (waits on) the entire staging register associated with that unit.
+    if (!UnitToReg_.empty()) {
+      SmallVector<Register, 4> CompletedRegs;
+      for (const MachineOperand &MO : MI.operands()) {
+        if (!MO.isReg()) continue;
+        Register R = MO.getReg();
+        if (!R.isPhysical()) continue;
+        for (MCRegUnitIterator U(R, VTRI); U.isValid(); ++U) {
+          if (*U < ActiveUnits_.size() && ActiveUnits_.test(*U)) {
+            auto It = UnitToReg_.find(*U);
+            if (It != UnitToReg_.end()) {
+              CompletedRegs.push_back(It->second);
+            }
+          }
+        }
+      }
+      for (Register StReg : CompletedRegs) {
+        for (MCRegUnitIterator U(StReg, VTRI); U.isValid(); ++U) {
+          if (*U < ActiveUnits_.size()) ActiveUnits_.reset(*U);
+          UnitToReg_.erase(*U);
+        }
+      }
+    }
+
+    // 2. Record newly launched staging def registers of message-passing instrs.
+    if (isMsgPassInstr(MI, VTII)) {
+      for (unsigned i = 0, e = MI.getNumOperands(); i < e; ++i) {
+        if (!isStagingDefOperand(MI, i, VTII, VTRI)) continue;
+        Register R = MI.getOperand(i).getReg();
+        for (MCRegUnitIterator U(R, VTRI); U.isValid(); ++U) {
+          if (*U < ActiveUnits_.size()) {
+            ActiveUnits_.set(*U);
+            UnitToReg_[*U] = R;
+          }
+        }
+      }
+    }
+  }
+
+private:
+  BitVector ActiveUnits_;
+  DenseMap<unsigned, Register> UnitToReg_;
+};
+
+// ---------------------------------------------------------------------------
+// ValhallVectorLoadOrderDAGMutation (0x1f81420)
+// ---------------------------------------------------------------------------
+
+class PostRAVectorLoadOrderMutation final : public ScheduleDAGMutation {
+public:
+  explicit PostRAVectorLoadOrderMutation(const ValhallInstrInfo *TII)
+      : VTII_(TII) {}
+
+  void apply(ScheduleDAGInstrs *DAG) override {
+    std::unordered_map<SUnit *, SmallVector<SUnit *, 4>> Groups;
+    SmallVector<SUnit *, 8> GroupOrder;
+
+    for (SUnit &SU : DAG->SUnits) {
+      if (SU.isBoundaryNode()) continue;
+      MachineInstr *MI = SU.getInstr();
+      if (!MI) continue;
+      const auto *m = VTII_->getOpcodeMeta(MI->getOpcode());
+      if (!m || !(m->flags & PYLLVM_OPF_LOAD_I128)) continue;
+      if (MI->getNumOperands() < 4) continue;
+      if (!MI->getOperand(1).isReg() || !MI->getOperand(3).isImm()) continue;
+      if (!MI->hasOneMemOperand()) continue;
+      if ((*MI->memoperands_begin())->getAddrSpace() != 1) continue;
+
+      Register BaseReg = MI->getOperand(1).getReg();
+      for (const SDep &P : SU.Preds) {
+        if (P.getKind() == SDep::Data && P.getReg() == BaseReg &&
+            P.getSUnit() && !P.getSUnit()->isBoundaryNode()) {
+          auto &vec = Groups[P.getSUnit()];
+          if (vec.empty()) GroupOrder.push_back(P.getSUnit());
+          vec.push_back(&SU);
+          break;
+        }
+      }
+    }
+
+    if (Groups.empty()) return;
+
+    SmallVector<std::pair<SUnit *, SUnit *>, 8> Chains;
+    for (SUnit *BaseSU : GroupOrder) {
+      auto &Loads = Groups[BaseSU];
+      if (Loads.size() <= 1) continue;
+      std::sort(Loads.begin(), Loads.end(), [](SUnit *A, SUnit *B) {
+        int64_t oa = A->getInstr()->getOperand(3).getImm();
+        int64_t ob = B->getInstr()->getOperand(3).getImm();
+        if (oa != ob) return oa < ob;
+        return A->NodeNum < B->NodeNum;
+      });
+      bool ok = true;
+      for (size_t i = 1; i < Loads.size(); ++i) {
+        if (!DAG->addEdge(Loads[i], SDep(Loads[i - 1], SDep::Artificial))) {
+          ok = false;
+          break;
+        }
+      }
+      if (ok) Chains.push_back({Loads.front(), Loads.back()});
+    }
+
+    if (Chains.size() > 1) {
+      std::sort(Chains.begin(), Chains.end(),
+                [](const std::pair<SUnit *, SUnit *> &A,
+                   const std::pair<SUnit *, SUnit *> &B) {
+                  return A.first->NodeNum < B.first->NodeNum;
+                });
+      for (size_t i = 0; i + 1 < Chains.size(); ++i) {
+        DAG->addEdge(Chains[i + 1].first,
+                     SDep(Chains[i].second, SDep::Artificial));
+      }
+    }
+  }
+
+private:
+  const ValhallInstrInfo *VTII_;
+};
+
+// ---------------------------------------------------------------------------
+// ValhallPostRASchedStrategy (mirrors ValhallMachineSchedStrategy 0x1f85080+)
+// ---------------------------------------------------------------------------
+
+class ValhallPostRASchedStrategy final : public MachineSchedStrategy {
+public:
+  ValhallPostRASchedStrategy(const ValhallInstrInfo *VTII,
+                             const ValhallRegisterInfo *VTRI)
+      : VTII_(VTII), VTRI_(VTRI) {}
+
+  void setFirstRegionInBB(bool V) { IsFirstRegionInBB_ = V; }
+
+  void resetStagingForRegion() {
+    if (!StagingInited_) {
+      StagingTracker_.init(VTRI_->getNumRegUnits());
+      StagingInited_ = true;
+    } else {
+      StagingTracker_.clear();
+    }
+  }
+
+  void seedCrossBlockStaging(const MachineBasicBlock *MBB) {
+    resetStagingForRegion();
+    if (!MBB || MBB->pred_empty() || MBB->livein_empty()) return;
+    // Mirror ScheduleDAGMIValhall::enterRegion (0x1f8ede0 lines 124-260):
+    // if a live-in register was defined by an unwaited message-passing
+    // instruction in a predecessor block, seed it in StagingTracker_.
+    for (const auto &LI : MBB->liveins()) {
+      Register LIReg = LI.PhysReg;
+      if (!LIReg.isPhysical()) continue;
+      for (const MachineBasicBlock *Pred : MBB->predecessors()) {
+        for (auto It = Pred->rbegin(), End = Pred->rend(); It != End; ++It) {
+          const MachineInstr &MI = *It;
+          if (MI.isDebugInstr() || MI.isMetaInstruction()) continue;
+          bool foundDef = false;
+          bool foundUse = false;
+          for (unsigned oi = 0, oe = MI.getNumOperands(); oi < oe; ++oi) {
+            const MachineOperand &MO = MI.getOperand(oi);
+            if (!MO.isReg() || !MO.getReg().isPhysical()) continue;
+            if (!VTRI_->regsOverlap(MO.getReg(), LIReg)) continue;
+            if (MO.isDef()) {
+              if (isStagingDefOperand(MI, oi, VTII_, VTRI_)) {
+                StagingTracker_.addStagingReg(MO.getReg(), VTRI_);
+              }
+              foundDef = true;
+            } else if (MO.readsReg()) {
+              foundUse = true;
+            }
+          }
+          if (foundDef || foundUse) break;
+        }
+      }
+    }
+  }
+
+  void initPolicy(MachineBasicBlock::iterator, MachineBasicBlock::iterator,
+                  unsigned) override {}
+
+  bool shouldTrackPressure() const override { return false; }
+
+  void initialize(ScheduleDAGMI *DAG) override {
+    DAG_ = DAG;
+    ReadyQ_.clear();
+    RegUnitUses_.clear();
+    DefCycleMap_.clear();
+    CurrCycle_ = 0;
+    RegionInstrCount_ = 0;
+    if (!StagingInited_) {
+      StagingTracker_.init(VTRI_->getNumRegUnits());
+      StagingInited_ = true;
+    }
+
+    // 0. DiscardPathTracker (mirrors ValhallMachineSchedStrategy + 0x380):
+    //    compute earliest discard/atest/zs_emit rank reaching each SUnit.
+    const size_t N = DAG->SUnits.size();
+    constexpr uint32_t kInf = ~0u;
+    DiscardRank_.assign(N, kInf);
+    {
+      std::vector<uint32_t> vis(N, 0);
+      uint32_t stamp = 0;
+      uint32_t disc_idx = 0;
+      for (SUnit &SU : DAG->SUnits) {
+        if (SU.isBoundaryNode() || !SU.getInstr()) continue;
+        const auto *m = VTII_->getOpcodeMeta(SU.getInstr()->getOpcode());
+        if (!m || !(m->flags & PYLLVM_OPF_DISCARD)) continue;
+        ++stamp;
+        SmallVector<SUnit *, 32> stack;
+        stack.push_back(&SU);
+        vis[SU.NodeNum] = stamp;
+        while (!stack.empty()) {
+          SUnit *cur = stack.pop_back_val();
+          if (DiscardRank_[cur->NodeNum] == kInf) {
+            DiscardRank_[cur->NodeNum] = disc_idx;
+          }
+          for (const SDep &P : cur->Preds) {
+            SUnit *psu = P.getSUnit();
+            if (!psu || psu->isBoundaryNode() || psu->NodeNum >= N) continue;
+            if (vis[psu->NodeNum] != stamp) {
+              vis[psu->NodeNum] = stamp;
+              stack.push_back(psu);
+            }
+          }
+        }
+        ++disc_idx;
+      }
+    }
+
+    // 1. Count remaining uses per RegUnit across the region (deduped per MI).
+    SmallVector<unsigned, 8> Uses;
+    for (SUnit &SU : DAG->SUnits) {
+      if (SU.isBoundaryNode() || !SU.getInstr()) continue;
+      getRegUnitUses(*SU.getInstr(), VTRI_, Uses);
+      for (unsigned u : Uses) {
+        RegUnitUses_[u] += 1;
+      }
+    }
+
+    // 2. Override SDep latencies to match ValhallMachineSchedStrategy::initialize
+    //    (0x1f85080 lines 1500-1784):
+    //    - Staging-register edges from message-passing instrs -> 25 cycles
+    //    - SFU -> SFU Data edges -> 2 cycles
+    for (SUnit &SU : DAG->SUnits) {
+      if (SU.isBoundaryNode() || !SU.getInstr()) continue;
+      const MachineInstr &MI = *SU.getInstr();
+      bool miIsMsgPass = isMsgPassInstr(MI, VTII_);
+      bool miIsSfu = isSfuPipeInstr(MI, VTII_);
+
+      for (SDep &SuccDep : SU.Succs) {
+        SUnit *SuccSU = SuccDep.getSUnit();
+        if (!SuccSU || SuccSU->isBoundaryNode()) continue;
+
+        unsigned NewLat = SuccDep.getLatency();
+        SDep::Kind K = SuccDep.getKind();
+        if (K == SDep::Data && NewLat < 1u) {
+          NewLat = 1u;
+        }
+
+        if (miIsMsgPass &&
+            (K == SDep::Data || K == SDep::Anti || K == SDep::Output) &&
+            SuccDep.getReg() != 0) {
+          Register DepReg(SuccDep.getReg());
+          bool touchesStaging = false;
+          for (unsigned oi = 0, oe = MI.getNumOperands(); oi < oe; ++oi) {
+            if (!isStagingDefOperand(MI, oi, VTII_, VTRI_)) continue;
+            if (VTRI_->regsOverlap(MI.getOperand(oi).getReg(), DepReg)) {
+              touchesStaging = true;
+              break;
+            }
+          }
+          if (touchesStaging && NewLat < kValhallMsgLatency) {
+            NewLat = kValhallMsgLatency;
+          }
+        } else if (miIsSfu && K == SDep::Data && SuccSU->getInstr() &&
+                   isSfuPipeInstr(*SuccSU->getInstr(), VTII_)) {
+          if (NewLat < kValhallSfuLatency) {
+            NewLat = kValhallSfuLatency;
+          }
+        }
+
+        if (NewLat > SuccDep.getLatency()) {
+          unsigned OldLat = SuccDep.getLatency();
+          SuccDep.setLatency(NewLat);
+          // Mirror latency update on the matching Pred edge in SuccSU->Preds.
+          for (SDep &PredDep : SuccSU->Preds) {
+            if (PredDep.getSUnit() == &SU && PredDep.getKind() == K &&
+                PredDep.getReg() == SuccDep.getReg() &&
+                PredDep.getLatency() == OldLat) {
+              PredDep.setLatency(NewLat);
+              break;
+            }
+          }
+          SuccSU->setDepthDirty();
+          SU.setHeightDirty();
+        }
+      }
+    }
+  }
+
+  void releaseTopNode(SUnit *SU) override { ReadyQ_.push_back(SU); }
+  void releaseBottomNode(SUnit *) override {}
+
+  SUnit *pickNode(bool &IsTopNode) override {
+    IsTopNode = true;
+    if (ReadyQ_.empty()) return nullptr;
+
+    size_t BestIdx = 0;
+    for (size_t i = 1; i < ReadyQ_.size(); ++i) {
+      if (compareCandidates(ReadyQ_[BestIdx], ReadyQ_[i]) == 2) {
+        BestIdx = i;
+      }
+    }
+
+    SUnit *Best = ReadyQ_[BestIdx];
+    ReadyQ_.erase(ReadyQ_.begin() + BestIdx);
+    return Best;
+  }
+
+  void schedNode(SUnit *SU, bool) override {
+    unsigned SchedCycle = std::max(CurrCycle_, SU->getDepth());
+    SU->setDepthToAtLeast(SchedCycle);
+    CurrCycle_ = SchedCycle + 1;
+
+    const MachineInstr *MI = SU->getInstr();
+    if (!MI) return;
+
+    // 1. Decrement remaining uses per RegUnit.
+    SmallVector<unsigned, 8> Uses;
+    getRegUnitUses(*MI, VTRI_, Uses);
+    for (unsigned u : Uses) {
+      auto It = RegUnitUses_.find(u);
+      if (It != RegUnitUses_.end() && It->second > 0) {
+        It->second -= 1;
+        if (It->second == 0) RegUnitUses_.erase(It);
+      }
+    }
+
+    // 2. Record non-staging explicit defs in DefCycleMap (0x1f87f30 lines 398-489).
+    if (MI->getNumExplicitDefs() > 0 &&
+        !MI->isImplicitDef() && !MI->isCopy() &&
+        !isStagingDefOperand(*MI, 0, VTII_, VTRI_)) {
+      const MachineOperand &DefMO = MI->getOperand(0);
+      if (DefMO.isReg() && DefMO.isDef() && DefMO.getReg().isPhysical()) {
+        for (MCRegUnitIterator U(DefMO.getReg(), VTRI_); U.isValid(); ++U) {
+          DefCycleMap_[*U] = SchedCycle;
+        }
+      }
+    }
+
+    // 3. Update StagingRegisterTracker.
+    StagingTracker_.updateAfterSched(*MI, VTII_, VTRI_);
+    RegionInstrCount_++;
+  }
+
+private:
+  struct DefCycleItem {
+    unsigned Cycle;
+    bool IsLastUse;
+  };
+
+  /// Returns 1 if A is better, 2 if B is better, 0 if tied.
+  int compareCandidates(SUnit *A, SUnit *B) const {
+    const MachineInstr &MIA = *A->getInstr();
+    const MachineInstr &MIB = *B->getInstr();
+
+    // 1. Deprioritize BLEND_FRAG* (MPKind == 2).
+    bool aBlend = isBlendInstr(MIA, VTII_);
+    bool bBlend = isBlendInstr(MIB, VTII_);
+    if (aBlend != bBlend) return aBlend ? 2 : 1;
+
+    // 1b. DiscardPathTracker (0x1f87550 lines 180-182): prioritize nodes
+    //     on the path to DISCARD/ATEST/ZS_EMIT.
+    if (A->NodeNum < DiscardRank_.size() && B->NodeNum < DiscardRank_.size()) {
+      uint32_t ra = DiscardRank_[A->NodeNum];
+      uint32_t rb = DiscardRank_[B->NodeNum];
+      if (ra != rb) return (ra < rb) ? 1 : 2;
+    }
+
+    // 2. Depth > CurrCycle: if either candidate is not yet ready at CurrCycle,
+    //    prefer the one with smaller getDepth() (0x1f87550 lines 244-265).
+    unsigned da = A->getDepth();
+    unsigned db = B->getDepth();
+    if (da > CurrCycle_ || db > CurrCycle_) {
+      if (da != db) return (da < db) ? 1 : 2;
+    }
+
+    // 3. compareMessagePassing (0x1f8bbb0).
+    if (int cmp = compareMessagePassing(A, B)) return cmp;
+
+    // 4. delayFlushes (0x1f8bdc0): prefer non-flushing instructions.
+    //    (On Valhall Mali-G615, Subtarget+0x128 == 1, which runs delayFlushes
+    //    and compareRecentDefOfUses BEFORE compareHeight — see 0x1f87cf8.)
+    if (int cmp = delayFlushes(MIA, MIB)) return cmp;
+
+    // 5. compareRecentDefOfUses (0x1f8be40 + 0x1f8c610).
+    if (int cmp = compareRecentDefOfUses(MIA, MIB)) return cmp;
+
+    // 6. compareHeight (0x1f8bd60): prefer higher critical-path height.
+    unsigned ha = A->getHeight();
+    unsigned hb = B->getHeight();
+    if (ha != hb) return (ha > hb) ? 1 : 2;
+
+    // 7. Tie-breaker: prefer earlier program order (smaller NodeNum).
+    return (B->NodeNum < A->NodeNum) ? 2 : 1;
+  }
+
+  /// Mirrors compareMessagePassing (0x1f8bbb0).
+  int compareMessagePassing(const SUnit *A, const SUnit *B) const {
+    auto isBlocked = [&](const SUnit *SU) -> bool {
+      if (StagingTracker_.needsWaitBefore(*SU->getInstr(), VTRI_)) return true;
+      for (const SDep &P : SU->Preds) {
+        if (P.getSUnit() && !P.getSUnit()->isBoundaryNode() &&
+            P.getSUnit()->getInstr() &&
+            isMsgPassInstr(*P.getSUnit()->getInstr(), VTII_)) {
+          return true;
+        }
+      }
+      return false;
+    };
+
+    bool aBlk = isBlocked(A);
+    bool bBlk = isBlocked(B);
+    if (aBlk != bBlk) return aBlk ? 2 : 1;
+
+    bool aMP = isMsgPassInstr(*A->getInstr(), VTII_);
+    bool bMP = isMsgPassInstr(*B->getInstr(), VTII_);
+    if (aMP != bMP) return aMP ? 1 : 2;
+    return 0;
+  }
+
+  /// Mirrors delayFlushes (0x1f8bdc0 + getOpdBuffFlushes 0x1f8c3b0).
+  int delayFlushes(const MachineInstr &MIA, const MachineInstr &MIB) const {
+    auto flushMask = [&](const MachineInstr &MI) -> unsigned {
+      unsigned mask = 0;
+      if (isMsgPassInstr(MI, VTII_)) {
+        mask |= isBlendInstr(MI, VTII_) ? 2u : 1u;
+      }
+      if (MI.isBranch() || MI.isBarrier() || MI.isTerminator()) {
+        mask |= 2u;
+      }
+      return mask;
+    };
+    unsigned fa = flushMask(MIA);
+    unsigned fb = flushMask(MIB);
+    if ((fa & 1u) != (fb & 1u)) return (fa & 1u) ? 2 : 1;
+    if ((fa & 2u) != (fb & 2u)) return (fa & 2u) ? 2 : 1;
+    return 0;
+  }
+
+  /// Mirrors compareRecentDefOfUses (0x1f8be40) + getDefCycles (0x1f8c610).
+  int compareRecentDefOfUses(const MachineInstr &MIA,
+                             const MachineInstr &MIB) const {
+    auto collectDefCycles = [&](const MachineInstr &MI,
+                                SmallVectorImpl<DefCycleItem> &Items) {
+      SmallVector<unsigned, 8> Uses;
+      getRegUnitUses(MI, VTRI_, Uses);
+      for (unsigned u : Uses) {
+        auto It = DefCycleMap_.find(u);
+        if (It == DefCycleMap_.end()) continue;
+        unsigned defCyc = It->second;
+        if (CurrCycle_ >= defCyc && (CurrCycle_ - defCyc) < 4u) {
+          auto UIt = RegUnitUses_.find(u);
+          bool lastUse = (UIt != RegUnitUses_.end() && UIt->second == 1);
+          Items.push_back({defCyc, lastUse});
+        }
+      }
+      std::sort(Items.begin(), Items.end(),
+                [](const DefCycleItem &X, const DefCycleItem &Y) {
+                  if (X.Cycle != Y.Cycle) return X.Cycle > Y.Cycle;
+                  return X.IsLastUse && !Y.IsLastUse;
+                });
+    };
+
+    SmallVector<DefCycleItem, 8> DA, DB;
+    collectDefCycles(MIA, DA);
+    collectDefCycles(MIB, DB);
+
+    size_t n = std::min(DA.size(), DB.size());
+    for (size_t i = 0; i < n; ++i) {
+      if (DA[i].Cycle != DB[i].Cycle) return (DA[i].Cycle > DB[i].Cycle) ? 1 : 2;
+      if (DA[i].IsLastUse != DB[i].IsLastUse) return DA[i].IsLastUse ? 1 : 2;
+    }
+    if (DA.size() != DB.size()) return (DA.size() > DB.size()) ? 1 : 2;
+    return 0;
+  }
+
+  const ValhallInstrInfo *VTII_;
+  const ValhallRegisterInfo *VTRI_;
+  ScheduleDAGMI *DAG_ = nullptr;
+  SmallVector<SUnit *, 32> ReadyQ_;
+  DenseMap<unsigned, int> RegUnitUses_;
+  DenseMap<unsigned, unsigned> DefCycleMap_;
+  StagingRegisterTracker StagingTracker_;
+  bool StagingInited_ = false;
+  bool IsFirstRegionInBB_ = false;
+  unsigned CurrCycle_ = 0;
+  unsigned RegionInstrCount_ = 0;
+  std::vector<uint32_t> DiscardRank_;
+};
+
+// ---------------------------------------------------------------------------
+// ScheduleDAGMIValhall (0x1f8e140, 0x1f8ede0, 0x1f8f870, 0x1f8fcd0)
+// ---------------------------------------------------------------------------
+
+class ScheduleDAGMIValhall final : public ScheduleDAGMI {
+public:
+  ScheduleDAGMIValhall(MachineSchedContext *C,
+                       std::unique_ptr<ValhallPostRASchedStrategy> S)
+      : ScheduleDAGMI(C, std::move(S), /*RemoveKillFlags=*/true),
+        ValhallStrat_(static_cast<ValhallPostRASchedStrategy *>(SchedImpl.get())) {}
+
+  void startBlock(MachineBasicBlock *BB) override {
+    ScheduleDAGMI::startBlock(BB);
+    RegionInstrIdx_ = BB->size();
+    RCI_.runOnMachineFunction(MF);
+    SmallVector<const TargetRegisterClass *, 1> CriticalPathRCs;
+    AntiDepBreaker_ = std::make_unique<MaliAggressiveAntiDepBreaker>(MF, RCI_, CriticalPathRCs);
+    if (AntiDepBreaker_) {
+      AntiDepBreaker_->StartBlock(BB);
+    }
+  }
+
+  void enterRegion(MachineBasicBlock *bb, MachineBasicBlock::iterator begin,
+                   MachineBasicBlock::iterator end,
+                   unsigned regioninstrs) override {
+    DidScheduleRegion_ = false;
+    NumRegionInstrs_ = regioninstrs;
+    ScheduleDAGMI::enterRegion(bb, begin, end, regioninstrs);
+    if (AntiDepBreaker_ && end != bb->end() && RegionInstrIdx_ > 0) {
+      AntiDepBreaker_->Observe(*end, RegionInstrIdx_ - 1, RegionInstrIdx_);
+    }
+    bool isFirst = (begin == bb->begin());
+    ValhallStrat_->setFirstRegionInBB(isFirst);
+    if (isFirst) {
+      ValhallStrat_->seedCrossBlockStaging(bb);
+    } else {
+      ValhallStrat_->resetStagingForRegion();
+    }
+  }
+
+  void schedule() override {
+    if (AntiDepBreaker_) {
+      buildSchedGraph(AA);
+      AntiDepBreaker_->BreakAntiDependencies(SUnits, RegionBegin, RegionEnd,
+                                             RegionInstrIdx_, DbgValues);
+      clearDAG();
+    }
+    ScheduleDAGMI::schedule();
+    DidScheduleRegion_ = true;
+  }
+
+  void exitRegion() override {
+    if (!DidScheduleRegion_ && AntiDepBreaker_) {
+      unsigned idx = RegionInstrIdx_;
+      for (auto I = RegionEnd; I != RegionBegin;) {
+        --I;
+        if (idx > 0) --idx;
+        AntiDepBreaker_->Observe(*I, idx, RegionInstrIdx_);
+      }
+    }
+    if (RegionInstrIdx_ >= NumRegionInstrs_) {
+      RegionInstrIdx_ -= NumRegionInstrs_;
+    } else {
+      RegionInstrIdx_ = 0;
+    }
+    ScheduleDAGMI::exitRegion();
+  }
+
+  void finishBlock() override {
+    if (AntiDepBreaker_) {
+      AntiDepBreaker_->FinishBlock();
+      AntiDepBreaker_.reset();
+    }
+    ScheduleDAGMI::finishBlock();
+  }
+
+private:
+  ValhallPostRASchedStrategy *ValhallStrat_;
+  RegisterClassInfo RCI_;
+  std::unique_ptr<AntiDepBreaker> AntiDepBreaker_;
+  unsigned RegionInstrIdx_ = 0;
+  unsigned NumRegionInstrs_ = 0;
+  bool DidScheduleRegion_ = false;
+};
+
+// ---------------------------------------------------------------------------
+// ValhallPostMachineSchedulerPass
+// ---------------------------------------------------------------------------
+
+class ValhallPostMachineSchedulerPass final : public MachineFunctionPass {
+public:
+  static char ID;
+  ValhallPostMachineSchedulerPass() : MachineFunctionPass(ID) {}
+
+  StringRef getPassName() const override {
+    return "PyLLVM Valhall PostMachineScheduler";
+  }
+
+  void getAnalysisUsage(AnalysisUsage &AU) const override {
+    AU.setPreservesCFG();
+    AU.addRequired<AAResultsWrapperPass>();
+    AU.addRequired<MachineDominatorTree>();
+    AU.addPreserved<MachineDominatorTree>();
+    AU.addRequired<MachineLoopInfo>();
+    AU.addPreserved<MachineLoopInfo>();
+    MachineFunctionPass::getAnalysisUsage(AU);
+  }
+
+  bool runOnMachineFunction(MachineFunction &MF) override {
+    const auto &ST = MF.getSubtarget<ValhallSubtarget>();
+    const auto *VTII = ST.getInstrInfo();
+    const auto *VTRI = ST.getRegisterInfo();
+
+    // Match ValhallMachineFunctionInfo::adjustToMatchingRegMode():
+    // keep Bank 2 ($r16..$r47) reserved in 32-reg mode so AggressiveAntiDepBreaker
+    // never bumps a 32-reg shader into 64-reg mode.
+    const bool usesMid = mfUsesMidBank(MF, VTRI);
+    const_cast<ValhallRegisterInfo *>(VTRI)->setReserveMidBank(!usesMid);
+    MF.getRegInfo().freezeReservedRegs(MF);
+
+    MachineSchedContext Ctx;
+    Ctx.MF = &MF;
+    Ctx.MLI = &getAnalysis<MachineLoopInfo>();
+    Ctx.MDT = &getAnalysis<MachineDominatorTree>();
+    Ctx.AA = &getAnalysis<AAResultsWrapperPass>().getAAResults();
+    Ctx.RegClassInfo->runOnMachineFunction(MF);
+
+    auto Strategy = std::make_unique<ValhallPostRASchedStrategy>(VTII, VTRI);
+    ScheduleDAGMIValhall DAG(&Ctx, std::move(Strategy));
+    DAG.addMutation(std::make_unique<PostRAVectorLoadOrderMutation>(VTII));
+
+    for (MachineBasicBlock &MBB : MF) {
+      if (MBB.empty()) continue;
+
+      DAG.startBlock(&MBB);
+
+      MachineBasicBlock::iterator RegionEnd = MBB.end();
+      while (RegionEnd != MBB.begin()) {
+        auto I = RegionEnd;
+        while (I != MBB.begin()) {
+          --I;
+          if (!I->isDebugInstr() && !VTII->isSchedulingBoundary(*I, &MBB, MF)) {
+            ++I;
+            break;
+          }
+          RegionEnd = I;
+        }
+        if (RegionEnd == MBB.begin()) break;
+
+        MachineBasicBlock::iterator RegionBegin = RegionEnd;
+        unsigned NumRegionInstrs = 0;
+        while (RegionBegin != MBB.begin()) {
+          --RegionBegin;
+          if (VTII->isSchedulingBoundary(*RegionBegin, &MBB, MF)) {
+            ++RegionBegin;
+            break;
+          }
+          if (!RegionBegin->isDebugInstr()) ++NumRegionInstrs;
+        }
+
+        DAG.enterRegion(&MBB, RegionBegin, RegionEnd, NumRegionInstrs);
+        if (NumRegionInstrs > 1) {
+          DAG.schedule();
+        }
+        RegionEnd = DAG.begin();
+        DAG.exitRegion();
+      }
+
+      DAG.finishBlock();
+    }
+
+    return true;
+  }
+};
+
+char ValhallPostMachineSchedulerPass::ID = 0;
+
+}  // namespace
+
+MachineFunctionPass *createValhallPostMachineSchedulerPass() {
+  return new ValhallPostMachineSchedulerPass();
+}
+
+}  // namespace pyllvm
