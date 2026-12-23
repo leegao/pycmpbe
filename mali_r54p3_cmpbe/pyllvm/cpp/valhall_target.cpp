@@ -939,8 +939,26 @@ Register ValhallRegisterInfo::getFrameRegister(const MachineFunction &) const {
   return Register(getRegTables(enable_alloc_prio_).hidden_frame_reg);
 }
 
-void ValhallRegisterInfo::eliminateFrameIndex(MachineBasicBlock::iterator, int,
-                                              unsigned, RegScavenger *) const {}
+void ValhallRegisterInfo::eliminateFrameIndex(MachineBasicBlock::iterator II,
+                                              int SPAdj, unsigned FIOperandNum,
+                                              RegScavenger *) const {
+  MachineInstr &MI = *II;
+  const MachineFunction &MF = *MI.getParent()->getParent();
+  const MachineFrameInfo &MFI = MF.getFrameInfo();
+  int FI = MI.getOperand(FIOperandNum).getIndex();
+  int64_t Offset = MFI.getObjectOffset(FI) + SPAdj;
+  MCRegister BaseReg = lookupPhysReg("threadlocalpointer");
+  MI.getOperand(FIOperandNum).ChangeToRegister(BaseReg, /*isDef=*/false);
+  if (FIOperandNum + 2 < MI.getNumOperands() &&
+      MI.getOperand(FIOperandNum + 2).isImm()) {
+    MI.getOperand(FIOperandNum + 2)
+        .setImm(MI.getOperand(FIOperandNum + 2).getImm() + Offset);
+  } else if (FIOperandNum + 1 < MI.getNumOperands() &&
+             MI.getOperand(FIOperandNum + 1).isImm()) {
+    MI.getOperand(FIOperandNum + 1)
+        .setImm(MI.getOperand(FIOperandNum + 1).getImm() + Offset);
+  }
+}
 
 LaneBitmask ValhallRegisterInfo::composeSubRegIndexLaneMaskImpl(
     unsigned IdxA, LaneBitmask Mask) const {

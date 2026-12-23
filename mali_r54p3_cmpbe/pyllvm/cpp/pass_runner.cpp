@@ -6,6 +6,8 @@
 #include "valhall_spill_vectorizer.h"
 #include "valhall_post_ra_sched.h"
 #include "valhall_convergence.h"
+#include "mali_fi_elimination.h"
+#include "valhall_finalize.h"
 namespace pyllvm {
 llvm::MachineFunctionPass *createValhallLegalizeEmptyBlocksPass();
 llvm::MachineFunctionPass *createValhallPreAntiDepSchedPass();
@@ -1679,6 +1681,14 @@ PyLLVMStatus runPipeline(const PyLLVMFunction *fn,
         break;
       case PYLLVM_PASS_VALHALL_CONVERGENCE:
         PM.add(createValhallConvergencePass());
+        pid = nullptr;
+        break;
+      case PYLLVM_PASS_MALI_FI_ELIMINATION:
+        PM.add(createMaliFIEliminationPass());
+        pid = nullptr;
+        break;
+      case PYLLVM_PASS_VALHALL_FINALIZE:
+        PM.add(createValhallFinalizePass());
         pid = nullptr;
         break;
       default:

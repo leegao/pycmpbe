@@ -66,6 +66,11 @@ add_library(pyllvm15 SHARED
     "${PYLLVM_CPP_DIR}/valhall_post_ra_sched.cpp"
     "${PYLLVM_CPP_DIR}/valhall_instruction_patcher.cpp"
     "${PYLLVM_CPP_DIR}/valhall_spill_vectorizer.cpp"
+    "${PYLLVM_CPP_DIR}/valhall_legalize_empty_blocks.cpp"
+    "${PYLLVM_CPP_DIR}/valhall_pre_antidep_sched.cpp"
+    "${PYLLVM_CPP_DIR}/valhall_convergence.cpp"
+    "${PYLLVM_CPP_DIR}/mali_fi_elimination.cpp"
+    "${PYLLVM_CPP_DIR}/valhall_finalize.cpp"
     "${PYLLVM_CPP_DIR}/pass_runner.cpp"
     ${LLVM15_EXTRACTED_OBJS}
 )
@@ -97,6 +102,7 @@ target_compile_options(pyllvm15 PRIVATE
 
 target_link_directories(pyllvm15 PRIVATE "${LLVM15_LIB}" "${CMAKE_BINARY_DIR}")
 target_link_libraries(pyllvm15 PRIVATE LLVM-15)
+target_link_options(pyllvm15 PRIVATE "-Wl,--no-undefined")
 if(TARGET pyllvm_libxml2_shim)
     add_dependencies(pyllvm15 pyllvm_libxml2_shim)
     target_link_options(pyllvm15 PRIVATE "-Wl,-rpath-link,${CMAKE_BINARY_DIR}")

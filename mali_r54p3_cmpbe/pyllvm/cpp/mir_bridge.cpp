@@ -371,6 +371,11 @@ PyLLVMStatus buildMachineFunction(const PyLLVMFunction &fn,
           case PYLLVM_OP_RAW:
           default: {
             const char *raw_name = op.name ? op.name : "";
+            if (std::strncmp(raw_name, "i128 ", 5) == 0) {
+              const char *sym = MF.createExternalSymbolName(raw_name);
+              MIB.addExternalSymbol(sym);
+              break;
+            }
             bool is_generic_subreg_op =
                 (llvm_op == TargetOpcode::REG_SEQUENCE ||
                  llvm_op == TargetOpcode::INSERT_SUBREG ||
@@ -918,6 +923,9 @@ PyLLVMStatus exportMachineFunction(const PyLLVMFunction &fn,
           int llvm_fi = MO.getIndex();
           auto fit = mapping.llvm_fi_to_mir_fi.find(llvm_fi);
           ot.val = (fit != mapping.llvm_fi_to_mir_fi.end()) ? fit->second : llvm_fi;
+        } else if (MO.isSymbol()) {
+          ot.kind = PYLLVM_OP_RAW;
+          ot.name_off = arena.add(MO.getSymbolName());
         } else if (MO.isTargetIndex()) {
           ot.kind = PYLLVM_OP_RAW;
           int idx = MO.getIndex();

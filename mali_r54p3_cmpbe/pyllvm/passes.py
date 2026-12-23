@@ -31,6 +31,8 @@ from mali_r54p3_cmpbe.pyllvm.ffi import (
     PYLLVM_PASS_VALHALL_LEGALIZE_EMPTY_BLOCKS,
     PYLLVM_PASS_VALHALL_PRE_ANTIDEP_SCHED,
     PYLLVM_PASS_VALHALL_CONVERGENCE,
+    PYLLVM_PASS_MALI_FI_ELIMINATION,
+    PYLLVM_PASS_VALHALL_FINALIZE,
     PYLLVM_PASS_EXPAND_POST_RA,
     PYLLVM_PASS_MACHINE_COPY_PROPAGATION,
     PYLLVM_PASS_PEI,
@@ -635,4 +637,22 @@ def run_valhall_convergence_llvm15(
     """Run native C++17 ValhallConvergence (ReversePostOrderBlocks, 0x240fac0)."""
     return _run_codegen_pass_llvm15(
         mf, PYLLVM_PASS_VALHALL_CONVERGENCE, verify=verify, sort_liveins=False
+    )
+
+
+def run_mali_fi_elimination_llvm15(
+    mf: MachineFunction, *, verify: bool = False
+) -> MachineFunction:
+    """Run native C++17 MaliFIElimination via libpyllvm15.so."""
+    return _run_codegen_pass_llvm15(
+        mf, PYLLVM_PASS_MALI_FI_ELIMINATION, verify=verify, sort_liveins=False
+    )
+
+
+def run_valhall_finalize_llvm15(
+    mf: MachineFunction, *, verify: bool = False
+) -> MachineFunction:
+    """Run native C++17 ValhallFinalize (0x1e6bc10) via libpyllvm15.so."""
+    return _run_codegen_pass_llvm15(
+        mf, PYLLVM_PASS_VALHALL_FINALIZE, verify=verify, sort_liveins=False
     )

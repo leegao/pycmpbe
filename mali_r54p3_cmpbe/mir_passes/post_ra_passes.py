@@ -5354,6 +5354,18 @@ def run_valhall_convergence(mir_text: str) -> tuple[str, bool]:
     return out_text, (out_text != mir_text)
 
 
+def run_mali_fi_elimination(mir_text: str) -> tuple[str, bool]:
+    """`MaliFIElimination`: lower `%stack.N` FrameIndex operands to `$threadlocalpointer` + offset."""
+    mf = parse_mir(mir_text)
+    if "NoVRegs" not in mf.properties:
+        return mir_text, False
+    from mali_r54p3_cmpbe.pyllvm.passes import run_mali_fi_elimination_llvm15
+    verify = os.environ.get("PYCMPBE_PYLLVM_VERIFY", "1") != "0"
+    mf_out = run_mali_fi_elimination_llvm15(mf, verify=verify)
+    after = format_mir(mf_out)
+    return after, (after != mir_text)
+
+
 def run_valhall_pre_antidep_sched(mir_text: str) -> tuple[str, bool]:
     """`ValhallPreAntiDepSched` (`0x1f372f0`) via native C++17 `libpyllvm15.so`."""
     from mali_r54p3_cmpbe.pyllvm.passes import run_valhall_pre_antidep_sched_llvm15
@@ -5390,6 +5402,66 @@ def run_valhall_finalize(mir_text: str, *, bundled: bool = True) -> tuple[str, b
     mf = parse_mir(mir_text)
     if "NoVRegs" not in mf.properties:
         return mir_text, False
+
+    if not bundled and os.environ.get("PYCMPBE_USE_PYLLVM_FINALIZE", "1") != "0":
+        from mali_r54p3_cmpbe.pyllvm.passes import run_valhall_finalize_llvm15
+        verify = os.environ.get("PYCMPBE_PYLLVM_VERIFY", "1") != "0"
+        mf_out = run_valhall_finalize_llvm15(mf, verify=verify)
+        for bb in mf_out.blocks:
+            for mi in bb.instrs:
+                if mi.opcode == "MOV_IMM_HX_v2i16" and mi.defs and mi.defs[0].text.startswith("$h"):
+                    hidx = int(mi.defs[0].text[2:])
+                    mi.opcode = "MOV_IMM_i32"
+                    mi.defs[0].text = f"$r{hidx // 2}"
+                    mi.defs[0].is_renamable = False
+                    _append_mods(mi, [MOD_HALF_H1 if (hidx & 1) else MOD_HALF_H0])
+                elif mi.opcode == "ST_CVT_CO_HXXX_i16" and mi.uses and mi.uses[0].text.startswith("$h"):
+                    hidx = int(mi.uses[0].text[2:])
+                    mi.opcode = "ST_CVT_CO_i16"
+                    mi.uses[0].text = f"$r{hidx // 2}"
+                    mi.uses[0].is_renamable = False
+                    if (hidx & 1) and len(mi.uses) >= 2 and mi.uses[1].kind == "imm":
+                        cur = unpack_valhall_mods(mi.uses[1].imm)
+                        if MOD_HALF_H1 not in cur:
+                            cur.append(MOD_HALF_H1)
+                            nv = pack_valhall_mods(cur)
+                            mi.uses[1].imm = nv
+                            mi.uses[1].text = str(nv)
+                elif mi.opcode == "IABS_HH_v4s8" and mi.defs and mi.defs[0].text.startswith("$h"):
+                    hd = int(mi.defs[0].text[2:])
+                    mi.opcode = "IABS_v4s8"
+                    mi.defs[0].text = f"$r{hd // 2}"
+                    mi.defs[0].is_renamable = False
+                    if mi.uses and mi.uses[0].text.startswith("$h"):
+                        hu = int(mi.uses[0].text[2:])
+                        mi.uses[0].text = f"$r{hu // 2}"
+                        mi.uses[0].is_renamable = False
+                        if len(mi.uses) >= 2 and mi.uses[1].kind == "imm":
+                            u_mod = 32 if (hu & 1) else 31  # H10/H00 swizzle for v4s8
+                            cur = unpack_valhall_mods(mi.uses[1].imm)
+                            if u_mod not in cur:
+                                cur.append(u_mod)
+                                nv = pack_valhall_mods(cur)
+                                mi.uses[1].imm = nv
+                                mi.uses[1].text = str(nv)
+                    _append_mods(mi, [MOD_HALF_H1 if (hd & 1) else MOD_HALF_H0])
+                elif mi.opcode == "AND_XHX_i32" and mi.uses and mi.uses[0].text.startswith("$h"):
+                    hu = int(mi.uses[0].text[2:])
+                    mi.opcode = "AND_i32"
+                    mi.uses[0].text = f"$r{hu // 2}"
+                    mi.uses[0].is_renamable = False
+                    if len(mi.uses) >= 2 and mi.uses[1].kind == "imm":
+                        hmod = MOD_HALF_H1 if (hu & 1) else MOD_HALF_H0
+                        cur = unpack_valhall_mods(mi.uses[1].imm)
+                        if hmod not in cur:
+                            cur.append(hmod)
+                            nv = pack_valhall_mods(cur)
+                            mi.uses[1].imm = nv
+                            mi.uses[1].text = str(nv)
+                else:
+                    _canonicalize_subreg_op(mi)
+        after = format_mir(mf_out)
+        return after, (after != mir_text)
 
     if bundled:
         # 0. Post-RA latency-hiding load hoist & anti-dep high-register renaming

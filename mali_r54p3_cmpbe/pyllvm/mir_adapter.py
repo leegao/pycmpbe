@@ -415,14 +415,26 @@ def encode_machine_function(
                         subreg=cstr(op.subreg) if op.subreg else None,
                     )
                 elif op.kind == "imm" and op.imm is not None:
-                    c_op = C_PyLLVMOperand(
-                        kind=PYLLVM_OP_IMM,
-                        flags=0,
-                        val=int(op.imm),
-                        tied_to=-1,
-                        name=None,
-                        subreg=None,
-                    )
+                    iv = int(op.imm)
+                    if (op.text and op.text.startswith("i128 ")) or iv > 0x7FFFFFFFFFFFFFFF or iv < -0x8000000000000000:
+                        raw_i128 = op.text if (op.text and op.text.startswith("i128 ")) else f"i128 {iv}"
+                        c_op = C_PyLLVMOperand(
+                            kind=PYLLVM_OP_RAW,
+                            flags=0,
+                            val=0,
+                            tied_to=-1,
+                            name=cstr(raw_i128),
+                            subreg=None,
+                        )
+                    else:
+                        c_op = C_PyLLVMOperand(
+                            kind=PYLLVM_OP_IMM,
+                            flags=0,
+                            val=iv,
+                            tied_to=-1,
+                            name=None,
+                            subreg=None,
+                        )
                 elif op.kind == "mbb":
                     m = _RE_MBB_ID.search(op.text)
                     mbb_val = int(m.group(1)) if m else 0
