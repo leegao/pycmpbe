@@ -98,6 +98,36 @@ static bool isSfuPipeInstr(const MachineInstr &MI, const ValhallInstrInfo *VTII)
          name.startswith("FSQRT_");
 }
 
+/// Returns true if `MI` is a cross-lane / convergent instruction whose data
+/// ancestors must be prioritized in fragment shaders (ValhallMachineSchedStrategy
+/// + 0x410 CrossLaneAncestorsTracker, libGLES_mali.so 0x1f85920 / 0x1f87c90).
+static bool isCrossLaneOp(const MachineInstr &MI, const ValhallInstrInfo *VTII) {
+  if (MI.isConvergent()) return true;
+  StringRef name = VTII->getOpcodeName(MI.getOpcode());
+  if (name.startswith("TEX_") && name.contains("_CONV")) return true;
+  if (name.startswith("BARRIER") || name.startswith("SUBGROUP_") ||
+      name.startswith("QUAD_") || name.startswith("BALLOT") ||
+      name.startswith("CLUSTER_") || name.startswith("DDX") ||
+      name.startswith("DDY") || name.startswith("FDPD")) {
+    return true;
+  }
+  return false;
+}
+
+static bool isFragmentMF(const MachineFunction &MF, const ValhallInstrInfo *VTII) {
+  for (const MachineBasicBlock &MBB : MF) {
+    for (const MachineInstr &MI : MBB) {
+      StringRef name = VTII->getOpcodeName(MI.getOpcode());
+      if (name.startswith("LD_VAR_") || name.startswith("BLEND_FRAG") ||
+          name.startswith("ATEST") || name.startswith("ZS_EMIT") ||
+          name.startswith("DISCARD")) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
 /// Returns true if operand `OpIdx` of `MI` is a Valhall staging register
 /// (explicit physical GPR/pair/quad/half def of a message-passing instruction).
 static bool isStagingDefOperand(const MachineInstr &MI, unsigned OpIdx,
@@ -475,6 +505,35 @@ public:
       }
     }
 
+    // 0b. CrossLaneAncestorsTracker (mirrors ValhallMachineSchedStrategy + 0x410,
+    //     libGLES_mali.so 0x1f85920): in fragment shaders, mark convergent /
+    //     implicit-derivative ops and all their Data-dep ancestors.
+    CrossLaneAncestors_.assign(N, 0);
+    if (isFragmentMF(DAG->MF, VTII_)) {
+      SmallVector<SUnit *, 32> worklist;
+      for (SUnit &SU : DAG->SUnits) {
+        if (SU.isBoundaryNode() || !SU.getInstr() || SU.NodeNum >= N) continue;
+        if (isCrossLaneOp(*SU.getInstr(), VTII_)) {
+          if (!CrossLaneAncestors_[SU.NodeNum]) {
+            CrossLaneAncestors_[SU.NodeNum] = 1;
+            worklist.push_back(&SU);
+          }
+        }
+      }
+      while (!worklist.empty()) {
+        SUnit *cur = worklist.pop_back_val();
+        for (const SDep &P : cur->Preds) {
+          if (P.getKind() != SDep::Data) continue;
+          SUnit *psu = P.getSUnit();
+          if (!psu || psu->isBoundaryNode() || psu->NodeNum >= N) continue;
+          if (!CrossLaneAncestors_[psu->NodeNum]) {
+            CrossLaneAncestors_[psu->NodeNum] = 1;
+            worklist.push_back(psu);
+          }
+        }
+      }
+    }
+
     // 1. Count remaining uses per RegUnit across the region (deduped per MI).
     SmallVector<unsigned, 8> Uses;
     for (SUnit &SU : DAG->SUnits) {
@@ -633,6 +692,15 @@ private:
       if (da != db) return (da < db) ? 1 : 2;
     }
 
+    // 2b. CrossLaneAncestorsTracker (0x1f87550 lines 295-331): prioritize
+    //     ancestors of cross-lane/convergent ops in fragment shaders.
+    if (A->NodeNum < CrossLaneAncestors_.size() &&
+        B->NodeNum < CrossLaneAncestors_.size()) {
+      bool aCross = CrossLaneAncestors_[A->NodeNum] != 0;
+      bool bCross = CrossLaneAncestors_[B->NodeNum] != 0;
+      if (aCross != bCross) return aCross ? 1 : 2;
+    }
+
     // 3. compareMessagePassing (0x1f8bbb0).
     if (int cmp = compareMessagePassing(A, B)) return cmp;
 
@@ -745,6 +813,7 @@ private:
   unsigned CurrCycle_ = 0;
   unsigned RegionInstrCount_ = 0;
   std::vector<uint32_t> DiscardRank_;
+  std::vector<uint8_t> CrossLaneAncestors_;
 };
 
 // ---------------------------------------------------------------------------
