@@ -160,7 +160,19 @@ PyLLVMStatus buildMachineFunction(const PyLLVMFunction &fn,
     }
     for (uint32_t li = 0; li < blk.num_liveins; ++li) {
       const char *lname = fn.liveins[blk.livein_offset + li];
-      MCRegister pr = TRI->lookupPhysReg(lname);
+      std::string reg_str;
+      LaneBitmask mask = LaneBitmask::getAll();
+      if (lname) {
+        const char *colon = std::strchr(lname, ':');
+        if (colon) {
+          reg_str.assign(lname, static_cast<size_t>(colon - lname));
+          uint64_t mval = std::strtoull(colon + 1, nullptr, 0);
+          if (mval != 0) mask = LaneBitmask(mval);
+        } else {
+          reg_str = lname;
+        }
+      }
+      MCRegister pr = TRI->lookupPhysReg(reg_str.c_str());
       if (!pr.isValid()) {
         std::ostringstream os;
         os << "Unknown live-in physical register '"
@@ -168,9 +180,7 @@ PyLLVMStatus buildMachineFunction(const PyLLVMFunction &fn,
         err_msg = os.str();
         return PYLLVM_ERR_UNKNOWN_PHYSREG;
       }
-      if (!MBB->isLiveIn(pr)) {
-        MBB->addLiveIn(pr);
-      }
+      MBB->addLiveIn(MachineBasicBlock::RegisterMaskPair(pr, mask));
     }
   }
 
@@ -317,7 +327,8 @@ PyLLVMStatus buildMachineFunction(const PyLLVMFunction &fn,
                 (llvm_op == TargetOpcode::REG_SEQUENCE ||
                  llvm_op == TargetOpcode::INSERT_SUBREG ||
                  llvm_op == TargetOpcode::EXTRACT_SUBREG ||
-                 llvm_op == TargetOpcode::SUBREG_TO_REG);
+                 llvm_op == TargetOpcode::SUBREG_TO_REG ||
+                 llvm::StringRef(TII->getOpcodeName(llvm_op)).startswith("IMM_SEQUENCE_"));
             if (is_generic_subreg_op && std::strncmp(raw_name, "%subreg.", 8) == 0) {
               unsigned sidx = TRI->lookupSubReg(raw_name + 8);
               if (sidx != 0) {
@@ -794,7 +805,9 @@ PyLLVMStatus exportMachineFunction(const PyLLVMFunction &fn,
         } else if (MO.isImm()) {
           unsigned mi_op = MI.getOpcode();
           bool is_subreg_imm =
-              (mi_op == TargetOpcode::REG_SEQUENCE && oi >= 2 && (oi % 2) == 0) ||
+              ((mi_op == TargetOpcode::REG_SEQUENCE ||
+                llvm::StringRef(TII->getOpcodeName(mi_op)).startswith("IMM_SEQUENCE_")) &&
+               oi >= 2 && (oi % 2) == 0) ||
               (mi_op == TargetOpcode::INSERT_SUBREG && oi == 3) ||
               (mi_op == TargetOpcode::EXTRACT_SUBREG && oi == 2) ||
               (mi_op == TargetOpcode::SUBREG_TO_REG && oi == 3);

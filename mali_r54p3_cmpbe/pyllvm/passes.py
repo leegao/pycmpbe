@@ -25,6 +25,9 @@ from mali_r54p3_cmpbe.pyllvm.ffi import (
     PYLLVM_PASS_OPTIMIZE_PHIS,
     PYLLVM_PASS_PEEPHOLE_OPT,
     PYLLVM_PASS_BRANCH_FOLDER,
+    PYLLVM_PASS_POST_RA_TAIL_DUPLICATE,
+    PYLLVM_PASS_VALHALL_INSTRUCTION_PATCHER,
+    PYLLVM_PASS_VALHALL_SPILL_VECTORIZER,
     PYLLVM_PASS_EXPAND_POST_RA,
     PYLLVM_PASS_MACHINE_COPY_PROPAGATION,
     PYLLVM_PASS_PEI,
@@ -320,7 +323,7 @@ def run_regalloc_llvm15(
 
 
 def _run_codegen_pass_llvm15(
-    mf: MachineFunction, pass_id: int, *, verify: bool = False
+    mf: MachineFunction, pass_id: int, *, verify: bool = False, sort_liveins: bool = True
 ) -> MachineFunction:
     lib = load_lib()
     encoded = encode_machine_function(mf, rp_limit=128, verify=verify)
@@ -335,7 +338,7 @@ def _run_codegen_pass_llvm15(
         )
         if rc != PYLLVM_OK:
             raise PyLLVMError(rc, _consume_err(lib, err))
-        return decode_machine_function(mf, encoded, res)
+        return decode_machine_function(mf, encoded, res, sort_liveins=sort_liveins)
     finally:
         lib.pyllvm_free_mir_result(ctypes.byref(res))
 
@@ -482,7 +485,28 @@ def run_branch_folder_llvm15(
     mf: MachineFunction, *, verify: bool = False
 ) -> MachineFunction:
     """Run upstream LLVM 15 BranchFolderPass on post-RA ``mf``."""
-    return _run_codegen_pass_llvm15(mf, PYLLVM_PASS_BRANCH_FOLDER, verify=verify)
+    return _run_codegen_pass_llvm15(mf, PYLLVM_PASS_BRANCH_FOLDER, verify=verify, sort_liveins=False)
+
+
+def run_valhall_instruction_patcher_llvm15(
+    mf: MachineFunction, *, verify: bool = False
+) -> MachineFunction:
+    """Run C++ ValhallInstructionPatcher (0x1f009e0) on post-RA ``mf``."""
+    return _run_codegen_pass_llvm15(mf, PYLLVM_PASS_VALHALL_INSTRUCTION_PATCHER, verify=verify)
+
+
+def run_post_ra_tail_duplicate_llvm15(
+    mf: MachineFunction, *, verify: bool = False
+) -> MachineFunction:
+    """Run upstream LLVM 15 post-RA TailDuplicate on post-RA ``mf``."""
+    return _run_codegen_pass_llvm15(mf, PYLLVM_PASS_POST_RA_TAIL_DUPLICATE, verify=verify)
+
+
+def run_valhall_spill_vectorizer_llvm15(
+    mf: MachineFunction, *, verify: bool = False
+) -> MachineFunction:
+    """Run C++ ValhallSpillVectorizer (0x1f448c0) on post-RA ``mf``."""
+    return _run_codegen_pass_llvm15(mf, PYLLVM_PASS_VALHALL_SPILL_VECTORIZER, verify=verify)
 
 
 def run_pipeline_35_to_46_llvm15(

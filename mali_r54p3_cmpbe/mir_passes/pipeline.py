@@ -10,6 +10,8 @@ from typing import Callable, Optional
 from mali_r54p3_cmpbe.mir_passes.isel import run_valhall_dag_to_dag_isel
 from mali_r54p3_cmpbe.mir_passes.post_ra_passes import (
     run_branch_folder,
+    run_post_ra_tail_duplicate,
+    run_valhall_spill_vectorizer,
     run_detect_dead_lanes,
     run_expand_post_ra,
     run_machine_copy_propagation,
@@ -210,6 +212,7 @@ VALHALL_MIR_PASS_REGISTRY.update(
         "PostRAMachineSinking": run_post_ra_machine_sinking,
         "ShrinkWrap": run_shrink_wrap,
         "PEI": run_pei,
+        "ValhallSpillVectorizer": run_valhall_spill_vectorizer,
         "MachineCopyPropagation": run_machine_copy_propagation,
         "ExpandPostRA": run_expand_post_ra,
         "ValhallInstructionPatcher": run_valhall_instruction_patcher,
@@ -442,6 +445,8 @@ def run_mir_pipeline(
             cur, changed = run_valhall_finalize(cur, bundled=True)
         elif pname == "TailDuplicateBase" and occ <= 2:
             cur, changed = run_early_tail_duplicate(cur)
+        elif pname == "TailDuplicateBase" and occ >= 3:
+            cur, changed = run_post_ra_tail_duplicate(cur)
         elif pname == "DetectDeadLanes":
             pre_35_mir = cur
             pre_35_vreg_hwm = vreg_hwm

@@ -5166,136 +5166,14 @@ def run_valhall_unspiller(mir_text: str) -> tuple[str, bool]:
 
 
 def run_valhall_instruction_patcher(mir_text: str) -> tuple[str, bool]:
-    """Strip `killed` flags, lower COPY->MOV_i32, fold VARYING_MODE_UPDATE, expand blend call."""
+    """`ValhallInstructionPatcher`: delegate to C++ pyllvm implementation (0x1f009e0)."""
     mf = parse_mir(mir_text)
     if "NoVRegs" not in mf.properties:
         return mir_text, False
-
-    changed = False
-
-    for bb in mf.blocks:
-        has_vmu = any(mi.opcode == "VARYING_MODE_UPDATE" for mi in bb.instrs)
-        seen_first_ld_var = False
-        new_instrs: list[MachineInstr] = []
-
-        for mi in bb.instrs:
-            # Strip killed flags on all operands
-            for op in mi.all_operands():
-                if op.is_kill:
-                    op.is_kill = False
-                    changed = True
-
-            # Fold VARYING_MODE_UPDATE into the first LD_VAR_IMM_W_*
-            if mi.opcode == "VARYING_MODE_UPDATE":
-                changed = True
-                continue
-
-            if has_vmu and mi.opcode.startswith("LD_VAR_IMM_W_"):
-                if not seen_first_ld_var:
-                    seen_first_ld_var = True
-                    for u in mi.uses:
-                        if u.kind == "physreg" and u.text == "$hiddenreg" and u.is_implicit:
-                            u.is_implicit = False
-                            u.is_implicit_def = True
-                            changed = True
-                else:
-                    # Subsequent LD_VAR_IMM_W_*: replace trailing [..., 320, 288] with [..., 274]
-                    for u in mi.uses:
-                        if u.kind == "imm" and u.imm is not None and u.imm > (1 << 30):
-                            mods = unpack_valhall_mods(u.imm)
-                            if len(mods) >= 4 and mods[-2:] == [320, 288]:
-                                mods = mods[:-2] + [MOD_VAR_NO_MODE]
-                                u.imm = pack_valhall_mods(mods)
-                                u.text = str(u.imm)
-                                changed = True
-                                break
-
-            # Lower physical COPY -> MOV_i32
-            if mi.opcode == "COPY" and len(mi.defs) == 1 and len(mi.uses) == 1:
-                dst = mi.defs[0].clone()
-                src = mi.uses[0].clone()
-                dst.is_renamable = False
-                src.is_renamable = False
-                new_instrs.append(
-                    MachineInstr(
-                        opcode="MOV_i32",
-                        defs=[dst],
-                        uses=[
-                            src,
-                            MachineOperand(kind="imm", imm=0, text="0"),
-                            MachineOperand(kind="imm", imm=0, text="0"),
-                        ],
-                    )
-                )
-                changed = True
-                continue
-
-            # Lower PSEUDO_CALL_BLEND_IND_NORET_i32 -> 3 MOVs + CALL_NOSTACK_NORET_BLEND
-            if mi.opcode == "PSEUDO_CALL_BLEND_IND_NORET_i32":
-                new_instrs.append(
-                    MachineInstr(
-                        opcode="MOV_i32",
-                        defs=[MachineOperand(kind="physreg", text="$r52", is_def=True)],
-                        uses=[
-                            MachineOperand(kind="physreg", text="$threadlocalpointerw0"),
-                            MachineOperand(kind="imm", imm=0, text="0"),
-                            MachineOperand(kind="imm", imm=0, text="0"),
-                        ],
-                    )
-                )
-                new_instrs.append(
-                    MachineInstr(
-                        opcode="MOV_i32",
-                        defs=[MachineOperand(kind="physreg", text="$r53", is_def=True)],
-                        uses=[
-                            MachineOperand(kind="physreg", text="$threadlocalpointerw1"),
-                            MachineOperand(kind="imm", imm=0, text="0"),
-                            MachineOperand(kind="imm", imm=0, text="0"),
-                        ],
-                    )
-                )
-                new_instrs.append(
-                    MachineInstr(
-                        opcode="MOV_IMM_i32",
-                        defs=[MachineOperand(kind="physreg", text="$r54", is_def=True)],
-                        uses=[
-                            MachineOperand(kind="imm", imm=0, text="0"),
-                            MachineOperand(kind="imm", imm=0, text="0"),
-                            MachineOperand(kind="imm", imm=0, text="0"),
-                        ],
-                    )
-                )
-                # Build CALL_NOSTACK_NORET_BLEND uses:
-                # desc, 0, 0, implicit $r54, implicit-def $r54, implicit-def $r0..$r15, implicit $q0, $h120, $h123, implicit $d26
-                call_uses: list[MachineOperand] = [
-                    mi.uses[0].clone(),
-                    MachineOperand(kind="imm", imm=0, text="0"),
-                    MachineOperand(kind="imm", imm=0, text="0"),
-                    MachineOperand(kind="physreg", text="$r54", is_implicit=True),
-                ]
-                for u in mi.uses[3:]:
-                    if u.is_implicit_def and u.text == "$d26":
-                        continue
-                    call_uses.append(u.clone())
-                call_uses.append(MachineOperand(kind="physreg", text="$d26", is_implicit=True))
-                new_instrs.append(
-                    MachineInstr(
-                        opcode="CALL_NOSTACK_NORET_BLEND",
-                        defs=[],
-                        uses=call_uses,
-                    )
-                )
-                changed = True
-                continue
-
-            new_instrs.append(mi)
-
-        bb.instrs = new_instrs
-
-    if not changed:
-        return mir_text, False
-    return format_mir(mf), True
-
+    from mali_r54p3_cmpbe.pyllvm.passes import run_valhall_instruction_patcher_llvm15
+    mf_out = run_valhall_instruction_patcher_llvm15(mf)
+    out = format_mir(mf_out)
+    return out, (out != mir_text)
 
 # ---------------------------------------------------------------------------
 # Pass 6: ValhallFinalize
@@ -5741,3 +5619,25 @@ def run_branch_folder(mir_text: str) -> tuple[str, bool]:
     """`BranchFolderPass`: delegate to upstream LLVM 15 BranchFolderPass via pyllvm."""
     from mali_r54p3_cmpbe.pyllvm.passes import run_branch_folder_llvm15
     return _run_post_ra_pyllvm_pass(mir_text, run_branch_folder_llvm15)
+
+
+def run_valhall_spill_vectorizer(mir_text: str) -> tuple[str, bool]:
+    """`ValhallSpillVectorizer`: delegate to C++ pyllvm implementation (0x1f448c0)."""
+    mf = parse_mir(mir_text)
+    if "NoVRegs" not in mf.properties:
+        return mir_text, False
+    from mali_r54p3_cmpbe.pyllvm.passes import run_valhall_spill_vectorizer_llvm15
+    mf_out = run_valhall_spill_vectorizer_llvm15(mf)
+    out = format_mir(mf_out)
+    return out, (out != mir_text)
+
+
+def run_post_ra_tail_duplicate(mir_text: str) -> tuple[str, bool]:
+    """`TailDuplicateBase` (post-RA occ 3-4): delegate to upstream LLVM 15 TailDuplicate via pyllvm."""
+    mf = parse_mir(mir_text)
+    if "NoVRegs" not in mf.properties:
+        return mir_text, False
+    from mali_r54p3_cmpbe.pyllvm.passes import run_post_ra_tail_duplicate_llvm15
+    mf_out = run_post_ra_tail_duplicate_llvm15(mf)
+    out = format_mir(mf_out)
+    return out, (out != mir_text)

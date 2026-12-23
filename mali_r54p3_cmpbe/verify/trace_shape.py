@@ -1858,7 +1858,7 @@ KNOWN_PASS_SHAPES: dict[str, PassShapeSpec] = {
         py_symbol="mali_r54p3_cmpbe.pyllvm.passes:run_early_tail_duplicate_llvm15",
         oracle_entry_rva="0x2864070",
         expected_helpers={
-            "TailDuplicateBase::runOnMachineFunction": "pyllvm EarlyTailDuplicate (0x2864070)",
+            "TailDuplicateBase::runOnMachineFunction": "pyllvm EarlyTailDuplicate + PostRA TailDuplicate (0x2864070)",
             "MaliAnalysisResolver::findImplPass": "LLVM pass analysis plumbing (0x2419120)",
         },
     ),
@@ -2592,10 +2592,17 @@ KNOWN_PASS_SHAPES: dict[str, PassShapeSpec] = {
             "RAGreedy": "run_valhall_unspiller (0x27ff0d0/0x280a460)",
         },
     ),
+    "ValhallSpillVectorizer": PassShapeSpec(
+        pass_name="ValhallSpillVectorizer",
+        expected_helpers={
+            "ValhallSpillVectorizer::runOnMachineFunction": "pyllvm ValhallSpillVectorizer (0x1f448c0)",
+        },
+        status="implemented",
+    ),
     "ValhallInstructionPatcher": PassShapeSpec(
         pass_name="ValhallInstructionPatcher",
         py_symbol="mali_r54p3_cmpbe.mir_passes.post_ra_passes:run_valhall_instruction_patcher",
-        expected_helpers={"ValhallInstructionPatcher": "run_valhall_instruction_patcher"},
+        expected_helpers={"ValhallInstructionPatcher::runOnMachineFunction": "pyllvm ValhallInstructionPatcher (0x1f009e0)"},
     ),
     "ValhallFinalize": PassShapeSpec(
         pass_name="ValhallFinalize",

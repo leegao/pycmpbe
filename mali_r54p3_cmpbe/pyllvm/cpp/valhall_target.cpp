@@ -364,6 +364,9 @@ struct ValhallRegTables {
     addReserved("workgrouplocalpointerh2");
     addReserved("workgrouplocalpointerh3");
     addReserved("wls_base");
+    addReserved("pc");
+    addReserved("pcw0");
+    addReserved("pcw1");
     addReserved("fau_zero");
     for (unsigned i = 0; i < 16; ++i) {
       addReserved("blenddescriptor" + std::to_string(i));
@@ -1340,6 +1343,27 @@ ValhallInstrInfo::registerOpcodes(const PyLLVMOpcodeDesc *descs,
   };
   mov_i32_op_      = ensureCopyOp("MOV_i32");
   swz_hh_v2i16_op_ = ensureCopyOp("SWZ_HH_v2i16");
+  iadd_imm_i32_op_ = ensureCopyOp("IADD_IMM_i32");
+  mov_imm_i32_op_  = ensureCopyOp("MOV_IMM_i32");
+
+  auto ensureCallOp = [&](const char *opname) -> unsigned {
+    auto it = name_to_op.find(opname);
+    if (it != name_to_op.end()) return it->second;
+    unsigned llvm_op = static_cast<unsigned>(desc_table_.size());
+    MCInstrDesc d{};
+    d.Opcode = static_cast<unsigned short>(llvm_op);
+    d.SchedClass = 2;
+    d.NumDefs = 0;
+    d.NumOperands = 0;
+    d.OpInfo = nullptr;
+    d.Flags = (1ULL << MCID::Variadic) | (1ULL << MCID::Call);
+    desc_table_.push_back(d);
+    meta_[llvm_op] = ValhallOpcodeMeta{std::string(opname), PYLLVM_OPF_CALL, 1};
+    name_to_op[opname] = llvm_op;
+    return llvm_op;
+  };
+  call_nostack_op_             = ensureCallOp("CALL_NOSTACK");
+  call_nostack_noret_blend_op_ = ensureCallOp("CALL_NOSTACK_NORET_BLEND");
 
   InitMCInstrInfo(desc_table_.data(), nullptr, nullptr, nullptr, nullptr,
                   static_cast<unsigned>(desc_table_.size()));

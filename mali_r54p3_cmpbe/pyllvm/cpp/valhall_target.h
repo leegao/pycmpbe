@@ -214,6 +214,20 @@ public:
   bool reverseBranchCondition(
       llvm::SmallVectorImpl<llvm::MachineOperand> &Cond) const override;
 
+  unsigned getMovI32Opcode() const { return mov_i32_op_; }
+  unsigned getIAddImmI32Opcode() const { return iadd_imm_i32_op_; }
+  unsigned getMovImmI32Opcode() const { return mov_imm_i32_op_; }
+  unsigned getCallNoStackOpcode() const { return call_nostack_op_; }
+  unsigned getCallNoStackNoRetBlendOpcode() const { return call_nostack_noret_blend_op_; }
+  unsigned getSpillLoadOpcode(unsigned bytes) const {
+    auto it = spill_load_by_bytes_.find(bytes);
+    return (it != spill_load_by_bytes_.end()) ? it->second : 0u;
+  }
+  unsigned getSpillStoreOpcode(unsigned bytes) const {
+    auto it = spill_store_by_bytes_.find(bytes);
+    return (it != spill_store_by_bytes_.end()) ? it->second : 0u;
+  }
+
 private:
   std::vector<llvm::MCInstrDesc> desc_table_;
   std::vector<llvm::MCOperandInfo> op_info_pool_;
@@ -228,9 +242,13 @@ private:
   unsigned jump_local_op_ = 0;
   unsigned branch_op_ = 0;
   unsigned branch_hx_op_ = 0;
-  // Pre-registered Valhall copy opcodes for copyPhysReg (RE 0x1efb420).
+  // Pre-registered Valhall copy & patcher opcodes (RE 0x1efb420, 0x1f009e0).
   unsigned mov_i32_op_ = 0;
   unsigned swz_hh_v2i16_op_ = 0;
+  unsigned iadd_imm_i32_op_ = 0;
+  unsigned mov_imm_i32_op_ = 0;
+  unsigned call_nostack_op_ = 0;
+  unsigned call_nostack_noret_blend_op_ = 0;
 };
 
 class ValhallFrameLowering final : public llvm::TargetFrameLowering {

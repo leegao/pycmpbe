@@ -355,9 +355,9 @@ def encode_machine_function(
                 break
 
         for li in bb.liveins:
-            reg_name = li.split(":", 1)[0].strip()
-            if reg_name:
-                flat_liveins.append(cstr(reg_name))
+            li_clean = li.strip()
+            if li_clean:
+                flat_liveins.append(cstr(li_clean))
 
         for mi in bb.instrs:
             explicit_defs = sum(1 for d in mi.defs if not d.is_implicit and not d.is_implicit_def)
@@ -683,6 +683,7 @@ def _synthesize_stack_mmo(
     mem_flags: int,
     stack_fi: int | None,
     fo_by_fi: dict[int, FrameObject],
+    stack_offset: int = 0,
 ) -> str:
     """Reconstruct LLVM MIR MachineMemOperand text for spill/reload ops targeting %stack.K."""
     if stack_fi is None:
@@ -709,13 +710,16 @@ def _synthesize_stack_mmo(
     else:
         verb, prep = "load", "from"
     align_suffix = f", align {align_bytes}" if align_bytes != size_bytes else ""
-    return f"({verb} (s{size_bytes * 8}) {prep} %stack.{stack_fi}{align_suffix})"
+    off_suffix = f" + {stack_offset}" if stack_offset else ""
+    return f"({verb} (s{size_bytes * 8}) {prep} %stack.{stack_fi}{off_suffix}{align_suffix})"
 
 
 def decode_machine_function(
     mf_template: MachineFunction,
     encoded: EncodedMIR,
     res: C_PyLLVMMIRResult,
+    *,
+    sort_liveins: bool = True,
 ) -> MachineFunction:
     """Rebuild a full Python ``mir_ir.MachineFunction`` from ABI v2 ``C_PyLLVMMIRResult``.
 
@@ -827,8 +831,11 @@ def decode_machine_function(
         liveins: list[str] = []
         for li in range(cb.num_liveins):
             rname = _decode_cstr(res.liveins[cb.livein_offset + li])
-            liveins.append(orig_livein_map.get(rname, rname))
-        if len(liveins) > 1 and res.num_vregs == 0:
+            if ":" in rname:
+                liveins.append(rname)
+            else:
+                liveins.append(rname)
+        if sort_liveins and len(liveins) > 1 and res.num_vregs == 0:
             def _livein_sort_key(tok: str) -> tuple[str, int, str]:
                 base = tok.split(":", 1)[0].strip()
                 m = re.match(r"^\$([a-zA-Z]+)(\d+)(.*)$", base)
@@ -967,7 +974,21 @@ def decode_machine_function(
                     uses=uses,
                     flags=(([f for f in orig_mi.flags if f not in _LLVM_MI_FLAG_BY_NAME] if (orig_mi is not None and orig_mi.opcode == opcode) else []) + _unpack_mi_flags(int(ci.mi_flags))),
                     mem_operands=(
-                        _synthesize_stack_mmo(opcode, int(ci.mem_flags), stack_fi, fo_by_fi)
+                        _synthesize_stack_mmo(
+                            opcode,
+                            int(ci.mem_flags),
+                            stack_fi,
+                            fo_by_fi,
+                            stack_offset=(
+                                int(uses[2].imm)
+                                if (opcode.startswith("LOAD_i") and len(uses) >= 3 and uses[2].kind == "imm" and uses[2].imm is not None)
+                                else (
+                                    int(uses[4].imm)
+                                    if (opcode.startswith("STORE_i") and len(uses) >= 5 and uses[4].kind == "imm" and uses[4].imm is not None)
+                                    else 0
+                                )
+                            ),
+                        )
                         if (
                             stack_fi is not None
                             and opcode in _SPILL_OP_BYTES
@@ -975,6 +996,8 @@ def decode_machine_function(
                                 orig_mi is None
                                 or not orig_mi.mem_operands
                                 or ("%stack." in orig_mi.mem_operands and f"%stack.{stack_fi}" not in orig_mi.mem_operands)
+                                or (opcode.startswith("LOAD_i") and len(uses) >= 3 and uses[2].kind == "imm" and uses[2].imm and f"+ {uses[2].imm}" not in orig_mi.mem_operands)
+                                or (opcode.startswith("STORE_i") and len(uses) >= 5 and uses[4].kind == "imm" and uses[4].imm and f"+ {uses[4].imm}" not in orig_mi.mem_operands)
                             )
                         )
                         else (orig_mi.mem_operands if orig_mi is not None else "")
@@ -990,13 +1013,13 @@ def decode_machine_function(
                 ir_block=orig_bb.ir_block if orig_bb is not None else "",
                 header_extra=orig_bb.header_extra if orig_bb is not None else "",
                 predecessors=(
-                    [
+                    list(dict.fromkeys(
                         _RE_MBB_ID.sub(
                             lambda m: f"%bb.{old_to_new_mbb.get(int(m.group(1)), int(m.group(1)))}",
                             str(pred),
                         )
                         for pred in orig_bb.predecessors
-                    ]
+                    ))
                     if orig_bb is not None
                     else []
                 ),

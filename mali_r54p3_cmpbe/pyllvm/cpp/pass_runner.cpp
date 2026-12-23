@@ -2,6 +2,8 @@
 #include "llvm/CodeGen/MachineFrameInfo.h"
 #include "pyllvm_c_api.h"
 #include "valhall_ragreedy.h"
+#include "valhall_instruction_patcher.h"
+#include "valhall_spill_vectorizer.h"
 #include "valhall_target.h"
 
 #include "llvm/Analysis/AliasAnalysis.h"
@@ -1649,16 +1651,28 @@ PyLLVMStatus runPipeline(const PyLLVMFunction *fn,
         pid = &ExpandPostRAPseudosID; pname = "ExpandPostRA"; break;
       case PYLLVM_PASS_BRANCH_FOLDER:
         pid = &BranchFolderPassID; pname = "BranchFolderPass"; break;
+      case PYLLVM_PASS_POST_RA_TAIL_DUPLICATE:
+        pid = &TailDuplicateID; pname = "TailDuplicate"; break;
+      case PYLLVM_PASS_VALHALL_INSTRUCTION_PATCHER:
+        PM.add(createValhallInstructionPatcherPass());
+        pid = nullptr;
+        break;
+      case PYLLVM_PASS_VALHALL_SPILL_VECTORIZER:
+        PM.add(createValhallSpillVectorizerPass());
+        pid = nullptr;
+        break;
       default:
         setErr(err_out, "Unknown PyLLVMCodeGenPass ID");
         return PYLLVM_ERR_INVALID_INPUT;
     }
-    const PassInfo *PI = PassRegistry::getPassRegistry()->getPassInfo(pid);
-    if (!PI) {
-      setErr(err_out, std::string("LLVM pass not registered: ") + pname);
-      return PYLLVM_ERR_INTERNAL;
+    if (pid) {
+      const PassInfo *PI = PassRegistry::getPassRegistry()->getPassInfo(pid);
+      if (!PI) {
+        setErr(err_out, std::string("LLVM pass not registered: ") + pname);
+        return PYLLVM_ERR_INTERNAL;
+      }
+      PM.add(PI->createPass());
     }
-    PM.add(PI->createPass());
   } else if (mode == RunMode::Pipeline35To46) {
     auto addRegistered = [&](const void *id, const char *name) -> bool {
       const PassInfo *PI = PassRegistry::getPassRegistry()->getPassInfo(id);
