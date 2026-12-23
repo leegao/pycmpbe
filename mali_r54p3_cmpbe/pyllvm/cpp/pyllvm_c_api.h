@@ -97,6 +97,7 @@ typedef struct PyLLVMOperand {
   uint32_t flags;
   int64_t  val;
   int32_t  tied_to;       /* -1 if not tied; else tied def operand index */
+  uint32_t use_seq;       /* 0 = layout order; >0 = historical MRI use-list seq */
   const char *name;
   const char *subreg;
 } PyLLVMOperand;

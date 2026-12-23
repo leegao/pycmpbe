@@ -5003,6 +5003,7 @@ def run_ra_greedy(
     *,
     pre_35_mir: Optional[str] = None,
     min_next_vreg: Optional[int] = None,
+    pre_35_use_order: Optional[dict[tuple[int, int, int], int]] = None,
 ) -> tuple[str, bool]:
     """`RAGreedy` (`0x281e560`): greedy register allocation + InlineSpiller (keeps vregs until VirtRegRewriter).
 
@@ -5029,6 +5030,13 @@ def run_ra_greedy(
             and os.environ.get("PYCMPBE_USE_PYLLVM_PIPELINE35", "1") != "0"
         ):
             mf_pre35 = parse_mir(pre_35_mir)
+            if pre_35_use_order:
+                for b_i, mbb in enumerate(mf_pre35.blocks):
+                    for i_i, mi in enumerate(mbb.instrs):
+                        for u_i, uop in enumerate(mi.uses):
+                            seq_val = pre_35_use_order.get((b_i, i_i, u_i))
+                            if seq_val:
+                                uop.use_seq = seq_val
             if min_next_vreg is not None and min_next_vreg > mf_pre35.next_vreg:
                 mf_pre35.next_vreg = min_next_vreg
             mf_ra, mf_vr, mf_ssc = run_pipeline_35_to_46_llvm15(

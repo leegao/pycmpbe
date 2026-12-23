@@ -378,6 +378,7 @@ def encode_machine_function(
                         flags=_pack_operand_flags(op),
                         val=int(op.vreg),
                         tied_to=-1,
+                        use_seq=int(op.use_seq),
                         name=None,
                         subreg=cstr(op.subreg) if op.subreg else None,
                     )
@@ -433,6 +434,7 @@ def encode_machine_function(
                             flags=flags,
                             val=int(mt_v.group(2)),
                             tied_to=int(mt_v.group(5)),
+                            use_seq=int(op.use_seq),
                             name=None,
                             subreg=cstr(mt_v.group(3)) if mt_v.group(3) else None,
                         )

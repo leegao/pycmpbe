@@ -149,6 +149,7 @@ class C_PyLLVMOperand(ctypes.Structure):
         ("flags", ctypes.c_uint32),
         ("val", ctypes.c_int64),
         ("tied_to", ctypes.c_int32),
+        ("use_seq", ctypes.c_uint32),
         ("name", ctypes.c_char_p),
         ("subreg", ctypes.c_char_p),
     ]

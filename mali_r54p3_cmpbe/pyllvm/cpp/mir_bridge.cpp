@@ -180,6 +180,16 @@ PyLLVMStatus buildMachineFunction(const PyLLVMFunction &fn,
   MDNode *alias_domain = nullptr;
   std::unordered_map<uint32_t, MDNode *> tbaa_tags;
   std::unordered_map<uint32_t, MDNode *> alias_scope_lists;
+  // Historical MRI use-list ordering (reg -> vector of {use_seq, layout_idx, MI, op_idx}).
+  struct UseSeqEntry {
+    uint32_t use_seq;
+    uint32_t layout_idx;
+    MachineInstr *MI;
+    unsigned op_idx;
+  };
+  llvm::DenseMap<Register, std::vector<UseSeqEntry>> vreg_use_seqs;
+  uint32_t use_layout_counter = 0;
+
   bool has_phi = false;
   for (uint32_t bi = 0; bi < fn.num_blocks; ++bi) {
     const PyLLVMBlock &blk = fn.blocks[bi];
@@ -234,6 +244,11 @@ PyLLVMStatus buildMachineFunction(const PyLLVMFunction &fn,
               return PYLLVM_ERR_UNKNOWN_SUBREG;
             }
             MIB.addReg(vit->second, toLLVMRegState(op.flags), sub_idx);
+            if (op.use_seq != 0u && (op.flags & PYLLVM_MOF_DEF) == 0u) {
+              MachineInstr *mi_ptr = MIB.getInstr();
+              vreg_use_seqs[vit->second].push_back(
+                  {op.use_seq, use_layout_counter++, mi_ptr, mi_ptr->getNumOperands() - 1});
+            }
             if (op.tied_to >= 0) {
               pending_ties.push_back({static_cast<unsigned>(op.tied_to), oi});
             }
@@ -412,6 +427,28 @@ PyLLVMStatus buildMachineFunction(const PyLLVMFunction &fn,
         }
       }
       mapping.mi_to_input_pos[MI] = input_pos;
+    }
+  }
+
+  // Restore historical MRI use-list order for virtual registers whose operands
+  // carry creation/rewrite sequence numbers from passes 0..34.
+  for (auto &KV : vreg_use_seqs) {
+    auto &entries = KV.second;
+    if (entries.size() < 2)
+      continue;
+    std::sort(entries.begin(), entries.end(),
+              [](const UseSeqEntry &a, const UseSeqEntry &b) {
+                if (a.use_seq != b.use_seq)
+                  return a.use_seq < b.use_seq;
+                return a.layout_idx < b.layout_idx;
+              });
+    for (const auto &e : entries) {
+      MRI.removeRegOperandFromUseList(&e.MI->getOperand(e.op_idx));
+    }
+    // addRegOperandToUseList prepends (LIFO), so ascending insertion produces
+    // [head -> newest use_seq -> ... -> oldest use_seq -> tail], matching LLVM MRI.
+    for (const auto &e : entries) {
+      MRI.addRegOperandToUseList(&e.MI->getOperand(e.op_idx));
     }
   }
 

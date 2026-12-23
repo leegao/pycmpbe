@@ -216,6 +216,150 @@ class MIRSnapshot:
     changed: bool
 
 
+
+from mali_r54p3_cmpbe.mir_passes.mir_ir import parse_mir as _parse_mir_for_use_order
+
+
+class _MRIUseOrderTracker:
+    """Tracks chronological virtual-register use-operand creation/rewrite order across
+    SSA MIR passes 0..34 so Pipeline35To46 reconstructs LLVM MachineRegisterInfo's
+    exact intrusive use-list order (matching libGLES_mali.so's live MRI)."""
+
+    def __init__(self) -> None:
+        self._seq: int = 0
+        self._op_seq: dict[tuple[tuple, int], tuple[int, int]] = {}
+        self._instr_vreg_seq: dict[tuple[tuple, int], int] = {}
+        self._prev_def_pos: dict[int, tuple[int, int]] = {}
+
+    def _next(self) -> int:
+        self._seq += 1
+        return self._seq
+
+    @staticmethod
+    def _instr_keys(mf) -> list[list[tuple]]:
+        all_keys: list[list[tuple]] = []
+        for mbb in mf.blocks:
+            void_counts: dict[str, int] = {}
+            bb_keys: list[tuple] = []
+            for mi in mbb.instrs:
+                def_vregs = tuple(
+                    d.vreg for d in mi.defs if d.kind == "vreg" and d.vreg is not None
+                )
+                if def_vregs:
+                    bb_keys.append(("def", def_vregs))
+                else:
+                    occ = void_counts.get(mi.opcode, 0)
+                    void_counts[mi.opcode] = occ + 1
+                    bb_keys.append(("void", mbb.mbb_id, mi.opcode, occ))
+            all_keys.append(bb_keys)
+        return all_keys
+
+    def seed(self, mir_text: str) -> None:
+        mf = _parse_mir_for_use_order(mir_text)
+        all_keys = self._instr_keys(mf)
+        block_order: list[tuple[int, int]] = []
+        for b_i, mbb in enumerate(mf.blocks):
+            max_def = -1
+            for mi in mbb.instrs:
+                if mi.opcode == "PHI":
+                    continue
+                for d in mi.defs:
+                    if d.kind == "vreg" and d.vreg is not None and d.vreg > max_def:
+                        max_def = d.vreg
+            block_order.append((max_def if max_def >= 0 else 10**9, b_i))
+        block_order.sort()
+
+        for _, b_i in block_order:
+            mbb = mf.blocks[b_i]
+            bb_keys = all_keys[b_i]
+            for i_i, mi in enumerate(mbb.instrs):
+                ikey = bb_keys[i_i]
+                for u_i, uop in enumerate(mi.uses):
+                    if uop.kind == "vreg" and uop.vreg is not None:
+                        seq = self._next()
+                        self._op_seq[(ikey, u_i)] = (uop.vreg, seq)
+                        self._instr_vreg_seq.setdefault((ikey, mi.opcode, uop.vreg), seq)
+
+        self._prev_def_pos = {}
+        for b_i, mbb in enumerate(mf.blocks):
+            for i_i, mi in enumerate(mbb.instrs):
+                for d in mi.defs:
+                    if d.kind == "vreg" and d.vreg is not None:
+                        self._prev_def_pos[d.vreg] = (b_i, i_i)
+
+    def update(self, mir_text: str) -> None:
+        mf = _parse_mir_for_use_order(mir_text)
+        all_keys = self._instr_keys(mf)
+        cur_defs: set[int] = set()
+        for mbb in mf.blocks:
+            for mi in mbb.instrs:
+                for d in mi.defs:
+                    if d.kind == "vreg" and d.vreg is not None:
+                        cur_defs.add(d.vreg)
+
+        new_op_seq: dict[tuple[tuple, int], tuple[int, int]] = {}
+        new_instr_vreg_seq: dict[tuple[tuple, int], int] = {}
+        pending: list[tuple[tuple, tuple, int, int]] = []
+
+        for b_i, mbb in enumerate(mf.blocks):
+            bb_keys = all_keys[b_i]
+            for i_i, mi in enumerate(mbb.instrs):
+                ikey = bb_keys[i_i]
+                for u_i, uop in enumerate(mi.uses):
+                    if uop.kind != "vreg" or uop.vreg is None:
+                        continue
+                    v = uop.vreg
+                    prev_entry = self._op_seq.get((ikey, u_i))
+                    if prev_entry is not None and prev_entry[0] == v:
+                        seq = prev_entry[1]
+                        new_op_seq[(ikey, u_i)] = (v, seq)
+                        new_instr_vreg_seq.setdefault((ikey, mi.opcode, v), seq)
+                        continue
+                    prev_same_v = self._instr_vreg_seq.get((ikey, mi.opcode, v))
+                    if prev_same_v is not None:
+                        new_op_seq[(ikey, u_i)] = (v, prev_same_v)
+                        new_instr_vreg_seq.setdefault((ikey, mi.opcode, v), prev_same_v)
+                        continue
+                    old_v = prev_entry[0] if prev_entry is not None else None
+                    old_seq = prev_entry[1] if prev_entry is not None else 0
+                    if old_v is not None and old_v not in cur_defs and old_v in self._prev_def_pos:
+                        pb, pi = self._prev_def_pos[old_v]
+                        skey = (0, pb, pi, old_seq, b_i, i_i, u_i)
+                    else:
+                        skey = (1, old_seq, b_i, i_i, u_i)
+                    pending.append((skey, ikey, u_i, v))
+
+        pending.sort(key=lambda x: x[0])
+        for _, ikey, u_i, v in pending:
+            seq = self._next()
+            new_op_seq[(ikey, u_i)] = (v, seq)
+            new_instr_vreg_seq.setdefault((ikey, mi.opcode, v), seq)
+
+        self._op_seq = new_op_seq
+        self._instr_vreg_seq = new_instr_vreg_seq
+        self._prev_def_pos = {}
+        for b_i, mbb in enumerate(mf.blocks):
+            for i_i, mi in enumerate(mbb.instrs):
+                for d in mi.defs:
+                    if d.kind == "vreg" and d.vreg is not None:
+                        self._prev_def_pos[d.vreg] = (b_i, i_i)
+
+    def export_for_mir(self, mir_text: str) -> dict[tuple[int, int, int], int]:
+        mf = _parse_mir_for_use_order(mir_text)
+        all_keys = self._instr_keys(mf)
+        out: dict[tuple[int, int, int], int] = {}
+        for b_i, mbb in enumerate(mf.blocks):
+            bb_keys = all_keys[b_i]
+            for i_i, mi in enumerate(mbb.instrs):
+                ikey = bb_keys[i_i]
+                for u_i, uop in enumerate(mi.uses):
+                    if uop.kind == "vreg" and uop.vreg is not None:
+                        entry = self._op_seq.get((ikey, u_i))
+                        if entry is not None and entry[0] == uop.vreg:
+                            out[(b_i, i_i, u_i)] = entry[1]
+        return out
+
+
 def run_mir_pipeline(
     mir_text: str,
     *,
@@ -230,6 +374,11 @@ def run_mir_pipeline(
     vreg_hwm = -1
     pre_35_mir: Optional[str] = None
     pre_35_vreg_hwm: int = -1
+    pre_35_use_order: Optional[dict[tuple[int, int, int], int]] = None
+    use_tracker: Optional[_MRIUseOrderTracker] = None
+    if "DetectDeadLanes" in seq and "RAGreedy" in seq and cur.lstrip().startswith("# Machine code"):
+        use_tracker = _MRIUseOrderTracker()
+        use_tracker.seed(cur)
 
     stop_name: Optional[str] = None
     stop_occ: Optional[int] = None
@@ -284,14 +433,33 @@ def run_mir_pipeline(
         elif pname == "DetectDeadLanes":
             pre_35_mir = cur
             pre_35_vreg_hwm = vreg_hwm
+            if use_tracker is not None:
+                pre_35_use_order = use_tracker.export_for_mir(cur)
+                use_tracker = None
             cur, changed = fn(cur)
         elif pname == "PHIElimination":
             cur, changed = run_phi_elimination(cur, min_next_vreg=vreg_hwm + 1)
         elif pname == "RAGreedy":
             ra_min_next = (pre_35_vreg_hwm + 1) if pre_35_mir is not None else (vreg_hwm + 1)
-            cur, changed = run_ra_greedy(cur, pre_35_mir=pre_35_mir, min_next_vreg=ra_min_next)
+            cur, changed = run_ra_greedy(
+                cur,
+                pre_35_mir=pre_35_mir,
+                min_next_vreg=ra_min_next,
+                pre_35_use_order=pre_35_use_order,
+            )
         else:
             cur, changed = fn(cur)
+        if (
+            use_tracker is None
+            and pre_35_mir is None
+            and "DetectDeadLanes" in seq
+            and "RAGreedy" in seq
+            and cur.lstrip().startswith("# Machine code")
+        ):
+            use_tracker = _MRIUseOrderTracker()
+            use_tracker.seed(cur)
+        elif use_tracker is not None and changed:
+            use_tracker.update(cur)
         for m_v in _VREG_ID_RE.finditer(cur):
             vid = int(m_v.group(1))
             if vid > vreg_hwm:

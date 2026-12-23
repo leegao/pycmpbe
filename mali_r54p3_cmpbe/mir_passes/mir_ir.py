@@ -31,6 +31,7 @@ class MachineOperand:
     is_implicit: bool = False
     is_implicit_def: bool = False
     is_renamable: bool = False
+    use_seq: int = 0
 
     def format(self, vreg_classes: Optional[dict[int, str]] = None) -> str:
         if self.kind == "vreg" and self.vreg is not None:

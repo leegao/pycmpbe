@@ -1583,33 +1583,30 @@ def _compute_approx_block_freqs(
 
     _post(0)
     rpo = list(reversed(postorder))
-    # Compute loop backedge scaling per header (iterative Gauss-Seidel with damping cap)
+    # Solve exact mass-conservation fixed point f[v] = delta(v,0) + sum_{u->v} f[u]*P(u->v)
+    # via Gauss-Seidel in RPO (with analytic self-loop elimination f[u] = f_in / (1 - p_self),
+    # applied once per node so exit mass is strictly conserved).
+    preds_map: dict[int, list[int]] = {i: [] for i in range(n)}
+    for u in range(n):
+        for v in succs[u]:
+            if v != u:
+                preds_map[v].append(u)
     freq[0] = 1.0
-    for _ in range(64):
-        new_freq: dict[int, float] = {i: 0.0 for i in range(n)}
-        new_freq[0] = 1.0
+    for _ in range(512):
+        max_rel = 0.0
         for u in rpo:
-            fu = freq[u]
-            if fu <= 0.0:
-                continue
-            # Handle self-loop analytically on the spot
+            in_mass = 1.0 if u == 0 else 0.0
+            for p_u in preds_map[u]:
+                in_mass += freq[p_u] * edge_probs.get((p_u, u), 1.0 / max(1, len(succs[p_u])))
             p_self = edge_probs.get((u, u), 0.0) if u in succs[u] else 0.0
-            if 0.0 < p_self < 0.999:
-                eff_fu = fu / (1.0 - p_self)
-            else:
-                eff_fu = fu
-            for v in succs[u]:
-                if v == u:
-                    continue
-                new_freq[v] += eff_fu * edge_probs.get((u, v), 1.0 / max(1, len(succs[u])))
-        # Apply self-loop scaling to each node's own frequency
-        for u in rpo:
-            p_self = edge_probs.get((u, u), 0.0) if u in succs[u] else 0.0
-            if 0.0 < p_self < 0.999:
-                new_freq[u] = min(new_freq[u] / (1.0 - p_self), 4096.0)
-        max_diff = max(abs(new_freq[i] - freq[i]) for i in range(n))
-        freq = new_freq
-        if max_diff < 1e-6:
+            val = (in_mass / (1.0 - p_self)) if (0.0 < p_self < 0.999) else in_mass
+            val = min(val, 1e6)
+            denom = max(1.0, abs(val), abs(freq[u]))
+            rel = abs(val - freq[u]) / denom
+            if rel > max_rel:
+                max_rel = rel
+            freq[u] = val
+        if max_rel < 1e-12:
             break
     return freq
 
@@ -1770,7 +1767,9 @@ def _machine_cse(mf: MachineFunction) -> bool:
                     users_of.setdefault(u.vreg, []).append((ncd, cloned))
             seen_insts[k] = (ncd, cloned)
             changed = True
-        for ch in children[bi]:
+        # libGLES_mali.so (0x2786490) uses a LIFO SmallVector worklist (insert children, pop_back),
+        # which visits DomTree children in reverse order.
+        for ch in reversed(children[bi]):
             _pre_cse_dfs(ch)
 
     _pre_cse_dfs(0)
@@ -1934,8 +1933,15 @@ _TEX_DUAL_REGS_TO_WIDTH_RC: dict[int, tuple[str, str]] = {
 }
 
 
-def _tex_combine_dual(mf: MachineFunction) -> bool:
-    """`ValhallTexCombine` (`0x1fa39c0`): pair two `TEX_SINGLE_CONV_*_i64` sharing coordinates into `TEX_DUAL_CONV_*_i64`."""
+def _tex_combine_dual(
+    mf: MachineFunction,
+    uncombined_out: Optional[list[MachineInstr]] = None,
+) -> bool:
+    """`ValhallTexCombine` (`0x1fa39c0`): pair two `TEX_SINGLE_CONV_*_i64` sharing coordinates into `TEX_DUAL_CONV_*_i64`.
+
+    Matches Oracle's per-coordinate `MRI.use_instructions(CoordReg)` (LIFO) collection and
+    `UncombinedTexs` (`SmallVector<MachineInstr*>`) ordering for subsequent `tryOptimizeTexOutput`.
+    """
     changed = False
     # Map MOV_IMM_i32 vreg -> imm, and REG_SEQUENCE(desc_lo, 0) vreg -> desc_lo imm.
     imm32: dict[int, int] = {}
@@ -1989,13 +1995,53 @@ def _tex_combine_dual(mf: MachineFunction) -> bool:
             lanes.update(ls)
         return sorted(lanes) if lanes else None
 
+    # `FindTexRec` (0x1fa8c90): for each DISCARD* instruction, walk backward through same-BB
+    # SSA defs to record which DISCARD IDs depend on each TEX_SINGLE_CONV. `TexCandidate::operator<`
+    # (0x1faa800) sorts candidates lexicographically by this sorted `discard_ids` tuple (`[] < [1]`,
+    # `[2] < [3]`) before pairing/emitting onto `UncombinedTexs`.
+    def_mi_by_vreg: dict[int, tuple[int, MachineInstr]] = {}
+    for b_idx, bb in enumerate(mf.blocks):
+        for mi in bb.instrs:
+            for d in mi.defs:
+                if d.kind == "vreg" and d.vreg is not None:
+                    def_mi_by_vreg[d.vreg] = (b_idx, mi)
+    tex_discard_ids: dict[int, list[int]] = {}
+    discard_id = 0
+    for b_idx, bb in enumerate(mf.blocks):
+        for mi in bb.instrs:
+            if mi.opcode.startswith("DISCARD"):
+                discard_id += 1
+                seen_rec: set[int] = set()
+                stack = [mi]
+                while stack:
+                    cur = stack.pop()
+                    if id(cur) in seen_rec:
+                        continue
+                    seen_rec.add(id(cur))
+                    if cur.opcode.startswith("TEX_SINGLE_"):
+                        tex_discard_ids.setdefault(id(cur), []).append(discard_id)
+                    for u in cur.uses:
+                        if u.kind == "vreg" and u.vreg is not None and u.vreg in def_mi_by_vreg:
+                            ub, umi = def_mi_by_vreg[u.vreg]
+                            if ub == b_idx and id(umi) not in seen_rec:
+                                stack.append(umi)
+    tex_discard_tuple: dict[int, tuple[int, ...]] = {
+        k: tuple(sorted(v)) for k, v in tex_discard_ids.items()
+    }
+
+    # Pre-index all combinable TEX_SINGLE_CONV per (bb_id, coord_key) and barrier segment ID,
+    # matching Oracle ValhallTexCombine (0x1fa39c0): walk MBBs in program order; on each unvisited
+    # TEX_SINGLE_CONV, gather all same-coord candidates via MRI.use_instructions(CoordReg) (LIFO),
+    # pair compatible same-segment candidates, and push unpaired candidates (plus non-candidate
+    # TEX_* instructions) onto `uncombined_out` in that exact visit order for tryOptimizeTexOutput.
+    visited_tex: set[int] = set()
     for bb in mf.blocks:
-        # Partition each basic block into barrier-delimited segments of combinable TEX_SINGLE_CONV.
-        segments: list[list[tuple[int, MachineInstr, int, tuple[int, ...], list[int]]]] = [[]]
+        seg_id = 0
+        cand_by_id: dict[int, tuple[int, int, MachineInstr, int, tuple[int, ...], list[int], tuple[int, str]]] = {}
+        cands_by_coord: dict[tuple[int, str], list[tuple[int, int, MachineInstr, int, tuple[int, ...], list[int], tuple[int, str]]]] = {}
         for idx_in_bb, mi in enumerate(bb.instrs):
             if mi.opcode.startswith(("PSEUDO_ATEST", "ATEST", "DISCARD", "BLEND_", "ST_", "STORE_", "ATOMIC_", "C_BARRIER", "BRANCH", "JUMP_")):
-                if segments[-1]:
-                    segments.append([])
+                seg_id += 1
                 continue
             if (
                 mi.opcode == "TEX_SINGLE_CONV_i128_i64"
@@ -2019,30 +2065,43 @@ def _tex_combine_dual(mf: MachineFunction) -> bool:
                 if not (88 in mods and 71 in mods and 328 in mods):
                     continue
                 desc_lo = desc_lo_map[mi.uses[2].vreg]
-                segments[-1].append((idx_in_bb, mi, desc_lo, mods, lanes))
+                ckey = (mi.uses[0].vreg, mi.uses[0].subreg or "")
+                entry = (idx_in_bb, seg_id, mi, desc_lo, mods, lanes, ckey)
+                cand_by_id[id(mi)] = entry
+                cands_by_coord.setdefault(ckey, []).append(entry)
 
         to_remove: set[int] = set()
         insertions: list[tuple[MachineInstr, list[MachineInstr]]] = []  # (anchor_T1, new_instrs)
 
-        for seg in segments:
-            if len(seg) < 2:
+        for mi in bb.instrs:
+            if id(mi) in visited_tex:
                 continue
-            # Two-pass pairing within each segment:
+            if id(mi) not in cand_by_id:
+                if uncombined_out is not None and mi.opcode.startswith(("TEX_SINGLE_", "TEX_GRADIENT_", "TEX_GATHER_")):
+                    uncombined_out.append(mi)
+                continue
+
+            ckey = cand_by_id[id(mi)][6]
+            group = cands_by_coord[ckey]
+            for g in group:
+                visited_tex.add(id(g[2]))
+
+            # Pair within each barrier segment of this coordinate group:
             # Pass 1 pairs exact modifier matches (e.g. both `.skip` or both non-`.skip`).
             # Pass 2 pairs remaining unmatched textures ignoring `.skip` (ModId 306).
-            paired_indices: set[int] = set()
-            pairs: list[tuple[tuple[int, MachineInstr, int, tuple[int, ...], list[int]], tuple[int, MachineInstr, int, tuple[int, ...], list[int]]]] = []
+            paired_ids: set[int] = set()
+            pairs: list[tuple[tuple[int, int, MachineInstr, int, tuple[int, ...], list[int], tuple[int, str]], tuple[int, int, MachineInstr, int, tuple[int, ...], list[int], tuple[int, str]]]] = []
             for strict in (True, False):
-                for i in range(len(seg)):
-                    if i in paired_indices:
+                for i in range(len(group)):
+                    if id(group[i][2]) in paired_ids:
                         continue
-                    idx1, t1, d1, m1, l1 = seg[i]
+                    idx1, s1, t1, d1, m1, l1, _ = group[i]
                     base1 = tuple(m for m in m1 if m != 306)
-                    for j in range(i + 1, len(seg)):
-                        if j in paired_indices:
+                    for j in range(i + 1, len(group)):
+                        if id(group[j][2]) in paired_ids:
                             continue
-                        idx2, t2, d2, m2, l2 = seg[j]
-                        if t1.uses[0].vreg != t2.uses[0].vreg or t1.uses[0].subreg != t2.uses[0].subreg:
+                        idx2, s2, t2, d2, m2, l2, _ = group[j]
+                        if s1 != s2:
                             continue
                         if strict:
                             if m1 != m2:
@@ -2050,14 +2109,22 @@ def _tex_combine_dual(mf: MachineFunction) -> bool:
                         else:
                             if tuple(m for m in m2 if m != 306) != base1:
                                 continue
-                        paired_indices.add(i)
-                        paired_indices.add(j)
-                        pairs.append((seg[i], seg[j]))
+                        paired_ids.add(id(t1))
+                        paired_ids.add(id(t2))
+                        pairs.append((group[i], group[j]))
                         break
 
-            # Emit in program order of the anchor (first) texture for deterministic vreg numbering.
+            # Push unpaired candidates onto `uncombined_out` in `std::stable_sort` (`TexCandidate::operator<`,
+            # 0x1faa800) order: lexicographically by `tex_discard_tuple`, preserving LIFO order on ties.
+            if uncombined_out is not None:
+                unpaired = [g for g in reversed(group) if id(g[2]) not in paired_ids]
+                unpaired.sort(key=lambda g: tex_discard_tuple.get(id(g[2]), ()))
+                for g in unpaired:
+                    uncombined_out.append(g[2])
+
+            # Emit pairs in program order of the anchor (first) texture.
             pairs.sort(key=lambda p: p[0][0])
-            for (_, t1, d1, m1, l1), (_, mi, desc_lo, mods, lanes) in pairs:
+            for (_, _, t1, d1, m1, l1, _), (_, _, mi, desc_lo, mods, lanes, _) in pairs:
                 anchor_t = t1
                 # ValhallTexCombine (0x1fa47b4 -> 0x1faa250): candidate textures are sorted by
                 # key (low bits carry `.skip` = ModId 306), placing non-`.skip` before `.skip`.
@@ -2172,11 +2239,25 @@ def _tex_combine_dual(mf: MachineFunction) -> bool:
     return changed
 
 
-def _tex_try_optimize_output(mf: MachineFunction) -> bool:
+def _tex_try_optimize_output(
+    mf: MachineFunction,
+    ordered_texs: Optional[list[MachineInstr]] = None,
+) -> bool:
     """`ValhallTexCombine::tryOptimizeTexOutput` (`0x1fa73b0`): narrow TEX_* outputs via TexWriteMask."""
     changed = False
-    # Collect all narrowable TEX_* definitions across the function.
+    # Collect all narrowable TEX_* definitions across the function, preserving Oracle's
+    # `UncombinedTexs` order when provided by `_tex_combine_dual`.
     tex_defs: dict[int, MachineInstr] = {}
+    if ordered_texs:
+        for mi in ordered_texs:
+            if not (mi.defs and mi.defs[0].vreg is not None and mi.uses):
+                continue
+            if not mi.opcode.startswith(("TEX_SINGLE_", "TEX_GRADIENT_", "TEX_GATHER_")):
+                continue
+            parts = mi.opcode.split("_")
+            if len(parts) < 5 or parts[-2] not in _TEX_WIDTH_TO_REGS:
+                continue
+            tex_defs[mi.defs[0].vreg] = mi
     for bb in mf.blocks:
         for mi in bb.instrs:
             if not (mi.defs and mi.defs[0].vreg is not None and mi.uses):
@@ -2186,7 +2267,8 @@ def _tex_try_optimize_output(mf: MachineFunction) -> bool:
             parts = mi.opcode.split("_")
             if len(parts) < 5 or parts[-2] not in _TEX_WIDTH_TO_REGS:
                 continue
-            tex_defs[mi.defs[0].vreg] = mi
+            if mi.defs[0].vreg not in tex_defs:
+                tex_defs[mi.defs[0].vreg] = mi
 
     if not tex_defs:
         return False
@@ -2614,8 +2696,9 @@ def run_valhall_tex_combine(
         c5 = _mali_remove_kill_flag(mf)
         c_pre = c1 or c2 or c3 or c3a or c3b or c4 or c4b or c5
     c5a = _fold_ld_var_imm_w_xhxx(mf)
-    c5b = _tex_combine_dual(mf)
-    c6 = _tex_try_optimize_output(mf)
+    uncombined_texs: list[MachineInstr] = []
+    c5b = _tex_combine_dual(mf, uncombined_out=uncombined_texs)
+    c6 = _tex_try_optimize_output(mf, ordered_texs=uncombined_texs if uncombined_texs else None)
     changed = c_pre or c5a or c5b or c6
     out = format_mir(mf) if changed else mir_text
     _record_next_vreg(out, mf.next_vreg)
