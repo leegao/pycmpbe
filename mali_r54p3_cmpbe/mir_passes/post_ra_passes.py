@@ -5641,23 +5641,26 @@ def run_valhall_finalize(mir_text: str, *, bundled: bool = True) -> tuple[str, b
                     _append_mods(mi, [MOD_HALF_H1 if (hd & 1) else MOD_HALF_H0])
                 elif mi.opcode in ("ICMP_HHH_v2u16", "ICMP_OR_HHHH_v2u16", "ICMP_AND_HHHH_v2u16") and mi.defs and mi.defs[0].text.startswith("$h"):
                     hd = int(mi.defs[0].text[2:])
+                    dst_lane = hd & 1
                     mi.opcode = mi.opcode.replace("_HHHH_", "_", 1).replace("_HHH_", "_", 1)
                     mi.defs[0].text = f"$r{hd // 2}"
                     mi.defs[0].is_renamable = False
                     for ui in range(0, len(mi.uses) - 1, 2):
                         u_op = mi.uses[ui]
                         u_mod_op = mi.uses[ui + 1] if ui + 1 < len(mi.uses) - 1 else None
+                        src_lane = 0
                         if u_op.text.startswith("$h") and u_op.text[2:].isdigit():
                             hu = int(u_op.text[2:])
+                            src_lane = hu & 1
                             u_op.text = f"$r{hu // 2}"
                             u_op.is_renamable = False
-                            if (hu & 1) and u_mod_op is not None and u_mod_op.kind == "imm":
-                                cur = unpack_valhall_mods(u_mod_op.imm)
-                                if MOD_HALF_H1 not in cur:
-                                    cur.append(MOD_HALF_H1)
-                                    nv = pack_valhall_mods(cur)
-                                    u_mod_op.imm = nv
-                                    u_mod_op.text = str(nv)
+                        if src_lane != dst_lane and u_mod_op is not None and u_mod_op.kind == "imm":
+                            cur = unpack_valhall_mods(u_mod_op.imm)
+                            if 130 not in cur:
+                                cur.append(130)  # H10/swap halves to match dst lane
+                                nv = pack_valhall_mods(cur)
+                                u_mod_op.imm = nv
+                                u_mod_op.text = str(nv)
                     _append_mods(mi, [MOD_HALF_H1 if (hd & 1) else MOD_HALF_H0])
                 elif mi.opcode == "ICMP_XHH_v2u16" and len(mi.uses) >= 4:
                     mi.opcode = "ICMP_v2u16"
@@ -5703,6 +5706,7 @@ def run_valhall_finalize(mir_text: str, *, bundled: bool = True) -> tuple[str, b
                     _append_mods(mi, [MOD_HALF_H1 if (hd & 1) else MOD_HALF_H0])
                 elif mi.opcode == "IMUL_HHH_v2u16" and mi.defs and mi.defs[0].text.startswith("$h"):
                     hd = int(mi.defs[0].text[2:])
+                    dst_lane = hd & 1
                     mi.opcode = "IMUL_v2u16"
                     mi.defs[0].text = f"$r{hd // 2}"
                     mi.defs[0].is_renamable = False
@@ -5711,11 +5715,10 @@ def run_valhall_finalize(mir_text: str, *, bundled: bool = True) -> tuple[str, b
                             hu = int(mi.uses[ui].text[2:])
                             mi.uses[ui].text = f"$r{hu // 2}"
                             mi.uses[ui].is_renamable = False
-                            if ui == 0 and ui + 1 < len(mi.uses) and mi.uses[ui + 1].kind == "imm":
-                                sm = 131 if (hu & 1) else 130  # H11 / H00 for v2u16
+                            if (hu & 1) != dst_lane and ui + 1 < len(mi.uses) and mi.uses[ui + 1].kind == "imm":
                                 cur = unpack_valhall_mods(mi.uses[ui + 1].imm)
-                                if sm not in cur:
-                                    cur.append(sm)
+                                if 130 not in cur:
+                                    cur.append(130)  # H10/swap halves to match dst lane
                                     nv = pack_valhall_mods(cur)
                                     mi.uses[ui + 1].imm = nv
                                     mi.uses[ui + 1].text = str(nv)

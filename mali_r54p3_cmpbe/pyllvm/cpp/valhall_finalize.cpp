@@ -311,6 +311,16 @@ static bool mayMemAlias(const MachineInstr &StoreMI, StringRef StoreOp,
                         bool crossBB = false) {
   if (LoadOp == "BARRIER") return true;
   if (!isMemDependencyOp(LoadOp)) return false;
+  // A LOAD producer only has WAR memory dependencies with subsequent STORES (never RAR LOAD->LOAD).
+  if (!isStoreAsyncOp(StoreOp)) {
+    if (!isStoreAsyncOp(LoadOp)) return false;
+    if (LoadOp.startswith("ST_CVT_")) return false;
+    bool allInv = true;
+    for (const MachineMemOperand *MMO : StoreMI.memoperands()) {
+      if (!MMO->isInvariant()) { allInv = false; break; }
+    }
+    if (allInv) return false;
+  }
   if (StoreMI.memoperands_empty() || LoadMI.memoperands_empty()) return false;
   if (LoadOp.startswith("LD_PKA_") || LoadOp.startswith("LD_VAR_")) return false;
   if (StoreOp.startswith("ST_CVT_")) {
@@ -339,6 +349,9 @@ static bool mayMemAlias(const MachineInstr &StoreMI, StringRef StoreOp,
   bool lIsStack = getThreadLocalStackRange(LoadMI, LoadOp, TRI, lStart, lEnd);
   if (sIsStack || lIsStack) {
     if (!(sIsStack && lIsStack)) return false;
+    // Cross-BB ValhallClauseDepAnalysis uses coarse LocBitSet memory bits
+    // (one bit per memory domain, without stack offset disambiguation).
+    if (crossBB) return true;
     return sStart < lEnd && lStart < sEnd;
   }
   int storeFI = getFixedStackIndex(StoreMI);
@@ -376,7 +389,7 @@ struct ValhallLiveRange {
     uint32_t len = 0;
     for (const auto &S : Segs) {
       if (S.End > S.Start) {
-        len += ((S.End & ~3u) - (S.Start & ~3u)) >> 2;
+        len += (S.End - S.Start);
       }
     }
     return len;
@@ -454,27 +467,169 @@ struct ValhallLiveRange {
     return MC;
   }
 
-  void trim() {
-    SmallVector<LRSegment, 8> out;
-    bool prevEndedWithWait = false;
-    uint32_t prevEnd = 0;
+  struct BBLayoutInfo {
+    const DenseMap<const MachineBasicBlock *, std::pair<uint32_t, uint32_t>> *BBPos;
+    SmallVector<std::tuple<uint32_t, uint32_t, const MachineBasicBlock *>, 32> Spans;
+
+    const MachineBasicBlock *findMBB(uint32_t Pos) const {
+      // Binary search sorted Spans by Start.
+      auto It = std::upper_bound(
+          Spans.begin(), Spans.end(), Pos,
+          [](uint32_t P, const std::tuple<uint32_t, uint32_t, const MachineBasicBlock *> &T) {
+            return P < std::get<0>(T);
+          });
+      if (It == Spans.begin()) return nullptr;
+      --It;
+      if (Pos >= std::get<0>(*It) && Pos <= std::get<1>(*It)) return std::get<2>(*It);
+      return nullptr;
+    }
+  };
+
+  /// Mirrors Mali::LiveRange::getSegments (libGLES_mali.so 0x023fcd80):
+  /// returns indices of segments overlapping [Lo, Hi) (S.Start < Hi && Lo < S.End).
+  SmallVector<size_t, 8> getSegmentIndices(uint32_t Lo, uint32_t Hi) const {
+    SmallVector<size_t, 8> res;
+    if (Lo >= Hi) return res;
+    for (size_t i = 0; i < Segs.size(); ++i) {
+      if (Segs[i].Start < Hi && Lo < Segs[i].End) {
+        res.push_back(i);
+      }
+    }
+    return res;
+  }
+
+  /// Mirrors Mali::LiveRange::trim(const SlotIndexes *) (libGLES_mali.so 0x023fcea0).
+  /// For each wait segment, walks backwards intra-BB and then via inverse DFS over
+  /// CFG predecessors. If no StartIsDef can reach the wait without first hitting an
+  /// earlier EndIsWait, all traversed non-def segments (including the wait itself if
+  /// !StartIsDef) are dead and erased.
+  void trim(const BBLayoutInfo &Layout) {
+    if (Segs.size() < 2) return;
+    size_t waitCount = 0;
     for (const auto &S : Segs) {
-      if (S.Start >= S.End) continue;
-      if (prevEndedWithWait && (S.Start & ~3u) == (prevEnd & ~3u) && !S.StartIsDef) {
-        // Continuation right after a wait without a new def is dead.
-        prevEndedWithWait = S.EndIsWait;
-        prevEnd = S.End;
+      if (S.EndIsWait) ++waitCount;
+    }
+    if (waitCount == 0 || waitCount > 50) return;
+
+    SmallVector<bool, 32> toErase(Segs.size(), false);
+    for (size_t wi = 0; wi < Segs.size(); ++wi) {
+      const LRSegment &W = Segs[wi];
+      if (!W.EndIsWait) continue;
+      const MachineBasicBlock *MBB = Layout.findMBB(W.Start);
+      if (!MBB) continue;
+      auto BIt = Layout.BBPos->find(MBB);
+      if (BIt == Layout.BBPos->end()) continue;
+      uint32_t bbStart = BIt->second.first;
+      uint32_t bbEnd = BIt->second.second;
+
+      SmallVector<size_t, 16> cands;
+      if (!W.StartIsDef) cands.push_back(wi);
+
+      bool foundDef = false;
+      bool foundLocalWait = false;
+      auto beforeSegs = getSegmentIndices(bbStart, W.Start);
+      for (size_t k = beforeSegs.size(); k > 0; --k) {
+        size_t idx = beforeSegs[k - 1];
+        if (Segs[idx].EndIsWait) {
+          foundLocalWait = true;
+          break;
+        }
+        if (Segs[idx].StartIsDef) {
+          foundDef = true;
+          break;
+        }
+        cands.push_back(idx);
+      }
+      if (foundDef) continue;
+      if (foundLocalWait) {
+        for (size_t idx : cands) toErase[idx] = true;
         continue;
       }
-      out.push_back(S);
-      prevEndedWithWait = S.EndIsWait;
-      prevEnd = S.End;
+
+      // Inverse DFS over CFG predecessors (mirrors llvm::idf_begin(MBB)).
+      SmallPtrSet<const MachineBasicBlock *, 16> visited;
+      SmallVector<const MachineBasicBlock *, 16> worklist;
+      visited.insert(MBB);
+      // Check direct self-loop MBB -> MBB as well as all predecessors.
+      bool mbbIsPred = false;
+      for (const MachineBasicBlock *P : MBB->predecessors()) {
+        if (P == MBB) {
+          mbbIsPred = true;
+        } else if (visited.insert(P).second) {
+          worklist.push_back(P);
+        }
+      }
+      if (mbbIsPred) {
+        auto afterSegs = getSegmentIndices(W.End, bbEnd);
+        for (size_t k = afterSegs.size(); k > 0; --k) {
+          size_t idx = afterSegs[k - 1];
+          if (Segs[idx].EndIsWait) break;
+          if (Segs[idx].StartIsDef) {
+            foundDef = true;
+            break;
+          }
+          cands.push_back(idx);
+        }
+      }
+      while (!worklist.empty() && !foundDef) {
+        const MachineBasicBlock *CurBB = worklist.pop_back_val();
+        auto PIt = Layout.BBPos->find(CurBB);
+        if (PIt == Layout.BBPos->end()) continue;
+        auto predSegs = getSegmentIndices(PIt->second.first, PIt->second.second);
+        if (predSegs.empty()) {
+          // Empty in this predecessor -> skipChildren().
+          continue;
+        }
+        bool hitWait = false;
+        for (size_t k = predSegs.size(); k > 0; --k) {
+          size_t idx = predSegs[k - 1];
+          if (Segs[idx].EndIsWait) {
+            hitWait = true;
+            break;
+          }
+          if (Segs[idx].StartIsDef) {
+            foundDef = true;
+            break;
+          }
+          cands.push_back(idx);
+        }
+        if (foundDef || hitWait) continue;
+        // Propagate to CurBB's predecessors; handle backedge from MBB if present.
+        for (const MachineBasicBlock *P : CurBB->predecessors()) {
+          if (P == MBB) {
+            auto afterSegs = getSegmentIndices(W.End, bbEnd);
+            for (size_t k = afterSegs.size(); k > 0; --k) {
+              size_t idx = afterSegs[k - 1];
+              if (Segs[idx].EndIsWait) break;
+              if (Segs[idx].StartIsDef) {
+                foundDef = true;
+                break;
+              }
+              cands.push_back(idx);
+            }
+            if (foundDef) break;
+          } else if (visited.insert(P).second) {
+            worklist.push_back(P);
+          }
+        }
+      }
+      if (!foundDef) {
+        for (size_t idx : cands) toErase[idx] = true;
+      }
+    }
+
+    SmallVector<LRSegment, 8> out;
+    out.reserve(Segs.size());
+    for (size_t i = 0; i < Segs.size(); ++i) {
+      if (!toErase[i] && Segs[i].Start < Segs[i].End) {
+        out.push_back(Segs[i]);
+      }
     }
     Segs = std::move(out);
   }
 
   /// Mirrors Mali::LiveRange::merge (libGLES_mali.so 0x023fdf30).
-  void merge(const ValhallLiveRange &OtherIn) {
+  void merge(const ValhallLiveRange &OtherIn, const BBLayoutInfo &Layout) {
     if (OtherIn.Segs.empty()) return;
     if (Segs.empty()) {
       Segs = OtherIn.Segs;
@@ -482,11 +637,14 @@ struct ValhallLiveRange {
     }
     ValhallLiveRange Other = OtherIn;
     // Step 1: Truncate segments in Other that cross a wait in *this.
+    // Per 0x023fdff8 (7 < (uVar7 ^ uVar14)), skip if S2.Start is on the same
+    // base instruction as S1.End.
     bool truncatedOther = false;
     for (const auto &S1 : Segs) {
       if (!S1.EndIsWait) continue;
       for (auto &S2 : Other.Segs) {
-        if (S2.Start < S1.End && S1.End < S2.End) {
+        if ((S2.Start & ~3u) != (S1.End & ~3u) &&
+            S2.Start <= S1.End && S1.End < S2.End) {
           S2.End = S1.End;
           S2.EndIsWait = true;
           truncatedOther = true;
@@ -494,7 +652,7 @@ struct ValhallLiveRange {
         }
       }
     }
-    if (truncatedOther) Other.trim();
+    if (truncatedOther) Other.trim(Layout);
 
     // Step 2: Two-pointer sweep-line merge producing disjoint sorted segments.
     SmallVector<LRSegment, 8> out;
@@ -555,7 +713,7 @@ struct ValhallLiveRange {
     while (ia < A.size()) out.push_back(A[ia++]);
     while (ib < B.size()) out.push_back(B[ib++]);
     Segs = std::move(out);
-    if (anySplit) trim();
+    if (anySplit) trim(Layout);
   }
 };
 
@@ -604,15 +762,20 @@ static bool runValhallFinalize(MachineFunction &MF) {
 
   // 2. Assign sequential SlotIndex positions across MF for LiveRange construction.
   DenseMap<const MachineInstr *, uint32_t> InstrPos;
+  DenseMap<uint32_t, const MachineInstr *> PosToInstr;
   DenseMap<const MachineBasicBlock *, std::pair<uint32_t, uint32_t>> BBPos;
+  ValhallLiveRange::BBLayoutInfo Layout;
+  Layout.BBPos = &BBPos;
   uint32_t curPos = 16;
   for (MachineBasicBlock &MBB : MF) {
     uint32_t bbStart = curPos;
     for (MachineInstr &MI : MBB) {
       InstrPos[&MI] = curPos;
+      PosToInstr[curPos] = &MI;
       curPos += 16;
     }
     BBPos[&MBB] = {bbStart, curPos};
+    Layout.Spans.push_back({bbStart, curPos, &MBB});
   }
 
   // 3. Collect async producers and build their Mali::LiveRanges across the CFG.
@@ -648,7 +811,8 @@ static bool runValhallFinalize(MachineFunction &MF) {
       ValhallLiveRange LR;
 
       bool isStore = isStoreAsyncOp(Op);
-      bool hasMemDep = isStore && !MI.memoperands_empty();
+      bool isLoadMem = Op.startswith("LOAD_") && !MI.memoperands_empty();
+      bool hasMemDep = (isStore || isLoadMem) && !MI.memoperands_empty();
       bool killedInBB = false;
       for (auto Scan = std::next(It); Scan != End; ++Scan) {
         MachineInstr &UseMI = *Scan;
@@ -745,10 +909,10 @@ static bool runValhallFinalize(MachineFunction &MF) {
 
       if (isFixedSlot0Op(Op)) {
         AssignedSlot[&MI] = 0;
-        SlotRanges[0].merge(LR);
+        SlotRanges[0].merge(LR, Layout);
       } else if (isFixedBarrierOp(Op)) {
         AssignedSlot[&MI] = 3;
-        SlotRanges[3].merge(LR);
+        SlotRanges[3].merge(LR, Layout);
       } else {
         Candidates.push_back({nextDepId++, &MI, std::move(LR)});
       }
@@ -789,7 +953,7 @@ static bool runValhallFinalize(MachineFunction &MF) {
       MergeCost MC = SlotRanges[s].getMergeCost(Cand.LR);
       if (MC.DelayAfterWait == 0 && MC.OverlapBeforeWait != 0 &&
           MC.MaxInFlight < kMaxMsgsPerSlot) {
-        SlotRanges[s].merge(Cand.LR);
+        SlotRanges[s].merge(Cand.LR, Layout);
         AssignedSlot[Cand.Producer] = s;
         if (debugFinalize) {
           errs() << "  -> FAST slot=" << s
@@ -823,7 +987,7 @@ static bool runValhallFinalize(MachineFunction &MF) {
           break;
         }
       }
-      SlotRanges[bestSlot].merge(Cand.LR);
+      SlotRanges[bestSlot].merge(Cand.LR, Layout);
       AssignedSlot[Cand.Producer] = bestSlot;
       if (debugFinalize) {
         errs() << "  -> SLOW slot=" << bestSlot << " costs:";
@@ -924,8 +1088,21 @@ static bool runValhallFinalize(MachineFunction &MF) {
     if (hasAnyDiscard) break;
   }
 
-  DenseMap<const MachineInstr *, SmallVector<const MachineInstr *, 4>> WaitProds;
-  DenseMap<const MachineBasicBlock *, SmallVector<const MachineInstr *, 4>> EntryWaitProds;
+  // Collect wait masks per consumer directly from merged & CFG-trimmed SlotRanges[0..2]
+  // (mirrors libGLES_mali.so 0x01e6c4e0..0x01e6c680).
+  DenseMap<const MachineInstr *, uint32_t> ConsumerSlotWaitMask;
+  for (uint32_t s = 0; s < 3; ++s) {
+    for (const auto &Seg : SlotRanges[s].Segs) {
+      if (!Seg.EndIsWait) continue;
+      auto PIt = PosToInstr.find(Seg.End & ~3u);
+      if (PIt != PosToInstr.end()) {
+        ConsumerSlotWaitMask[PIt->second] |= (1u << s);
+      }
+    }
+  }
+
+  DenseMap<const MachineInstr *, uint32_t> WaitSlotMask;
+  DenseMap<const MachineBasicBlock *, uint32_t> EntryWaitSlotMask;
   SmallPtrSet<const MachineInstr *, 16> ForceWaitAll;
   SmallPtrSet<const MachineInstr *, 16> ForceWaitDiscard;
   SmallPtrSet<const MachineBasicBlock *, 8> EntryWaitDiscard;
@@ -970,195 +1147,157 @@ static bool runValhallFinalize(MachineFunction &MF) {
         }
       }
 
-      auto DIt = ConsumerDeps.find(&MI);
-      if (DIt != ConsumerDeps.end()) {
-        for (const MachineInstr *Prod : DIt->second) {
-          auto PS = AssignedSlot.find(Prod);
-          if (PS == AssignedSlot.end() || PS->second >= 3) continue;
-          if (It != MBB.begin()) {
-            WaitProds[&*std::prev(It)].push_back(Prod);
+      auto WIt = ConsumerSlotWaitMask.find(&MI);
+      if (WIt != ConsumerSlotWaitMask.end() && WIt->second != 0) {
+        uint32_t mask = WIt->second;
+        if (It != MBB.begin()) {
+          WaitSlotMask[&*std::prev(It)] |= mask;
+        } else {
+          // Check whether all predecessors can hoist the wait onto Pred->back().
+          bool canHoist = !MBB.pred_empty();
+          for (const MachineBasicBlock *Pred : MBB.predecessors()) {
+            if (Pred->empty() || Pred->succ_size() > 1) {
+              canHoist = false;
+              break;
+            }
+            const MachineInstr &Back = Pred->back();
+            StringRef BackOp = TII.getOpcodeName(Back.getOpcode());
+            if (hasAnyFlowMod(Back) || BackOp.startswith("ATEST") || BackOp == "BARRIER" ||
+                isBlendOp(BackOp) || Back.isTerminator()) {
+              canHoist = false;
+              break;
+            }
+          }
+          if (canHoist) {
+            for (MachineBasicBlock *Pred : MBB.predecessors()) {
+              WaitSlotMask[&Pred->back()] |= mask;
+            }
           } else {
-            // Check whether all predecessors can hoist the wait onto Pred->back().
-            bool canHoist = !MBB.pred_empty();
-            for (const MachineBasicBlock *Pred : MBB.predecessors()) {
-              if (Pred->empty() || Pred->succ_size() > 1) {
-                canHoist = false;
-                break;
-              }
-              const MachineInstr &Back = Pred->back();
-              StringRef BackOp = TII.getOpcodeName(Back.getOpcode());
-              if (hasAnyFlowMod(Back) || BackOp.startswith("ATEST") || BackOp == "BARRIER" ||
-                  isBlendOp(BackOp) || Back.isTerminator()) {
-                canHoist = false;
-                break;
-              }
-            }
-            if (canHoist) {
-              for (MachineBasicBlock *Pred : MBB.predecessors()) {
-                WaitProds[&Pred->back()].push_back(Prod);
-              }
-            } else {
-              EntryWaitProds[&MBB].push_back(Prod);
-            }
+            EntryWaitSlotMask[&MBB] |= mask;
           }
         }
       }
     }
   }
 
-  // 6. removeDeadWaits: exact per-producer forward dataflow tracking in-flight ops.
-  auto drainMask = [&](SmallPtrSetImpl<const MachineInstr *> &InFlight, uint32_t mask) {
-    if (mask == 0) return;
-    if (mask == 0xFFFFFFFFu) {
-      InFlight.clear();
-      return;
-    }
-    SmallVector<const MachineInstr *, 8> toErase;
-    for (const MachineInstr *P : InFlight) {
-      auto PS = AssignedSlot.find(P);
-      if (PS != AssignedSlot.end() && PS->second < 3 && (mask & (1u << PS->second))) {
-        toErase.push_back(P);
-      }
-    }
-    for (const MachineInstr *P : toErase) InFlight.erase(P);
-  };
-
-  DenseMap<const MachineBasicBlock *, SmallPtrSet<const MachineInstr *, 16>> LiveInProds;
-  DenseMap<const MachineBasicBlock *, SmallPtrSet<const MachineInstr *, 16>> LiveOutProds;
+  // 6. removeDeadWaits: forward dataflow tracking in-flight slots 0..2 (+ non-blend bit 3).
+  DenseMap<const MachineBasicBlock *, uint32_t> LiveInSlots;
+  DenseMap<const MachineBasicBlock *, uint32_t> LiveOutSlots;
   bool dfChanged = true;
   while (dfChanged) {
     dfChanged = false;
     for (MachineBasicBlock &MBB : MF) {
-      SmallPtrSet<const MachineInstr *, 16> inFlight;
+      uint32_t inFlight = 0;
       for (const MachineBasicBlock *Pred : MBB.predecessors()) {
-        for (const MachineInstr *P : LiveOutProds[Pred]) inFlight.insert(P);
+        inFlight |= LiveOutSlots[Pred];
       }
-      LiveInProds[&MBB] = inFlight;
-      auto EWIt = EntryWaitProds.find(&MBB);
-      if (EWIt != EntryWaitProds.end()) {
-        uint32_t eff = 0;
-        for (const MachineInstr *Prod : EWIt->second) {
-          if (inFlight.count(Prod)) {
-            eff |= (1u << AssignedSlot[Prod]);
-          }
-        }
-        drainMask(inFlight, eff);
+      LiveInSlots[&MBB] = inFlight;
+      if (!MBB.empty() &&
+          StringRef(TII.getOpcodeName(MBB.front().getOpcode())).startswith("BLEND_FRAG_TERM_") &&
+          (inFlight & 0x8u)) {
+        inFlight = 0;
+      } else if (EntryWaitDiscard.count(&MBB)) {
+        inFlight = 0;
+      }
+      auto EWIt = EntryWaitSlotMask.find(&MBB);
+      if (EWIt != EntryWaitSlotMask.end()) {
+        uint32_t eff = EWIt->second & (inFlight & 0x7u);
+        inFlight &= ~eff;
+        if ((inFlight & 0x7u) == 0) inFlight = 0;
       }
       for (const MachineInstr &MI : MBB) {
         StringRef Op = TII.getOpcodeName(MI.getOpcode());
         if (Op == "BARRIER") {
-          inFlight.clear();
+          inFlight = 0;
         } else if (Op.startswith("ATEST")) {
           auto Nxt = std::next(MI.getIterator());
           if (Nxt != MBB.end() &&
               StringRef(TII.getOpcodeName(Nxt->getOpcode())).startswith("BLEND_FRAG_TERM_")) {
-            inFlight.clear();
+            inFlight = 0;
           } else {
-            drainMask(inFlight, 1u);
+            inFlight &= ~1u;
+            if ((inFlight & 0x7u) == 0) inFlight = 0;
           }
         }
         auto SIt = AssignedSlot.find(&MI);
         if (SIt != AssignedSlot.end() && SIt->second < 3) {
-          inFlight.insert(&MI);
+          inFlight |= (1u << SIt->second);
+          if (!Op.startswith("BLEND_FRAG_TERM_")) inFlight |= 0x8u;
         }
-        if (ForceWaitAll.count(&MI)) {
-          inFlight.clear();
+        if (ForceWaitAll.count(&MI) || ForceWaitDiscard.count(&MI)) {
+          inFlight = 0;
         } else {
-          auto WIt = WaitProds.find(&MI);
-          if (WIt != WaitProds.end()) {
-            uint32_t eff = 0;
-            for (const MachineInstr *Prod : WIt->second) {
-              if (inFlight.count(Prod)) {
-                eff |= (1u << AssignedSlot[Prod]);
-              }
-            }
-            drainMask(inFlight, eff);
+          auto WIt = WaitSlotMask.find(&MI);
+          if (WIt != WaitSlotMask.end()) {
+            uint32_t eff = WIt->second & (inFlight & 0x7u);
+            inFlight &= ~eff;
+            if ((inFlight & 0x7u) == 0) inFlight = 0;
           }
         }
       }
-      auto &PrevOut = LiveOutProds[&MBB];
-      bool changed = (inFlight.size() != PrevOut.size());
-      if (!changed) {
-        for (const MachineInstr *P : inFlight) {
-          if (!PrevOut.count(P)) { changed = true; break; }
-        }
-      }
-      if (changed) {
-        PrevOut = std::move(inFlight);
+      if (LiveOutSlots[&MBB] != inFlight) {
+        LiveOutSlots[&MBB] = inFlight;
         dfChanged = true;
       }
     }
   }
 
   for (MachineBasicBlock &MBB : MF) {
-    SmallPtrSet<const MachineInstr *, 16> inFlight = LiveInProds[&MBB];
-    bool hasNonBlendInFlight = false;
-    for (const MachineInstr *P : inFlight) {
-      if (!StringRef(TII.getOpcodeName(P->getOpcode())).startswith("BLEND_FRAG_TERM_")) {
-        hasNonBlendInFlight = true;
-        break;
-      }
-    }
+    uint32_t inFlight = LiveInSlots[&MBB];
     if (!MBB.empty() &&
         StringRef(TII.getOpcodeName(MBB.front().getOpcode())).startswith("BLEND_FRAG_TERM_") &&
-        hasNonBlendInFlight && nopOpc) {
+        (inFlight & 0x8u) && nopOpc) {
       BuildMI(MBB, MBB.begin(), DL, TII.get(nopOpc))
           .addImm(packMods64(MOD_WAIT_ALL));
-      inFlight.clear();
+      inFlight = 0;
     } else if (EntryWaitDiscard.count(&MBB) && nopOpc) {
       BuildMI(MBB, MBB.begin(), DL, TII.get(nopOpc))
           .addImm(packMods64(MOD_WAIT_DISCARD));
-      inFlight.clear();
+      inFlight = 0;
     }
-    auto EWIt = EntryWaitProds.find(&MBB);
-    if (EWIt != EntryWaitProds.end()) {
-      uint32_t eff = 0;
-      for (const MachineInstr *Prod : EWIt->second) {
-        if (inFlight.count(Prod)) {
-          eff |= (1u << AssignedSlot[Prod]);
-        }
-      }
+    auto EWIt = EntryWaitSlotMask.find(&MBB);
+    if (EWIt != EntryWaitSlotMask.end()) {
+      uint32_t eff = EWIt->second & (inFlight & 0x7u);
       if (eff != 0 && nopOpc) {
         BuildMI(MBB, MBB.begin(), DL, TII.get(nopOpc))
             .addImm(packMods64(waitMaskToMod(eff)));
-        drainMask(inFlight, eff);
+        inFlight &= ~eff;
+        if ((inFlight & 0x7u) == 0) inFlight = 0;
       }
     }
     for (MachineInstr &MI : MBB) {
       StringRef Op = TII.getOpcodeName(MI.getOpcode());
       if (Op == "BARRIER") {
-        inFlight.clear();
+        inFlight = 0;
       } else if (Op.startswith("ATEST")) {
         auto Nxt = std::next(MI.getIterator());
         if (Nxt != MBB.end() &&
             StringRef(TII.getOpcodeName(Nxt->getOpcode())).startswith("BLEND_FRAG_TERM_")) {
-          inFlight.clear();
+          inFlight = 0;
         } else {
-          drainMask(inFlight, 1u);
+          inFlight &= ~1u;
+          if ((inFlight & 0x7u) == 0) inFlight = 0;
         }
       }
       auto SIt = AssignedSlot.find(&MI);
       if (SIt != AssignedSlot.end() && SIt->second < 3) {
-        inFlight.insert(&MI);
+        inFlight |= (1u << SIt->second);
+        if (!Op.startswith("BLEND_FRAG_TERM_")) inFlight |= 0x8u;
       }
       if (ForceWaitAll.count(&MI)) {
         setWaitMod(MI, MOD_WAIT_ALL);
-        inFlight.clear();
+        inFlight = 0;
       } else if (ForceWaitDiscard.count(&MI)) {
         setWaitMod(MI, MOD_WAIT_DISCARD);
-        inFlight.clear();
+        inFlight = 0;
       } else if (!Op.startswith("ATEST") && Op != "BARRIER") {
-        auto WIt = WaitProds.find(&MI);
-        if (WIt != WaitProds.end()) {
-          uint32_t eff = 0;
-          for (const MachineInstr *Prod : WIt->second) {
-            if (inFlight.count(Prod)) {
-              eff |= (1u << AssignedSlot[Prod]);
-            }
-          }
+        auto WIt = WaitSlotMask.find(&MI);
+        if (WIt != WaitSlotMask.end()) {
+          uint32_t eff = WIt->second & (inFlight & 0x7u);
           if (eff != 0) {
             setWaitMod(MI, waitMaskToMod(eff));
-            drainMask(inFlight, eff);
+            inFlight &= ~eff;
+            if ((inFlight & 0x7u) == 0) inFlight = 0;
           }
         }
       }
@@ -1181,28 +1320,51 @@ static bool runValhallFinalize(MachineFunction &MF) {
     if (isFragmentShader) break;
   }
   if (isFragmentShader && !MF.empty() && !MF.front().empty()) {
-    bool hasNonEntryCrossLane = false;
-    SmallVector<MachineInstr *, 8> EntryCrossLane;
+    // Per libGLES_mali.so ValhallFinalize Step 7 (0x01e70bf4..0x01e7121c):
+    // 1. Collect per-BB cross-lane instructions (DFDX/DFDY/TEX_GRADIENT/TEX with LOD_COMPUTED).
+    DenseMap<const MachineBasicBlock *, SmallVector<MachineInstr *, 8>> BBCrossLane;
+    DenseMap<const MachineBasicBlock *, bool> HelpersNeeded;
+    DenseMap<const MachineBasicBlock *, bool> HelpersLiveOut;
+    bool anyCrossLaneInMF = false;
 
     for (MachineBasicBlock &MBB : MF) {
-      bool isEntry = (&MBB == &MF.front());
+      auto &CLs = BBCrossLane[&MBB];
       for (MachineInstr &MI : MBB) {
         StringRef Op = TII.getOpcodeName(MI.getOpcode());
         if (Op.startswith("DFDX") || Op.startswith("DFDY") ||
             Op.startswith("TEX_GRADIENT_")) {
-          if (!isEntry) hasNonEntryCrossLane = true;
-          else EntryCrossLane.push_back(&MI);
-        } else if (Op.startswith("TEX_")) {
-          if (hasMod(MI, MOD_TEX_LOD_COMPUTED)) {
-            if (!isEntry) hasNonEntryCrossLane = true;
-            else EntryCrossLane.push_back(&MI);
+          CLs.push_back(&MI);
+        } else if (Op.startswith("TEX_") && hasMod(MI, MOD_TEX_LOD_COMPUTED)) {
+          CLs.push_back(&MI);
+        }
+      }
+      if (!CLs.empty()) {
+        HelpersNeeded[&MBB] = true;
+        anyCrossLaneInMF = true;
+      }
+    }
+
+    // 2. Backward CFG reachability: HelpersNeeded[B] iff B or any successor can reach a cross-lane op.
+    bool clChanged = true;
+    while (clChanged) {
+      clChanged = false;
+      for (const MachineBasicBlock &MBB : MF) {
+        bool liveOut = false;
+        for (const MachineBasicBlock *Succ : MBB.successors()) {
+          if (HelpersNeeded.lookup(Succ)) {
+            liveOut = true;
+            break;
+          }
+        }
+        if (liveOut) {
+          HelpersLiveOut[&MBB] = true;
+          if (!HelpersNeeded.lookup(&MBB)) {
+            HelpersNeeded[&MBB] = true;
+            clChanged = true;
           }
         }
       }
     }
-
-    MachineBasicBlock &EntryBB = MF.front();
-    MachineInstr *LastCrossLane = EntryCrossLane.empty() ? nullptr : EntryCrossLane.back();
 
     auto isChangeableTex = [&](const MachineInstr &MI) -> bool {
       StringRef Op = TII.getOpcodeName(MI.getOpcode());
@@ -1210,106 +1372,13 @@ static bool runValhallFinalize(MachineFunction &MF) {
              hasMod(MI, MOD_TEX_SKIP);
     };
 
-    if (!hasNonEntryCrossLane) {
-      if (!LastCrossLane) {
-        if (!hasAnyFlowMod(EntryBB.front())) {
-          setFlowMod(EntryBB.front(), MOD_FLOW_SKIP);
-        }
-      } else if (isChangeableTex(*LastCrossLane)) {
-        // Assign ordinal positions in EntryBB so we can bound the backward walk:
-        // a trailing changeable TEX can only be converted to FORCE_DELTA (74) if
-        // it occurs strictly AFTER the last coordinate def of all later converted
-        // TEX ops (once MOD_FLOW_SKIP terminates helper lanes, no new coordinates
-        // for FORCE_DELTA can be computed).
-        DenseMap<const MachineInstr *, uint32_t> EntryOrd;
-        uint32_t ord = 0;
-        for (const MachineInstr &MI : EntryBB) EntryOrd[&MI] = ord++;
-
-        auto findLastCoordDef = [&](const MachineInstr *TexMI) -> MachineInstr * {
-          // Per ValhallFinalize (0x1e6ffa0-0x1e70120): only the first numCoordWords
-          // 32-bit coordinate words (1D=1, 2D/Cube 0x4f/0x148=2, 3D 0x149=3) participate
-          // in derivative computation; trailing array-layer words do not block FORCE_DELTA.
-          unsigned numCoordWords = 1;
-          if (hasMod(*TexMI, 0x149)) numCoordWords = 3;
-          else if (hasMod(*TexMI, 0x148) || hasMod(*TexMI, 0x4f)) numCoordWords = 2;
-          SmallVector<unsigned, 16> Units;
-          for (const MachineOperand &MO : TexMI->operands()) {
-            if (MO.isReg() && MO.isUse() && MO.getReg().isPhysical()) {
-              collectRegUnits(MO, TRI, Units);
-              // Each 32-bit $r word has 2 reg units ($h_lo, $h_hi).
-              unsigned maxUnits = numCoordWords * 2;
-              if (Units.size() > maxUnits) Units.resize(maxUnits);
-              break;
-            }
-          }
-          MachineInstr *Def = nullptr;
-          for (MachineInstr &MI : EntryBB) {
-            if (&MI == TexMI) break;
-            SmallVector<unsigned, 8> Defs;
-            for (const MachineOperand &MO : MI.operands()) {
-              if (MO.isReg() && MO.isDef() && MO.getReg().isPhysical()) {
-                collectRegUnits(MO, TRI, Defs);
-              }
-            }
-            if (hasOverlap(Defs, Units)) Def = &MI;
-          }
-          return Def;
-        };
-
-        size_t firstConvIdx = EntryCrossLane.size() - 1;
-        MachineInstr *CutDef = findLastCoordDef(EntryCrossLane[firstConvIdx]);
-        while (firstConvIdx > 0 && isChangeableTex(*EntryCrossLane[firstConvIdx - 1])) {
-          MachineInstr *Cand = EntryCrossLane[firstConvIdx - 1];
-          if (CutDef && EntryOrd[Cand] <= EntryOrd[CutDef]) break;
-          MachineInstr *CandDef = findLastCoordDef(Cand);
-          if (CandDef && (!CutDef || EntryOrd[CandDef] > EntryOrd[CutDef])) {
-            CutDef = CandDef;
-          }
-          --firstConvIdx;
-        }
-        MachineInstr *EarliestConv = EntryCrossLane[firstConvIdx];
-        MachineInstr *PrevCrossLane =
-            (firstConvIdx > 0) ? EntryCrossLane[firstConvIdx - 1] : nullptr;
-        if (PrevCrossLane && CutDef && EntryOrd[CutDef] <= EntryOrd[PrevCrossLane]) {
-          CutDef = nullptr;
-        }
-
-        for (size_t ci = firstConvIdx; ci < EntryCrossLane.size(); ++ci) {
-          replaceMod(*EntryCrossLane[ci], MOD_TEX_LOD_COMPUTED,
-                     MOD_TEX_LOD_COMPUTED_FORCE_DELTA);
-        }
-        if (CutDef && !hasAnyFlowMod(*CutDef)) {
-          setFlowMod(*CutDef, MOD_FLOW_SKIP);
-        } else if (!hasAnyFlowMod(*EarliestConv)) {
-          setFlowMod(*EarliestConv, MOD_FLOW_SKIP);
-        }
-        LastCrossLane = EarliestConv;
-      } else {
-        if (!hasAnyFlowMod(*LastCrossLane)) {
-          setFlowMod(*LastCrossLane, MOD_FLOW_SKIP);
-        } else {
-          auto It = std::next(LastCrossLane->getIterator());
-          while (It != EntryBB.end() && hasAnyFlowMod(*It)) {
-            ++It;
-          }
-          if (It != EntryBB.end()) {
-            setFlowMod(*It, MOD_FLOW_SKIP);
-          }
-        }
+    if (!anyCrossLaneInMF) {
+      MachineBasicBlock &EntryBB = MF.front();
+      if (!hasAnyFlowMod(EntryBB.front())) {
+        setFlowMod(EntryBB.front(), MOD_FLOW_SKIP);
       }
-
-      // Per ValhallFinalize (0x1e6bc10 lines 3901-3908): after the last cross-lane
-      // op, ATEST (base op 8) and DISCARD (base op 0x28) call setFlow(MI, MOD_FLOW_SKIP).
-      // Since ATEST already carries a wait mod (WAIT0 / WAIT_ALL), setFlow places
-      // MOD_FLOW_SKIP on std::next(MI); DISCARD gets MOD_FLOW_SKIP directly if it
-      // does not already carry a flow/wait mod (e.g. WAIT_DISCARD before ATEST).
       for (MachineBasicBlock &MBB : MF) {
-        bool pastCrossLane = (&MBB != &EntryBB) || (LastCrossLane == nullptr);
         for (auto It = MBB.begin(), End = MBB.end(); It != End; ++It) {
-          if (!pastCrossLane) {
-            if (&*It == LastCrossLane) pastCrossLane = true;
-            continue;
-          }
           StringRef Op = TII.getOpcodeName(It->getOpcode());
           if (Op.startswith("ATEST")) {
             auto NextIt = std::next(It);
@@ -1320,6 +1389,189 @@ static bool runValhallFinalize(MachineFunction &MF) {
             if (!hasAnyFlowMod(*It)) {
               setFlowMod(*It, MOD_FLOW_SKIP);
             }
+          }
+        }
+      }
+    } else {
+      // Compute dominators over MF (standard iterative dataflow) to implement
+      // ValhallFinalize's exit-dominance check (0x01e6fd20..0x01e6fd64):
+      // IsChangeableToComputedForceDelta (FORCE_DELTA) is only allowed when MBB
+      // dominates every exit block (ExitBB.succ_empty()).
+      SmallVector<const MachineBasicBlock *, 32> AllBBs;
+      DenseMap<const MachineBasicBlock *, unsigned> BBToIdx;
+      for (const MachineBasicBlock &B : MF) {
+        BBToIdx[&B] = static_cast<unsigned>(AllBBs.size());
+        AllBBs.push_back(&B);
+      }
+      unsigned numBBs = static_cast<unsigned>(AllBBs.size());
+      std::vector<BitVector> Dom(numBBs, BitVector(numBBs, true));
+      if (numBBs > 0) {
+        Dom[0].reset();
+        Dom[0].set(0);
+        bool domChanged = true;
+        while (domChanged) {
+          domChanged = false;
+          for (unsigned i = 1; i < numBBs; ++i) {
+            const MachineBasicBlock *B = AllBBs[i];
+            BitVector NewDom(numBBs, true);
+            bool hasPred = false;
+            for (const MachineBasicBlock *P : B->predecessors()) {
+              auto It = BBToIdx.find(P);
+              if (It != BBToIdx.end()) {
+                NewDom &= Dom[It->second];
+                hasPred = true;
+              }
+            }
+            if (!hasPred) NewDom.reset();
+            NewDom.set(i);
+            if (NewDom != Dom[i]) {
+              Dom[i] = std::move(NewDom);
+              domChanged = true;
+            }
+          }
+        }
+      }
+      SmallVector<unsigned, 4> ExitIdxs;
+      for (unsigned i = 0; i < numBBs; ++i) {
+        if (AllBBs[i]->succ_empty()) ExitIdxs.push_back(i);
+      }
+      auto dominatesAllExits = [&](const MachineBasicBlock *B) -> bool {
+        unsigned bi = BBToIdx.lookup(B);
+        for (unsigned ei : ExitIdxs) {
+          if (!Dom[ei].test(bi)) return false;
+        }
+        return true;
+      };
+
+      for (MachineBasicBlock &MBB : MF) {
+        if (MBB.empty()) continue;
+        // If helper lanes are still needed in some successor, do not terminate them in MBB.
+        if (HelpersLiveOut.lookup(&MBB)) continue;
+
+        auto &CLs = BBCrossLane[&MBB];
+        MachineInstr *LastCrossLane = CLs.empty() ? nullptr : CLs.back();
+        if (LastCrossLane) {
+          if (dominatesAllExits(&MBB) && isChangeableTex(*LastCrossLane)) {
+            DenseMap<const MachineInstr *, uint32_t> BBOrd;
+            uint32_t ord = 0;
+            for (const MachineInstr &MI : MBB) BBOrd[&MI] = ord++;
+
+            auto findLastCoordDef = [&](const MachineInstr *TexMI) -> MachineInstr * {
+              // Per ValhallFinalize (0x1e6ffa0-0x1e70120): only the first numCoordWords
+              // 32-bit coordinate words (1D=1, 2D/Cube 0x4f/0x148=2, 3D 0x149=3) participate
+              // in derivative computation; trailing array-layer words do not block FORCE_DELTA.
+              unsigned numCoordWords = 1;
+              if (hasMod(*TexMI, 0x149)) numCoordWords = 3;
+              else if (hasMod(*TexMI, 0x148) || hasMod(*TexMI, 0x4f)) numCoordWords = 2;
+              SmallVector<unsigned, 16> Units;
+              for (const MachineOperand &MO : TexMI->operands()) {
+                if (MO.isReg() && MO.isUse() && MO.getReg().isPhysical()) {
+                  collectRegUnits(MO, TRI, Units);
+                  unsigned maxUnits = numCoordWords * 2;
+                  if (Units.size() > maxUnits) Units.resize(maxUnits);
+                  break;
+                }
+              }
+              MachineInstr *Def = nullptr;
+              for (MachineInstr &MI : MBB) {
+                if (&MI == TexMI) break;
+                SmallVector<unsigned, 8> Defs;
+                for (const MachineOperand &MO : MI.operands()) {
+                  if (MO.isReg() && MO.isDef() && MO.getReg().isPhysical()) {
+                    collectRegUnits(MO, TRI, Defs);
+                  }
+                }
+                if (hasOverlap(Defs, Units)) Def = &MI;
+              }
+              return Def;
+            };
+
+            size_t firstConvIdx = CLs.size() - 1;
+            MachineInstr *CutDef = findLastCoordDef(CLs[firstConvIdx]);
+            while (firstConvIdx > 0 && isChangeableTex(*CLs[firstConvIdx - 1])) {
+              MachineInstr *Cand = CLs[firstConvIdx - 1];
+              if (CutDef && BBOrd[Cand] <= BBOrd[CutDef]) break;
+              MachineInstr *CandDef = findLastCoordDef(Cand);
+              if (CandDef && (!CutDef || BBOrd[CandDef] > BBOrd[CutDef])) {
+                CutDef = CandDef;
+              }
+              --firstConvIdx;
+            }
+            MachineInstr *EarliestConv = CLs[firstConvIdx];
+            MachineInstr *PrevCrossLane =
+                (firstConvIdx > 0) ? CLs[firstConvIdx - 1] : nullptr;
+            if (PrevCrossLane && CutDef && BBOrd[CutDef] <= BBOrd[PrevCrossLane]) {
+              CutDef = nullptr;
+            }
+
+            for (size_t ci = firstConvIdx; ci < CLs.size(); ++ci) {
+              replaceMod(*CLs[ci], MOD_TEX_LOD_COMPUTED,
+                         MOD_TEX_LOD_COMPUTED_FORCE_DELTA);
+            }
+            if (CutDef && !hasAnyFlowMod(*CutDef)) {
+              setFlowMod(*CutDef, MOD_FLOW_SKIP);
+            } else if (!hasAnyFlowMod(*EarliestConv)) {
+              setFlowMod(*EarliestConv, MOD_FLOW_SKIP);
+            }
+            LastCrossLane = EarliestConv;
+          } else {
+            if (!hasAnyFlowMod(*LastCrossLane)) {
+              setFlowMod(*LastCrossLane, MOD_FLOW_SKIP);
+            } else {
+              auto It = std::next(LastCrossLane->getIterator());
+              while (It != MBB.end() && hasAnyFlowMod(*It)) {
+                ++It;
+              }
+              if (It != MBB.end()) {
+                setFlowMod(*It, MOD_FLOW_SKIP);
+              }
+            }
+          }
+          // Per 0x1e70f38: ATEST/DISCARD_* after LastCrossLane in MBB gets MOD_FLOW_SKIP.
+          bool pastCrossLane = false;
+          for (auto It = MBB.begin(), End = MBB.end(); It != End; ++It) {
+            if (!pastCrossLane) {
+              if (&*It == LastCrossLane) pastCrossLane = true;
+              continue;
+            }
+            StringRef Op = TII.getOpcodeName(It->getOpcode());
+            if (Op.startswith("ATEST")) {
+              auto NextIt = std::next(It);
+              if (NextIt != End && !hasAnyFlowMod(*NextIt)) {
+                setFlowMod(*NextIt, MOD_FLOW_SKIP);
+              }
+            } else if (Op.startswith("DISCARD_")) {
+              if (!hasAnyFlowMod(*It)) {
+                setFlowMod(*It, MOD_FLOW_SKIP);
+              }
+            }
+          }
+        } else {
+          // MBB has no cross-lane op and no successor needs helpers.
+          // Per 0x1e70f38: ATEST/DISCARD_* in MBB gets MOD_FLOW_SKIP.
+          for (auto It = MBB.begin(), End = MBB.end(); It != End; ++It) {
+            StringRef Op = TII.getOpcodeName(It->getOpcode());
+            if (Op.startswith("ATEST")) {
+              auto NextIt = std::next(It);
+              if (NextIt != End && !hasAnyFlowMod(*NextIt)) {
+                setFlowMod(*NextIt, MOD_FLOW_SKIP);
+              }
+            } else if (Op.startswith("DISCARD_")) {
+              if (!hasAnyFlowMod(*It)) {
+                setFlowMod(*It, MOD_FLOW_SKIP);
+              }
+            }
+          }
+          // Per 0x1e7121c: if any predecessor needed helpers, terminate at MBB.front().
+          bool predNeededHelpers = false;
+          for (const MachineBasicBlock *Pred : MBB.predecessors()) {
+            if (HelpersLiveOut.lookup(Pred)) {
+              predNeededHelpers = true;
+              break;
+            }
+          }
+          if (predNeededHelpers && !hasAnyFlowMod(MBB.front())) {
+            setFlowMod(MBB.front(), MOD_FLOW_SKIP);
           }
         }
       }
