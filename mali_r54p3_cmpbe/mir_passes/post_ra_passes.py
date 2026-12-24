@@ -5408,9 +5408,15 @@ def run_valhall_finalize(mir_text: str, *, bundled: bool = True) -> tuple[str, b
         verify = os.environ.get("PYCMPBE_PYLLVM_VERIFY", "1") != "0"
         mf_out = run_valhall_finalize_llvm15(mf, verify=verify)
         widened_use_ops: set[int] = set()
+        orig_def_regs_by_mi: dict[int, list[tuple[str, bool]]] = {}
+        orig_use_regs_by_mi: dict[int, list[tuple[str, bool]]] = {}
+        orig_opc_by_mi: dict[int, str] = {}
         for bb in mf_out.blocks:
             for mi in bb.instrs:
                 orig_use_regs = [u.text for u in mi.uses]
+                orig_def_regs_by_mi[id(mi)] = [(d.text, d.is_dead) for d in mi.defs]
+                orig_use_regs_by_mi[id(mi)] = [(u.text, u.is_undef) for u in mi.uses]
+                orig_opc_by_mi[id(mi)] = mi.opcode
                 if mi.opcode == "MOV_IMM_HX_v2i16" and mi.defs and mi.defs[0].text.startswith("$h"):
                     hidx = int(mi.defs[0].text[2:])
                     mi.opcode = "MOV_IMM_i32"
@@ -5792,21 +5798,31 @@ def run_valhall_finalize(mir_text: str, *, bundled: bool = True) -> tuple[str, b
                     for li in sbb.liveins:
                         rname = li.split(":")[0].strip()
                         live_h.update(_reg_h_range(rname))
+            _PARTIAL_WIDTH_MEM_OPS = frozenset({
+                "LD_PKA_i8", "LD_PKA_i24", "LOAD_i8", "LOAD_i24",
+                "LD_PKA_HXX_i8", "LOAD_HXX_i8",
+                "STORE_i8", "STORE_i24", "STORE_HXX_i8",
+                "FAU_STORE_i8", "FAU_STORE_i24", "FAU_STORE_HXX_i8",
+            })
             for mi in reversed(bb.instrs):
-                # Remove defs
-                for d in mi.defs:
-                    if not d.is_dead:
-                        live_h.difference_update(_reg_h_range(d.text))
+                orig_opc = orig_opc_by_mi.get(id(mi), mi.opcode)
+                # Per ValhallFinalize (libGLES_mali.so): remove pre-widening defs
+                # (skipping the 12 getSimpleVariant 9/17 partial-width i8/i24 ops),
+                # check widened uses against live_h, then add pre-widening uses.
+                if orig_opc not in _PARTIAL_WIDTH_MEM_OPS:
+                    for d_text, d_dead in orig_def_regs_by_mi.get(id(mi), []):
+                        if not d_dead:
+                            live_h.difference_update(_reg_h_range(d_text))
                 # Clear stale killed flag if any sub-unit of the widened register is still live
                 for u in mi.uses:
                     if id(u) in widened_use_ops and u.is_kill and not u.is_undef and u.text.startswith(("$r", "$d")):
                         units = _reg_h_range(u.text)
                         if units and (units & live_h):
                             u.is_kill = False
-                # Add uses
-                for u in mi.uses:
-                    if not u.is_undef:
-                        live_h.update(_reg_h_range(u.text))
+                # Add pre-widening uses
+                for u_text, u_undef in orig_use_regs_by_mi.get(id(mi), []):
+                    if not u_undef:
+                        live_h.update(_reg_h_range(u_text))
         after = format_mir(mf_out)
         return after, (after != mir_text)
 

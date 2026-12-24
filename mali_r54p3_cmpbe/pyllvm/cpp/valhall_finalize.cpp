@@ -329,8 +329,7 @@ static bool mayMemAlias(const MachineInstr &StoreMI, StringRef StoreOp,
     // Cross-BB propagation uses coarse 6-bit LocBitSet memory bits (0x81..0x86)
     // without AA, so cross-BB ST_CVT aliases LD_ATTR and ST_CVT.
     if (!crossBB) {
-      if (LoadOp.startswith("LD_ATTR_") || LoadOp.startswith("LOAD_") ||
-          LoadOp.startswith("ST_CVT_")) {
+      if (LoadOp.startswith("LD_ATTR_") || LoadOp.startswith("ST_CVT_")) {
         return false;
       }
     } else {
@@ -768,9 +767,12 @@ static bool runValhallFinalize(MachineFunction &MF) {
   DenseMap<const MachineBasicBlock *, std::pair<uint32_t, uint32_t>> BBPos;
   ValhallLiveRange::BBLayoutInfo Layout;
   Layout.BBPos = &BBPos;
-  uint32_t curPos = 16;
+  // Mirror LLVM 15 SlotIndexes::analyze: each MBB starts with a nullptr
+  // sentinel IndexListEntry occupying one SlotIndex::InstrDist (16).
+  uint32_t curPos = 0;
   for (MachineBasicBlock &MBB : MF) {
     uint32_t bbStart = curPos;
+    curPos += 16;
     for (MachineInstr &MI : MBB) {
       InstrPos[&MI] = curPos;
       PosToInstr[curPos] = &MI;
@@ -1595,8 +1597,22 @@ static bool runValhallFinalize(MachineFunction &MF) {
     LiveRegs.addLiveOuts(MBB);
     for (auto It = MBB.rbegin(), End = MBB.rend(); It != End; ++It) {
       MachineInstr &MI = *It;
-      LiveRegs.removeDefs(MI);
       StringRef Op = TII.getOpcodeName(MI.getOpcode());
+      // Per ValhallFinalize in libGLES_mali.so (0x1e73000+, getSimpleVariant 0x23d82f0):
+      // skip LiveRegs.removeDefs(MI) when getSimpleVariant(opc) is 9 or 17
+      // (the 12 partial-width i8/i24 memory opcodes: LD_PKA_i8/i24, LOAD_i8/i24,
+      // LD_PKA_HXX_i8, LOAD_HXX_i8, STORE_i8/i24, STORE_HXX_i8, FAU_STORE_i8/i24,
+      // FAU_STORE_HXX_i8) because they only write 8 or 24 bits of the 32-bit reg.
+      bool isPartialWidthMemOp =
+          (Op == "LD_PKA_i8" || Op == "LD_PKA_i24" ||
+           Op == "LOAD_i8" || Op == "LOAD_i24" ||
+           Op == "LD_PKA_HXX_i8" || Op == "LOAD_HXX_i8" ||
+           Op == "STORE_i8" || Op == "STORE_i24" || Op == "STORE_HXX_i8" ||
+           Op == "FAU_STORE_i8" || Op == "FAU_STORE_i24" ||
+           Op == "FAU_STORE_HXX_i8");
+      if (!isPartialWidthMemOp) {
+        LiveRegs.removeDefs(MI);
+      }
       bool skipKill = Op.startswith("JUMP");
       bool markImplicit = (Op == "CALL_NOSTACK_NORET_BLEND" || Op == "CALL_NOSTACK");
       if (!skipKill) {

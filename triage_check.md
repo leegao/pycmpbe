@@ -1,18 +1,14 @@
 # Early-Exit Divergence Triage (`sweep-200`, stop-at `all`)
 
-**Total:** 100 | **Runnable:** 100 | **Early-Exit Exact (`all`):** 39/100 (39.0%) | **Diffs:** 61 | **Errors:** 0 | **Elapsed:** 164.95s
-**Final-Stage Exact (`all`):** 39/100 (39.0%) | **Benign Pre-Final Shifts:** 0 | **Final-Stage Diffs:** 58
+**Total:** 100 | **Runnable:** 100 | **Early-Exit Exact (`all`):** 74/100 (74.0%) | **Diffs:** 26 | **Errors:** 0 | **Elapsed:** 162.11s
+**Final-Stage Exact (`all`):** 74/100 (74.0%) | **Benign Pre-Final Shifts:** 0 | **Final-Stage Diffs:** 23
 
 ## First-Divergence Clusters
 
 | Count | Final-Diff | Pass (occ) | Signature | Example Shaders |
 | ---: | ---: | :--- | :--- | :--- |
-| 4 | 4 | `PostMachineScheduler` (occ=1) | `operand-diff(LD_PKA_i32)` | `d338ddafb18151e6eb6d`, `d425b9ec2df4bf20a682`, `db67dc3b33a7b26113be` |
-| 4 | 4 | `ValhallFinalize` (occ=1) | `operand-diff(LD_PKA_i32)` | `d3e7ef59deb977ccbd6c`, `d7d2e24f9273a77896e2`, `dd3c9bd492514a475783` |
-| 3 | 3 | `ValhallFinalize` (occ=1) | `line-diff(ST_CVT_CO_i128 killed renama vs ST_CVT_CO_i128 killed renama)` | `d3fcab049d73374cf7b7`, `d81ecf3e1786a799c4e4`, `d90c47d76044d6c0a832` |
-| 2 | 2 | `PostMachineScheduler` (occ=1) | `op-mismatch(LD_VAR_IMM_W_XHXX_v4f32 vs LD_PKA_i128)` | `d38d2dc2f91acf4a2ad3`, `d5058f27b3bb62c5df80` |
+| 2 | 2 | `PostMachineScheduler` (occ=1) | `op-mismatch(nuw vs IMUL_XHX_u32)` | `d1c1ab8d7e2ee8e377dc`, `d78867edb6ef1a1bf31d` |
 | 2 | 2 | `PostMachineScheduler` (occ=1) | `operand-diff(nnan)` | `d7f24494f48c1e4672fd`, `ddd2441fa924d0a8ad3f` |
-| 2 | 2 | `ValhallFinalize` (occ=1) | `operand-diff(LD_ATTR_IMM_CO_v4f32)` | `d3b3de2cfce30e5a7eea`, `d5f5ba798b1c13ff4a58` |
 | 1 | 1 | `BranchFolderPass` (occ=1) | `line-diff(liveins: $d5, $p4, $d7, $p6, vs liveins: $d5, $p4, $d7, $p6,)` | `dcf460352fb36d09f137` |
 | 1 | 1 | `BranchFolderPass` (occ=1) | `line-diff(liveins: $d5, $p4, $d7, $p6, vs successors: %bb.23(0x8000000)` | `da706756bc1854f674c3` |
 | 1 | 1 | `BranchFolderPass` (occ=1) | `line-diff(liveins: $r19, $hp9, $h123,  vs liveins: $r19, $hp9, $h123, )` | `dbac90337112bccea125` |
@@ -22,36 +18,14 @@
 | 1 | 0 | `GVNPass` (occ=2) | `line-diff(br i1 %8, label %1940, label vs br i1 %8, label %1939, label)` | `d7d2b692f1100b1f5558` |
 | 1 | 0 | `IndVarSimplifyPass` (occ=1) | `line-diff(br i1 %10, label %957, label vs br i1 %10, label %953, label)` | `df11858037b5515813ea` |
 | 1 | 0 | `IndVarSimplifyPass` (occ=1) | `op-mismatch(call vs fmul)` | `d78314fe884a13099fd0` |
-| 1 | 1 | `PostMachineScheduler` (occ=1) | `line-diff(STORE_i32 renamable $r46, 0, vs STORE_i32 renamable $r61, 0,)` | `d5acb972ed425d0a1a15` |
-| 1 | 1 | `PostMachineScheduler` (occ=1) | `line-diff(renamable $q4 = LD_ATTR_IMM_ vs STORE_i32 $r37, 0, %stack.9,)` | `d125b0d0946c17e79339` |
-| 1 | 1 | `PostMachineScheduler` (occ=1) | `op-mismatch(LD_PKA_i64 vs LD_PKA_i128)` | `de5a8b338fe9239a998e` |
-| 1 | 1 | `PostMachineScheduler` (occ=1) | `op-mismatch(LD_PKA_i96 vs RSHIFT_AND_i32)` | `d78867edb6ef1a1bf31d` |
-| 1 | 1 | `PostMachineScheduler` (occ=1) | `op-mismatch(LD_VAR_IMM_W_XHXX_v2f32 vs LD_PKA_i32)` | `d18fb1bcfbaa324b2d53` |
-| 1 | 1 | `PostMachineScheduler` (occ=1) | `op-mismatch(LD_VAR_IMM_W_XHXX_v2f32 vs LD_PKA_i8)` | `d5c7076b7ba7f364d1ec` |
-| 1 | 1 | `PostMachineScheduler` (occ=1) | `op-mismatch(LD_VAR_IMM_W_XHXX_v3f32 vs MOV_IMM_i32)` | `df40b355a86137389825` |
-| 1 | 1 | `PostMachineScheduler` (occ=1) | `op-mismatch(LD_VAR_IMM_W_XHXX_v4f32 vs LD_PKA_i32)` | `d1c1ab8d7e2ee8e377dc` |
-| 1 | 1 | `PostMachineScheduler` (occ=1) | `op-mismatch(LD_VAR_SPECIAL_W_f32 vs LD_PKA_i32)` | `d356355266a545d06f86` |
-| 1 | 1 | `PostMachineScheduler` (occ=1) | `op-mismatch(LD_VAR_SPECIAL_W_f32 vs nnan)` | `d7cb057049e3c236bef3` |
+| 1 | 1 | `PostMachineScheduler` (occ=1) | `line-diff(renamable $r7 = FCMP_OR_f32  vs PSEUDO_STORE_i160 renamable )` | `df40b355a86137389825` |
 | 1 | 1 | `PostMachineScheduler` (occ=1) | `op-mismatch(LOAD_i32 vs nnan)` | `d52c8ad5025c1e8477a1` |
 | 1 | 1 | `PostMachineScheduler` (occ=1) | `op-mismatch(LSHIFT_i32 vs nnan)` | `d7b05c5b0805a28195a4` |
-| 1 | 1 | `PostMachineScheduler` (occ=1) | `op-mismatch(MOV_i32 vs nnan)` | `d99fb7cce6a94aba6531` |
-| 1 | 1 | `PostMachineScheduler` (occ=1) | `op-mismatch(RSHIFT_AND_i32 vs LD_PKA_i128)` | `d3b66d87e23643b24c3c` |
-| 1 | 1 | `PostMachineScheduler` (occ=1) | `op-mismatch(RSHIFT_AND_i32 vs LD_PKA_i96)` | `d114e15c6a32af13c654` |
 | 1 | 1 | `PostMachineScheduler` (occ=1) | `op-mismatch(nuw vs IMUL_HHH_v2u16)` | `d59ce6746a6e08360aa1` |
-| 1 | 1 | `PostMachineScheduler` (occ=1) | `operand-diff(LD_PKA_i96)` | `d2b3a318f5cc654dcd07` |
-| 1 | 1 | `PostMachineScheduler` (occ=1) | `operand-diff(LD_VAR_FLAT_IMM_W_f32)` | `ddf8f19c87b32a9e0f3d` |
-| 1 | 1 | `PostMachineScheduler` (occ=1) | `operand-diff(TEX_GRADIENT_CONV_i32_i64)` | `d2ed37df78b624549dd8` |
+| 1 | 1 | `PostMachineScheduler` (occ=1) | `operand-diff(LD_PKA_i32)` | `d338ddafb18151e6eb6d` |
 | 1 | 1 | `PostMachineScheduler` (occ=1) | `operand-diff(TEX_SINGLE_CONV_i128_i64)` | `ddb2a4a0037c271d1592` |
+| 1 | 1 | `PostMachineScheduler` (occ=1) | `operand-diff(nuw)` | `db67dc3b33a7b26113be` |
 | 1 | 1 | `ValhallDAGToDAGISel` (occ=1) | `ssa-id-shift(MOV_IMM_i32)` | `d3a8028f6ee6296bb24a` |
-| 1 | 1 | `ValhallFinalize` (occ=1) | `line-diff(STORE_i128 renamable $q6, 0, vs STORE_i128 renamable $q6, 0,)` | `dc598756df88c4ad60fd` |
-| 1 | 1 | `ValhallFinalize` (occ=1) | `line-diff(STORE_i32 renamable $r4, 0,  vs NOP 369665)` | `d0fb34a5c15f3160138c` |
-| 1 | 1 | `ValhallFinalize` (occ=1) | `operand-diff(LD_PKA_i96)` | `d9a46f3e22bdceb5268f` |
-| 1 | 1 | `ValhallFinalize` (occ=1) | `operand-diff(LEA_ATTR_IMM)` | `d98e1f47fa6b987da933` |
-| 1 | 1 | `ValhallFinalize` (occ=1) | `operand-diff(LOAD_i32)` | `d977c205ebb3d7ba7de3` |
-| 1 | 1 | `ValhallFinalize` (occ=1) | `operand-diff(MOV_i32)` | `d021cfe321515b685122` |
-| 1 | 1 | `ValhallFinalize` (occ=1) | `operand-diff(TEX_SINGLE_CONV_i32_i96)` | `ddc4261196fb6a2c5966` |
-| 1 | 1 | `ValhallFinalize` (occ=1) | `operand-diff(TEX_SINGLE_NOCONV_i32_i64)` | `d1295a471a5f54c6fd48` |
-| 1 | 1 | `ValhallFinalize` (occ=1) | `operand-diff(nnan)` | `d2557752eca9c972cf5e` |
 | 1 | 1 | `ValhallPostRAOptimizeNode` (occ=1) | `op-mismatch(SWZ_HH_v2i16 vs MKVEC_XHH_v2i16)` | `dcd9a2202cca3e5381f4` |
 | 1 | 1 | `ValhallSpillVectorizer` (occ=1) | `line-diff(STORE_i64 $d7, 0, %stack.14, vs STORE_i64 $d7, 0, %stack.15,)` | `df0bf5428ea35ca9ce18` |
 | 1 | 1 | `ValhallSpillVectorizer` (occ=1) | `line-diff(fi#2: dead vs fi#2: size=4, align=4, at lo)` | `dd6b215ad2f18720637a` |
@@ -62,8 +36,7 @@
 
 | Pass (occ) | First-Divergence Count | Final-Stage Diffs |
 | :--- | ---: | ---: |
-| `PostMachineScheduler` (occ=1) | 28 | 28 |
-| `ValhallFinalize` (occ=1) | 18 | 18 |
+| `PostMachineScheduler` (occ=1) | 11 | 11 |
 | `BranchFolderPass` (occ=1) | 6 | 6 |
 | `ValhallSpillVectorizer` (occ=1) | 4 | 4 |
 | `IndVarSimplifyPass` (occ=1) | 2 | 0 |
