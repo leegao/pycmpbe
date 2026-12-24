@@ -64,6 +64,52 @@ static constexpr unsigned kValhallSfuLatency = 2u;
 // Opcode classification helpers (matching InstructionDB::getMsgPassInstrInfo)
 // ---------------------------------------------------------------------------
 
+/// Returns true if `MI` has Valhall clause type 1 (64-bit integer ALU clause).
+/// Decoded directly from `ValhallInsts @ 0x300fd18` via `getClauseTy @ 0x23df110`
+/// in `libGLES_mali.so` (exactly 155 opcodes, all 64-bit int/bit/shift/shadd/seg).
+static bool isClauseTy1Instr(const MachineInstr &MI, const ValhallInstrInfo *VTII) {
+  const auto *m = VTII ? VTII->getOpcodeMeta(MI.getOpcode()) : nullptr;
+  if (!m || m->name.empty()) return false;
+  llvm::StringRef n(m->name);
+  if (!(n.endswith("_i64") || n.endswith("_s64") || n.endswith("_u64"))) return false;
+  static const char *const kPrefixes[] = {
+      "IADD_", "IMUL_", "ISUB_", "ARSHIFT_", "LROT_", "LSHIFT_",
+      "RROT_", "RSHIFT_", "SEG_ADD_", "SEG_SUB_", "SHADD_",
+      "NOT_", "AND_", "OR_", "XOR_",
+  };
+  for (const char *p : kPrefixes) {
+    if (n.startswith(p)) return true;
+  }
+  return false;
+}
+
+/// Mirrors `ValhallInstrInfo::avoidDelayingDiscardModOver` (`0x1efebc0`).
+/// Returns true for TEX / VAR_TEX instructions without explicit non-default
+/// LOD modifier (i.e., computed-LOD texture ops that cannot have discard-mod
+/// delayed past them without risking derivative corruption).
+static bool avoidDelayingDiscardModOver(const MachineInstr &MI,
+                                        const ValhallInstrInfo *VTII) {
+  const auto *m = VTII ? VTII->getOpcodeMeta(MI.getOpcode()) : nullptr;
+  if (!m || m->name.empty()) return false;
+  if (!(m->flags & PYLLVM_OPF_IS_MSG_PASS)) return false;
+  llvm::StringRef n(m->name);
+  if (n.startswith("ATEST") || n.startswith("BLEND_") || n.startswith("ZS_EMIT")) {
+    return false;
+  }
+  if (n.startswith("TEX_") || n.startswith("VAR_TEX")) {
+    // TEX/VAR_TEX with computed LOD (no explicit LOD_ZERO/EXPLICIT) returns true.
+    return !n.contains("_LOD_") && !n.contains("FETCH");
+  }
+  return false;
+}
+
+/// Operand-buffer flush state tracked per scheduling region (`+0x448` in
+/// `ValhallMachineSchedStrategy`, updated by `getOpdBuffFlushes @ 0x1f8c3b0`).
+struct OBFlushState {
+  uint32_t FlushFlags = 0;       // +0x448: bit 0 = flush before, bit 1 = flush after
+  uint32_t PrevWasClauseTy1 = 0; // +0x44c: 1 if previously scheduled MI had clauseTy == 1
+};
+
 static bool isBlendInstr(const MachineInstr &MI, const ValhallInstrInfo *VTII) {
   StringRef name = VTII->getOpcodeName(MI.getOpcode());
   return name.startswith("BLEND_FRAG");
@@ -465,6 +511,10 @@ public:
     DefCycleMap_.clear();
     CurrCycle_ = 0;
     RegionInstrCount_ = 0;
+    OBFlushState_ = {};
+    CrossLaneRemaining_ = 0;
+    AfterCrossLane_ = false;
+    SawPostCrossLaneNoWait_ = false;
     if (!StagingInited_) {
       StagingTracker_.init(VTRI_->getNumRegUnits());
       StagingInited_ = true;
@@ -532,6 +582,9 @@ public:
           }
         }
       }
+    }
+    for (uint8_t v : CrossLaneAncestors_) {
+      if (v) CrossLaneRemaining_++;
     }
 
     // 1. Count remaining uses per RegUnit across the region (deduped per MI).
@@ -612,14 +665,33 @@ public:
     IsTopNode = true;
     if (ReadyQ_.empty()) return nullptr;
 
+    static const bool DebugSched = (std::getenv("PYCMPBE_DEBUG_SCHED") != nullptr);
     size_t BestIdx = 0;
     for (size_t i = 1; i < ReadyQ_.size(); ++i) {
-      if (compareCandidates(ReadyQ_[BestIdx], ReadyQ_[i]) == 2) {
+      int r = compareCandidates(ReadyQ_[BestIdx], ReadyQ_[i]);
+      if (r == 2) {
         BestIdx = i;
       }
     }
 
     SUnit *Best = ReadyQ_[BestIdx];
+    if (DebugSched && ReadyQ_.size() > 1) {
+      fprintf(stderr, "[SCHED cyc=%u regCnt=%u] PICK SU(%u) %s (d=%u h=%u xlane=%u disc=%u) over:",
+              CurrCycle_, RegionInstrCount_, Best->NodeNum,
+              VTII_->getOpcodeName(Best->getInstr()->getOpcode()),
+              Best->getDepth(), Best->getHeight(),
+              (Best->NodeNum < CrossLaneAncestors_.size() ? (unsigned)CrossLaneAncestors_[Best->NodeNum] : 0u),
+              (Best->NodeNum < DiscardRank_.size() ? DiscardRank_[Best->NodeNum] : 999u));
+      for (size_t i = 0; i < ReadyQ_.size(); ++i) {
+        if (i == BestIdx) continue;
+        SUnit *O = ReadyQ_[i];
+        fprintf(stderr, " SU(%u:%s d=%u h=%u xl=%u)", O->NodeNum,
+                VTII_->getOpcodeName(O->getInstr()->getOpcode()),
+                O->getDepth(), O->getHeight(),
+                (O->NodeNum < CrossLaneAncestors_.size() ? (unsigned)CrossLaneAncestors_[O->NodeNum] : 0u));
+      }
+      fprintf(stderr, "\n");
+    }
     ReadyQ_.erase(ReadyQ_.begin() + BestIdx);
     return Best;
   }
@@ -655,6 +727,27 @@ public:
       }
     }
 
+    // 2b. Update OBFlushState via getOpdBuffFlushes (0x1f87f30 lines 392-396).
+    OBFlushState_ = computeOpdBuffFlushes(*MI, OBFlushState_, RegionInstrCount_);
+
+    // 2c. Update post-CrossLane discard-mod gating flags (+0x428/+0x429,
+    //     0x1f87f30 lines 492-536) BEFORE StagingTracker_.updateAfterSched().
+    if (AfterCrossLane_ && !SawPostCrossLaneNoWait_) {
+      if (!StagingTracker_.needsWaitBefore(*MI, VTRI_) ||
+          avoidDelayingDiscardModOver(*MI, VTII_)) {
+        SawPostCrossLaneNoWait_ = true;
+      }
+    }
+    if (!AfterCrossLane_) {
+      if (SU->NodeNum < CrossLaneAncestors_.size() &&
+          CrossLaneAncestors_[SU->NodeNum]) {
+        CrossLaneAncestors_[SU->NodeNum] = 0;
+        if (CrossLaneRemaining_ > 0 && --CrossLaneRemaining_ == 0) {
+          AfterCrossLane_ = true;
+        }
+      }
+    }
+
     // 3. Update StagingRegisterTracker.
     StagingTracker_.updateAfterSched(*MI, VTII_, VTRI_);
     RegionInstrCount_++;
@@ -682,6 +775,18 @@ private:
       uint32_t ra = DiscardRank_[A->NodeNum];
       uint32_t rb = DiscardRank_[B->NodeNum];
       if (ra != rb) return (ra < rb) ? 1 : 2;
+    }
+
+    // 1c. Post-CrossLane discard-mod window (+0x428 == 1 && +0x429 == 0,
+    //     0x1f87550 lines 211-243): prefer an instruction that neither needs
+    //     a staging wait nor triggers avoidDelayingDiscardModOver.
+    if (AfterCrossLane_ && !SawPostCrossLaneNoWait_) {
+      bool aOk = !avoidDelayingDiscardModOver(MIA, VTII_) &&
+                 !StagingTracker_.needsWaitBefore(MIA, VTRI_);
+      bool bBad = avoidDelayingDiscardModOver(MIB, VTII_) ||
+                  StagingTracker_.needsWaitBefore(MIB, VTRI_);
+      if (aOk && bBad) return 1;
+      if (!aOk && !bBad) return 2;
     }
 
     // 2. Depth > CurrCycle: if either candidate is not yet ready at CurrCycle,
@@ -745,20 +850,43 @@ private:
     return 0;
   }
 
+  /// Mirrors `llvm::Valhall::getOpdBuffFlushes` (`0x1f8c3b0`, dossier
+  /// `v198_getOpdBuffFlushes.md`). Returns the next `OBFlushState` whose
+  /// `FlushFlags` encodes bit 0 (flush before) and bit 1 (flush after).
+  OBFlushState computeOpdBuffFlushes(const MachineInstr &MI,
+                                     const OBFlushState &Prev,
+                                     unsigned RegionIdx) const {
+    bool isCT1 = isClauseTy1Instr(MI, VTII_);
+    uint32_t flags = isCT1 ? (Prev.PrevWasClauseTy1 ^ 1u) : 0u;
+
+    if (isMsgPassInstr(MI, VTII_)) {
+      const auto *m = VTII_ ? VTII_->getOpcodeMeta(MI.getOpcode()) : nullptr;
+      llvm::StringRef n = (m && !m->name.empty()) ? llvm::StringRef(m->name) : llvm::StringRef();
+      if (!n.startswith("ATEST")) {
+        if (isBlendInstr(MI, VTII_)) {
+          flags |= 2u;
+        } else {
+          flags = 1u;
+        }
+      }
+    }
+    if ((RegionIdx & 0xfu) == 0u) {
+      flags |= 1u;
+    }
+    if (MI.isBranch() || MI.isBarrier() || MI.isTerminator()) {
+      flags |= 2u;
+    }
+
+    OBFlushState Next;
+    Next.FlushFlags = flags | (Prev.FlushFlags >> 1);
+    Next.PrevWasClauseTy1 = isCT1 ? 1u : 0u;
+    return Next;
+  }
+
   /// Mirrors delayFlushes (0x1f8bdc0 + getOpdBuffFlushes 0x1f8c3b0).
   int delayFlushes(const MachineInstr &MIA, const MachineInstr &MIB) const {
-    auto flushMask = [&](const MachineInstr &MI) -> unsigned {
-      unsigned mask = 0;
-      if (isMsgPassInstr(MI, VTII_)) {
-        mask |= isBlendInstr(MI, VTII_) ? 2u : 1u;
-      }
-      if (MI.isBranch() || MI.isBarrier() || MI.isTerminator()) {
-        mask |= 2u;
-      }
-      return mask;
-    };
-    unsigned fa = flushMask(MIA);
-    unsigned fb = flushMask(MIB);
+    uint32_t fa = computeOpdBuffFlushes(MIA, OBFlushState_, RegionInstrCount_).FlushFlags;
+    uint32_t fb = computeOpdBuffFlushes(MIB, OBFlushState_, RegionInstrCount_).FlushFlags;
     if ((fa & 1u) != (fb & 1u)) return (fa & 1u) ? 2 : 1;
     if ((fa & 2u) != (fb & 2u)) return (fa & 2u) ? 2 : 1;
     return 0;
@@ -814,6 +942,10 @@ private:
   unsigned RegionInstrCount_ = 0;
   std::vector<uint32_t> DiscardRank_;
   std::vector<uint8_t> CrossLaneAncestors_;
+  OBFlushState OBFlushState_;
+  unsigned CrossLaneRemaining_ = 0;
+  bool AfterCrossLane_ = false;
+  bool SawPostCrossLaneNoWait_ = false;
 };
 
 // ---------------------------------------------------------------------------
