@@ -115,6 +115,8 @@ typedef struct PyLLVMInstr {
   uint32_t mem_alias_scope_id;  /* 0 if none, else !alias.scope !N (N+1 encoded) */
   uint32_t mem_noalias_id;      /* 0 if none, else !noalias !N (N+1 encoded) */
   uint32_t mi_flags;            /* llvm::MachineInstr::MIFlag bitmask */
+  uint32_t mem_size;            /* MMO access size in bytes (0 = unknown) */
+  int64_t  mem_offset;          /* MMO byte offset from base (e.g. %stack.N + K) */
 } PyLLVMInstr;
 
 typedef struct PyLLVMBlock {

@@ -576,6 +576,7 @@ public:
       : VTII_(VTII), VTRI_(VTRI) {}
 
   void setFirstRegionInBB(bool V) { IsFirstRegionInBB_ = V; }
+  void setEnableCrossLane(bool V) { EnableCrossLane_ = V; }
 
   void resetStagingForRegion() {
     if (!StagingInited_) {
@@ -643,10 +644,11 @@ public:
     ZsEmitTracker_.initialize(*DAG, VTII_);
 
     // 0b. CrossLaneAncestorsTracker (mirrors ValhallMachineSchedStrategy + 0x410,
-    //     libGLES_mali.so 0x1f85920): in fragment shaders, mark convergent /
-    //     implicit-derivative ops and all their Data-dep ancestors.
+    //     libGLES_mali.so 0x1f85920 / 0x1f89880): in fragment shaders, when
+    //     DAG+0xb50 (EnableCrossLane_) is set, mark convergent / implicit-derivative
+    //     ops and all their non-Weak/non-Cluster predecessor ancestors.
     CrossLaneAncestors_.assign(N, 0);
-    if (isFragmentMF(DAG->MF, VTII_)) {
+    if (EnableCrossLane_ && isFragmentMF(DAG->MF, VTII_)) {
       SmallVector<SUnit *, 32> worklist;
       for (SUnit &SU : DAG->SUnits) {
         if (SU.isBoundaryNode() || !SU.getInstr() || SU.NodeNum >= N) continue;
@@ -660,7 +662,7 @@ public:
       while (!worklist.empty()) {
         SUnit *cur = worklist.pop_back_val();
         for (const SDep &P : cur->Preds) {
-          if (P.getKind() != SDep::Data) continue;
+          if (P.isWeak() || P.isCluster()) continue;
           SUnit *psu = P.getSUnit();
           if (!psu || psu->isBoundaryNode() || psu->NodeNum >= N) continue;
           if (!CrossLaneAncestors_[psu->NodeNum]) {
@@ -714,10 +716,24 @@ public:
             : kValhallMsgLatency;
         unsigned sfuLat = succInAtest ? 1u : kValhallSfuLatency;
 
-        if (miIsMsgPass &&
-            (K == SDep::Data || K == SDep::Anti || K == SDep::Output) &&
-            SuccDep.getReg() != 0) {
-          Register DepReg(SuccDep.getReg());
+        // Mirror libGLES_mali.so 0x1f86cec..0x1f86e18:
+        // - SDep::Anti on $hiddenreg (reg #4) -> msgLat (never staging GPRs)
+        // - SDep::Output on $hiddenreg (reg #4) -> msgLat
+        // - SDep::Data / SDep::Output on staging def GPR -> msgLat
+        const MCRegister HiddenReg = VTRI_->lookupPhysReg("hiddenreg");
+        Register DepReg(SuccDep.getReg());
+        const bool isHiddenDep = HiddenReg.isValid() && DepReg == Register(HiddenReg);
+        if (K == SDep::Anti) {
+          if (isHiddenDep && NewLat < msgLat) {
+            NewLat = msgLat;
+          }
+        } else if (K == SDep::Output && isHiddenDep) {
+          if (NewLat < msgLat) {
+            NewLat = msgLat;
+          }
+        } else if (miIsMsgPass &&
+                   (K == SDep::Data || K == SDep::Output) &&
+                   SuccDep.getReg() != 0) {
           bool touchesStaging = false;
           for (unsigned oi = 0, oe = MI.getNumOperands(); oi < oe; ++oi) {
             if (!isStagingDefOperand(MI, oi, VTII_, VTRI_)) continue;
@@ -897,8 +913,9 @@ private:
     }
 
     // 2b. CrossLaneAncestorsTracker (0x1f87550 lines 295-331): prioritize
-    //     ancestors of cross-lane/convergent ops in fragment shaders.
-    if (A->NodeNum < CrossLaneAncestors_.size() &&
+    //     ancestors of cross-lane/convergent ops when DAG+0xb50 is set.
+    if (EnableCrossLane_ &&
+        A->NodeNum < CrossLaneAncestors_.size() &&
         B->NodeNum < CrossLaneAncestors_.size()) {
       bool aCross = CrossLaneAncestors_[A->NodeNum] != 0;
       bool bCross = CrossLaneAncestors_[B->NodeNum] != 0;
@@ -1039,6 +1056,7 @@ private:
   StagingRegisterTracker StagingTracker_;
   bool StagingInited_ = false;
   bool IsFirstRegionInBB_ = false;
+  bool EnableCrossLane_ = false;
   unsigned CurrCycle_ = 0;
   unsigned RegionInstrCount_ = 0;
   DiscardPathTracker DiscardTracker_{DiscardPathTracker::Kind::Discard};
@@ -1058,12 +1076,49 @@ private:
 class ScheduleDAGMIValhall final : public ScheduleDAGMI {
 public:
   ScheduleDAGMIValhall(MachineSchedContext *C,
-                       std::unique_ptr<ValhallPostRASchedStrategy> S)
+                       std::unique_ptr<ValhallPostRASchedStrategy> S,
+                       const ValhallInstrInfo *VTII)
       : ScheduleDAGMI(C, std::move(S), /*RemoveKillFlags=*/true),
-        ValhallStrat_(static_cast<ValhallPostRASchedStrategy *>(SchedImpl.get())) {}
+        ValhallStrat_(static_cast<ValhallPostRASchedStrategy *>(SchedImpl.get())),
+        VTII_(VTII) {
+    computeLastCrossLaneBlocks();
+  }
+
+  void computeLastCrossLaneBlocks() {
+    LastCrossLaneBlocks_.clear();
+    SmallPtrSet<const MachineBasicBlock *, 16> HasCrossLane;
+    for (const MachineBasicBlock &MBB : MF) {
+      for (const MachineInstr &MI : MBB) {
+        if (isCrossLaneOp(MI, VTII_)) {
+          HasCrossLane.insert(&MBB);
+          break;
+        }
+      }
+    }
+    if (HasCrossLane.empty()) return;
+    // Mirror ScheduleDAGMIValhall::startBlock (0x1f8e610..0x1f8ea1c):
+    // Reachable = blocks that can reach some BB in HasCrossLane via >= 1 CFG edge.
+    SmallPtrSet<const MachineBasicBlock *, 16> Reachable;
+    SmallVector<const MachineBasicBlock *, 16> WL;
+    for (const MachineBasicBlock *BB : HasCrossLane) {
+      for (const MachineBasicBlock *Pred : BB->predecessors()) {
+        if (Reachable.insert(Pred).second) WL.push_back(Pred);
+      }
+    }
+    while (!WL.empty()) {
+      const MachineBasicBlock *Cur = WL.pop_back_val();
+      for (const MachineBasicBlock *Pred : Cur->predecessors()) {
+        if (Reachable.insert(Pred).second) WL.push_back(Pred);
+      }
+    }
+    for (const MachineBasicBlock *BB : HasCrossLane) {
+      if (!Reachable.count(BB)) LastCrossLaneBlocks_.insert(BB);
+    }
+  }
 
   void startBlock(MachineBasicBlock *BB) override {
     ScheduleDAGMI::startBlock(BB);
+    ValhallStrat_->setEnableCrossLane(LastCrossLaneBlocks_.count(BB) != 0);
     RegionInstrIdx_ = BB->size();
     RCI_.runOnMachineFunction(MF);
     SmallVector<const TargetRegisterClass *, 1> CriticalPathRCs;
@@ -1111,6 +1166,12 @@ public:
         AntiDepBreaker_->Observe(*I, idx, RegionInstrIdx_);
       }
     }
+    for (auto I = RegionBegin; I != RegionEnd; ++I) {
+      if (isCrossLaneOp(*I, VTII_)) {
+        ValhallStrat_->setEnableCrossLane(false);
+        break;
+      }
+    }
     if (RegionInstrIdx_ >= NumRegionInstrs_) {
       RegionInstrIdx_ -= NumRegionInstrs_;
     } else {
@@ -1129,6 +1190,8 @@ public:
 
 private:
   ValhallPostRASchedStrategy *ValhallStrat_;
+  const ValhallInstrInfo *VTII_;
+  SmallPtrSet<const MachineBasicBlock *, 16> LastCrossLaneBlocks_;
   RegisterClassInfo RCI_;
   std::unique_ptr<AntiDepBreaker> AntiDepBreaker_;
   unsigned RegionInstrIdx_ = 0;
@@ -1179,7 +1242,7 @@ public:
     Ctx.RegClassInfo->runOnMachineFunction(MF);
 
     auto Strategy = std::make_unique<ValhallPostRASchedStrategy>(VTII, VTRI);
-    ScheduleDAGMIValhall DAG(&Ctx, std::move(Strategy));
+    ScheduleDAGMIValhall DAG(&Ctx, std::move(Strategy), VTII);
     DAG.addMutation(std::make_unique<PostRAVectorLoadOrderMutation>(VTII));
 
     for (MachineBasicBlock &MBB : MF) {

@@ -554,6 +554,11 @@ unsigned MaliAggressiveAntiDepBreaker::BreakAntiDependencies(
         unsigned SuperReg = Group.Regs[0];
 
         // Compute common TargetRegisterClass across all operands in Group.Refs.
+        auto *VTRI = static_cast<const ValhallRegisterInfo *>(TRI_);
+        const TargetRegisterClass *SuperMinRC =
+            VTRI->getMinimalRegClassForPhysReg(static_cast<MCPhysReg>(SuperReg));
+        if (!SuperMinRC) SuperMinRC = TRI_->getMinimalPhysRegClass(SuperReg);
+
         const TargetRegisterClass *CommonRC = nullptr;
         for (MachineOperand *MO : Group.Refs) {
           MachineInstr *Parent = MO->getParent();
@@ -564,10 +569,9 @@ unsigned MaliAggressiveAntiDepBreaker::BreakAntiDependencies(
           if (!OpRC) continue;
           if (MO->getReg().id() != SuperReg) {
             unsigned SubIdx = TRI_->getSubRegIndex(SuperReg, MO->getReg().id());
-            if (SubIdx != 0) {
+            if (SubIdx != 0 && SuperMinRC) {
               const TargetRegisterClass *SuperRC =
-                  TRI_->getMatchingSuperRegClass(
-                      TRI_->getMinimalPhysRegClass(SuperReg), OpRC, SubIdx);
+                  TRI_->getMatchingSuperRegClass(SuperMinRC, OpRC, SubIdx);
               if (SuperRC) OpRC = SuperRC;
             }
           }
@@ -577,7 +581,7 @@ unsigned MaliAggressiveAntiDepBreaker::BreakAntiDependencies(
             CommonRC = TRI_->getCommonSubClass(CommonRC, OpRC);
         }
         if (!CommonRC) {
-          CommonRC = TRI_->getMinimalPhysRegClass(SuperReg);
+          CommonRC = SuperMinRC;
         }
         if (!CommonRC) continue;
 

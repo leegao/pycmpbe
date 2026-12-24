@@ -444,11 +444,15 @@ PyLLVMStatus buildMachineFunction(const PyLLVMFunction &fn,
         uint64_t mem_size = MemoryLocation::UnknownSize;
         Align mem_align(4);
         if (stack_fi >= 0) {
-          MPI = MachinePointerInfo::getFixedStack(MF, stack_fi);
+          MPI = MachinePointerInfo::getFixedStack(MF, stack_fi, ins.mem_offset);
           const MachineFrameInfo &MFI = MF.getFrameInfo();
-          if (static_cast<unsigned>(stack_fi) < MFI.getNumObjects()) {
+          if (ins.mem_size > 0) {
+            mem_size = ins.mem_size;
+          } else if (static_cast<unsigned>(stack_fi) < MFI.getNumObjects()) {
             int64_t sz = MFI.getObjectSize(stack_fi);
             if (sz > 0) mem_size = static_cast<uint64_t>(sz);
+          }
+          if (static_cast<unsigned>(stack_fi) < MFI.getNumObjects()) {
             mem_align = MFI.getObjectAlign(stack_fi);
           }
         } else {

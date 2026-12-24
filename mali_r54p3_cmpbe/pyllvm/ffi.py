@@ -183,6 +183,8 @@ class C_PyLLVMInstr(ctypes.Structure):
         ("mem_alias_scope_id", ctypes.c_uint32),
         ("mem_noalias_id", ctypes.c_uint32),
         ("mi_flags", ctypes.c_uint32),
+        ("mem_size", ctypes.c_uint32),
+        ("mem_offset", ctypes.c_int64),
     ]
 
 

@@ -62,6 +62,8 @@ _RE_ADDRSPACE = re.compile(r"addrspace\s+(\d+)")
 _RE_TBAA = re.compile(r"!tbaa\s+!(\d+)")
 _RE_ALIAS_SCOPE = re.compile(r"!alias\.scope\s+!(\d+)")
 _RE_NOALIAS = re.compile(r"!noalias\s+!(\d+)")
+_RE_MEM_SIZE = re.compile(r"\(s(\d+)\)")
+_RE_STACK_OFF = re.compile(r"%(?:fixed-)?stack\.\d+\s*([+-])\s*(\d+)")
 _RE_MBB_ID = re.compile(r"%bb\.(\d+)")
 _RE_SUCC_PROB = re.compile(r"\(0x([0-9a-fA-F]+)\)")
 _RE_STACK_FI = re.compile(r"^%stack\.(-?\d+)$")
@@ -163,15 +165,17 @@ def _pack_operand_flags(op: MachineOperand) -> int:
     return f
 
 
-def _extract_mem_info(mi: MachineInstr) -> tuple[int, int, int, int, int]:
-    """Return (addrspace_or_0xFFFFFFFF, mem_flags, tbaa_id, alias_scope_id, noalias_id)."""
+def _extract_mem_info(mi: MachineInstr) -> tuple[int, int, int, int, int, int, int]:
+    """Return (addrspace_or_0xFFFFFFFF, mem_flags, tbaa_id, alias_scope_id, noalias_id, mem_size, mem_offset)."""
     if not mi.mem_operands:
-        return 0xFFFFFFFF, 0, 0, 0, 0
+        return 0xFFFFFFFF, 0, 0, 0, 0, 0, 0
     as_val = 0xFFFFFFFF
     mf = 0
     tbaa_id = 0
     alias_scope_id = 0
     noalias_id = 0
+    mem_size = 0
+    mem_offset = 0
     items = [mi.mem_operands] if isinstance(mi.mem_operands, str) else mi.mem_operands
     for txt in items:
         if "load" in txt:
@@ -197,7 +201,16 @@ def _extract_mem_info(mi: MachineInstr) -> tuple[int, int, int, int, int]:
         mn = _RE_NOALIAS.search(txt)
         if mn:
             noalias_id = int(mn.group(1)) + 1
-    return as_val, mf, tbaa_id, alias_scope_id, noalias_id
+        msz = _RE_MEM_SIZE.search(txt)
+        if msz and mem_size == 0:
+            bits = int(msz.group(1))
+            if bits > 0:
+                mem_size = (bits + 7) // 8
+        moff = _RE_STACK_OFF.search(txt)
+        if moff:
+            sign = -1 if moff.group(1) == "-" else 1
+            mem_offset = sign * int(moff.group(2))
+    return as_val, mf, tbaa_id, alias_scope_id, noalias_id, mem_size, mem_offset
 
 
 def _detect_shader_stage(mf: MachineFunction) -> int:
@@ -502,7 +515,7 @@ def encode_machine_function(
                         )
                 flat_operands_c.append(c_op)
 
-            as_val, mem_flags, tbaa_id, scope_id, noalias_id = _extract_mem_info(mi)
+            as_val, mem_flags, tbaa_id, scope_id, noalias_id, mem_size, mem_offset = _extract_mem_info(mi)
             orig_id = next_orig_idx
             next_orig_idx += 1
             orig_to_instr[orig_id] = mi
@@ -518,6 +531,8 @@ def encode_machine_function(
                     mem_alias_scope_id=scope_id,
                     mem_noalias_id=noalias_id,
                     mi_flags=_pack_mi_flags(mi.flags),
+                    mem_size=mem_size,
+                    mem_offset=mem_offset,
                 )
             )
 

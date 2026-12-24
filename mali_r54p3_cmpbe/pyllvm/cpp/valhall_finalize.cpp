@@ -388,8 +388,10 @@ struct ValhallLiveRange {
   uint32_t totalLength() const {
     uint32_t len = 0;
     for (const auto &S : Segs) {
-      if (S.End > S.Start) {
-        len += (S.End - S.Start);
+      uint32_t sIdx = S.Start >> 4;
+      uint32_t eIdx = S.End >> 4;
+      if (eIdx > sIdx) {
+        len += (eIdx - sIdx);
       }
     }
     return len;
@@ -975,9 +977,6 @@ static bool runValhallFinalize(MachineFunction &MF) {
                   float rb = static_cast<float>(std::min(B.first.DelayAfterWait, kMsgLatency)) /
                              static_cast<float>(B.first.OverlapBeforeWait + 1);
                   if (ra != rb) return ra < rb;
-                  if (A.first.MaxInFlight != B.first.MaxInFlight) {
-                    return A.first.MaxInFlight < B.first.MaxInFlight;
-                  }
                   return A.second < B.second;
                 });
       uint32_t bestSlot = Costs[0].second;
