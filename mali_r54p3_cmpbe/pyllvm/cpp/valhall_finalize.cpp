@@ -235,7 +235,7 @@ static bool isBlendOp(StringRef Op) {
 static bool isAsyncProducerOp(StringRef Op) {
   return Op.startswith("LOAD_") || Op.startswith("STORE_") ||
          Op.startswith("LD_") || Op.startswith("ST_") ||
-         Op.startswith("LEA_ATTR_") || Op.startswith("TEX_") ||
+         Op.startswith("LEA_ATTR") || Op.startswith("TEX_") ||
          Op.startswith("ATOM_") || Op.startswith("ATEST") ||
          Op.startswith("ZS_EMIT") || Op.startswith("BLEND_FRAG_TERM_") ||
          Op == "BARRIER";
@@ -578,8 +578,17 @@ static bool runValhallFinalize(MachineFunction &MF) {
       if (!isAsyncProducerOp(Op)) continue;
 
       SmallVector<unsigned, 16> DefUnits;
+      bool touchesHiddenReg = false;
       for (const MachineOperand &MO : MI.operands()) {
-        if (MO.isReg() && MO.isDef() && MO.getReg().isPhysical()) {
+        if (!MO.isReg() || !MO.getReg().isPhysical()) continue;
+        if (StringRef(TRI.getPhysRegName(MO.getReg())).contains("hiddenreg")) {
+          // ValhallClauseDepAnalysis (0x1e53f9c): any async op referencing
+          // $hiddenreg (def or use) holds a hiddenreg resource that collides
+          // with subsequent $hiddenreg defs (WAW/WAR, not RAW).
+          touchesHiddenReg = true;
+          continue;
+        }
+        if (MO.isDef()) {
           collectRegUnits(MO, TRI, DefUnits);
         }
       }
@@ -594,15 +603,21 @@ static bool runValhallFinalize(MachineFunction &MF) {
         MachineInstr &UseMI = *Scan;
         StringRef UseOp = TII.getOpcodeName(UseMI.getOpcode());
         bool usesDef = false;
-        if (!DefUnits.empty()) {
+        if (!DefUnits.empty() || touchesHiddenReg) {
           SmallVector<unsigned, 16> UseUnits;
           SmallVector<unsigned, 16> RedefUnits;
+          bool redefsHiddenReg = false;
           for (const MachineOperand &MO : UseMI.operands()) {
             if (!MO.isReg() || !MO.getReg().isPhysical()) continue;
+            if (StringRef(TRI.getPhysRegName(MO.getReg())).contains("hiddenreg")) {
+              if (MO.isDef()) redefsHiddenReg = true;
+              continue;
+            }
             if (MO.isUse()) collectRegUnits(MO, TRI, UseUnits);
             if (MO.isDef()) collectRegUnits(MO, TRI, RedefUnits);
           }
-          if (hasOverlap(DefUnits, UseUnits) || hasOverlap(DefUnits, RedefUnits)) {
+          if (hasOverlap(DefUnits, UseUnits) || hasOverlap(DefUnits, RedefUnits) ||
+              (touchesHiddenReg && redefsHiddenReg)) {
             usesDef = true;
           }
         }
@@ -612,7 +627,7 @@ static bool runValhallFinalize(MachineFunction &MF) {
         if (UseOp == "BARRIER") usesDef = true;
         if (usesDef) {
           uint32_t usePos = InstrPos[&UseMI];
-          LR.Segs.push_back({defPos | 2u, usePos, true, true});
+          LR.Segs.push_back({defPos | 2u, usePos | 2u, true, true});
           ConsumerDeps[&UseMI].push_back(&MI);
           killedInBB = true;
           break;
@@ -633,21 +648,28 @@ static bool runValhallFinalize(MachineFunction &MF) {
           for (MachineInstr &UseMI : *CurBB) {
             StringRef UseOp = TII.getOpcodeName(UseMI.getOpcode());
             bool usesDef = false;
-            if (!DefUnits.empty()) {
+            if (!DefUnits.empty() || touchesHiddenReg) {
               SmallVector<unsigned, 16> UseUnits;
+              bool redefsHiddenReg = false;
               for (const MachineOperand &MO : UseMI.operands()) {
-                if (MO.isReg() && MO.getReg().isPhysical()) {
-                  collectRegUnits(MO, TRI, UseUnits);
+                if (!MO.isReg() || !MO.getReg().isPhysical()) continue;
+                if (StringRef(TRI.getPhysRegName(MO.getReg())).contains("hiddenreg")) {
+                  if (MO.isDef()) redefsHiddenReg = true;
+                  continue;
                 }
+                collectRegUnits(MO, TRI, UseUnits);
               }
-              if (hasOverlap(DefUnits, UseUnits)) usesDef = true;
+              if (hasOverlap(DefUnits, UseUnits) ||
+                  (touchesHiddenReg && redefsHiddenReg)) {
+                usesDef = true;
+              }
             }
             if (hasMemDep && mayMemAlias(MI, Op, UseMI, UseOp, /*crossBB=*/true)) {
               usesDef = true;
             }
             if (usesDef) {
               uint32_t usePos = InstrPos[&UseMI];
-              LR.Segs.push_back({BBPos[CurBB].first, usePos, false, true});
+              LR.Segs.push_back({BBPos[CurBB].first, usePos | 2u, false, true});
               ConsumerDeps[&UseMI].push_back(&MI);
               foundInCur = true;
               anyFoundCrossBB = true;
@@ -810,9 +832,22 @@ static bool runValhallFinalize(MachineFunction &MF) {
   }
 
   // 5b. Emit slot modifiers and record per-producer wait sites.
+  bool hasAnyDiscard = false;
+  for (const MachineBasicBlock &MBB : MF) {
+    for (const MachineInstr &MI : MBB) {
+      if (StringRef(TII.getOpcodeName(MI.getOpcode())).startswith("DISCARD_")) {
+        hasAnyDiscard = true;
+        break;
+      }
+    }
+    if (hasAnyDiscard) break;
+  }
+
   DenseMap<const MachineInstr *, SmallVector<const MachineInstr *, 4>> WaitProds;
   DenseMap<const MachineBasicBlock *, SmallVector<const MachineInstr *, 4>> EntryWaitProds;
   SmallPtrSet<const MachineInstr *, 16> ForceWaitAll;
+  SmallPtrSet<const MachineInstr *, 16> ForceWaitDiscard;
+  SmallPtrSet<const MachineBasicBlock *, 8> EntryWaitDiscard;
   for (MachineBasicBlock &MBB : MF) {
     for (auto It = MBB.begin(), End = MBB.end(); It != End; ++It) {
       MachineInstr &MI = *It;
@@ -836,11 +871,16 @@ static bool runValhallFinalize(MachineFunction &MF) {
           } else {
             setWaitMod(MI, MOD_WAIT0);
           }
+          if (hasAnyDiscard) {
+            if (It != MBB.begin()) {
+              ForceWaitDiscard.insert(&*std::prev(It));
+            } else {
+              EntryWaitDiscard.insert(&MBB);
+            }
+          }
         }
       } else if (Op == "CALL_NOSTACK_NORET_BLEND" || Op == "CALL_NOSTACK") {
         setWaitMod(MI, MOD_WAIT0);
-      } else if (Op == "DISCARD_f32") {
-        setWaitMod(MI, MOD_WAIT_DISCARD);
       }
       if (Op.startswith("BLEND_FRAG_TERM_") && It != MBB.begin()) {
         auto PrevIt = std::prev(It);
@@ -971,11 +1011,22 @@ static bool runValhallFinalize(MachineFunction &MF) {
 
   for (MachineBasicBlock &MBB : MF) {
     SmallPtrSet<const MachineInstr *, 16> inFlight = LiveInProds[&MBB];
+    bool hasNonBlendInFlight = false;
+    for (const MachineInstr *P : inFlight) {
+      if (!StringRef(TII.getOpcodeName(P->getOpcode())).startswith("BLEND_FRAG_TERM_")) {
+        hasNonBlendInFlight = true;
+        break;
+      }
+    }
     if (!MBB.empty() &&
         StringRef(TII.getOpcodeName(MBB.front().getOpcode())).startswith("BLEND_FRAG_TERM_") &&
-        !inFlight.empty() && nopOpc) {
+        hasNonBlendInFlight && nopOpc) {
       BuildMI(MBB, MBB.begin(), DL, TII.get(nopOpc))
           .addImm(packMods64(MOD_WAIT_ALL));
+      inFlight.clear();
+    } else if (EntryWaitDiscard.count(&MBB) && nopOpc) {
+      BuildMI(MBB, MBB.begin(), DL, TII.get(nopOpc))
+          .addImm(packMods64(MOD_WAIT_DISCARD));
       inFlight.clear();
     }
     auto EWIt = EntryWaitProds.find(&MBB);
@@ -1012,6 +1063,9 @@ static bool runValhallFinalize(MachineFunction &MF) {
       if (ForceWaitAll.count(&MI)) {
         setWaitMod(MI, MOD_WAIT_ALL);
         inFlight.clear();
+      } else if (ForceWaitDiscard.count(&MI)) {
+        setWaitMod(MI, MOD_WAIT_DISCARD);
+        inFlight.clear();
       } else if (!Op.startswith("ATEST") && Op != "BARRIER") {
         auto WIt = WaitProds.find(&MI);
         if (WIt != WaitProds.end()) {
@@ -1046,19 +1100,15 @@ static bool runValhallFinalize(MachineFunction &MF) {
     if (isFragmentShader) break;
   }
   if (isFragmentShader && !MF.empty() && !MF.front().empty()) {
-    bool hasAnySkipAlready = false;
     bool hasNonEntryCrossLane = false;
-    bool hasAnyAtestOrDiscard = false;
     SmallVector<MachineInstr *, 8> EntryCrossLane;
 
     for (MachineBasicBlock &MBB : MF) {
       bool isEntry = (&MBB == &MF.front());
       for (MachineInstr &MI : MBB) {
-        if (hasMod(MI, MOD_FLOW_SKIP)) hasAnySkipAlready = true;
         StringRef Op = TII.getOpcodeName(MI.getOpcode());
-        if (Op.startswith("ATEST") || Op.startswith("DISCARD_")) {
-          hasAnyAtestOrDiscard = true;
-        } else if (Op.startswith("DFDX") || Op.startswith("DFDY")) {
+        if (Op.startswith("DFDX") || Op.startswith("DFDY") ||
+            Op.startswith("TEX_GRADIENT_")) {
           if (!isEntry) hasNonEntryCrossLane = true;
           else EntryCrossLane.push_back(&MI);
         } else if (Op.startswith("TEX_")) {
@@ -1073,73 +1123,96 @@ static bool runValhallFinalize(MachineFunction &MF) {
     MachineBasicBlock &EntryBB = MF.front();
     MachineInstr *LastCrossLane = EntryCrossLane.empty() ? nullptr : EntryCrossLane.back();
 
-    if (!hasAnySkipAlready && !hasNonEntryCrossLane) {
+    auto isChangeableTex = [&](const MachineInstr &MI) -> bool {
+      StringRef Op = TII.getOpcodeName(MI.getOpcode());
+      return Op.startswith("TEX_") && hasMod(MI, MOD_TEX_LOD_COMPUTED) &&
+             hasMod(MI, MOD_TEX_SKIP);
+    };
+
+    if (!hasNonEntryCrossLane) {
       if (!LastCrossLane) {
-        if (!hasAnyAtestOrDiscard && !hasAnyFlowMod(EntryBB.front())) {
+        if (!hasAnyFlowMod(EntryBB.front())) {
           setFlowMod(EntryBB.front(), MOD_FLOW_SKIP);
         }
-      } else {
-        StringRef LastOp = TII.getOpcodeName(LastCrossLane->getOpcode());
-        bool lastIsChangeable =
-            LastOp.startswith("TEX_") && hasMod(*LastCrossLane, MOD_TEX_LOD_COMPUTED) &&
-            hasMod(*LastCrossLane, MOD_TEX_SKIP);
-        if (lastIsChangeable) {
-          // Convert trailing changeable TEX_ ops (back to the previous cross-lane op)
-          // to MOD_TEX_LOD_COMPUTED_FORCE_DELTA (74) and place MOD_FLOW_SKIP (85)
-          // on the last coordinate-register def before the earliest converted TEX.
-          MachineInstr *PrevCrossLane =
-              (EntryCrossLane.size() >= 2) ? EntryCrossLane[EntryCrossLane.size() - 2] : nullptr;
-          SmallVector<unsigned, 16> CoordUnits;
-          replaceMod(*LastCrossLane, MOD_TEX_LOD_COMPUTED, MOD_TEX_LOD_COMPUTED_FORCE_DELTA);
-          for (const MachineOperand &MO : LastCrossLane->operands()) {
+      } else if (isChangeableTex(*LastCrossLane)) {
+        // Assign ordinal positions in EntryBB so we can bound the backward walk:
+        // a trailing changeable TEX can only be converted to FORCE_DELTA (74) if
+        // it occurs strictly AFTER the last coordinate def of all later converted
+        // TEX ops (once MOD_FLOW_SKIP terminates helper lanes, no new coordinates
+        // for FORCE_DELTA can be computed).
+        DenseMap<const MachineInstr *, uint32_t> EntryOrd;
+        uint32_t ord = 0;
+        for (const MachineInstr &MI : EntryBB) EntryOrd[&MI] = ord++;
+
+        auto findLastCoordDef = [&](const MachineInstr *TexMI) -> MachineInstr * {
+          SmallVector<unsigned, 16> Units;
+          for (const MachineOperand &MO : TexMI->operands()) {
             if (MO.isReg() && MO.isUse() && MO.getReg().isPhysical()) {
-              collectRegUnits(MO, TRI, CoordUnits);
+              collectRegUnits(MO, TRI, Units);
               break;
             }
           }
-          MachineInstr *LastCoordDef = nullptr;
-          bool pastPrev = (PrevCrossLane == nullptr);
+          MachineInstr *Def = nullptr;
           for (MachineInstr &MI : EntryBB) {
-            if (&MI == LastCrossLane) break;
-            if (!pastPrev) {
-              if (&MI == PrevCrossLane) pastPrev = true;
-              continue;
-            }
+            if (&MI == TexMI) break;
             SmallVector<unsigned, 8> Defs;
             for (const MachineOperand &MO : MI.operands()) {
               if (MO.isReg() && MO.isDef() && MO.getReg().isPhysical()) {
                 collectRegUnits(MO, TRI, Defs);
               }
             }
-            if (hasOverlap(Defs, CoordUnits)) {
-              LastCoordDef = &MI;
-            }
+            if (hasOverlap(Defs, Units)) Def = &MI;
           }
-          if (LastCoordDef && !hasAnyFlowMod(*LastCoordDef)) {
-            setFlowMod(*LastCoordDef, MOD_FLOW_SKIP);
-          } else if (!hasAnyFlowMod(*LastCrossLane)) {
-            setFlowMod(*LastCrossLane, MOD_FLOW_SKIP);
+          return Def;
+        };
+
+        size_t firstConvIdx = EntryCrossLane.size() - 1;
+        MachineInstr *CutDef = findLastCoordDef(EntryCrossLane[firstConvIdx]);
+        while (firstConvIdx > 0 && isChangeableTex(*EntryCrossLane[firstConvIdx - 1])) {
+          MachineInstr *Cand = EntryCrossLane[firstConvIdx - 1];
+          if (CutDef && EntryOrd[Cand] <= EntryOrd[CutDef]) break;
+          MachineInstr *CandDef = findLastCoordDef(Cand);
+          if (CandDef && (!CutDef || EntryOrd[CandDef] > EntryOrd[CutDef])) {
+            CutDef = CandDef;
           }
+          --firstConvIdx;
+        }
+        MachineInstr *EarliestConv = EntryCrossLane[firstConvIdx];
+        MachineInstr *PrevCrossLane =
+            (firstConvIdx > 0) ? EntryCrossLane[firstConvIdx - 1] : nullptr;
+        if (PrevCrossLane && CutDef && EntryOrd[CutDef] <= EntryOrd[PrevCrossLane]) {
+          CutDef = nullptr;
+        }
+
+        for (size_t ci = firstConvIdx; ci < EntryCrossLane.size(); ++ci) {
+          replaceMod(*EntryCrossLane[ci], MOD_TEX_LOD_COMPUTED,
+                     MOD_TEX_LOD_COMPUTED_FORCE_DELTA);
+        }
+        if (CutDef && !hasAnyFlowMod(*CutDef)) {
+          setFlowMod(*CutDef, MOD_FLOW_SKIP);
+        } else if (!hasAnyFlowMod(*EarliestConv)) {
+          setFlowMod(*EarliestConv, MOD_FLOW_SKIP);
+        }
+        LastCrossLane = EarliestConv;
+      } else {
+        if (!hasAnyFlowMod(*LastCrossLane)) {
+          setFlowMod(*LastCrossLane, MOD_FLOW_SKIP);
         } else {
-          if (!hasAnyFlowMod(*LastCrossLane)) {
-            setFlowMod(*LastCrossLane, MOD_FLOW_SKIP);
-          } else {
-            auto It = std::next(LastCrossLane->getIterator());
-            while (It != EntryBB.end() && hasAnyFlowMod(*It)) {
-              ++It;
-            }
-            if (It != EntryBB.end()) {
-              setFlowMod(*It, MOD_FLOW_SKIP);
-            }
+          auto It = std::next(LastCrossLane->getIterator());
+          while (It != EntryBB.end() && hasAnyFlowMod(*It)) {
+            ++It;
+          }
+          if (It != EntryBB.end()) {
+            setFlowMod(*It, MOD_FLOW_SKIP);
           }
         }
       }
-    }
 
-    // Per ValhallFinalize (0x1e6bc10 lines 3901-3908): after the last cross-lane
-    // op, ATEST calls setFlow(MI, MOD_FLOW_SKIP). Since ATEST already carries a
-    // wait mod (WAIT0 / WAIT_ALL), setFlow places MOD_FLOW_SKIP on std::next(MI).
-    if (!hasNonEntryCrossLane) {
+      // Per ValhallFinalize (0x1e6bc10 lines 3901-3908): after the last cross-lane
+      // op, ATEST (base op 8) and DISCARD (base op 0x28) call setFlow(MI, MOD_FLOW_SKIP).
+      // Since ATEST already carries a wait mod (WAIT0 / WAIT_ALL), setFlow places
+      // MOD_FLOW_SKIP on std::next(MI); DISCARD gets MOD_FLOW_SKIP directly if it
+      // does not already carry a flow/wait mod (e.g. WAIT_DISCARD before ATEST).
       for (MachineBasicBlock &MBB : MF) {
         bool pastCrossLane = (&MBB != &EntryBB) || (LastCrossLane == nullptr);
         for (auto It = MBB.begin(), End = MBB.end(); It != End; ++It) {
@@ -1153,8 +1226,23 @@ static bool runValhallFinalize(MachineFunction &MF) {
             if (NextIt != End && !hasAnyFlowMod(*NextIt)) {
               setFlowMod(*NextIt, MOD_FLOW_SKIP);
             }
+          } else if (Op.startswith("DISCARD_")) {
+            if (!hasAnyFlowMod(*It)) {
+              setFlowMod(*It, MOD_FLOW_SKIP);
+            }
           }
         }
+      }
+    }
+  }
+
+  // Per ValhallFinalize (0x1e7324c): any DISCARD_ instruction without a flow or
+  // wait modifier receives MOD_WAIT0 (0x162).
+  for (MachineBasicBlock &MBB : MF) {
+    for (MachineInstr &MI : MBB) {
+      StringRef Op = TII.getOpcodeName(MI.getOpcode());
+      if (Op.startswith("DISCARD_") && !hasAnyFlowMod(MI)) {
+        setWaitMod(MI, MOD_WAIT0);
       }
     }
   }

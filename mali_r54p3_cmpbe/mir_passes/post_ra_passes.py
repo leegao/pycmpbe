@@ -41,7 +41,7 @@ from mali_r54p3_cmpbe.mir_passes.valhall_unspiller import run_valhall_unspiller_
 MOD_FLOW_SKIP = 85
 MOD_FLOW_END = 91
 MOD_HALF_H0 = 126
-MOD_HALF_H1 = 127
+MOD_HALF_H1 = 129
 MOD_FLOW_RECONVERGE = 269
 MOD_VAR_NO_MODE = 274
 MOD_SLOT0 = 307
@@ -5543,6 +5543,216 @@ def run_valhall_finalize(mir_text: str, *, bundled: bool = True) -> tuple[str, b
                     mi.opcode = mi.opcode.replace("LD_VAR_SPECIAL_W_XH_", "LD_VAR_SPECIAL_W_", 1)
                     mi.uses[0].text = f"$r{hu // 2}"
                     mi.uses[0].is_renamable = False
+                elif mi.opcode == "BRANCH_HX" and mi.uses and mi.uses[0].text.startswith("$h"):
+                    hu = int(mi.uses[0].text[2:])
+                    mi.opcode = "BRANCH"
+                    mi.uses[0].text = f"$r{hu // 2}"
+                    mi.uses[0].is_renamable = False
+                    if len(mi.uses) >= 2 and mi.uses[1].kind == "imm":
+                        hmod = MOD_HALF_H1 if (hu & 1) else MOD_HALF_H0
+                        cur = unpack_valhall_mods(mi.uses[1].imm)
+                        if hmod not in cur:
+                            cur.append(hmod)
+                            nv = pack_valhall_mods(cur)
+                            mi.uses[1].imm = nv
+                            mi.uses[1].text = str(nv)
+                elif mi.opcode in ("U16_TO_F32_XH", "U16_TO_U32_XH") and mi.uses and mi.uses[0].text.startswith("$h"):
+                    hu = int(mi.uses[0].text[2:])
+                    mi.opcode = mi.opcode[:-3]
+                    mi.uses[0].text = f"$r{hu // 2}"
+                    mi.uses[0].is_renamable = False
+                    if (hu & 1) and len(mi.uses) >= 2 and mi.uses[1].kind == "imm":
+                        cur = unpack_valhall_mods(mi.uses[1].imm)
+                        if MOD_HALF_H1 not in cur:
+                            cur.append(MOD_HALF_H1)
+                            nv = pack_valhall_mods(cur)
+                            mi.uses[1].imm = nv
+                            mi.uses[1].text = str(nv)
+                elif mi.opcode == "U8_TO_F32_XH" and mi.uses and mi.uses[0].text.startswith("$h"):
+                    hu = int(mi.uses[0].text[2:])
+                    mi.opcode = "U8_TO_F32"
+                    mi.uses[0].text = f"$r{hu // 2}"
+                    mi.uses[0].is_renamable = False
+                    if (hu & 1) and len(mi.uses) >= 2 and mi.uses[1].kind == "imm":
+                        cur = unpack_valhall_mods(mi.uses[1].imm)
+                        if 42 not in cur:
+                            cur.append(42)
+                            nv = pack_valhall_mods(cur)
+                            mi.uses[1].imm = nv
+                            mi.uses[1].text = str(nv)
+                elif mi.opcode in ("IADD_XHX_u32", "IADD_XHX_s32", "IADD_XHX_i32", "LSHIFT_XHX_i32") and mi.uses and mi.uses[0].text.startswith("$h"):
+                    hu = int(mi.uses[0].text[2:])
+                    mi.opcode = mi.opcode.replace("_XHX_", "_", 1)
+                    mi.uses[0].text = f"$r{hu // 2}"
+                    mi.uses[0].is_renamable = False
+                    if len(mi.uses) >= 2 and mi.uses[1].kind == "imm":
+                        hmod = MOD_HALF_H1 if (hu & 1) else MOD_HALF_H0
+                        cur = unpack_valhall_mods(mi.uses[1].imm)
+                        if hmod not in cur:
+                            cur.append(hmod)
+                            nv = pack_valhall_mods(cur)
+                            mi.uses[1].imm = nv
+                            mi.uses[1].text = str(nv)
+                elif mi.opcode in ("IMUL_XHH_u32", "IMUL_XHH_s32") and len(mi.uses) >= 4:
+                    mi.opcode = mi.opcode.replace("_XHH_", "_", 1)
+                    for ui in (0, 2):
+                        if mi.uses[ui].text.startswith("$h"):
+                            hu = int(mi.uses[ui].text[2:])
+                            mi.uses[ui].text = f"$r{hu // 2}"
+                            mi.uses[ui].is_renamable = False
+                            if mi.uses[ui + 1].kind == "imm":
+                                hmod = MOD_HALF_H1 if (hu & 1) else MOD_HALF_H0
+                                cur = unpack_valhall_mods(mi.uses[ui + 1].imm)
+                                if hmod not in cur:
+                                    cur.append(hmod)
+                                    nv = pack_valhall_mods(cur)
+                                    mi.uses[ui + 1].imm = nv
+                                    mi.uses[ui + 1].text = str(nv)
+                elif mi.opcode == "AND_HHH_v2i16" and mi.defs and mi.defs[0].text.startswith("$h"):
+                    hd = int(mi.defs[0].text[2:])
+                    mi.opcode = "AND_i32"
+                    mi.defs[0].text = f"$r{hd // 2}"
+                    mi.defs[0].is_renamable = False
+                    for ui in range(0, len(mi.uses) - 1, 2):
+                        u_op = mi.uses[ui]
+                        u_mod_op = mi.uses[ui + 1] if ui + 1 < len(mi.uses) - 1 else None
+                        if u_op.text.startswith("$h") and u_op.text[2:].isdigit():
+                            hu = int(u_op.text[2:])
+                            u_op.text = f"$r{hu // 2}"
+                            u_op.is_renamable = False
+                            if (hu & 1) and u_mod_op is not None and u_mod_op.kind == "imm":
+                                cur = unpack_valhall_mods(u_mod_op.imm)
+                                if MOD_HALF_H1 not in cur:
+                                    cur.append(MOD_HALF_H1)
+                                    nv = pack_valhall_mods(cur)
+                                    u_mod_op.imm = nv
+                                    u_mod_op.text = str(nv)
+                        elif u_op.text.startswith("$uh") and u_op.text[3:].isdigit():
+                            hu = int(u_op.text[3:])
+                            u_op.text = f"$ur{hu // 2}"
+                            u_op.is_renamable = False
+                            if (hu & 1) and u_mod_op is not None and u_mod_op.kind == "imm":
+                                cur = unpack_valhall_mods(u_mod_op.imm)
+                                if MOD_HALF_H1 not in cur:
+                                    cur.append(MOD_HALF_H1)
+                                    nv = pack_valhall_mods(cur)
+                                    u_mod_op.imm = nv
+                                    u_mod_op.text = str(nv)
+                    _append_mods(mi, [MOD_HALF_H1 if (hd & 1) else MOD_HALF_H0])
+                elif mi.opcode in ("ICMP_HHH_v2u16", "ICMP_OR_HHHH_v2u16", "ICMP_AND_HHHH_v2u16") and mi.defs and mi.defs[0].text.startswith("$h"):
+                    hd = int(mi.defs[0].text[2:])
+                    mi.opcode = mi.opcode.replace("_HHHH_", "_", 1).replace("_HHH_", "_", 1)
+                    mi.defs[0].text = f"$r{hd // 2}"
+                    mi.defs[0].is_renamable = False
+                    for ui in range(0, len(mi.uses) - 1, 2):
+                        u_op = mi.uses[ui]
+                        u_mod_op = mi.uses[ui + 1] if ui + 1 < len(mi.uses) - 1 else None
+                        if u_op.text.startswith("$h") and u_op.text[2:].isdigit():
+                            hu = int(u_op.text[2:])
+                            u_op.text = f"$r{hu // 2}"
+                            u_op.is_renamable = False
+                            if (hu & 1) and u_mod_op is not None and u_mod_op.kind == "imm":
+                                cur = unpack_valhall_mods(u_mod_op.imm)
+                                if MOD_HALF_H1 not in cur:
+                                    cur.append(MOD_HALF_H1)
+                                    nv = pack_valhall_mods(cur)
+                                    u_mod_op.imm = nv
+                                    u_mod_op.text = str(nv)
+                    _append_mods(mi, [MOD_HALF_H1 if (hd & 1) else MOD_HALF_H0])
+                elif mi.opcode == "ICMP_XHH_v2u16" and len(mi.uses) >= 4:
+                    mi.opcode = "ICMP_v2u16"
+                    for ui in (0, 2):
+                        u_op = mi.uses[ui]
+                        u_mod_op = mi.uses[ui + 1]
+                        if u_op.text.startswith("$h") and u_op.text[2:].isdigit():
+                            hu = int(u_op.text[2:])
+                            u_op.text = f"$r{hu // 2}"
+                            u_op.is_renamable = False
+                            if u_mod_op.kind == "imm":
+                                sm = 131 if (hu & 1) else 127  # H11 / H00 for v2u16
+                                cur = unpack_valhall_mods(u_mod_op.imm)
+                                if sm not in cur:
+                                    cur.append(sm)
+                                    nv = pack_valhall_mods(cur)
+                                    u_mod_op.imm = nv
+                                    u_mod_op.text = str(nv)
+                        elif u_op.kind == "imm" and u_mod_op.kind == "imm":
+                            cur = unpack_valhall_mods(u_mod_op.imm)
+                            if 127 not in cur:
+                                cur.append(127)
+                                nv = pack_valhall_mods(cur)
+                                u_mod_op.imm = nv
+                                u_mod_op.text = str(nv)
+                elif mi.opcode == "CSEL_HXXHH_u32" and mi.defs and mi.defs[0].text.startswith("$h"):
+                    hd = int(mi.defs[0].text[2:])
+                    mi.opcode = "CSEL_u32"
+                    mi.defs[0].text = f"$r{hd // 2}"
+                    mi.defs[0].is_renamable = False
+                    for ui in (4, 6):
+                        if ui < len(mi.uses) - 1:
+                            u_op = mi.uses[ui]
+                            u_mod_op = mi.uses[ui + 1]
+                            if u_op.text.startswith("$h") and u_op.text[2:].isdigit():
+                                hu = int(u_op.text[2:])
+                                u_op.text = f"$r{hu // 2}"
+                                u_op.is_renamable = False
+                            elif u_op.text.startswith("$uh") and u_op.text[3:].isdigit():
+                                hu = int(u_op.text[3:])
+                                u_op.text = f"$ur{hu // 2}"
+                                u_op.is_renamable = False
+                    _append_mods(mi, [MOD_HALF_H1 if (hd & 1) else MOD_HALF_H0])
+                elif mi.opcode == "IMUL_HHH_v2u16" and mi.defs and mi.defs[0].text.startswith("$h"):
+                    hd = int(mi.defs[0].text[2:])
+                    mi.opcode = "IMUL_v2u16"
+                    mi.defs[0].text = f"$r{hd // 2}"
+                    mi.defs[0].is_renamable = False
+                    for ui in (0, 2):
+                        if ui < len(mi.uses) and mi.uses[ui].text.startswith("$h"):
+                            hu = int(mi.uses[ui].text[2:])
+                            mi.uses[ui].text = f"$r{hu // 2}"
+                            mi.uses[ui].is_renamable = False
+                            if ui == 0 and ui + 1 < len(mi.uses) and mi.uses[ui + 1].kind == "imm":
+                                sm = 131 if (hu & 1) else 130  # H11 / H00 for v2u16
+                                cur = unpack_valhall_mods(mi.uses[ui + 1].imm)
+                                if sm not in cur:
+                                    cur.append(sm)
+                                    nv = pack_valhall_mods(cur)
+                                    mi.uses[ui + 1].imm = nv
+                                    mi.uses[ui + 1].text = str(nv)
+                    _append_mods(mi, [MOD_HALF_H1 if (hd & 1) else MOD_HALF_H0])
+                elif mi.opcode == "LOAD_HXX_i16" and mi.defs and mi.defs[0].text.startswith("$h"):
+                    hd = int(mi.defs[0].text[2:])
+                    mi.opcode = "LOAD_i16"
+                    mi.defs[0].text = f"$r{hd // 2}"
+                    mi.defs[0].is_renamable = False
+                    if hd & 1:
+                        _append_mods(mi, [MOD_HALF_H1])
+                elif mi.opcode == "STORE_HXX_i16" and mi.uses and mi.uses[0].text.startswith("$h"):
+                    hu = int(mi.uses[0].text[2:])
+                    mi.opcode = "STORE_i16"
+                    mi.uses[0].text = f"$r{hu // 2}"
+                    mi.uses[0].is_renamable = False
+                    if (hu & 1) and len(mi.uses) >= 2 and mi.uses[1].kind == "imm":
+                        cur = unpack_valhall_mods(mi.uses[1].imm)
+                        if MOD_HALF_H1 not in cur:
+                            cur.append(MOD_HALF_H1)
+                            nv = pack_valhall_mods(cur)
+                            mi.uses[1].imm = nv
+                            mi.uses[1].text = str(nv)
+                elif mi.opcode == "MKVEC_XHH_v2i16" and len(mi.uses) >= 4:
+                    mi.opcode = "MKVEC_v2i16"
+                    for ui in (0, 2):
+                        if mi.uses[ui].text.startswith("$h"):
+                            hu = int(mi.uses[ui].text[2:])
+                            mi.uses[ui].text = f"$r{hu // 2}"
+                            mi.uses[ui].is_renamable = False
+                            if (hu & 1) and mi.uses[ui + 1].kind == "imm":
+                                cur = unpack_valhall_mods(mi.uses[ui + 1].imm)
+                                if MOD_HALF_H1 not in cur:
+                                    cur.append(MOD_HALF_H1)
+                                    nv = pack_valhall_mods(cur)
+                                    mi.uses[ui + 1].imm = nv
+                                    mi.uses[ui + 1].text = str(nv)
                 else:
                     _canonicalize_subreg_op(mi)
                 for idx_u, u in enumerate(mi.uses):
