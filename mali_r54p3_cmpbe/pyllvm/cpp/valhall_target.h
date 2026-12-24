@@ -227,6 +227,7 @@ public:
       llvm::SmallVectorImpl<llvm::MachineOperand> &Cond) const override;
 
   unsigned getMovI32Opcode() const { return mov_i32_op_; }
+  unsigned getMkvecXhhV2i16Opcode() const { return mkvec_xhh_v2i16_op_; }
   unsigned getIAddImmI32Opcode() const { return iadd_imm_i32_op_; }
   unsigned getMovImmI32Opcode() const { return mov_imm_i32_op_; }
   unsigned getNopOpcode() const { return nop_op_; }
@@ -258,6 +259,7 @@ private:
   // Pre-registered Valhall copy & patcher opcodes (RE 0x1efb420, 0x1f009e0).
   unsigned mov_i32_op_ = 0;
   unsigned swz_hh_v2i16_op_ = 0;
+  unsigned mkvec_xhh_v2i16_op_ = 0;
   unsigned iadd_imm_i32_op_ = 0;
   unsigned mov_imm_i32_op_ = 0;
   unsigned nop_op_ = 0;

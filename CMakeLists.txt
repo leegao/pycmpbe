@@ -65,6 +65,7 @@ add_library(pyllvm15 SHARED
     "${PYLLVM_CPP_DIR}/mali_antidep_breaker.cpp"
     "${PYLLVM_CPP_DIR}/valhall_post_ra_sched.cpp"
     "${PYLLVM_CPP_DIR}/valhall_instruction_patcher.cpp"
+    "${PYLLVM_CPP_DIR}/valhall_postra_optimize_node.cpp"
     "${PYLLVM_CPP_DIR}/valhall_spill_vectorizer.cpp"
     "${PYLLVM_CPP_DIR}/valhall_legalize_empty_blocks.cpp"
     "${PYLLVM_CPP_DIR}/valhall_pre_antidep_sched.cpp"

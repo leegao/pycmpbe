@@ -8,6 +8,7 @@
 #include "valhall_convergence.h"
 #include "mali_fi_elimination.h"
 #include "valhall_finalize.h"
+#include "valhall_postra_optimize_node.h"
 namespace pyllvm {
 llvm::MachineFunctionPass *createValhallLegalizeEmptyBlocksPass();
 llvm::MachineFunctionPass *createValhallPreAntiDepSchedPass();
@@ -1689,6 +1690,10 @@ PyLLVMStatus runPipeline(const PyLLVMFunction *fn,
         break;
       case PYLLVM_PASS_VALHALL_FINALIZE:
         PM.add(createValhallFinalizePass());
+        pid = nullptr;
+        break;
+      case PYLLVM_PASS_VALHALL_POSTRA_OPTIMIZE_NODE:
+        PM.add(createValhallPostRAOptimizeNodePass());
         pid = nullptr;
         break;
       default:

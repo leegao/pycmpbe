@@ -138,13 +138,15 @@ static bool isMsgPassInstr(const MachineInstr &MI, const ValhallInstrInfo *VTII)
 }
 
 static bool isSfuPipeInstr(const MachineInstr &MI, const ValhallInstrInfo *VTII) {
+  // Exact table of all 430 opcodes with InstructionDB::getPipeType(opc, STI) == 3
+  // extracted directly from libGLES_mali.so ValhallInsts @ 0x300fd18 (0x23df060).
+  static constexpr const char *kPipe3Opcodes[] = {
+#include "valhall_pipe3_opcodes.inc"
+  };
+  static constexpr size_t kNumPipe3 = sizeof(kPipe3Opcodes) / sizeof(kPipe3Opcodes[0]);
   StringRef name = VTII->getOpcodeName(MI.getOpcode());
-  return name.startswith("FRCP_") || name.startswith("FRSQ_") ||
-         name.startswith("FLOGD_") || name.startswith("FEXP_") ||
-         name.startswith("FSIN_") || name.startswith("FCOS_") ||
-         name.startswith("FATAN_") || name.startswith("FREM_") ||
-         name.startswith("FREXPE_") || name.startswith("FREXPM_") ||
-         name.startswith("FSQRT_");
+  return std::binary_search(kPipe3Opcodes, kPipe3Opcodes + kNumPipe3, name,
+                            [](StringRef a, StringRef b) { return a < b; });
 }
 
 /// Returns true if `MI` is a cross-lane / convergent instruction whose data

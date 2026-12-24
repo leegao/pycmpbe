@@ -33,6 +33,7 @@ from mali_r54p3_cmpbe.pyllvm.ffi import (
     PYLLVM_PASS_VALHALL_CONVERGENCE,
     PYLLVM_PASS_MALI_FI_ELIMINATION,
     PYLLVM_PASS_VALHALL_FINALIZE,
+    PYLLVM_PASS_VALHALL_POSTRA_OPTIMIZE_NODE,
     PYLLVM_PASS_EXPAND_POST_RA,
     PYLLVM_PASS_MACHINE_COPY_PROPAGATION,
     PYLLVM_PASS_PEI,
@@ -646,6 +647,15 @@ def run_mali_fi_elimination_llvm15(
     """Run native C++17 MaliFIElimination via libpyllvm15.so."""
     return _run_codegen_pass_llvm15(
         mf, PYLLVM_PASS_MALI_FI_ELIMINATION, verify=verify, sort_liveins=False
+    )
+
+
+def run_valhall_postra_optimize_node_llvm15(
+    mf: MachineFunction, *, verify: bool = False
+) -> MachineFunction:
+    """Run C++ ValhallPostRAOptimizeNode (0x01f35480) on post-RA ``mf``."""
+    return _run_codegen_pass_llvm15(
+        mf, PYLLVM_PASS_VALHALL_POSTRA_OPTIMIZE_NODE, verify=verify, sort_liveins=False
     )
 
 

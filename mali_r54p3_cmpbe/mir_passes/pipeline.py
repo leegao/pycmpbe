@@ -38,6 +38,7 @@ from mali_r54p3_cmpbe.mir_passes.post_ra_passes import (
     run_valhall_expand_blend,
     run_valhall_finalize,
     run_valhall_instruction_patcher,
+    run_valhall_postra_optimize_node,
     run_valhall_unspiller,
     run_virt_reg_rewriter,
 )
@@ -220,6 +221,7 @@ VALHALL_MIR_PASS_REGISTRY.update(
         "MachineCopyPropagation": run_machine_copy_propagation,
         "ExpandPostRA": run_expand_post_ra,
         "ValhallInstructionPatcher": run_valhall_instruction_patcher,
+        "ValhallPostRAOptimizeNode": run_valhall_postra_optimize_node,
         "BranchFolderPass": run_branch_folder,
         "ValhallLegalizeEmptyBlocks": run_valhall_legalize_empty_blocks,
         "ValhallConvergence": run_valhall_convergence,

@@ -1422,6 +1422,7 @@ ValhallInstrInfo::registerOpcodes(const PyLLVMOpcodeDesc *descs,
   };
   mov_i32_op_      = ensureCopyOp("MOV_i32");
   swz_hh_v2i16_op_ = ensureCopyOp("SWZ_HH_v2i16");
+  mkvec_xhh_v2i16_op_ = ensureCopyOp("MKVEC_XHH_v2i16");
   iadd_imm_i32_op_ = ensureCopyOp("IADD_IMM_i32");
   mov_imm_i32_op_  = ensureCopyOp("MOV_IMM_i32");
   auto ensureZeroDefOp = [&](const char *opname) -> unsigned {

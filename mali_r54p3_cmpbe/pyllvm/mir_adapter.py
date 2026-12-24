@@ -1119,7 +1119,7 @@ def decode_machine_function(
                 predecessors=exported_preds,
                 liveins=liveins,
                 instrs=instrs,
-                successors=succs if (orig_bb is None or orig_bb.successors) else [],
+                successors=succs,
             )
         )
 

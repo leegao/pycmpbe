@@ -5336,6 +5336,12 @@ def _instr_use_halves(mi: MachineInstr) -> set[int]:
     return out
 
 
+def run_valhall_postra_optimize_node(mir_text: str) -> tuple[str, bool]:
+    """MIR ValhallPostRAOptimizeNode (C++17 via libpyllvm15.so, 0x01f35480)."""
+    from mali_r54p3_cmpbe.pyllvm.passes import run_valhall_postra_optimize_node_llvm15
+    return _run_post_ra_pyllvm_pass(mir_text, run_valhall_postra_optimize_node_llvm15)
+
+
 def run_valhall_legalize_empty_blocks(mir_text: str) -> tuple[str, bool]:
     """`ValhallLegalizeEmptyBlocks` (`0x01f0a240`) via native C++17 `libpyllvm15.so`."""
     from mali_r54p3_cmpbe.pyllvm.passes import run_valhall_legalize_empty_blocks_llvm15

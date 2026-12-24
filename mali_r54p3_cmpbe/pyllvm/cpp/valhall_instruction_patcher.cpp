@@ -134,6 +134,13 @@ public:
           }
         }
 
+        // 1b. Erase post-RA KILL pseudo instructions (0x1f009e0).
+        if (MI.isKill()) {
+          MI.eraseFromParent();
+          changed = true;
+          continue;
+        }
+
         const StringRef opName(VTII->getOpcodeName(MI.getOpcode()));
 
         // 2. Delete VARYING_MODE_UPDATE (folded into next LD_VAR_IMM_W_*).
