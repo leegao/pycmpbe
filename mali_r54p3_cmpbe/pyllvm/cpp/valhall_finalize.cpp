@@ -23,6 +23,8 @@
 #include <algorithm>
 #include <array>
 #include <cstdint>
+#include <cstdlib>
+#include "llvm/Support/raw_ostream.h"
 #include <string>
 #include <utility>
 
@@ -271,8 +273,41 @@ static int getFixedStackIndex(const MachineInstr &MI) {
   return -1;
 }
 
+static int64_t getMemOpByteSize(StringRef Op) {
+  if (Op.endswith("_i8") || Op.endswith("_s8") || Op.endswith("_u8")) return 1;
+  if (Op.endswith("_i16") || Op.endswith("_s16") || Op.endswith("_u16") || Op.endswith("_f16")) return 2;
+  if (Op.endswith("_i32") || Op.endswith("_s32") || Op.endswith("_u32") || Op.endswith("_f32")) return 4;
+  if (Op.endswith("_i64") || Op.endswith("_v2i32") || Op.endswith("_v2f32")) return 8;
+  if (Op.endswith("_i96") || Op.endswith("_v3i32") || Op.endswith("_v3f32")) return 12;
+  if (Op.endswith("_i128") || Op.endswith("_v4i32") || Op.endswith("_v4f32")) return 16;
+  return 4;
+}
+
+/// Extract [offset, offset + size) for a post-MaliFIElimination $threadlocalpointer
+/// stack spill/reload (STORE_* / LOAD_*), returning false if not a stack access.
+static bool getThreadLocalStackRange(const MachineInstr &MI, StringRef Op,
+                                     const ValhallRegisterInfo &TRI,
+                                     int64_t &OutStart, int64_t &OutEnd) {
+  if (!Op.startswith("STORE_") && !Op.startswith("LOAD_")) return false;
+  for (unsigned i = 0, e = MI.getNumOperands(); i < e; ++i) {
+    const MachineOperand &MO = MI.getOperand(i);
+    if (MO.isReg() && MO.getReg().isPhysical() &&
+        StringRef(TRI.getPhysRegName(MO.getReg())) == "$threadlocalpointer") {
+      // Operands after base reg are: base_mod_imm (i+1), offset_imm (i+2).
+      if (i + 2 < e && MI.getOperand(i + 2).isImm()) {
+        int64_t off = MI.getOperand(i + 2).getImm();
+        OutStart = off;
+        OutEnd = off + getMemOpByteSize(Op);
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
 static bool mayMemAlias(const MachineInstr &StoreMI, StringRef StoreOp,
                         const MachineInstr &LoadMI, StringRef LoadOp,
+                        const ValhallRegisterInfo &TRI,
                         bool crossBB = false) {
   if (LoadOp == "BARRIER") return true;
   if (!isMemDependencyOp(LoadOp)) return false;
@@ -298,6 +333,13 @@ static bool mayMemAlias(const MachineInstr &StoreMI, StringRef StoreOp,
       if (!MMO->isInvariant()) { allInvariant = false; break; }
     }
     if (allInvariant) return false;
+  }
+  int64_t sStart = 0, sEnd = 0, lStart = 0, lEnd = 0;
+  bool sIsStack = getThreadLocalStackRange(StoreMI, StoreOp, TRI, sStart, sEnd);
+  bool lIsStack = getThreadLocalStackRange(LoadMI, LoadOp, TRI, lStart, lEnd);
+  if (sIsStack || lIsStack) {
+    if (!(sIsStack && lIsStack)) return false;
+    return sStart < lEnd && lStart < sEnd;
   }
   int storeFI = getFixedStackIndex(StoreMI);
   int loadFI = getFixedStackIndex(LoadMI);
@@ -418,7 +460,7 @@ struct ValhallLiveRange {
     uint32_t prevEnd = 0;
     for (const auto &S : Segs) {
       if (S.Start >= S.End) continue;
-      if (prevEndedWithWait && S.Start == prevEnd && !S.StartIsDef) {
+      if (prevEndedWithWait && (S.Start & ~3u) == (prevEnd & ~3u) && !S.StartIsDef) {
         // Continuation right after a wait without a new def is dead.
         prevEndedWithWait = S.EndIsWait;
         prevEnd = S.End;
@@ -472,12 +514,15 @@ struct ValhallLiveRange {
         out.push_back(*P);
         if (pIsA) ++ia; else ++ib;
       } else {
-        if (P->Start < Q->Start) {
-          out.push_back({P->Start, Q->Start, P->StartIsDef, false});
+        if ((P->Start & ~3u) != (Q->Start & ~3u)) {
+          // Mali::LiveRange::merge (0x023fdf30 lines 189-193): split prefix ends
+          // at Q->Start.getBaseIndex() (Slot_Block, stripping |2) so getMergeCost
+          // does not mistake the split boundary for a wait at Q->Start.
+          out.push_back({P->Start, Q->Start & ~3u, P->StartIsDef, false});
           P->Start = Q->Start;
           P->StartIsDef = Q->StartIsDef;
         }
-        // Now P->Start == Q->Start.
+        // Now P->Start and Q->Start are on the same instruction.
         LRSegment *Short = P;
         LRSegment *Long = Q;
         bool shortIsA = pIsA;
@@ -486,15 +531,21 @@ struct ValhallLiveRange {
           Long = P;
           shortIsA = !pIsA;
         }
-        if (Short->End == Long->End) {
+        if ((Short->End & ~3u) == (Long->End & ~3u)) {
+          // Mali::LiveRange::merge (0x023fdf30 lines 221-228): same-instruction
+          // ends coalesce keeping the higher SlotIndex (preserving EndIsWait).
+          Long->Start = Q->Start;
           Long->StartIsDef = Long->StartIsDef || Short->StartIsDef;
+          if (Short->End > Long->End) Long->End = Short->End;
           Long->EndIsWait = Long->EndIsWait || Short->EndIsWait;
           if (shortIsA) ++ia; else ++ib;
         } else {
           out.push_back({Short->Start, Short->End,
                          Short->StartIsDef || Long->StartIsDef,
                          Short->EndIsWait});
-          Long->Start = Short->End;
+          // Mali::LiveRange::merge (0x023fdf30 line 242): suffix starts at
+          // Short->End.getBaseIndex() (Slot_Block, stripping |2).
+          Long->Start = Short->End & ~3u;
           Long->StartIsDef = false;
           if (shortIsA) ++ia; else ++ib;
         }
@@ -555,9 +606,9 @@ static bool runValhallFinalize(MachineFunction &MF) {
   DenseMap<const MachineInstr *, uint32_t> InstrPos;
   DenseMap<const MachineBasicBlock *, std::pair<uint32_t, uint32_t>> BBPos;
   uint32_t curPos = 16;
-  for (const MachineBasicBlock &MBB : MF) {
+  for (MachineBasicBlock &MBB : MF) {
     uint32_t bbStart = curPos;
-    for (const MachineInstr &MI : MBB) {
+    for (MachineInstr &MI : MBB) {
       InstrPos[&MI] = curPos;
       curPos += 16;
     }
@@ -621,7 +672,7 @@ static bool runValhallFinalize(MachineFunction &MF) {
             usesDef = true;
           }
         }
-        if (hasMemDep && mayMemAlias(MI, Op, UseMI, UseOp)) {
+        if (hasMemDep && mayMemAlias(MI, Op, UseMI, UseOp, TRI)) {
           usesDef = true;
         }
         if (UseOp == "BARRIER") usesDef = true;
@@ -664,7 +715,7 @@ static bool runValhallFinalize(MachineFunction &MF) {
                 usesDef = true;
               }
             }
-            if (hasMemDep && mayMemAlias(MI, Op, UseMI, UseOp, /*crossBB=*/true)) {
+            if (hasMemDep && mayMemAlias(MI, Op, UseMI, UseOp, TRI, /*crossBB=*/true)) {
               usesDef = true;
             }
             if (usesDef) {
@@ -704,6 +755,9 @@ static bool runValhallFinalize(MachineFunction &MF) {
     }
   }
 
+  const char *dbgEnv = std::getenv("PYLLVM_FINALIZE_DEBUG");
+  const bool debugFinalize = dbgEnv && dbgEnv[0] != '\0' && dbgEnv[0] != '0';
+
   // 4. doGreedySlotAllocation (exact mirror of 0x1e6bc10 lines 451-578).
   std::sort(Candidates.begin(), Candidates.end(),
             [](const DepSlotCandidate &A, const DepSlotCandidate &B) {
@@ -717,6 +771,18 @@ static bool runValhallFinalize(MachineFunction &MF) {
             });
 
   for (const DepSlotCandidate &Cand : Candidates) {
+    if (debugFinalize) {
+      errs() << "[VF] cand DepId=" << Cand.DepId
+             << " op=" << TII.getOpcodeName(Cand.Producer->getOpcode())
+             << " pos=" << (InstrPos[Cand.Producer] >> 4)
+             << " len=" << Cand.LR.totalLength() << " segs=";
+      for (const auto &S : Cand.LR.Segs) {
+        errs() << "[" << (S.Start >> 4) << "|" << (S.Start & 3)
+               << "," << (S.End >> 4) << "|" << (S.End & 3)
+               << (S.EndIsWait ? "W" : "") << "]";
+      }
+      errs() << "\n";
+    }
     bool mergedFast = false;
     SmallVector<std::pair<MergeCost, uint32_t>, 3> Costs;
     for (uint32_t s = 0; s < 3; ++s) {
@@ -725,6 +791,12 @@ static bool runValhallFinalize(MachineFunction &MF) {
           MC.MaxInFlight < kMaxMsgsPerSlot) {
         SlotRanges[s].merge(Cand.LR);
         AssignedSlot[Cand.Producer] = s;
+        if (debugFinalize) {
+          errs() << "  -> FAST slot=" << s
+                 << " ov=" << MC.OverlapBeforeWait
+                 << " del=" << MC.DelayAfterWait
+                 << " inF=" << MC.MaxInFlight << "\n";
+        }
         mergedFast = true;
         break;
       }
@@ -753,6 +825,15 @@ static bool runValhallFinalize(MachineFunction &MF) {
       }
       SlotRanges[bestSlot].merge(Cand.LR);
       AssignedSlot[Cand.Producer] = bestSlot;
+      if (debugFinalize) {
+        errs() << "  -> SLOW slot=" << bestSlot << " costs:";
+        for (const auto &P : Costs) {
+          errs() << " s" << P.second << "(ov=" << P.first.OverlapBeforeWait
+                 << ",del=" << P.first.DelayAfterWait
+                 << ",inF=" << P.first.MaxInFlight << ")";
+        }
+        errs() << "\n";
+      }
     }
   }
 
@@ -1145,10 +1226,19 @@ static bool runValhallFinalize(MachineFunction &MF) {
         for (const MachineInstr &MI : EntryBB) EntryOrd[&MI] = ord++;
 
         auto findLastCoordDef = [&](const MachineInstr *TexMI) -> MachineInstr * {
+          // Per ValhallFinalize (0x1e6ffa0-0x1e70120): only the first numCoordWords
+          // 32-bit coordinate words (1D=1, 2D/Cube 0x4f/0x148=2, 3D 0x149=3) participate
+          // in derivative computation; trailing array-layer words do not block FORCE_DELTA.
+          unsigned numCoordWords = 1;
+          if (hasMod(*TexMI, 0x149)) numCoordWords = 3;
+          else if (hasMod(*TexMI, 0x148) || hasMod(*TexMI, 0x4f)) numCoordWords = 2;
           SmallVector<unsigned, 16> Units;
           for (const MachineOperand &MO : TexMI->operands()) {
             if (MO.isReg() && MO.isUse() && MO.getReg().isPhysical()) {
               collectRegUnits(MO, TRI, Units);
+              // Each 32-bit $r word has 2 reg units ($h_lo, $h_hi).
+              unsigned maxUnits = numCoordWords * 2;
+              if (Units.size() > maxUnits) Units.resize(maxUnits);
               break;
             }
           }

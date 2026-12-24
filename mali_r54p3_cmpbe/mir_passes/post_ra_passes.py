@@ -5732,13 +5732,8 @@ def run_valhall_finalize(mir_text: str, *, bundled: bool = True) -> tuple[str, b
                     mi.opcode = "STORE_i16"
                     mi.uses[0].text = f"$r{hu // 2}"
                     mi.uses[0].is_renamable = False
-                    if (hu & 1) and len(mi.uses) >= 2 and mi.uses[1].kind == "imm":
-                        cur = unpack_valhall_mods(mi.uses[1].imm)
-                        if MOD_HALF_H1 not in cur:
-                            cur.append(MOD_HALF_H1)
-                            nv = pack_valhall_mods(cur)
-                            mi.uses[1].imm = nv
-                            mi.uses[1].text = str(nv)
+                    if hu & 1:
+                        _append_mods(mi, [MOD_HALF_H1])
                 elif mi.opcode == "MKVEC_XHH_v2i16" and len(mi.uses) >= 4:
                     mi.opcode = "MKVEC_v2i16"
                     for ui in (0, 2):
