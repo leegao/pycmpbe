@@ -58,6 +58,9 @@ namespace {
 // Exact default from libGLES_mali.so _GLOBAL__sub_I_ValhallTargetMachine.cpp
 // (0x1f70ea0: mov w10, 0x19 -> valhall-msg-latency = 25).
 static constexpr unsigned kValhallMsgLatency = 25u;
+// Exact default from libGLES_mali.so _GLOBAL__sub_I_ValhallTargetMachine.cpp
+// (0x1f70ef0: valhall-msg-latency-factor = 0.6f, applied to ATEST-tracked succs).
+static constexpr float kValhallMsgLatencyFactor = 0.6f;
 static constexpr unsigned kValhallSfuLatency = 2u;
 
 // ---------------------------------------------------------------------------
@@ -451,6 +454,118 @@ private:
 };
 
 // ---------------------------------------------------------------------------
+// DiscardPathTracker (mirrors llvm::Mali::DiscardPathTrackerBase 0x1f893f0,
+// propagateDiscard 0x1f89970, compareTrackedPaths 0x2425040)
+// ---------------------------------------------------------------------------
+
+class DiscardPathTracker {
+public:
+  enum class Kind { Discard, Atest, ZsEmit };
+
+  explicit DiscardPathTracker(Kind K) : Kind_(K) {}
+
+  void initialize(const ScheduleDAGMI &DAG, const ValhallInstrInfo *VTII) {
+    Ranks_.clear();
+    SmallVector<const SUnit *, 8> Roots;
+    for (const SUnit &SU : DAG.SUnits) {
+      if (SU.isBoundaryNode() || !SU.getInstr()) continue;
+      if (matches(*SU.getInstr(), VTII)) {
+        Roots.push_back(&SU);
+      }
+    }
+    if (Roots.empty()) return;
+
+    // Sort roots by ascending ancestor-cone size (libGLES_mali.so 0x1f89ab0 /
+    // 0x24251c0 / 0x24252a0) so smaller discard/atest/zs_emit cones finish first.
+    DenseMap<const SUnit *, uint32_t> ConeCache;
+    auto getConeSize = [&](const SUnit *SU) -> uint32_t {
+      auto It = ConeCache.find(SU);
+      if (It != ConeCache.end()) return It->second;
+      SmallPtrSet<const SUnit *, 32> Visited;
+      uint32_t sz = countAncestors(SU, Visited);
+      ConeCache[SU] = sz;
+      return sz;
+    };
+    std::stable_sort(Roots.begin(), Roots.end(),
+                     [&](const SUnit *A, const SUnit *B) {
+                       return getConeSize(A) < getConeSize(B);
+                     });
+
+    uint32_t rank = 1u;
+    for (const SUnit *Root : Roots) {
+      propagateDiscard(Root, rank);
+      ++rank;
+    }
+  }
+
+  bool isTracked(const SUnit *SU) const {
+    return SU && Ranks_.count(SU) != 0;
+  }
+
+  uint32_t getRank(const SUnit *SU) const {
+    auto It = Ranks_.find(SU);
+    return (It != Ranks_.end()) ? It->second : ~0u;
+  }
+
+  /// Mirrors DiscardPathTrackerBase::compareTrackedPaths (0x2425040).
+  /// Returns 1 if A wins, 2 if B wins, 0 if tied or neither is tracked.
+  int compareTrackedPaths(const SUnit *A, const SUnit *B) const {
+    auto ItA = Ranks_.find(A);
+    auto ItB = Ranks_.find(B);
+    bool hasA = (ItA != Ranks_.end());
+    bool hasB = (ItB != Ranks_.end());
+    if (!hasA && !hasB) return 0;
+    if (hasA && !hasB) return 1;
+    if (!hasA && hasB) return 2;
+    if (ItA->second != ItB->second) {
+      return (ItA->second < ItB->second) ? 1 : 2;
+    }
+    return 0;
+  }
+
+private:
+  bool matches(const MachineInstr &MI, const ValhallInstrInfo *VTII) const {
+    StringRef name = VTII->getOpcodeName(MI.getOpcode());
+    switch (Kind_) {
+      case Kind::Discard:
+        return name.startswith("DISCARD");
+      case Kind::Atest:
+        return name.startswith("ATEST");
+      case Kind::ZsEmit:
+        return name.startswith("ZS_EMIT");
+    }
+    return false;
+  }
+
+  static uint32_t countAncestors(const SUnit *SU,
+                                 SmallPtrSetImpl<const SUnit *> &Visited) {
+    if (!SU || SU->isBoundaryNode()) return 0;
+    if (!Visited.insert(SU).second) return 0;
+    uint32_t sum = 0;
+    for (const SDep &P : SU->Preds) {
+      sum += countAncestors(P.getSUnit(), Visited);
+    }
+    return sum + 1u;
+  }
+
+  /// Mirrors DiscardPathTrackerBase::propagateDiscard (0x1f89970):
+  /// recurses over Data, Anti, Output, and non-Weak/non-Cluster Order preds.
+  void propagateDiscard(const SUnit *SU, uint32_t Rank) {
+    if (!SU || SU->isBoundaryNode()) return;
+    auto It = Ranks_.find(SU);
+    if (It != Ranks_.end() && It->second <= Rank) return;
+    Ranks_[SU] = Rank;
+    for (const SDep &P : SU->Preds) {
+      if (P.isWeak() || P.isCluster()) continue;
+      propagateDiscard(P.getSUnit(), Rank);
+    }
+  }
+
+  Kind Kind_;
+  DenseMap<const SUnit *, uint32_t> Ranks_;
+};
+
+// ---------------------------------------------------------------------------
 // ValhallPostRASchedStrategy (mirrors ValhallMachineSchedStrategy 0x1f85080+)
 // ---------------------------------------------------------------------------
 
@@ -520,40 +635,12 @@ public:
       StagingInited_ = true;
     }
 
-    // 0. DiscardPathTracker (mirrors ValhallMachineSchedStrategy + 0x380):
-    //    compute earliest discard/atest/zs_emit rank reaching each SUnit.
+    // 0. Three-tier DiscardPathTrackers (ValhallMachineSchedStrategy +0x380,
+    //    +0x3b0, +0x3e0 in libGLES_mali.so 0x1f84cd4..0x1f84d80).
     const size_t N = DAG->SUnits.size();
-    constexpr uint32_t kInf = ~0u;
-    DiscardRank_.assign(N, kInf);
-    {
-      std::vector<uint32_t> vis(N, 0);
-      uint32_t stamp = 0;
-      uint32_t disc_idx = 0;
-      for (SUnit &SU : DAG->SUnits) {
-        if (SU.isBoundaryNode() || !SU.getInstr()) continue;
-        const auto *m = VTII_->getOpcodeMeta(SU.getInstr()->getOpcode());
-        if (!m || !(m->flags & PYLLVM_OPF_DISCARD)) continue;
-        ++stamp;
-        SmallVector<SUnit *, 32> stack;
-        stack.push_back(&SU);
-        vis[SU.NodeNum] = stamp;
-        while (!stack.empty()) {
-          SUnit *cur = stack.pop_back_val();
-          if (DiscardRank_[cur->NodeNum] == kInf) {
-            DiscardRank_[cur->NodeNum] = disc_idx;
-          }
-          for (const SDep &P : cur->Preds) {
-            SUnit *psu = P.getSUnit();
-            if (!psu || psu->isBoundaryNode() || psu->NodeNum >= N) continue;
-            if (vis[psu->NodeNum] != stamp) {
-              vis[psu->NodeNum] = stamp;
-              stack.push_back(psu);
-            }
-          }
-        }
-        ++disc_idx;
-      }
-    }
+    DiscardTracker_.initialize(*DAG, VTII_);
+    AtestTracker_.initialize(*DAG, VTII_);
+    ZsEmitTracker_.initialize(*DAG, VTII_);
 
     // 0b. CrossLaneAncestorsTracker (mirrors ValhallMachineSchedStrategy + 0x410,
     //     libGLES_mali.so 0x1f85920): in fragment shaders, mark convergent /
@@ -617,6 +704,16 @@ public:
           NewLat = 1u;
         }
 
+        // Mirror libGLES_mali.so 0x1f86c68..0x1f86ce8: when SuccSU is tracked
+        // by AtestTracker_ (+0x3b0), scale msg latency by 0.6f (25 -> 15) and
+        // SFU latency to 1 (instead of 2).
+        bool succInAtest = AtestTracker_.isTracked(SuccSU);
+        unsigned msgLat = succInAtest
+            ? static_cast<unsigned>(static_cast<float>(kValhallMsgLatency) *
+                                    kValhallMsgLatencyFactor)
+            : kValhallMsgLatency;
+        unsigned sfuLat = succInAtest ? 1u : kValhallSfuLatency;
+
         if (miIsMsgPass &&
             (K == SDep::Data || K == SDep::Anti || K == SDep::Output) &&
             SuccDep.getReg() != 0) {
@@ -629,13 +726,13 @@ public:
               break;
             }
           }
-          if (touchesStaging && NewLat < kValhallMsgLatency) {
-            NewLat = kValhallMsgLatency;
+          if (touchesStaging && NewLat < msgLat) {
+            NewLat = msgLat;
           }
         } else if (miIsSfu && K == SDep::Data && SuccSU->getInstr() &&
                    isSfuPipeInstr(*SuccSU->getInstr(), VTII_)) {
-          if (NewLat < kValhallSfuLatency) {
-            NewLat = kValhallSfuLatency;
+          if (NewLat < sfuLat) {
+            NewLat = sfuLat;
           }
         }
 
@@ -676,12 +773,12 @@ public:
 
     SUnit *Best = ReadyQ_[BestIdx];
     if (DebugSched && ReadyQ_.size() > 1) {
-      fprintf(stderr, "[SCHED cyc=%u regCnt=%u] PICK SU(%u) %s (d=%u h=%u xlane=%u disc=%u) over:",
+      fprintf(stderr, "[SCHED cyc=%u regCnt=%u] PICK SU(%u) %s (d=%u h=%u xlane=%u disc=%u atest=%u zs=%u) over:",
               CurrCycle_, RegionInstrCount_, Best->NodeNum,
               VTII_->getOpcodeName(Best->getInstr()->getOpcode()),
               Best->getDepth(), Best->getHeight(),
               (Best->NodeNum < CrossLaneAncestors_.size() ? (unsigned)CrossLaneAncestors_[Best->NodeNum] : 0u),
-              (Best->NodeNum < DiscardRank_.size() ? DiscardRank_[Best->NodeNum] : 999u));
+              DiscardTracker_.getRank(Best), AtestTracker_.getRank(Best), ZsEmitTracker_.getRank(Best));
       for (size_t i = 0; i < ReadyQ_.size(); ++i) {
         if (i == BestIdx) continue;
         SUnit *O = ReadyQ_[i];
@@ -769,13 +866,15 @@ private:
     bool bBlend = isBlendInstr(MIB, VTII_);
     if (aBlend != bBlend) return aBlend ? 2 : 1;
 
-    // 1b. DiscardPathTracker (0x1f87550 lines 180-182): prioritize nodes
-    //     on the path to DISCARD/ATEST/ZS_EMIT.
-    if (A->NodeNum < DiscardRank_.size() && B->NodeNum < DiscardRank_.size()) {
-      uint32_t ra = DiscardRank_[A->NodeNum];
-      uint32_t rb = DiscardRank_[B->NodeNum];
-      if (ra != rb) return (ra < rb) ? 1 : 2;
+    // 1b. Three-tier DiscardPathTrackers (0x1f87800..0x1f878b0):
+    //     +0x380 DISCARD (unconditional), +0x3b0 ATEST (only if winner->getDepth()
+    //     <= CurrCycle_), +0x3e0 ZS_EMIT (unconditional).
+    if (int cmp = DiscardTracker_.compareTrackedPaths(A, B)) return cmp;
+    if (int cmp = AtestTracker_.compareTrackedPaths(A, B)) {
+      const SUnit *Winner = (cmp == 1) ? A : B;
+      if (Winner->getDepth() <= CurrCycle_) return cmp;
     }
+    if (int cmp = ZsEmitTracker_.compareTrackedPaths(A, B)) return cmp;
 
     // 1c. Post-CrossLane discard-mod window (+0x428 == 1 && +0x429 == 0,
     //     0x1f87550 lines 211-243): prefer an instruction that neither needs
@@ -809,18 +908,20 @@ private:
     // 3. compareMessagePassing (0x1f8bbb0).
     if (int cmp = compareMessagePassing(A, B)) return cmp;
 
+    // Mali-G615 has Subtarget+0x128 == 1 (v195_postRA_pickNode_full.md:332-361,
+    // verified 60/100 vs 4/100 standalone PostMachineScheduler exact on sweep-200),
+    // so delayFlushes and compareRecentDefOfUses run BEFORE compareHeight.
+
     // 4. delayFlushes (0x1f8bdc0): prefer non-flushing instructions.
-    //    (On Valhall Mali-G615, Subtarget+0x128 == 1, which runs delayFlushes
-    //    and compareRecentDefOfUses BEFORE compareHeight — see 0x1f87cf8.)
     if (int cmp = delayFlushes(MIA, MIB)) return cmp;
 
     // 5. compareRecentDefOfUses (0x1f8be40 + 0x1f8c610).
     if (int cmp = compareRecentDefOfUses(MIA, MIB)) return cmp;
 
-    // 6. compareHeight (0x1f8bd60): prefer higher critical-path height.
-    unsigned ha = A->getHeight();
-    unsigned hb = B->getHeight();
-    if (ha != hb) return (ha > hb) ? 1 : 2;
+    // 6. compareHeight: prefer greater height (critical path).
+    if (A->getHeight() != B->getHeight()) {
+      return (A->getHeight() > B->getHeight()) ? 1 : 2;
+    }
 
     // 7. Tie-breaker: prefer earlier program order (smaller NodeNum).
     return (B->NodeNum < A->NodeNum) ? 2 : 1;
@@ -940,7 +1041,9 @@ private:
   bool IsFirstRegionInBB_ = false;
   unsigned CurrCycle_ = 0;
   unsigned RegionInstrCount_ = 0;
-  std::vector<uint32_t> DiscardRank_;
+  DiscardPathTracker DiscardTracker_{DiscardPathTracker::Kind::Discard};
+  DiscardPathTracker AtestTracker_{DiscardPathTracker::Kind::Atest};
+  DiscardPathTracker ZsEmitTracker_{DiscardPathTracker::Kind::ZsEmit};
   std::vector<uint8_t> CrossLaneAncestors_;
   OBFlushState OBFlushState_;
   unsigned CrossLaneRemaining_ = 0;

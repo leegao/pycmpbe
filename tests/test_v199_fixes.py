@@ -80,18 +80,30 @@ bb.0 (%ir-block.0):
 
 class TestV199ValhallFinalize(unittest.TestCase):
     def test_entry_nop_before_blend_frag_term(self) -> None:
-        """ValhallFinalize inserts NOP 361473 (MOD_WAIT_ALL) before BLEND_FRAG_TERM_ at MBB.begin()."""
+        """ValhallFinalize inserts NOP 361473 (MOD_WAIT_ALL) before BLEND_FRAG_TERM_ at MBB.begin() when an in-flight message-passing op enters the block."""
         mir = """# Machine code for function __start: NoPHIs, TracksLiveness, NoVRegs, TiedOpsRewritten
-Function Live Ins: $q0, $h120, $h123
+Function Live Ins: $q0, $r11, $r60, $r61, $h123
 
 bb.0 (%ir-block.0):
-  liveins: $q0, $h120, $h123
-  BLEND_FRAG_TERM_XXXH_v4f32 $q0, 0, $blenddescriptor0, 0, %bb.1, 0, $h120, 0, 24479883267, implicit $h123
+  successors: %bb.2(0x40000000), %bb.1(0x40000000)
+  liveins: $q0, $r11, $r60, $r61, $h123
+  $r8 = LD_VAR_IMM_W_f32 $r61, 0, 0, 0, 11, 0, 49423674608644
+  BRANCH $r11, 0, %bb.2, 0, 275457
 
-bb.1 (%ir-block.0, address-taken):
+bb.1 (%ir-block.1):
+  successors: %bb.2(0x80000000)
+  liveins: $q0, $r60, $r61, $h123
+  $r9 = LD_VAR_IMM_W_f32 $r61, 0, 1, 0, 11, 0, 49423674608644
+
+bb.2 (%ir-block.2):
+  successors: %bb.3(0x80000000)
+  liveins: $q0, $r60, $h123
+  BLEND_FRAG_TERM_v4f32 $q0, 0, $blenddescriptor0, 0, %bb.3, 0, $r60, 0, 42218238599172, implicit $h123
+
+bb.3 (%ir-block.3, address-taken):
   C_EOS
 """
-        out, changed = run_valhall_finalize(mir)
+        out, changed = run_valhall_finalize(mir, bundled=False)
         self.assertTrue(changed)
         self.assertIn("NOP 361473", out)
 
