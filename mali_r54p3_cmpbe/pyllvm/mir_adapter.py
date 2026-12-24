@@ -775,6 +775,8 @@ def _synthesize_stack_mmo(
     stack_fi: int | None,
     fo_by_fi: dict[int, FrameObject],
     stack_offset: int = 0,
+    size_bytes_override: int = 0,
+    align_bytes_override: int = 0,
 ) -> str:
     """Reconstruct LLVM MIR MachineMemOperand text for spill/reload ops targeting %stack.K."""
     if stack_fi is None:
@@ -785,17 +787,32 @@ def _synthesize_stack_mmo(
         return ""
     fo = fo_by_fi.get(stack_fi)
     op_bytes = _SPILL_OP_BYTES.get(opcode, 0)
-    if op_bytes > 0:
+    if size_bytes_override > 0:
+        size_bytes = size_bytes_override
+        align_bytes = (
+            align_bytes_override
+            if align_bytes_override > 0
+            else (16 if size_bytes >= 12 else size_bytes)
+        )
+    elif op_bytes > 0:
         # StackSlotColoring may merge a smaller spill (e.g. STORE_i32) into a
         # larger colored slot (%stack.K of size 16) while preserving the
         # original spill MMO size and alignment (16B->2, 32B->4, 64B->8, 96B/128B->16).
         size_bytes = op_bytes
-        align_bytes = 16 if op_bytes >= 12 else op_bytes
+        align_bytes = (
+            align_bytes_override
+            if align_bytes_override > 0
+            else (16 if op_bytes >= 12 else op_bytes)
+        )
     else:
         size_bytes = fo.size if (fo is not None and fo.size > 0) else 0
         if size_bytes <= 0:
             return ""
-        align_bytes = fo.align if (fo is not None and fo.align > 0) else size_bytes
+        align_bytes = (
+            align_bytes_override
+            if align_bytes_override > 0
+            else (fo.align if (fo is not None and fo.align > 0) else size_bytes)
+        )
     if is_store:
         verb, prep = "store", "into"
     else:
@@ -1068,27 +1085,34 @@ def decode_machine_function(
                         _synthesize_stack_mmo(
                             opcode,
                             int(ci.mem_flags),
-                            stack_fi,
+                            stack_fi if stack_fi is not None else (int(ci.mem_stack_fi) if int(ci.mem_stack_fi) >= 0 else None),
                             fo_by_fi,
                             stack_offset=(
-                                int(uses[2].imm)
-                                if (opcode.startswith("LOAD_i") and len(uses) >= 3 and uses[2].kind == "imm" and uses[2].imm is not None)
+                                int(ci.mem_offset)
+                                if (stack_fi is None and int(ci.mem_stack_fi) >= 0)
                                 else (
-                                    int(uses[4].imm)
-                                    if (opcode.startswith("STORE_i") and len(uses) >= 5 and uses[4].kind == "imm" and uses[4].imm is not None)
-                                    else 0
+                                    int(uses[2].imm)
+                                    if (opcode.startswith("LOAD_i") and len(uses) >= 3 and uses[2].kind == "imm" and uses[2].imm is not None)
+                                    else (
+                                        int(uses[4].imm)
+                                        if (opcode.startswith("STORE_i") and len(uses) >= 5 and uses[4].kind == "imm" and uses[4].imm is not None)
+                                        else 0
+                                    )
                                 )
                             ),
+                            size_bytes_override=int(ci.mem_size) if (stack_fi is None and int(ci.mem_stack_fi) >= 0) else 0,
+                            align_bytes_override=int(ci.mem_align) if (stack_fi is None and int(ci.mem_stack_fi) >= 0) else 0,
                         )
                         if (
-                            stack_fi is not None
+                            (stack_fi is not None or int(ci.mem_stack_fi) >= 0)
                             and opcode in _SPILL_OP_BYTES
                             and (
                                 orig_mi is None
+                                or orig_mi.opcode != opcode
                                 or not orig_mi.mem_operands
-                                or ("%stack." in orig_mi.mem_operands and f"%stack.{stack_fi}" not in orig_mi.mem_operands)
-                                or (opcode.startswith("LOAD_i") and len(uses) >= 3 and uses[2].kind == "imm" and uses[2].imm and f"+ {uses[2].imm}" not in orig_mi.mem_operands)
-                                or (opcode.startswith("STORE_i") and len(uses) >= 5 and uses[4].kind == "imm" and uses[4].imm and f"+ {uses[4].imm}" not in orig_mi.mem_operands)
+                                or (stack_fi is not None and "%stack." in orig_mi.mem_operands and f"%stack.{stack_fi}" not in orig_mi.mem_operands)
+                                or (stack_fi is not None and opcode.startswith("LOAD_i") and len(uses) >= 3 and uses[2].kind == "imm" and uses[2].imm and f"+ {uses[2].imm}" not in orig_mi.mem_operands)
+                                or (stack_fi is not None and opcode.startswith("STORE_i") and len(uses) >= 5 and uses[4].kind == "imm" and uses[4].imm and f"+ {uses[4].imm}" not in orig_mi.mem_operands)
                             )
                         )
                         else (

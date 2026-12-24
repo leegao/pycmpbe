@@ -770,6 +770,10 @@ PyLLVMStatus exportMachineFunction(const PyLLVMFunction &fn,
     uint32_t mem_addrspace;
     uint32_t mem_flags;
     uint32_t mi_flags;
+    int32_t  mem_stack_fi;
+    uint32_t mem_size;
+    uint32_t mem_align;
+    int64_t  mem_offset;
   };
   constexpr size_t kNullOff = static_cast<size_t>(-1);
 
@@ -842,6 +846,10 @@ PyLLVMStatus exportMachineFunction(const PyLLVMFunction &fn,
       itmp.num_defs = MI.getDesc().getNumDefs();
       itmp.mem_addrspace = 0xFFFFFFFFu;
       itmp.mem_flags = 0u;
+      itmp.mem_stack_fi = -1;
+      itmp.mem_size = 0u;
+      itmp.mem_align = 0u;
+      itmp.mem_offset = 0;
       uint32_t mf_bits = MI.getFlags();
       if (MI.isBundledWithPred()) mf_bits |= (1u << 30);
       if (MI.isBundledWithSucc()) mf_bits |= (1u << 31);
@@ -854,6 +862,16 @@ PyLLVMStatus exportMachineFunction(const PyLLVMFunction &fn,
         if (MMO->isStore())     itmp.mem_flags |= 2u;
         if (MMO->isVolatile())  itmp.mem_flags |= 4u;
         if (MMO->isInvariant()) itmp.mem_flags |= 8u;
+        if (const auto *FSPSV =
+                llvm::dyn_cast_or_null<llvm::FixedStackPseudoSourceValue>(
+                    MMO->getPseudoValue())) {
+          itmp.mem_stack_fi = FSPSV->getFrameIndex();
+        }
+        if (MMO->getSize() != llvm::MemoryLocation::UnknownSize) {
+          itmp.mem_size = static_cast<uint32_t>(MMO->getSize());
+        }
+        itmp.mem_align = static_cast<uint32_t>(MMO->getAlign().value());
+        itmp.mem_offset = MMO->getOffset();
       }
 
       const unsigned nops = MI.getNumOperands();
@@ -1021,6 +1039,10 @@ PyLLVMStatus exportMachineFunction(const PyLLVMFunction &fn,
     out.instrs[i].mem_addrspace = instrs_tmp[i].mem_addrspace;
     out.instrs[i].mem_flags = instrs_tmp[i].mem_flags;
     out.instrs[i].mi_flags = instrs_tmp[i].mi_flags;
+    out.instrs[i].mem_stack_fi = instrs_tmp[i].mem_stack_fi;
+    out.instrs[i].mem_size = instrs_tmp[i].mem_size;
+    out.instrs[i].mem_align = instrs_tmp[i].mem_align;
+    out.instrs[i].mem_offset = instrs_tmp[i].mem_offset;
   }
   for (size_t i = 0; i < blocks_tmp.size(); ++i) {
     out.blocks[i] = blocks_tmp[i];

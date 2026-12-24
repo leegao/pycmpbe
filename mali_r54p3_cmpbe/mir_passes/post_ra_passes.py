@@ -5247,23 +5247,21 @@ def _prepend_mods(mi: MachineInstr, extra_mods: list[int]) -> None:
 def _canonicalize_subreg_op(mi: MachineInstr) -> None:
     """Canonicalize subreg-typed Valhall opcodes to full-register opcodes + 9-bit modifiers."""
     op = mi.opcode
-    if op == "SHADD_XXRX_u64" and len(mi.uses) >= 4:
-        # uses[2] is $rK -> $d(K//2) with w0(351) / w1(352) modifier in uses[3]
-        parsed = parse_gp_phys(mi.uses[2].text)
+    if op in ("SHADD_XXRX_u64", "IADD_XXR_u64") and len(mi.uses) >= 4:
+        # uses[2] is $rK -> $d(K//2) or $urK -> $ud(K//2) with w0(351) / w1(352) in uses[3]
+        u2_txt = mi.uses[2].text
+        parsed = parse_gp_phys(u2_txt)
+        wide_reg = None
+        r_idx = None
         if parsed and parsed[0] == "r":
             r_idx = parsed[1]
-            mi.opcode = "SHADD_u64"
-            mi.uses[2].text = f"$d{r_idx // 2}"
-            mi.uses[2].is_renamable = False
-            mod = MOD_WORD_W0 if (r_idx % 2 == 0) else MOD_WORD_W1
-            mi.uses[3].imm = pack_valhall_mods([mod])
-            mi.uses[3].text = str(mi.uses[3].imm)
-    elif op == "IADD_XXR_u64" and len(mi.uses) >= 4:
-        parsed = parse_gp_phys(mi.uses[2].text)
-        if parsed and parsed[0] == "r":
-            r_idx = parsed[1]
-            mi.opcode = "IADD_u64"
-            mi.uses[2].text = f"$d{r_idx // 2}"
+            wide_reg = f"$d{r_idx // 2}"
+        elif u2_txt.startswith("$ur") and u2_txt[3:].isdigit():
+            r_idx = int(u2_txt[3:])
+            wide_reg = f"$ud{r_idx // 2}"
+        if wide_reg is not None and r_idx is not None:
+            mi.opcode = "SHADD_u64" if op == "SHADD_XXRX_u64" else "IADD_u64"
+            mi.uses[2].text = wide_reg
             mi.uses[2].is_renamable = False
             mod = MOD_WORD_W0 if (r_idx % 2 == 0) else MOD_WORD_W1
             mi.uses[3].imm = pack_valhall_mods([mod])
@@ -5802,8 +5800,17 @@ def run_valhall_finalize(mir_text: str, *, bundled: bool = True) -> tuple[str, b
                     if sbb is None:
                         continue
                     for li in sbb.liveins:
-                        rname = li.split(":")[0].strip()
-                        live_h.update(_reg_h_range(rname))
+                        parts = li.split(":", 1)
+                        rname = parts[0].strip()
+                        h_set = _reg_h_range(rname)
+                        if len(parts) == 2 and h_set:
+                            try:
+                                mask = int(parts[1].strip(), 16)
+                                base_h = min(h_set)
+                                h_set = {base_h + k for k in range(len(h_set)) if (mask >> k) & 1}
+                            except ValueError:
+                                pass
+                        live_h.update(h_set)
             _PARTIAL_WIDTH_MEM_OPS = frozenset({
                 "LD_PKA_i8", "LD_PKA_i24", "LOAD_i8", "LOAD_i24",
                 "LD_PKA_HXX_i8", "LOAD_HXX_i8",

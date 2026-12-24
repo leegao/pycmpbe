@@ -203,6 +203,10 @@ typedef struct PyLLVMExportInstr {
   uint32_t mem_addrspace;  /* 0xFFFFFFFFu if none */
   uint32_t mem_flags;      /* 1=load, 2=store, 4=volatile, 8=invariant */
   uint32_t mi_flags;       /* llvm::MachineInstr::MIFlag bitmask */
+  int32_t  mem_stack_fi;   /* FixedStackPseudoSourceValue frame index, or -1 */
+  uint32_t mem_size;       /* MMO size in bytes (0 if unknown) */
+  uint32_t mem_align;      /* MMO alignment in bytes (0 if unspecified) */
+  int64_t  mem_offset;     /* MMO byte offset */
 } PyLLVMExportInstr;
 
 typedef struct PyLLVMExportBlock {

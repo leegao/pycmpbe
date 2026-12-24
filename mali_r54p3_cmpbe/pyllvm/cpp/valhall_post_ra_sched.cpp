@@ -119,10 +119,14 @@ static bool isBlendInstr(const MachineInstr &MI, const ValhallInstrInfo *VTII) {
 }
 
 static bool isMsgPassInstr(const MachineInstr &MI, const ValhallInstrInfo *VTII) {
-  if (MI.isPseudo() || MI.isMetaInstruction()) return false;
+  if (MI.isMetaInstruction()) return false;
+  StringRef name = VTII->getOpcodeName(MI.getOpcode());
+  if (name.startswith("PSEUDO_LOAD_") || name.startswith("PSEUDO_STORE_")) {
+    return true;
+  }
+  if (MI.isPseudo()) return false;
   const auto *meta = VTII->getOpcodeMeta(MI.getOpcode());
   if (meta && (meta->flags & PYLLVM_OPF_IS_MSG_PASS)) return true;
-  StringRef name = VTII->getOpcodeName(MI.getOpcode());
   if (name.startswith("LD_UBO") || name.startswith("LD_FAU") ||
       name.startswith("LD_SHADER")) {
     return false;
@@ -138,7 +142,7 @@ static bool isMsgPassInstr(const MachineInstr &MI, const ValhallInstrInfo *VTII)
 }
 
 static bool isSfuPipeInstr(const MachineInstr &MI, const ValhallInstrInfo *VTII) {
-  // Exact table of all 430 opcodes with InstructionDB::getPipeType(opc, STI) == 3
+  // Exact table of all 508 opcodes with InstructionDB::getPipeType(opc, STI) == 3 (pipe_raw in {3,5,6})
   // extracted directly from libGLES_mali.so ValhallInsts @ 0x300fd18 (0x23df060).
   static constexpr const char *kPipe3Opcodes[] = {
 #include "valhall_pipe3_opcodes.inc"
@@ -192,9 +196,20 @@ static bool isStagingDefOperand(const MachineInstr &MI, unsigned OpIdx,
   if (!R.isPhysical()) return false;
   const char *rname = VTRI->getName(R);
   if (!rname) return false;
-  // GPRs ($r*, $d*, $p*, $q*, $h*, $hp*, $t*): exclude special/uniform regs.
-  return rname[0] == 'r' || rname[0] == 'd' || rname[0] == 'p' ||
-         rname[0] == 'q' || rname[0] == 'h' || rname[0] == 't';
+  // GPRs ($h*, $hp*, $r*, $d*, $p*, $q*, $t*, $s*, $sep*, $o*): exclude
+  // special/uniform regs like $sample*, $threadlocalpointer*, $ur*, $ud*.
+  auto isDigit = [](char c) { return c >= '0' && c <= '9'; };
+  char c0 = rname[0], c1 = rname[1];
+  if (c0 == 'r' || c0 == 'd' || c0 == 'p' || c0 == 'q' || c0 == 't' || c0 == 'o') {
+    return isDigit(c1);
+  }
+  if (c0 == 'h') {
+    return isDigit(c1) || (c1 == 'p' && isDigit(rname[2]));
+  }
+  if (c0 == 's') {
+    return isDigit(c1) || (c1 == 'e' && rname[2] == 'p' && isDigit(rname[3]));
+  }
+  return false;
 }
 
 /// Collects deduplicated RegUnits used (read) by `MI`.
@@ -218,56 +233,7 @@ static void getRegUnitUses(const MachineInstr &MI,
 /// Checks if a physical register touches Bank 2 ($r16..$r47) to determine
 /// 32-reg vs 64-reg mode (ValhallMachineFunctionInfo::adjustToMatchingRegMode).
 static bool touchesMidBank(Register R, const ValhallRegisterInfo *VTRI) {
-  if (!R.isPhysical()) return false;
-  for (MCRegUnitIterator U(R, VTRI); U.isValid(); ++U) {
-    // Check base GPR register names by checking subregs / name of R.
-    (void)U;
-  }
-  // Parse physical register index directly from Valhall register name.
-  const char *name = VTRI->getName(R);
-  if (!name || !name[0]) return false;
-  auto parseNum = [](const char *p) -> int {
-    if (!p || *p < '0' || *p > '9') return -1;
-    int v = 0;
-    while (*p >= '0' && *p <= '9') {
-      v = v * 10 + (*p - '0');
-      ++p;
-    }
-    return (*p == '\0') ? v : -1;
-  };
-  if (name[0] == 'r') {
-    int idx = parseNum(name + 1);
-    return idx >= 16 && idx <= 47;
-  }
-  if (name[0] == 'h' && name[1] == 'p') {
-    int idx = parseNum(name + 2);
-    // $hpK covers $rK (2x16b)
-    return idx >= 16 && idx <= 47;
-  }
-  if (name[0] == 'h') {
-    int idx = parseNum(name + 1);
-    int r = idx / 2;
-    return r >= 16 && r <= 47;
-  }
-  if (name[0] == 'd' || name[0] == 'p') {
-    int idx = parseNum(name + 1);
-    int lo = idx * 2;
-    int hi = lo + 1;
-    return (lo >= 16 && lo <= 47) || (hi >= 16 && hi <= 47);
-  }
-  if (name[0] == 't') {
-    int idx = parseNum(name + 1);
-    // $tK covers 3 regs starting at K
-    return idx >= 0 && (idx + 2 >= 16 && idx <= 47);
-  }
-  if (name[0] == 'q') {
-    int idx = parseNum(name + 1);
-    // $qK covers 4 regs starting at K*2 (or K*4? Check K*2..K*2+3)
-    int lo = idx * 2;
-    int hi = lo + 3;
-    return idx >= 0 && (hi >= 16 && lo <= 47);
-  }
-  return false;
+  return R.isPhysical() && VTRI && VTRI->isMidBankReg(R.asMCReg());
 }
 
 static bool mfUsesMidBank(const MachineFunction &MF,
@@ -626,6 +592,7 @@ public:
     DAG_ = DAG;
     ReadyQ_.clear();
     RegUnitUses_.clear();
+    DefLiveCounts_.clear();
     DefCycleMap_.clear();
     CurrCycle_ = 0;
     RegionInstrCount_ = 0;
@@ -678,13 +645,92 @@ public:
       if (v) CrossLaneRemaining_++;
     }
 
-    // 1. Count remaining uses per RegUnit across the region (deduped per MI).
-    SmallVector<unsigned, 8> Uses;
-    for (SUnit &SU : DAG->SUnits) {
-      if (SU.isBoundaryNode() || !SU.getInstr()) continue;
-      getRegUnitUses(*SU.getInstr(), VTRI_, Uses);
-      for (unsigned u : Uses) {
-        RegUnitUses_[u] += 1;
+    // 1. Compute per-definition LiveCounts (ValhallMachineSchedStrategy::initialize
+    //    0x1f85080 lines 700-1490: +0x348 DefLiveCounts_, +0x360 LiveCounts_).
+    //    Seed live-out RegUnits at RegionEnd with -1 (never last-use inside region),
+    //    then walk backwards from RegionEnd to RegionBegin recording each MI's
+    //    per-def remaining use count before erasing the unit and counting uses.
+    {
+      MachineBasicBlock *MBB = (DAG->begin() != DAG->end()) ? DAG->begin()->getParent() : nullptr;
+      BitVector LiveOut(VTRI_->getNumRegUnits(), false);
+      if (MBB) {
+        for (const MachineBasicBlock *Succ : MBB->successors()) {
+          for (const auto &LI : Succ->liveins()) {
+            if (!LI.PhysReg) continue;
+            for (MCRegUnitIterator U(LI.PhysReg, VTRI_); U.isValid(); ++U) {
+              if (*U < LiveOut.size()) LiveOut.set(*U);
+            }
+          }
+        }
+        // Step backwards from MBB->end() to DAG->end() (RegionEnd).
+        auto It = MBB->end();
+        auto RegEnd = DAG->end();
+        while (It != RegEnd) {
+          --It;
+          const MachineInstr &MI = *It;
+          if (MI.isDebugInstr()) continue;
+          for (const MachineOperand &MO : MI.operands()) {
+            if (!MO.isReg() || !MO.isDef() || !MO.getReg().isPhysical()) continue;
+            for (MCRegUnitIterator U(MO.getReg(), VTRI_); U.isValid(); ++U) {
+              if (*U < LiveOut.size()) LiveOut.reset(*U);
+            }
+          }
+          for (const MachineOperand &MO : MI.operands()) {
+            if (!MO.isReg() || !MO.readsReg() || !MO.getReg().isPhysical()) continue;
+            for (MCRegUnitIterator U(MO.getReg(), VTRI_); U.isValid(); ++U) {
+              if (*U < LiveOut.size()) LiveOut.set(*U);
+            }
+          }
+        }
+      }
+
+      DenseMap<unsigned, int> LocalCounts;
+      for (int u = LiveOut.find_first(); u >= 0; u = LiveOut.find_next(u)) {
+        LocalCounts[static_cast<unsigned>(u)] = -1;
+      }
+
+      // Walk region backwards: RegionEnd -> RegionBegin.
+      SmallVector<unsigned, 8> Uses;
+      if (MBB) {
+        auto It = DAG->end();
+        auto RegBegin = DAG->begin();
+        while (It != RegBegin) {
+          --It;
+          const MachineInstr &MI = *It;
+          if (MI.isDebugInstr()) continue;
+
+          // Record & erase defs in LocalCounts -> DefLiveCounts_[&MI].
+          SmallVector<std::pair<unsigned, int>, 2> DefEntries;
+          for (const MachineOperand &MO : MI.operands()) {
+            if (!MO.isReg() || !MO.isDef() || !MO.getReg().isPhysical()) continue;
+            for (MCRegUnitIterator U(MO.getReg(), VTRI_); U.isValid(); ++U) {
+              auto LIt = LocalCounts.find(*U);
+              if (LIt != LocalCounts.end()) {
+                DefEntries.push_back({*U, LIt->second});
+                LocalCounts.erase(LIt);
+              }
+            }
+          }
+          if (!DefEntries.empty()) {
+            DefLiveCounts_[&MI] = std::move(DefEntries);
+          }
+
+          // Increment uses (deduped per MI; -1 stays -1).
+          getRegUnitUses(MI, VTRI_, Uses);
+          for (unsigned u : Uses) {
+            auto LIt = LocalCounts.find(u);
+            if (LIt == LocalCounts.end()) {
+              LocalCounts[u] = 1;
+            } else if (LIt->second != -1) {
+              LIt->second += 1;
+            }
+          }
+        }
+      }
+
+      // Remaining LocalCounts are live-in RegUnits at RegionBegin.
+      for (const auto &KV : LocalCounts) {
+        RegUnitUses_[KV.first] = KV.second;
       }
     }
 
@@ -819,7 +865,9 @@ public:
     const MachineInstr *MI = SU->getInstr();
     if (!MI) return;
 
-    // 1. Decrement remaining uses per RegUnit.
+    // 1. Decrement remaining uses per RegUnit (live-out sentinel -1 unchanged),
+    //    then install per-definition LiveCounts for defs of MI (+0x348 -> +0x360,
+    //    ValhallMachineSchedStrategy::schedNode 0x1f87f30 lines 290-390).
     SmallVector<unsigned, 8> Uses;
     getRegUnitUses(*MI, VTRI_, Uses);
     for (unsigned u : Uses) {
@@ -827,6 +875,12 @@ public:
       if (It != RegUnitUses_.end() && It->second > 0) {
         It->second -= 1;
         if (It->second == 0) RegUnitUses_.erase(It);
+      }
+    }
+    auto DefIt = DefLiveCounts_.find(MI);
+    if (DefIt != DefLiveCounts_.end()) {
+      for (const auto &KV : DefIt->second) {
+        RegUnitUses_[KV.first] = KV.second;
       }
     }
 
@@ -1054,6 +1108,7 @@ private:
   ScheduleDAGMI *DAG_ = nullptr;
   SmallVector<SUnit *, 32> ReadyQ_;
   DenseMap<unsigned, int> RegUnitUses_;
+  DenseMap<const MachineInstr *, SmallVector<std::pair<unsigned, int>, 2>> DefLiveCounts_;
   DenseMap<unsigned, unsigned> DefCycleMap_;
   StagingRegisterTracker StagingTracker_;
   bool StagingInited_ = false;

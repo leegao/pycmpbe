@@ -43,7 +43,7 @@ class TestV207Fixes(unittest.TestCase):
                 for line in f
                 if line.strip().startswith('"')
             ]
-        self.assertEqual(len(opcodes), 430)
+        self.assertEqual(len(opcodes), 508)
         self.assertEqual(opcodes, sorted(opcodes))
         s = set(opcodes)
         for expected_in in (
@@ -55,6 +55,7 @@ class TestV207Fixes(unittest.TestCase):
             "LSHIFT_i32",
             "FRCP_f32",
             "FRSQ_f32",
+            "CUBE_TSEL",
         ):
             self.assertIn(expected_in, s)
         for expected_out in (
@@ -63,7 +64,6 @@ class TestV207Fixes(unittest.TestCase):
             "FMA_f32",
             "FMUL_f32",
             "FADD_f32",
-            "CUBE_TSEL",
         ):
             self.assertNotIn(expected_out, s)
 

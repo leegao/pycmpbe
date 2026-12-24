@@ -294,6 +294,10 @@ class C_PyLLVMExportInstr(ctypes.Structure):
         ("mem_addrspace", ctypes.c_uint32),
         ("mem_flags", ctypes.c_uint32),
         ("mi_flags", ctypes.c_uint32),
+        ("mem_stack_fi", ctypes.c_int32),
+        ("mem_size", ctypes.c_uint32),
+        ("mem_align", ctypes.c_uint32),
+        ("mem_offset", ctypes.c_int64),
     ]
 
 

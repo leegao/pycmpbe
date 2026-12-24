@@ -452,18 +452,29 @@ struct ValhallLiveRange {
     MC.OverlapBeforeWait = static_cast<uint32_t>(DiffBefore >= 0 ? (DiffBefore >> 4) : 0);
     MC.DelayAfterWait = static_cast<uint32_t>(DiffAfter >= 0 ? (DiffAfter >> 4) : 0);
 
-    uint32_t cur = 0;
-    uint32_t maxCur = 0;
-    for (const auto &S : Segs) {
-      if (S.End <= OtherBegin) continue;
-      if (S.Start >= OtherEnd) break;
-      if (S.StartIsDef) ++cur;
-      if (S.EndIsWait) {
-        if (cur > maxCur) maxCur = cur;
-        cur = 0;
+    // Exact mirror of 0x23fcc60..0x23fcd70:
+    // Lo = last EndIsWait in Segs with End <= OtherBegin (else ThisBegin).
+    // Scan segments overlapping [Lo, FirstWait); update maxCur only at EndIsWait.
+    uint32_t Lo = ThisBegin;
+    for (size_t p = Segs.size(); p > 0; --p) {
+      if (Segs[p - 1].EndIsWait && Segs[p - 1].End <= OtherBegin) {
+        Lo = Segs[p - 1].End;
+        break;
       }
     }
-    if (cur > maxCur) maxCur = cur;
+    uint32_t cur = 0;
+    uint32_t maxCur = 0;
+    if (Lo < FirstWait) {
+      for (const auto &S : Segs) {
+        if (S.Start >= FirstWait) break;
+        if (S.End <= Lo) continue;
+        if (S.StartIsDef) ++cur;
+        if (S.EndIsWait) {
+          if (cur > maxCur) maxCur = cur;
+          cur = 0;
+        }
+      }
+    }
     MC.MaxInFlight = maxCur;
     return MC;
   }
@@ -902,7 +913,9 @@ static bool runValhallFinalize(MachineFunction &MF) {
             }
           }
         }
-        (void)anyFoundCrossBB;
+        if (!anyFoundCrossBB && Op.startswith("STORE_")) {
+          LR.Segs.clear();
+        }
         std::sort(LR.Segs.begin(), LR.Segs.end(),
                   [](const LRSegment &A, const LRSegment &B) {
                     return A.Start < B.Start;
@@ -979,6 +992,8 @@ static bool runValhallFinalize(MachineFunction &MF) {
                   float rb = static_cast<float>(std::min(B.first.DelayAfterWait, kMsgLatency)) /
                              static_cast<float>(B.first.OverlapBeforeWait + 1);
                   if (ra != rb) return ra < rb;
+                  if (A.first.MaxInFlight != B.first.MaxInFlight)
+                    return A.first.MaxInFlight < B.first.MaxInFlight;
                   return A.second < B.second;
                 });
       uint32_t bestSlot = Costs[0].second;
@@ -1030,14 +1045,7 @@ static bool runValhallFinalize(MachineFunction &MF) {
       }
       It = NextIt;
     }
-    if (hasAtestImmedBeforeBlend && !MBB.empty()) {
-      MachineInstr &First = MBB.front();
-      if (StringRef(TII.getOpcodeName(First.getOpcode())) == "MOV_i32" &&
-          First.getNumOperands() >= 2 && First.getOperand(1).isReg() &&
-          StringRef(TRI.getPhysRegName(First.getOperand(1).getReg())).contains("threadlocalpointerw0")) {
-        setFlowMod(First, MOD_FLOW_SKIP);
-      }
-    }
+    (void)hasAtestImmedBeforeBlend;
   }
 
   // 5a. MOD_FLOW_RECONVERGE (0x10d) on merge-block predecessors & branch blocks.
@@ -1245,9 +1253,19 @@ static bool runValhallFinalize(MachineFunction &MF) {
 
   for (MachineBasicBlock &MBB : MF) {
     uint32_t inFlight = LiveInSlots[&MBB];
+    bool predIsBlendOrAtest = false;
+    for (const MachineBasicBlock *Pred : MBB.predecessors()) {
+      if (!Pred->empty()) {
+        StringRef BOp = TII.getOpcodeName(Pred->back().getOpcode());
+        if (isBlendOp(BOp) || BOp.startswith("ATEST")) {
+          predIsBlendOrAtest = true;
+          break;
+        }
+      }
+    }
     if (!MBB.empty() &&
         StringRef(TII.getOpcodeName(MBB.front().getOpcode())).startswith("BLEND_FRAG_TERM_") &&
-        (inFlight & 0x8u) && nopOpc) {
+        ((inFlight & 0x8u) || (!MBB.pred_empty() && !predIsBlendOrAtest)) && nopOpc) {
       BuildMI(MBB, MBB.begin(), DL, TII.get(nopOpc))
           .addImm(packMods64(MOD_WAIT_ALL));
       inFlight = 0;
@@ -1571,8 +1589,15 @@ static bool runValhallFinalize(MachineFunction &MF) {
               break;
             }
           }
-          if (predNeededHelpers && !hasAnyFlowMod(MBB.front())) {
-            setFlowMod(MBB.front(), MOD_FLOW_SKIP);
+          if (predNeededHelpers) {
+            if (!hasAnyFlowMod(MBB.front())) {
+              setFlowMod(MBB.front(), MOD_FLOW_SKIP);
+            } else if (nopOpc) {
+              // Per addFlowMod (0x1e73a80): if MBB.front() already occupies the
+              // 4-bit flow/wait field (e.g. MOD_WAIT0), emit NOP 87041 after it.
+              BuildMI(MBB, std::next(MBB.begin()), DL, TII.get(nopOpc))
+                  .addImm(packMods64(MOD_FLOW_SKIP));
+            }
           }
         }
       }
