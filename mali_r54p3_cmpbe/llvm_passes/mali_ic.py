@@ -5254,8 +5254,8 @@ def _run_mali_ic_once(ir_text: str, allow_bc_commute: bool = True, after_pilot: 
                         changed = True
                         continue
             if "nsz" in ffmf:
-                # Check LHS is single-use select-zero
-                if fa_s in _sel_map and _uses_h.get(fa_s, 0) == 1 and (not fb_s.startswith("%") or ("malinnan" in ffmf and _sel_blk.get(fa_s) == _cur_b and not (_uses_h.get(fdst, 0) == 1 and fdst in _bitcast_srcs_h))):
+                # Check LHS is single-use select-zero (matches foldBinOpIntoSelect 0x2262400: RHS must be Constant)
+                if fa_s in _sel_map and _uses_h.get(fa_s, 0) == 1 and not fb_s.startswith("%"):
                     sc, sty, sv1, sv2 = _sel_map[fa_s]
                     if sty == fty:
                         if sv2 == zero_lit and sv1.startswith("%"):
@@ -5278,8 +5278,8 @@ def _run_mali_ic_once(ir_text: str, allow_bc_commute: bool = True, after_pilot: 
                             _sel_blk[fdst] = _cur_b
                             changed = True
                             continue
-                # Check RHS is single-use select-zero
-                if fb_s in _sel_map and _uses_h.get(fb_s, 0) == 1 and (not fa_s.startswith("%") or ("malinnan" in ffmf and _sel_blk.get(fb_s) == _cur_b and not (_uses_h.get(fdst, 0) == 1 and fdst in _bitcast_srcs_h))):
+                # Check RHS is single-use select-zero (matches foldBinOpIntoSelect 0x2262400: LHS must be Constant)
+                if fb_s in _sel_map and _uses_h.get(fb_s, 0) == 1 and not fa_s.startswith("%"):
                     sc, sty, sv1, sv2 = _sel_map[fb_s]
                     if sty == fty:
                         if sv2 == zero_lit and sv1.startswith("%"):

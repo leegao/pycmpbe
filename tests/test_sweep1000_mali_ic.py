@@ -37,6 +37,25 @@ class TestSweep1000MaliICFixes(unittest.TestCase):
         out, _ = run_mali_ic(ir)
         self.assertNotIn("%_fsel_", out)
 
+    def test_fold_binop_into_select_requires_constant(self) -> None:
+        """foldBinOpIntoSelect (0x2262400) does not fold fmul into select for non-constant operand."""
+        from mali_r54p3_cmpbe.llvm_passes.mali_ic import run_mali_ic
+        ir = """define void @__start() {
+0:
+  %1 = call float @llvm.bifrost.ld.uniform.f32(i32 0, i32 0, i32 4)
+  %2 = call float @llvm.bifrost.ld.uniform.f32(i32 0, i32 4, i32 4)
+  %3 = fcmp nsz malinnan ogt float %1, %2
+  %4 = select i1 %3, float %1, float 0.000000e+00
+  %5 = fmul nsz malinnan float %2, %4
+  %6 = fmul nsz malinnan float %5, 5.000000e-01
+  call void @sink(float %6)
+  ret void
+}"""
+        out, _ = run_mali_ic(ir)
+        # %4 must remain a select feeding fmul with non-constant %2 (not pushed into %4)
+        self.assertIn("= select i1", out)
+        self.assertIn("= fmul nsz malinnan float %2, %", out)
+
 
 if __name__ == "__main__":
     unittest.main()
