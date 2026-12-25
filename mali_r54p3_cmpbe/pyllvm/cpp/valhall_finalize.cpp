@@ -1644,16 +1644,27 @@ static bool runValhallFinalize(MachineFunction &MF, AAResults *AA) {
 
     if (!anyCrossLaneInMF) {
       MachineBasicBlock &EntryBB = MF.front();
+      auto NextIt = std::next(EntryBB.begin());
       if (!hasAnyFlowMod(EntryBB.front())) {
         setFlowMod(EntryBB.front(), MOD_FLOW_SKIP);
+      } else if (NextIt != EntryBB.end() && !NextIt->isTerminator() &&
+                 !hasAnyFlowMod(*NextIt)) {
+        setFlowMod(*NextIt, MOD_FLOW_SKIP);
+      } else if (nopOpc) {
+        BuildMI(EntryBB, NextIt, DebugLoc(), TII.get(nopOpc))
+            .addImm(packMods64(MOD_FLOW_SKIP));
       }
       for (MachineBasicBlock &MBB : MF) {
         for (auto It = MBB.begin(), End = MBB.end(); It != End; ++It) {
           StringRef Op = TII.getOpcodeName(It->getOpcode());
           if (Op.startswith("ATEST")) {
-            auto NextIt = std::next(It);
-            if (NextIt != End && !hasAnyFlowMod(*NextIt)) {
-              setFlowMod(*NextIt, MOD_FLOW_SKIP);
+            if (!hasAnyFlowMod(*It)) {
+              setFlowMod(*It, MOD_FLOW_SKIP);
+            } else {
+              auto NextIt = std::next(It);
+              if (NextIt != End && !hasAnyFlowMod(*NextIt)) {
+                setFlowMod(*NextIt, MOD_FLOW_SKIP);
+              }
             }
           } else if (Op.startswith("DISCARD_")) {
             if (!hasAnyFlowMod(*It)) {
@@ -1785,7 +1796,10 @@ static bool runValhallFinalize(MachineFunction &MF, AAResults *AA) {
             while (It != StopIt && hasAnyFlowMod(*It)) {
               ++It;
             }
-            if (!hasAnyFlowMod(*It)) {
+            while (It != MBB.end() && hasAnyFlowMod(*It)) {
+              ++It;
+            }
+            if (It != MBB.end()) {
               setFlowMod(*It, MOD_FLOW_SKIP);
             }
             LastCrossLane =
@@ -1812,9 +1826,13 @@ static bool runValhallFinalize(MachineFunction &MF, AAResults *AA) {
             }
             StringRef Op = TII.getOpcodeName(It->getOpcode());
             if (Op.startswith("ATEST")) {
-              auto NextIt = std::next(It);
-              if (NextIt != End && !hasAnyFlowMod(*NextIt)) {
-                setFlowMod(*NextIt, MOD_FLOW_SKIP);
+              if (!hasAnyFlowMod(*It)) {
+                setFlowMod(*It, MOD_FLOW_SKIP);
+              } else {
+                auto NextIt = std::next(It);
+                if (NextIt != End && !hasAnyFlowMod(*NextIt)) {
+                  setFlowMod(*NextIt, MOD_FLOW_SKIP);
+                }
               }
             } else if (Op.startswith("DISCARD_")) {
               if (!hasAnyFlowMod(*It)) {
@@ -1828,9 +1846,13 @@ static bool runValhallFinalize(MachineFunction &MF, AAResults *AA) {
           for (auto It = MBB.begin(), End = MBB.end(); It != End; ++It) {
             StringRef Op = TII.getOpcodeName(It->getOpcode());
             if (Op.startswith("ATEST")) {
-              auto NextIt = std::next(It);
-              if (NextIt != End && !hasAnyFlowMod(*NextIt)) {
-                setFlowMod(*NextIt, MOD_FLOW_SKIP);
+              if (!hasAnyFlowMod(*It)) {
+                setFlowMod(*It, MOD_FLOW_SKIP);
+              } else {
+                auto NextIt = std::next(It);
+                if (NextIt != End && !hasAnyFlowMod(*NextIt)) {
+                  setFlowMod(*NextIt, MOD_FLOW_SKIP);
+                }
               }
             } else if (Op.startswith("DISCARD_")) {
               if (!hasAnyFlowMod(*It)) {

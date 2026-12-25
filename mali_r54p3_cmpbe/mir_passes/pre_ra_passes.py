@@ -2160,7 +2160,10 @@ def _tex_combine_dual(
                 dual_mods: list[int] = [244]
                 if 306 in m1 and 306 in mods:
                     dual_mods.append(306)
-                dual_mods.extend([328, 71])
+                extra_mods = [m for m in m1 if m not in (88, 306, 328, 71)]
+                dual_mods.append(328)
+                dual_mods.extend(extra_mods)
+                dual_mods.append(71)
                 if wmask1 != 15:
                     dual_mods.append(_TEX_DUAL_PRIMARY_WMASK[wmask1])
                 if wmask2_legal != 15:
