@@ -18,6 +18,25 @@ class TestSweep1000MaliICFixes(unittest.TestCase):
         self.assertFalse(any("ld.var.sys" in ln for ln in out))
         self.assertTrue(any("get.attribute.index" in ln for ln in out))
 
+    def test_bitcast_cancel_no_dangling_fsel(self) -> None:
+        """bitcast i32 -> float on a synthesized %_fsel_ must not emit dangling %_fsel_ refs."""
+        from mali_r54p3_cmpbe.llvm_passes.mali_ic import run_mali_ic
+        ir = """define void @__start() {
+0:
+  %1 = call float @llvm.bifrost.ld.uniform.f32(i32 0, i32 0, i32 4)
+  %2 = call float @llvm.bifrost.ld.uniform.f32(i32 0, i32 4, i32 4)
+  %3 = fcmp nsz malinnan ogt float %1, %2
+  %4 = bitcast float %1 to i32
+  %5 = bitcast float %2 to i32
+  %6 = select i1 %3, i32 %4, i32 %5
+  %7 = bitcast i32 %6 to float
+  %8 = call nsz malinnan float @llvm.bifrost.exp2.fast.f32(float %7)
+  %9 = select i1 %3, float %7, float %8
+  ret void
+}"""
+        out, _ = run_mali_ic(ir)
+        self.assertNotIn("%_fsel_", out)
+
 
 if __name__ == "__main__":
     unittest.main()

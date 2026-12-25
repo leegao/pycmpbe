@@ -4236,7 +4236,7 @@ def _run_mali_ic_once(ir_text: str, allow_bc_commute: bool = True, after_pilot: 
         _mbcs = re.match(r"^(%[a-zA-Z0-9_.]+)\s*=\s*bitcast\s+i32\s+(%[a-zA-Z0-9_.]+)\s+to\s+float$", _s2h0)
         if _mbcs and _mbcs.group(2) in _f2i_sel_2h:
             _i2f_cancel_2h[_mbcs.group(1)] = _f2i_sel_2h[_mbcs.group(2)]
-        if _mbcs and _mbcs.group(1) not in _bc_i2f_in_fsel_pair and _mbcs.group(2) in _sel_i32_2h and _use_2h.get(_mbcs.group(2), 0) == 1:
+        elif _mbcs and _mbcs.group(1) not in _bc_i2f_in_fsel_pair and _mbcs.group(2) in _sel_i32_2h and _use_2h.get(_mbcs.group(2), 0) == 1:
             _bd, _bs = _mbcs.groups()
             _si, _sc, _sa, _sb = _sel_i32_2h[_bs]
             _a_const = _sa in ("undef", "poison") or _i32_const_to_f32_str(_sa) is not None
@@ -4317,8 +4317,11 @@ def _run_mali_ic_once(ir_text: str, allow_bc_commute: bool = True, after_pilot: 
         _mbc_cancel_2h = re.match(r"^(%[a-zA-Z0-9_.]+)\s*=\s*bitcast\s+i32\s+(%[a-zA-Z0-9_.]+)\s+to\s+float$", _s2h)
         if _mbc_cancel_2h and _mbc_cancel_2h.group(2) in _f2i_sel_2h:
             _cd_2h, _cs_2h = _mbc_cancel_2h.groups()
+            _fsel_rep = _f2i_sel_2h[_cs_2h]
             new_work[_i2h] = ""
-            new_work = _replace_ssa(new_work, _cd_2h, _f2i_sel_2h[_cs_2h])
+            new_work = _replace_ssa(new_work, _cd_2h, _fsel_rep)
+            _use_2h[_fsel_rep] = _use_2h.get(_fsel_rep, 1) + _use_2h.get(_cd_2h, 1)
+            _sel_f32_2h.pop(_fsel_rep, None)
             _use_2h[_cs_2h] = max(0, _use_2h.get(_cs_2h, 1) - 1)
             _i2f_cnt_2h[_cs_2h] = max(0, _i2f_cnt_2h.get(_cs_2h, 1) - 1)
             _2h_changed = True
