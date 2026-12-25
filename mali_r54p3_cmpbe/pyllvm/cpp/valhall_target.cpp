@@ -382,50 +382,127 @@ struct ValhallRegTables {
     first_reserved_reg = static_cast<unsigned>(reg_descs.size());
     first_reserved_unit = static_cast<unsigned>(reg_unit_roots.size());
 
-    auto addReserved = [&](const std::string &name) -> unsigned {
+    auto addReservedLeaf = [&](const std::string &name) -> unsigned {
       unsigned unit = static_cast<unsigned>(reg_unit_roots.size());
       unsigned r = addPhysReg(name, {unit}, false);
       reg_unit_roots.push_back({static_cast<MCPhysReg>(r), 0});
       return r;
     };
 
-    for (unsigned i = 0; i < 128; ++i) addReserved("ur" + std::to_string(i));
-    for (unsigned i = 0; i < 256; ++i) addReserved("uh" + std::to_string(i));
-    for (unsigned i = 0; i < 64; ++i)  addReserved("ud" + std::to_string(i));
-    for (unsigned i = 0; i < 32; ++i)  addReserved("uq" + std::to_string(i));
+    auto setSubSuper = [&](unsigned parent,
+                           const std::vector<MCPhysReg> &subs,
+                           const std::vector<uint16_t> &sidxs) {
+      reg_descs[parent].SubRegs = appendRegDiffList(parent, subs);
+      uint32_t si_off = static_cast<uint32_t>(sub_reg_indices.size());
+      for (uint16_t sidx : sidxs) sub_reg_indices.push_back(sidx);
+      sub_reg_indices.push_back(0);
+      reg_descs[parent].SubRegIndices = si_off;
+    };
 
-    addReserved("threadlocalpointer");
-    addReserved("threadlocalpointerw0");
-    addReserved("threadlocalpointerw1");
-    addReserved("threadlocalpointerh0");
-    addReserved("threadlocalpointerh1");
-    addReserved("threadlocalpointerh2");
-    addReserved("threadlocalpointerh3");
-    addReserved("workgrouplocalpointer");
-    addReserved("workgrouplocalpointerw0");
-    addReserved("workgrouplocalpointerw1");
-    addReserved("workgrouplocalpointerh0");
-    addReserved("workgrouplocalpointerh1");
-    addReserved("workgrouplocalpointerh2");
-    addReserved("workgrouplocalpointerh3");
-    addReserved("wls_base");
-    addReserved("pc");
-    addReserved("pcw0");
-    addReserved("pcw1");
-    addReserved("fau_zero");
+    // Uniform register hierarchy matching libGLES_mali.so ValhallRegDesc (0x51a418):
+    //   UH0..UH255 (leaf 16-bit), UR0..UR127 (SubRegs=[UH2i, UH2i+1]),
+    //   UD0..UD63 (SubRegs=[UH4i..UH4i+3, UR2i, UR2i+1]).
+    // Exact SubRegs/SuperRegs counts are required so LivePhysRegs::addUses /
+    // SparseSet swap-with-back in BranchFolderPass matches Oracle liveins order.
+    std::vector<unsigned> uh_ids(256), uh_units(256);
+    for (unsigned i = 0; i < 256; ++i) {
+      uh_units[i] = static_cast<unsigned>(reg_unit_roots.size());
+      uh_ids[i] = addReservedLeaf("uh" + std::to_string(i));
+    }
+    std::vector<unsigned> ur_ids(128);
+    for (unsigned i = 0; i < 128; ++i) {
+      ur_ids[i] = addPhysReg("ur" + std::to_string(i),
+                             {uh_units[2 * i], uh_units[2 * i + 1]}, false);
+      setSubSuper(ur_ids[i],
+                  {static_cast<MCPhysReg>(uh_ids[2 * i]),
+                   static_cast<MCPhysReg>(uh_ids[2 * i + 1])},
+                  {SubReg_halfreg_0, static_cast<uint16_t>(SubReg_halfreg_0 + 1)});
+    }
+    std::vector<unsigned> ud_ids(64);
+    for (unsigned i = 0; i < 64; ++i) {
+      ud_ids[i] = addPhysReg("ud" + std::to_string(i),
+                             {uh_units[4 * i], uh_units[4 * i + 1],
+                              uh_units[4 * i + 2], uh_units[4 * i + 3]}, false);
+      setSubSuper(ud_ids[i],
+                  {static_cast<MCPhysReg>(uh_ids[4 * i]),
+                   static_cast<MCPhysReg>(uh_ids[4 * i + 1]),
+                   static_cast<MCPhysReg>(uh_ids[4 * i + 2]),
+                   static_cast<MCPhysReg>(uh_ids[4 * i + 3]),
+                   static_cast<MCPhysReg>(ur_ids[2 * i]),
+                   static_cast<MCPhysReg>(ur_ids[2 * i + 1])},
+                  {SubReg_halfreg_0, static_cast<uint16_t>(SubReg_halfreg_0 + 1),
+                   static_cast<uint16_t>(SubReg_halfreg_0 + 2), static_cast<uint16_t>(SubReg_halfreg_0 + 3),
+                   SubReg_subreg_0, static_cast<uint16_t>(SubReg_subreg_0 + 1)});
+      reg_descs[ur_ids[2 * i]].SuperRegs =
+          appendRegDiffList(ur_ids[2 * i], {static_cast<MCPhysReg>(ud_ids[i])});
+      reg_descs[ur_ids[2 * i + 1]].SuperRegs =
+          appendRegDiffList(ur_ids[2 * i + 1], {static_cast<MCPhysReg>(ud_ids[i])});
+      for (unsigned k = 0; k < 4; ++k) {
+        reg_descs[uh_ids[4 * i + k]].SuperRegs =
+            appendRegDiffList(uh_ids[4 * i + k],
+                              {static_cast<MCPhysReg>(ur_ids[2 * i + (k >> 1)]),
+                               static_cast<MCPhysReg>(ud_ids[i])});
+      }
+    }
+    for (unsigned i = 0; i < 32; ++i) addReservedLeaf("uq" + std::to_string(i));
+
+    // 64-bit special registers with H0..H3 and W0..W1 sub-registers
+    // (matching libGLES_mali.so ValhallRegDesc 0x51a418).
+    auto addSpecial64 = [&](const std::string &base) {
+      unsigned hu[4], hr[4];
+      for (unsigned k = 0; k < 4; ++k) {
+        hu[k] = static_cast<unsigned>(reg_unit_roots.size());
+        hr[k] = addReservedLeaf(base + "h" + std::to_string(k));
+      }
+      unsigned w0 = addPhysReg(base + "w0", {hu[0], hu[1]}, false);
+      unsigned w1 = addPhysReg(base + "w1", {hu[2], hu[3]}, false);
+      unsigned full = addPhysReg(base, {hu[0], hu[1], hu[2], hu[3]}, false);
+      setSubSuper(w0, {static_cast<MCPhysReg>(hr[0]), static_cast<MCPhysReg>(hr[1])},
+                  {SubReg_halfreg_0, static_cast<uint16_t>(SubReg_halfreg_0 + 1)});
+      setSubSuper(w1, {static_cast<MCPhysReg>(hr[2]), static_cast<MCPhysReg>(hr[3])},
+                  {SubReg_halfreg_0, static_cast<uint16_t>(SubReg_halfreg_0 + 1)});
+      setSubSuper(full,
+                  {static_cast<MCPhysReg>(hr[0]), static_cast<MCPhysReg>(hr[1]),
+                   static_cast<MCPhysReg>(hr[2]), static_cast<MCPhysReg>(hr[3]),
+                   static_cast<MCPhysReg>(w0), static_cast<MCPhysReg>(w1)},
+                  {SubReg_halfreg_0, static_cast<uint16_t>(SubReg_halfreg_0 + 1),
+                   static_cast<uint16_t>(SubReg_halfreg_0 + 2), static_cast<uint16_t>(SubReg_halfreg_0 + 3),
+                   SubReg_subreg_0, static_cast<uint16_t>(SubReg_subreg_0 + 1)});
+      reg_descs[w0].SuperRegs = appendRegDiffList(w0, {static_cast<MCPhysReg>(full)});
+      reg_descs[w1].SuperRegs = appendRegDiffList(w1, {static_cast<MCPhysReg>(full)});
+      for (unsigned k = 0; k < 4; ++k) {
+        reg_descs[hr[k]].SuperRegs =
+            appendRegDiffList(hr[k], {static_cast<MCPhysReg>(k < 2 ? w0 : w1),
+                                      static_cast<MCPhysReg>(full)});
+      }
+    };
+
+    addSpecial64("threadlocalpointer");
+    addSpecial64("workgrouplocalpointer");
+    addReservedLeaf("wls_base");
+    addSpecial64("pc");
+    addReservedLeaf("fau_zero");
     for (unsigned i = 0; i < 16; ++i) {
-      addReserved("blenddescriptor" + std::to_string(i));
-      addReserved("blenddescriptor" + std::to_string(i) + "w0");
-      addReserved("blenddescriptor" + std::to_string(i) + "w1");
+      addSpecial64("blenddescriptor" + std::to_string(i));
     }
     // Mutable reserved physregs (NOT constant: must preserve RAW/WAR/WAW DAG edges,
     // e.g. VARYING_MODE_UPDATE -> LD_VAR_* via $hiddenreg!)
-    hidden_frame_reg = addReserved("hiddenreg");
-    addReserved("sample");
-    addReserved("samplew0");
-    addReserved("samplew1");
-    addReserved("atestdatum");
-    addReserved("atestdatumw0");
+    {
+      unsigned u0 = static_cast<unsigned>(reg_unit_roots.size());
+      unsigned h0 = addReservedLeaf("haux0");
+      unsigned u1 = static_cast<unsigned>(reg_unit_roots.size());
+      unsigned h1 = addReservedLeaf("haux1");
+      hidden_frame_reg = addPhysReg("hiddenreg", {u0, u1}, false);
+      setSubSuper(hidden_frame_reg,
+                  {static_cast<MCPhysReg>(h0), static_cast<MCPhysReg>(h1)},
+                  {SubReg_halfreg_0, static_cast<uint16_t>(SubReg_halfreg_0 + 1)});
+      reg_descs[h0].SuperRegs =
+          appendRegDiffList(h0, {static_cast<MCPhysReg>(hidden_frame_reg)});
+      reg_descs[h1].SuperRegs =
+          appendRegDiffList(h1, {static_cast<MCPhysReg>(hidden_frame_reg)});
+    }
+    addSpecial64("sample");
+    addSpecial64("atestdatum");
 
     total_regs = static_cast<unsigned>(reg_descs.size());
     is_mid_bank.assign(total_regs, 0);
@@ -1519,6 +1596,26 @@ unsigned ValhallInstrInfo::getInstrLatency(const InstrItineraryData *,
 // ValhallSubtarget & ValhallTargetMachine
 // ============================================================================
 
+namespace {
+class ValhallDependencyPseudoSourceValue final : public llvm::PseudoSourceValue {
+public:
+  explicit ValhallDependencyPseudoSourceValue(const llvm::TargetMachine &TM)
+      : llvm::PseudoSourceValue(llvm::PseudoSourceValue::TargetCustom, TM) {}
+  bool isConstant(const llvm::MachineFrameInfo *) const override { return false; }
+  bool isAliased(const llvm::MachineFrameInfo *) const override { return true; }
+  bool mayAlias(const llvm::MachineFrameInfo *) const override { return true; }
+  void printCustom(llvm::raw_ostream &O) const override { O << "Dependency"; }
+};
+} // namespace
+
+const llvm::PseudoSourceValue *
+ValhallInstrInfo::getDependencyPSV(const llvm::TargetMachine &TM) const {
+  if (!dependency_psv_) {
+    dependency_psv_ = std::make_unique<ValhallDependencyPseudoSourceValue>(TM);
+  }
+  return dependency_psv_.get();
+}
+
 bool ValhallInstrInfo::areMemAccessesTriviallyDisjoint(
     const MachineInstr &MIa, const MachineInstr &MIb) const {
   if (!MIa.hasOneMemOperand() || !MIb.hasOneMemOperand()) return false;
@@ -1539,8 +1636,12 @@ bool ValhallInstrInfo::areMemAccessesTriviallyDisjoint(
   if (ASa == kDependencyAS || ASb == kDependencyAS) {
     if (ASa != ASb) {
       const MachineMemOperand *OtherMMO = (ASa == kDependencyAS) ? MMOb : MMOa;
-      // Valhall Dependency PseudoSourceValue (ATEST/DISCARD/BLEND/ZS_EMIT) is disjoint
-      // from read-only non-volatile loads, but stays ordered against stores/atomics.
+      unsigned OtherAS = (ASa == kDependencyAS) ? ASb : ASa;
+      if (OtherAS == 0 ||
+          (OtherMMO->getPseudoValue() &&
+           llvm::isa<llvm::FixedStackPseudoSourceValue>(OtherMMO->getPseudoValue()))) {
+        return false;
+      }
       return OtherMMO->isLoad() && !OtherMMO->isStore() && !OtherMMO->isVolatile();
     }
   } else if (ASa != 0 && ASb != 0 && ASa != ASb) {

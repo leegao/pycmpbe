@@ -101,6 +101,14 @@ private:
   llvm::BitVector CriticalPathSet_;
   llvm::BitVector AllocatableSet_;
   std::unique_ptr<MaliAggressiveAntiDepState> State_;
+  // Blend-fallback live-out renaming state (libGLES_mali.so 0x2400120..0x24015a4):
+  // this+0x80 (BlendTermMI_), +0x88/+0x8c (Op1), +0x90/+0x94 (Op2).
+  llvm::MachineBasicBlock *CurrentBB_ = nullptr;
+  llvm::MachineInstr *BlendTermMI_ = nullptr;
+  unsigned BlendOp1Idx_ = 0;
+  unsigned BlendOp1OrigReg_ = 0;
+  unsigned BlendOp2Idx_ = 0;
+  unsigned BlendOp2OrigReg_ = 0;
 };
 
 } // namespace pyllvm

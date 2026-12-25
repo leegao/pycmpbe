@@ -245,8 +245,7 @@ static bool isAsyncProducerOp(StringRef Op) {
 }
 
 static bool isFixedSlot0Op(StringRef Op) {
-  return Op.startswith("ATEST") || Op.startswith("ZS_EMIT") ||
-         Op.startswith("BLEND_FRAG_TERM_");
+  return Op.startswith("ATEST") || Op.startswith("ZS_EMIT");
 }
 
 static bool isFixedBarrierOp(StringRef Op) {
@@ -439,6 +438,15 @@ static bool getSimpleAddrRange(const MachineInstr &MI, StringRef Op,
   return false;
 }
 
+static bool hasDependencyPSV(const MachineInstr &MI) {
+  for (const MachineMemOperand *MMO : MI.memoperands()) {
+    if (const PseudoSourceValue *PSV = MMO->getPseudoValue()) {
+      if (PSV->kind() == PseudoSourceValue::TargetCustom) return true;
+    }
+  }
+  return false;
+}
+
 static bool mayMemAlias(const MachineInstr &StoreMI, StringRef StoreOp,
                         const MachineInstr &LoadMI, StringRef LoadOp,
                         const ValhallInstrInfo &TII,
@@ -447,10 +455,18 @@ static bool mayMemAlias(const MachineInstr &StoreMI, StringRef StoreOp,
                         bool crossBB = false) {
   if (LoadOp == "BARRIER") return true;
   if (!isMemDependencyOp(LoadOp)) return false;
+  bool sIsDep = hasDependencyPSV(StoreMI);
+  bool lIsDep = hasDependencyPSV(LoadMI);
+  int64_t sStart = 0, sEnd = 0, lStart = 0, lEnd = 0;
+  bool sIsStack = getThreadLocalStackRange(StoreMI, StoreOp, TRI, sStart, sEnd);
+  bool lIsStack = getThreadLocalStackRange(LoadMI, LoadOp, TRI, lStart, lEnd);
+  int storeFI = getFixedStackIndex(StoreMI);
+  int loadFI = getFixedStackIndex(LoadMI);
   // A LOAD producer only has WAR memory dependencies with subsequent STORES (never RAR LOAD->LOAD).
   if (!isStoreAsyncOp(StoreOp)) {
     if (!isStoreAsyncOp(LoadOp)) return false;
-    if (LoadOp.startswith("ST_CVT_")) return false;
+    if (LoadOp.startswith("ST_CVT_") && !(lIsDep && (sIsStack || storeFI >= 0)))
+      return false;
     bool allInv = true;
     for (const MachineMemOperand *MMO : StoreMI.memoperands()) {
       if (!MMO->isInvariant()) { allInv = false; break; }
@@ -479,9 +495,12 @@ static bool mayMemAlias(const MachineInstr &StoreMI, StringRef StoreOp,
     }
     if (allInvariant) return false;
   }
-  int64_t sStart = 0, sEnd = 0, lStart = 0, lEnd = 0;
-  bool sIsStack = getThreadLocalStackRange(StoreMI, StoreOp, TRI, sStart, sEnd);
-  bool lIsStack = getThreadLocalStackRange(LoadMI, LoadOp, TRI, lStart, lEnd);
+  // Valhall Dependency PSV (TargetCustom, isAliased=true, mayAlias=true) is not
+  // trivially disjoint from AS=0 / FixedStack accesses in ValhallInstrInfo::areMemAccessesTriviallyDisjoint.
+  if (!crossBB && ((sIsDep && (lIsStack || loadFI >= 0)) ||
+                   (lIsDep && (sIsStack || storeFI >= 0)))) {
+    return true;
+  }
   if (sIsStack || lIsStack) {
     if (!(sIsStack && lIsStack)) return false;
     // Cross-BB ValhallClauseDepAnalysis uses coarse LocBitSet memory bits
@@ -489,8 +508,6 @@ static bool mayMemAlias(const MachineInstr &StoreMI, StringRef StoreOp,
     if (crossBB) return true;
     return sStart < lEnd && lStart < sEnd;
   }
-  int storeFI = getFixedStackIndex(StoreMI);
-  int loadFI = getFixedStackIndex(LoadMI);
   if (storeFI >= 0 || loadFI >= 0) {
     return storeFI >= 0 && storeFI == loadFI;
   }
@@ -1075,6 +1092,16 @@ static bool runValhallFinalize(MachineFunction &MF, AAResults *AA) {
                   });
       } else if (!killedInBB) {
         LR.Segs.push_back({defPos | 2u, BBPos[&MBB].second, true, false});
+        if (Op.startswith("BLEND_FRAG_TERM_")) {
+          for (const MachineBasicBlock *Succ : MBB.successors()) {
+            for (const MachineInstr &SMI : *Succ) {
+              if (StringRef(TII.getOpcodeName(SMI.getOpcode())) == "CALL_NOSTACK_NORET_BLEND") {
+                LR.Segs.push_back({BBPos[Succ].first, BBPos[Succ].second | 2u, false, false});
+                break;
+              }
+            }
+          }
+        }
       }
 
       if (isFixedSlot0Op(Op)) {
@@ -1299,7 +1326,22 @@ static bool runValhallFinalize(MachineFunction &MF, AAResults *AA) {
             }
           }
         }
-      } else if (Op == "CALL_NOSTACK_NORET_BLEND" || Op == "CALL_NOSTACK") {
+      } else if (Op == "CALL_NOSTACK_NORET_BLEND") {
+        uint32_t blendSlot = 0;
+        for (const MachineBasicBlock *Pred : MBB.predecessors()) {
+          if (!Pred->empty()) {
+            const MachineInstr &Term = Pred->back();
+            if (StringRef(TII.getOpcodeName(Term.getOpcode())).startswith("BLEND_FRAG_TERM_")) {
+              auto BIt = AssignedSlot.find(&Term);
+              if (BIt != AssignedSlot.end() && BIt->second < 3) {
+                blendSlot = BIt->second;
+                break;
+              }
+            }
+          }
+        }
+        setWaitMod(MI, waitMaskToMod(1u << blendSlot));
+      } else if (Op == "CALL_NOSTACK") {
         setWaitMod(MI, MOD_WAIT0);
       }
       if (Op.startswith("BLEND_FRAG_TERM_") && It != MBB.begin()) {
@@ -1792,7 +1834,8 @@ static bool runValhallFinalize(MachineFunction &MF, AAResults *AA) {
         LiveRegs.removeDefs(MI);
       }
       bool skipKill = Op.startswith("JUMP");
-      bool markImplicit = (Op == "CALL_NOSTACK_NORET_BLEND" || Op == "CALL_NOSTACK");
+      bool markImplicit = (Op == "CALL_NOSTACK_NORET_BLEND" || Op == "CALL_NOSTACK" ||
+                           Op.startswith("BLEND_FRAG_TERM_"));
       if (!skipKill) {
         for (MachineOperand &MO : MI.operands()) {
           if (!MO.isReg() || !MO.isUse() || MO.isUndef() || MO.isTied()) {

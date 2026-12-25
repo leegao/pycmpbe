@@ -455,6 +455,8 @@ PyLLVMStatus buildMachineFunction(const PyLLVMFunction &fn,
           if (static_cast<unsigned>(stack_fi) < MFI.getNumObjects()) {
             mem_align = MFI.getObjectAlign(stack_fi);
           }
+        } else if (as == 999u) {
+          MPI = MachinePointerInfo(TII->getDependencyPSV(MF.getTarget()));
         } else {
           llvm::Value *ptr_val = mem_ir_builder->CreateCall(opaque_ptr_fn);
           MPI = MachinePointerInfo(ptr_val);

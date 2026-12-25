@@ -281,21 +281,72 @@ MaliAggressiveAntiDepBreaker::MaliAggressiveAntiDepBreaker(
     else
       CriticalPathSet_ |= TRI_->getAllocatableSet(MF, RC);
   }
+
+  // Mirror Mali::AggressiveAntiDepBreaker ctor (0x2400120..0x2400220):
+  // find the unique BLEND_FRAG_TERM_* terminator in MF (disable if >= 2).
+  auto *VTII = static_cast<const ValhallInstrInfo *>(TII_);
+  if (VTII) {
+    MachineInstr *Found = nullptr;
+    unsigned Op1 = 0, Op2 = 0;
+    bool Multiple = false;
+    for (MachineBasicBlock &MBB : MF) {
+      for (auto It = MBB.getFirstTerminator(); It != MBB.end(); ++It) {
+        llvm::StringRef Name = VTII->getOpcodeName(It->getOpcode());
+        if (Name.startswith("BLEND_FRAG_TERM_")) {
+          if (Found != nullptr) {
+            Multiple = true;
+            break;
+          }
+          Found = &*It;
+          Op1 = 0;
+          Op2 = 0;
+          // Dual-source blend terminators carry a second color operand if present.
+          if (Name.contains("DUAL") && It->getNumOperands() > 2 &&
+              It->getOperand(2).isReg() && It->getOperand(2).getReg().isPhysical()) {
+            Op2 = 2;
+          }
+        }
+      }
+      if (Multiple) break;
+    }
+    if (Found && !Multiple && Found->getNumOperands() > Op1 &&
+        Found->getOperand(Op1).isReg() && Found->getOperand(Op1).getReg().isPhysical()) {
+      BlendTermMI_ = Found;
+      BlendOp1Idx_ = Op1;
+      BlendOp1OrigReg_ = Found->getOperand(Op1).getReg().id();
+      BlendOp2Idx_ = Op2;
+      BlendOp2OrigReg_ = Found->getOperand(Op2).getReg().id();
+    }
+  }
 }
 
 MaliAggressiveAntiDepBreaker::~MaliAggressiveAntiDepBreaker() = default;
 
 void MaliAggressiveAntiDepBreaker::StartBlock(MachineBasicBlock *BB) {
+  CurrentBB_ = BB;
   unsigned NumInstrs = BB->size();
   State_ = std::make_unique<MaliAggressiveAntiDepState>(TRI_, TII_, NumInstrs);
 
   bool IsReturnBlock = !BB->empty() && BB->back().isReturn();
 
-  // Mark live-ins of all successor blocks as live-out and un-renameable.
+  // Mark live-ins of all successor blocks as live-out and un-renameable,
+  // except blend-fallback input registers in BlendTermMI_'s block
+  // (libGLES_mali.so StartBlock 0x24006e8..0x2400870).
   for (MachineBasicBlock *Succ : BB->successors()) {
     for (const auto &LI : Succ->liveins()) {
       State_->handleUse(NumInstrs, LI.PhysReg, nullptr, LI.LaneMask);
-      State_->keepGroupForMask(LI.PhysReg, LI.LaneMask);
+      bool SkipKeep = false;
+      if (BlendTermMI_ && BB == BlendTermMI_->getParent()) {
+        int G = State_->getGroupForMask(LI.PhysReg, LI.LaneMask);
+        if (G >= 0 &&
+            ((BlendOp1OrigReg_ && G == State_->getGroup(BlendOp1OrigReg_)) ||
+             (BlendOp2OrigReg_ && G == State_->getGroup(BlendOp2OrigReg_)))) {
+          SkipKeep = true;
+        }
+      }
+      if (!SkipKeep) {
+        State_->keepGroupForMask(LI.PhysReg, LI.LaneMask);
+      }
     }
   }
 
@@ -322,7 +373,33 @@ void MaliAggressiveAntiDepBreaker::StartBlock(MachineBasicBlock *BB) {
   }
 }
 
-void MaliAggressiveAntiDepBreaker::FinishBlock() { State_.reset(); }
+void MaliAggressiveAntiDepBreaker::FinishBlock() {
+  // Mirror Mali::AggressiveAntiDepBreaker::FinishBlock (0x240153c..0x24015a4)
+  // + helper 0x24011a0..0x240150c: if BLEND_FRAG_TERM_* input reg was renamed,
+  // update blend-fallback successor liveins and insert restore copyPhysReg.
+  if (BlendTermMI_ && CurrentBB_ == BlendTermMI_->getParent() &&
+      !CurrentBB_->succ_empty()) {
+    MachineBasicBlock *Succ = *CurrentBB_->succ_begin();
+    auto handleBlendOp = [&](unsigned OpIdx, unsigned OrigReg) {
+      if (!OrigReg || OpIdx >= BlendTermMI_->getNumOperands()) return;
+      const MachineOperand &MO = BlendTermMI_->getOperand(OpIdx);
+      if (!MO.isReg() || !MO.getReg().isPhysical()) return;
+      unsigned NewReg = MO.getReg().id();
+      if (NewReg == OrigReg) return;
+      Succ->removeLiveIn(OrigReg);
+      Succ->addLiveIn(NewReg);
+      TII_->copyPhysReg(*Succ, Succ->begin(), BlendTermMI_->getDebugLoc(),
+                        OrigReg, NewReg, /*KillSrc=*/false);
+    };
+    handleBlendOp(BlendOp1Idx_, BlendOp1OrigReg_);
+    if (BlendOp2Idx_ != BlendOp1Idx_) {
+      handleBlendOp(BlendOp2Idx_, BlendOp2OrigReg_);
+    }
+    BlendTermMI_ = nullptr;
+  }
+  CurrentBB_ = nullptr;
+  State_.reset();
+}
 
 void MaliAggressiveAntiDepBreaker::prescanInstruction(MachineInstr &MI,
                                                       unsigned Count) {
@@ -395,7 +472,18 @@ void MaliAggressiveAntiDepBreaker::Observe(MachineInstr &MI, unsigned Count,
     for (MCRegUnitIterator UI(Reg, TRI_); UI.isValid(); ++UI) {
       const auto &us = State_->getUnitStates()[*UI];
       if (us.KillIndex != ~0u && us.DefIndex == ~0u) {
-        State_->keepGroup(Reg);
+        bool SkipKeep = false;
+        if (BlendTermMI_ && &MI == BlendTermMI_) {
+          int G = State_->getGroup(Reg);
+          if (G >= 0 &&
+              ((BlendOp1OrigReg_ && G == State_->getGroup(BlendOp1OrigReg_)) ||
+               (BlendOp2OrigReg_ && G == State_->getGroup(BlendOp2OrigReg_)))) {
+            SkipKeep = true;
+          }
+        }
+        if (!SkipKeep) {
+          State_->keepGroup(Reg);
+        }
         break;
       }
     }

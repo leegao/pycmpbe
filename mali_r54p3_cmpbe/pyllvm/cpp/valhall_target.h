@@ -5,6 +5,7 @@
 
 #include "llvm/CodeGen/TargetFrameLowering.h"
 #include "llvm/CodeGen/TargetInstrInfo.h"
+#include "llvm/CodeGen/PseudoSourceValue.h"
 #include "llvm/CodeGen/TargetLowering.h"
 #include "llvm/CodeGen/TargetRegisterInfo.h"
 #include "llvm/CodeGen/TargetSubtargetInfo.h"
@@ -181,6 +182,8 @@ public:
                            const llvm::MachineInstr &MI,
                            unsigned *PredCost = nullptr) const override;
 
+  const llvm::PseudoSourceValue *getDependencyPSV(const llvm::TargetMachine &TM) const;
+
   void clearInstrAddrSpaces() { mi_addrspace_.clear(); }
   void setInstrAddrSpace(const llvm::MachineInstr *MI, unsigned as) {
     mi_addrspace_[MI] = as;
@@ -251,6 +254,7 @@ private:
   std::unordered_map<unsigned, unsigned> spill_store_by_bytes_;
   std::unordered_map<unsigned, unsigned> spill_load_op_to_bytes_;
   std::unordered_map<unsigned, unsigned> spill_store_op_to_bytes_;
+  mutable std::unique_ptr<llvm::PseudoSourceValue> dependency_psv_;
   std::unordered_map<const llvm::MachineInstr *, unsigned> mi_addrspace_;
   // Pre-registered Valhall branch opcodes for analyzeBranch/insertBranch/removeBranch.
   unsigned jump_local_op_ = 0;

@@ -278,7 +278,10 @@ public:
     for (MCRegUnitIterator U(R, TRI); U.isValid(); ++U) {
       if (*U < ActiveUnits_.size()) {
         ActiveUnits_.set(*U);
-        UnitToReg_[*U] = R;
+        // Mirror ScheduleDAGMIValhall::enterRegion (0x1f8f5f4..0x1f8f600):
+        // SmallDenseMap::insert / try_emplace keeps the first predecessor's
+        // staging register mapping instead of overwriting it.
+        UnitToReg_.try_emplace(*U, R);
       }
     }
   }
