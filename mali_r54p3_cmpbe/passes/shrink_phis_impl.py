@@ -157,7 +157,7 @@ def _can_shrink_phi(
         if n.op in ("BITCAST", "EXTRACT", "EXTRACT_0") and n.args:
             in_work.append(n.args[0])
             continue
-        if n.op == "COMBINE":
+        if n.op in ("COMBINE", "op_66"):
             in_work.extend(n.args)
             continue
         if n.op in ("SELECT", "op_166") and len(n.args) >= 2:
@@ -248,7 +248,7 @@ def _can_shrink_phi(
             for _, nu, nidx in uses.get(un.uid, []):
                 use_work.append((nu, nidx))
             continue
-        if un.op == "COMBINE":
+        if un.op in ("COMBINE", "op_66"):
             state.has_combine_or_select_use = True
             for _, nu, nidx in uses.get(un.uid, []):
                 use_work.append((nu, nidx))
@@ -421,6 +421,7 @@ def _get_truncated_node(
             mux16 = LIRNode(uid=fn.alloc_uid(), op="op_166", ty=ty16, args=[t0, t1, cond_uid], tags=set(cur_n.tags) | {"no_fmf"})
             def_bb.nodes.append(mux16)
             nmap[mux16.uid] = (def_bb, mux16)
+            folded_old_consts.append(cur_n)
             return mux16.uid
 
     val_uid = arg_uid

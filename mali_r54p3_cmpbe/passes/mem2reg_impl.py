@@ -168,8 +168,12 @@ def _lower_memcpy_edges(
                 components.append(ce)
 
     lowered_any = False
-    for comp_edges in components:
-        for edge in comp_edges:
+    # Lower op_223 edges in forward block/node order so an earlier edge still
+    # sees a later op_223 barrier before the later edge is removed.
+    _all_edges = [e for ce in components for e in ce]
+    _edge_pos = {n.uid: i for e in _all_edges for i, n in enumerate(e.bb.nodes)}
+    for edge in sorted(_all_edges, key=lambda e: (e.bb.bb_id, _edge_pos.get(e.node.uid, 0))):
+        if True:
             src_inf = info_by_slot.get(edge.src_slot)
             dst_inf = info_by_slot.get(edge.dst_slot)
             if not src_inf or not dst_inf:
@@ -648,13 +652,14 @@ def _sweep_dead_pure_nodes(fn: LIRFunction, protected_uids: Optional[set[int]] =
                 if n.st != 2 and n.op != "CONST" and n.ty in ("b8", "b16", "b32", "i1") and uc0.get(n.uid, 0) == 0:
                     prot.add(n.uid)
                     break
+    _MEM2REG_SWEEP_OPS = DCE_PURE_OPS | {"ICMP", "FCMP", "op_126", "op_127", "op_166"}
     while True:
         uc = fn.use_counts()
         dead = [
             n.uid
             for b in fn.blocks
             for n in b.nodes
-            if n.op in DCE_PURE_OPS and uc.get(n.uid, 0) == 0 and n.uid not in prot
+            if n.op in _MEM2REG_SWEEP_OPS and uc.get(n.uid, 0) == 0 and n.uid not in prot
         ]
         if not dead:
             break

@@ -1676,6 +1676,7 @@ def cmpbep_constant_fold_node(fn: LIRFunction, b: LIRBlock, n: LIRNode, nmap: di
                 else:
                     n.imm_text = format_const_for_type(disp_bits, n.ty)
                 remove_dead_pure_tree(fn, [sn.uid])
+                _sink_before_first_use(b, [n], n.uid)
                 return True
     # cmpbep_constant_fold_BITCAST (0x1d42550): raw little-endian byte reinterpretation
     if n.op == "BITCAST" and len(n.args) == 1:
@@ -1811,6 +1812,15 @@ def transform_shift(fn: LIRFunction, b: LIRBlock, n: LIRNode, nmap: dict) -> boo
         return False
     ln, rn = li[1], ri[1]
     bits = _scalar_bits(n.ty)
+    # Shift by zero identity: SHL/LSHR/ASHR(x, 0) -> x
+    if rn.op == "CONST" and bits in (8, 16, 32, 64) and not n.ty.startswith("v"):
+        rv0 = _parse_int_const(rn.imm_text)
+        if rv0 is not None and (rv0 % bits) == 0:
+            old_rn_uid = rn.uid
+            fn.replace_all_uses(n.uid, ln.uid)
+            fn.remove_node(n.uid)
+            _remove_if_dead(fn, [old_rn_uid])
+            return True
     # 0x1d6f728..0x1d6f7d8: LSHR/ASHR by bits//2 -> op_44.<half_ty> + ZEXT/op_47
     if n.op in ("op_164", "op_150") and rn.op == "CONST" and bits in (16, 32) and not n.ty.startswith("v"):
         rv = _parse_int_const(rn.imm_text)
