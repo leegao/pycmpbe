@@ -68,6 +68,7 @@ add_library(pyllvm15 SHARED
     "${PYLLVM_CPP_DIR}/valhall_postra_optimize_node.cpp"
     "${PYLLVM_CPP_DIR}/valhall_spill_vectorizer.cpp"
     "${PYLLVM_CPP_DIR}/valhall_legalize_empty_blocks.cpp"
+    "${PYLLVM_CPP_DIR}/valhall_post_ra_small_passes.cpp"
     "${PYLLVM_CPP_DIR}/valhall_pre_antidep_sched.cpp"
     "${PYLLVM_CPP_DIR}/valhall_convergence.cpp"
     "${PYLLVM_CPP_DIR}/mali_fi_elimination.cpp"

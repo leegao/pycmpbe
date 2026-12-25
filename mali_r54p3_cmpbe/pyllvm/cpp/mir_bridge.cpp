@@ -441,7 +441,8 @@ PyLLVMStatus buildMachineFunction(const PyLLVMFunction &fn,
         }
         TII->setInstrAddrSpace(MI, as);
         MachinePointerInfo MPI;
-        uint64_t mem_size = MemoryLocation::UnknownSize;
+        uint64_t mem_size = (ins.mem_size > 0) ? static_cast<uint64_t>(ins.mem_size)
+                                               : MemoryLocation::UnknownSize;
         Align mem_align(4);
         if (stack_fi >= 0) {
           MPI = MachinePointerInfo::getFixedStack(MF, stack_fi, ins.mem_offset);

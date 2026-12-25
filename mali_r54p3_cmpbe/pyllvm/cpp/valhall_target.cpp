@@ -1,3 +1,4 @@
+#include "llvm/Analysis/MemoryLocation.h"
 #include "valhall_target.h"
 
 #include "llvm/CodeGen/MachineBasicBlock.h"
@@ -1660,6 +1661,144 @@ bool ValhallInstrInfo::areMemAccessesTriviallyDisjoint(
   const AAMDNodes AAa = MMOa->getAAInfo();
   const AAMDNodes AAb = MMOb->getAAInfo();
   if (AAa.TBAA && AAb.TBAA && AAa.TBAA != AAb.TBAA) return true;
+
+  // Recover BasicAA same-base constant-offset disjointness lost across the
+  // synthetic MIR bridge (opaque IR pointers) for same-MBB LOAD_*/STORE_* ops.
+  if (MIa.getParent() && MIa.getParent() == MIb.getParent() &&
+      MMOa->getSize() != MemoryLocation::UnknownSize &&
+      MMOb->getSize() != MemoryLocation::UnknownSize &&
+      MMOa->getSize() > 0 && MMOb->getSize() > 0) {
+    const MachineBasicBlock *MBB = MIa.getParent();
+    auto getBaseOpAndImm = [&](const MachineInstr &MI, Register &BaseReg,
+                               int64_t &ImmOff) -> bool {
+      const auto *M = getOpcodeMeta(MI.getOpcode());
+      if (!M) return false;
+      StringRef N(M->name);
+      if (N.startswith("LOAD_") && MI.getNumOperands() >= 4 &&
+          MI.getOperand(1).isReg() && MI.getOperand(3).isImm()) {
+        BaseReg = MI.getOperand(1).getReg();
+        ImmOff = MI.getOperand(3).getImm();
+        return BaseReg.isPhysical();
+      }
+      if (N.startswith("STORE_") && MI.getNumOperands() >= 5 &&
+          MI.getOperand(2).isReg() && MI.getOperand(4).isImm()) {
+        BaseReg = MI.getOperand(2).getReg();
+        ImmOff = MI.getOperand(4).getImm();
+        return BaseReg.isPhysical();
+      }
+      return false;
+    };
+
+    // Find the defining MI of physical register R scanning backward from Pos.
+    auto findDefBefore = [&](MachineBasicBlock::const_iterator Pos,
+                             Register R) -> const MachineInstr * {
+      const TargetRegisterInfo *TRI =
+          MBB->getParent()->getSubtarget().getRegisterInfo();
+      while (Pos != MBB->begin()) {
+        --Pos;
+        for (const MachineOperand &MO : Pos->operands()) {
+          if (!MO.isReg() || !MO.isDef() || !MO.getReg().isPhysical()) continue;
+          if (MO.getReg() == R) return &*Pos;
+          if (TRI && TRI->regsOverlap(MO.getReg(), R)) return nullptr;
+        }
+      }
+      return nullptr;
+    };
+
+    struct AddrForm {
+      const MachineInstr *BaseDef = nullptr; // nullptr means live-in
+      Register BaseReg;
+      const MachineInstr *IdxDef = nullptr;  // nullptr means no 32-bit index
+      Register IdxReg;
+      int64_t Offset = 0;
+      uint64_t IdxAlign = 0;                 // power-of-2 alignment of IdxReg (0 = none)
+    };
+
+    auto decomposeAddr = [&](const MachineInstr &MI, AddrForm &Out) -> bool {
+      Register BaseR;
+      int64_t Off = 0;
+      if (!getBaseOpAndImm(MI, BaseR, Off)) return false;
+      Out.BaseReg = BaseR;
+      Out.Offset = Off;
+      auto Pos = MI.getIterator();
+      const MachineInstr *BDef = findDefBefore(Pos, BaseR);
+      if (!BDef) return true;
+      const auto *BM = getOpcodeMeta(BDef->getOpcode());
+      if (BM && StringRef(BM->name) == "IADD_XXR_u64" &&
+          BDef->getNumOperands() >= 4 && BDef->getOperand(1).isReg() &&
+          BDef->getOperand(3).isReg()) {
+        Register B64 = BDef->getOperand(1).getReg();
+        Register Idx32 = BDef->getOperand(3).getReg();
+        if (!B64.isPhysical() || !Idx32.isPhysical()) return false;
+        Out.BaseReg = B64;
+        Out.BaseDef = findDefBefore(BDef->getIterator(), B64);
+        const MachineInstr *IDef = findDefBefore(BDef->getIterator(), Idx32);
+        if (IDef) {
+          const auto *IM = getOpcodeMeta(IDef->getOpcode());
+          if (IM && StringRef(IM->name) == "IADD_IMM_i32" &&
+              IDef->getNumOperands() >= 4 && IDef->getOperand(1).isReg() &&
+              IDef->getOperand(3).isImm()) {
+            Register RootIdx = IDef->getOperand(1).getReg();
+            if (RootIdx.isPhysical()) {
+              Out.IdxReg = RootIdx;
+              Out.IdxDef = findDefBefore(IDef->getIterator(), RootIdx);
+              Out.Offset += IDef->getOperand(3).getImm();
+              if (Out.IdxDef) {
+                const auto *RM = getOpcodeMeta(Out.IdxDef->getOpcode());
+                if (RM && StringRef(RM->name) == "IMUL_u32" &&
+                    Out.IdxDef->getNumOperands() >= 4 &&
+                    Out.IdxDef->getOperand(3).isImm()) {
+                  int64_t mul = Out.IdxDef->getOperand(3).getImm();
+                  if (mul > 0 && (mul & (mul - 1)) == 0) {
+                    Out.IdxAlign = static_cast<uint64_t>(mul);
+                  }
+                } else if (RM && StringRef(RM->name) == "LSHIFT_i32" &&
+                           Out.IdxDef->getNumOperands() >= 4 &&
+                           Out.IdxDef->getOperand(3).isImm()) {
+                  int64_t sh = Out.IdxDef->getOperand(3).getImm();
+                  if (sh > 0 && sh < 31) {
+                    Out.IdxAlign = 1ULL << sh;
+                  }
+                }
+              }
+              return true;
+            }
+          }
+        }
+        Out.IdxReg = Idx32;
+        Out.IdxDef = IDef;
+        return true;
+      }
+      Out.BaseDef = BDef;
+      return true;
+    };
+
+    AddrForm Fa, Fb;
+    if (decomposeAddr(MIa, Fa) && decomposeAddr(MIb, Fb) &&
+        Fa.BaseReg == Fb.BaseReg && Fa.BaseDef == Fb.BaseDef) {
+      uint64_t SzA = MMOa->getSize();
+      uint64_t SzB = MMOb->getSize();
+      if (!Fa.IdxReg.isValid() && !Fb.IdxReg.isValid()) {
+        // Direct same-base immediate offsets (no 32-bit zext wrap possible).
+        if (Fa.Offset + static_cast<int64_t>(SzA) <= Fb.Offset ||
+            Fb.Offset + static_cast<int64_t>(SzB) <= Fa.Offset) {
+          return true;
+        }
+      } else if (Fa.IdxReg.isValid() && Fa.IdxReg == Fb.IdxReg &&
+                 Fa.IdxDef == Fb.IdxDef && Fa.IdxAlign >= 2) {
+        // Proven power-of-2 stride alignment: modular residue is invariant
+        // under 32-bit unsigned wraparound.
+        uint64_t A = Fa.IdxAlign;
+        uint64_t ra = static_cast<uint64_t>(Fa.Offset) & (A - 1);
+        uint64_t rb = static_cast<uint64_t>(Fb.Offset) & (A - 1);
+        if (ra + SzA <= A && rb + SzB <= A) {
+          if (ra + SzA <= rb || rb + SzB <= ra) {
+            return true;
+          }
+        }
+      }
+    }
+  }
   return false;
 }
 

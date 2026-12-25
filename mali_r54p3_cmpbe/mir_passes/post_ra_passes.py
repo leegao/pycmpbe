@@ -5349,6 +5349,42 @@ def run_valhall_legalize_empty_blocks(mir_text: str) -> tuple[str, bool]:
     return out_text, (out_text != mir_text)
 
 
+def run_valhall_single_back_edge(mir_text: str) -> tuple[str, bool]:
+    """`ValhallSingleBackEdge` (`0x01f3fff0`) via native C++17 `libpyllvm15.so`."""
+    from mali_r54p3_cmpbe.pyllvm.passes import run_valhall_single_back_edge_llvm15
+    mf = parse_mir(mir_text)
+    out_mf = run_valhall_single_back_edge_llvm15(mf)
+    out_text = format_mir(out_mf)
+    return out_text, (out_text != mir_text)
+
+
+def run_valhall_expand_viewport_transform(mir_text: str) -> tuple[str, bool]:
+    """`ValhallExpandViewportTransform` (`0x01e66970`) via native C++17 `libpyllvm15.so`."""
+    from mali_r54p3_cmpbe.pyllvm.passes import run_valhall_expand_viewport_transform_llvm15
+    mf = parse_mir(mir_text)
+    out_mf = run_valhall_expand_viewport_transform_llvm15(mf)
+    out_text = format_mir(out_mf)
+    return out_text, (out_text != mir_text)
+
+
+def run_valhall_fixed_waits(mir_text: str) -> tuple[str, bool]:
+    """`ValhallFixedWaits` (`0x01fcfbf0`) via native C++17 `libpyllvm15.so`."""
+    from mali_r54p3_cmpbe.pyllvm.passes import run_valhall_fixed_waits_llvm15
+    mf = parse_mir(mir_text)
+    out_mf = run_valhall_fixed_waits_llvm15(mf)
+    out_text = format_mir(out_mf)
+    return out_text, (out_text != mir_text)
+
+
+def run_valhall_static_instr_count(mir_text: str) -> tuple[str, bool]:
+    """`ValhallStaticInstrCount` (`0x01f4e550`) via native C++17 `libpyllvm15.so`."""
+    from mali_r54p3_cmpbe.pyllvm.passes import run_valhall_static_instr_count_llvm15
+    mf = parse_mir(mir_text)
+    out_mf = run_valhall_static_instr_count_llvm15(mf)
+    out_text = format_mir(out_mf)
+    return out_text, (out_text != mir_text)
+
+
 def run_valhall_convergence(mir_text: str) -> tuple[str, bool]:
     """`ValhallConvergence` (`0x1e61490`): native C++17 ReversePostOrderBlocks."""
     from mali_r54p3_cmpbe.pyllvm.passes import run_valhall_convergence_llvm15

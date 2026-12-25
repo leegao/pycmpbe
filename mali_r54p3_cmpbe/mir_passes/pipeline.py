@@ -22,6 +22,10 @@ from mali_r54p3_cmpbe.mir_passes.post_ra_passes import (
     run_machine_scheduler,
     run_phi_elimination,
     run_valhall_legalize_empty_blocks,
+    run_valhall_single_back_edge,
+    run_valhall_expand_viewport_transform,
+    run_valhall_fixed_waits,
+    run_valhall_static_instr_count,
     run_valhall_convergence,
     run_mali_fi_elimination,
     run_valhall_pre_antidep_sched,
@@ -229,6 +233,10 @@ VALHALL_MIR_PASS_REGISTRY.update(
         "ValhallPreAntiDepSched": run_valhall_pre_antidep_sched,
         "PostMachineScheduler": run_post_machine_scheduler,
         "ValhallFinalize": lambda mir: run_valhall_finalize(mir, bundled=False),
+        "ValhallSingleBackEdge": run_valhall_single_back_edge,
+        "ValhallExpandViewportTransform": run_valhall_expand_viewport_transform,
+        "ValhallFixedWaits": run_valhall_fixed_waits,
+        "ValhallStaticInstrCount": run_valhall_static_instr_count,
     }
 )
 

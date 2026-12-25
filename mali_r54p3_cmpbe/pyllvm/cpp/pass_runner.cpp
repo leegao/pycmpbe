@@ -11,6 +11,10 @@
 #include "valhall_postra_optimize_node.h"
 namespace pyllvm {
 llvm::MachineFunctionPass *createValhallLegalizeEmptyBlocksPass();
+llvm::MachineFunctionPass *createValhallSingleBackEdgePass();
+llvm::MachineFunctionPass *createValhallExpandViewportTransformPass();
+llvm::MachineFunctionPass *createValhallFixedWaitsPass();
+llvm::MachineFunctionPass *createValhallStaticInstrCountPass();
 llvm::MachineFunctionPass *createValhallPreAntiDepSchedPass();
 }
 #include "valhall_target.h"
@@ -1694,6 +1698,22 @@ PyLLVMStatus runPipeline(const PyLLVMFunction *fn,
         break;
       case PYLLVM_PASS_VALHALL_POSTRA_OPTIMIZE_NODE:
         PM.add(createValhallPostRAOptimizeNodePass());
+        pid = nullptr;
+        break;
+      case PYLLVM_PASS_VALHALL_SINGLE_BACK_EDGE:
+        PM.add(createValhallSingleBackEdgePass());
+        pid = nullptr;
+        break;
+      case PYLLVM_PASS_VALHALL_EXPAND_VIEWPORT_TRANSFORM:
+        PM.add(createValhallExpandViewportTransformPass());
+        pid = nullptr;
+        break;
+      case PYLLVM_PASS_VALHALL_FIXED_WAITS:
+        PM.add(createValhallFixedWaitsPass());
+        pid = nullptr;
+        break;
+      case PYLLVM_PASS_VALHALL_STATIC_INSTR_COUNT:
+        PM.add(createValhallStaticInstrCountPass());
         pid = nullptr;
         break;
       default:

@@ -314,6 +314,7 @@ struct SimpleAddrKey {
   const MachineInstr *BaseDefMI = nullptr;
   Register IndexReg;
   const MachineInstr *IndexDefMI = nullptr;
+  uint64_t IndexAlign = 0;
   int64_t Start = 0;
   int64_t End = 0;
 };
@@ -360,7 +361,26 @@ static bool getSimpleAddrRange(const MachineInstr &MI, StringRef Op,
       break;
     }
   }
-  if (!AddMI) return false;
+  if (!AddMI) {
+    // Direct base + immediate offset (no dynamic index; stride = 0).
+    const MachineInstr *BaseDef = nullptr;
+    for (auto BIt = MI.getIterator(); BIt != Beg;) {
+      --BIt;
+      for (const MachineOperand &BMO : BIt->operands()) {
+        if (BMO.isReg() && BMO.isDef() && BMO.getReg().isPhysical() &&
+            TRI.regsOverlap(BMO.getReg(), ptrReg)) {
+          BaseDef = &*BIt;
+          break;
+        }
+      }
+      if (BaseDef) break;
+    }
+    Out.BaseReg = ptrReg;
+    Out.BaseDefMI = BaseDef;
+    Out.Start = memOff;
+    Out.End = memOff + memSz;
+    return true;
+  }
 
   Register baseReg = AddMI->getOperand(1).getReg();
   Register idxPair = AddMI->getOperand(3).getReg();
@@ -428,6 +448,22 @@ static bool getSimpleAddrRange(const MachineInstr &MI, StringRef Op,
         Out.BaseDefMI = BaseDef;
         Out.IndexReg = rootIdx;
         Out.IndexDefMI = RootDef;
+        if (RootDef) {
+          StringRef ROp = TII.getOpcodeName(RootDef->getOpcode());
+          if (ROp == "IMUL_u32" && RootDef->getNumOperands() >= 4 &&
+              RootDef->getOperand(3).isImm()) {
+            int64_t mul = RootDef->getOperand(3).getImm();
+            if (mul > 0 && (mul & (mul - 1)) == 0) {
+              Out.IndexAlign = static_cast<uint64_t>(mul);
+            }
+          } else if (ROp == "LSHIFT_i32" && RootDef->getNumOperands() >= 4 &&
+                     RootDef->getOperand(3).isImm()) {
+            int64_t sh = RootDef->getOperand(3).getImm();
+            if (sh > 0 && sh < 31) {
+              Out.IndexAlign = 1ULL << sh;
+            }
+          }
+        }
         Out.Start = Cur.getOperand(3).getImm() + memOff;
         Out.End = Out.Start + memSz;
         return true;
@@ -518,13 +554,38 @@ static bool mayMemAlias(const MachineInstr &StoreMI, StringRef StoreOp,
     return false;
   }
   if (!crossBB && StoreMI.getParent() == LoadMI.getParent()) {
+    if (TII.areMemAccessesTriviallyDisjoint(StoreMI, LoadMI)) {
+      return false;
+    }
     SimpleAddrKey SK, LK;
     bool okS = getSimpleAddrRange(StoreMI, StoreOp, TII, TRI, SK);
     bool okL = getSimpleAddrRange(LoadMI, LoadOp, TII, TRI, LK);
     if (okS && okL &&
-        SK.BaseReg == LK.BaseReg && SK.BaseDefMI == LK.BaseDefMI && SK.IndexReg == LK.IndexReg && SK.IndexDefMI == LK.IndexDefMI) {
-      if (!(SK.Start < LK.End && LK.Start < SK.End)) {
-        return false;
+        SK.BaseReg == LK.BaseReg && SK.BaseDefMI == LK.BaseDefMI) {
+      if (SK.IndexReg == LK.IndexReg && SK.IndexDefMI == LK.IndexDefMI) {
+        if (!(SK.Start < LK.End && LK.Start < SK.End)) {
+          return false;
+        }
+      } else {
+        uint64_t A = 0;
+        if (SK.IndexReg.isValid() && LK.IndexReg.isValid()) {
+          if (SK.IndexAlign >= 2 && LK.IndexAlign >= 2)
+            A = std::min(SK.IndexAlign, LK.IndexAlign);
+        } else if (SK.IndexReg.isValid() && SK.IndexAlign >= 2) {
+          A = SK.IndexAlign;
+        } else if (LK.IndexReg.isValid() && LK.IndexAlign >= 2) {
+          A = LK.IndexAlign;
+        }
+        if (A >= 2) {
+          uint64_t sSz = static_cast<uint64_t>(SK.End - SK.Start);
+          uint64_t lSz = static_cast<uint64_t>(LK.End - LK.Start);
+          uint64_t rs = static_cast<uint64_t>(SK.Start) & (A - 1);
+          uint64_t rl = static_cast<uint64_t>(LK.Start) & (A - 1);
+          if (rs + sSz <= A && rl + lSz <= A &&
+              (rs + sSz <= rl || rl + lSz <= rs)) {
+            return false;
+          }
+        }
       }
     }
   }
@@ -1722,12 +1783,20 @@ static bool runValhallFinalize(MachineFunction &MF, AAResults *AA) {
               replaceMod(*CLs[ci], MOD_TEX_LOD_COMPUTED,
                          MOD_TEX_LOD_COMPUTED_FORCE_DELTA);
             }
-            if (CutDef && !hasAnyFlowMod(*CutDef)) {
-              setFlowMod(*CutDef, MOD_FLOW_SKIP);
+            if (CutDef) {
+              auto It = CutDef->getIterator();
+              auto StopIt = EarliestConv->getIterator();
+              while (It != StopIt && hasAnyFlowMod(*It)) {
+                ++It;
+              }
+              if (!hasAnyFlowMod(*It)) {
+                setFlowMod(*It, MOD_FLOW_SKIP);
+              }
             } else if (!hasAnyFlowMod(*EarliestConv)) {
               setFlowMod(*EarliestConv, MOD_FLOW_SKIP);
             }
-            LastCrossLane = EarliestConv;
+            LastCrossLane =
+                CutDef ? CutDef : (PrevCrossLane ? PrevCrossLane : EarliestConv);
           } else {
             if (!hasAnyFlowMod(*LastCrossLane)) {
               setFlowMod(*LastCrossLane, MOD_FLOW_SKIP);
@@ -1785,12 +1854,17 @@ static bool runValhallFinalize(MachineFunction &MF, AAResults *AA) {
             }
           }
           if (predNeededHelpers) {
+            auto NextIt = std::next(MBB.begin());
             if (!hasAnyFlowMod(MBB.front())) {
               setFlowMod(MBB.front(), MOD_FLOW_SKIP);
+            } else if (NextIt != MBB.end() && !NextIt->isTerminator() &&
+                       !hasAnyFlowMod(*NextIt)) {
+              // Per addFlowMod (0x1e73a80): if MBB.front() occupies the flow/wait
+              // field, check the immediately following instruction once before
+              // falling back to NOP 87041 after MBB.front().
+              setFlowMod(*NextIt, MOD_FLOW_SKIP);
             } else if (nopOpc) {
-              // Per addFlowMod (0x1e73a80): if MBB.front() already occupies the
-              // 4-bit flow/wait field (e.g. MOD_WAIT0), emit NOP 87041 after it.
-              BuildMI(MBB, std::next(MBB.begin()), DL, TII.get(nopOpc))
+              BuildMI(MBB, NextIt, DL, TII.get(nopOpc))
                   .addImm(packMods64(MOD_FLOW_SKIP));
             }
           }

@@ -892,9 +892,11 @@ public:
       }
     }
 
-    // 2. Record non-staging explicit defs in DefCycleMap (0x1f87f30 lines 398-489).
+    // 2. Record non-staging explicit defs in DefCycleMap (0x1f87f30 lines 398-489,
+    //    0x1f883d4: skip TSFlags & 1 == 1, i.e., ClauseTy == 1 64-bit ALU ops).
     if (MI->getNumExplicitDefs() > 0 &&
         !MI->isImplicitDef() && !MI->isCopy() &&
+        !isClauseTy1Instr(*MI, VTII_) &&
         !isStagingDefOperand(*MI, 0, VTII_, VTRI_)) {
       const MachineOperand &DefMO = MI->getOperand(0);
       if (DefMO.isReg() && DefMO.isDef() && DefMO.getReg().isPhysical()) {
