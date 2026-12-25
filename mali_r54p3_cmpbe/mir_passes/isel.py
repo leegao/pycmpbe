@@ -2438,18 +2438,23 @@ class ValhallDAGToDAGISel:
                         r_v = self._lower_val(mbb, r_s)
                         v_v = self._lower_val(mbb, v_s)
                         u_v = self._lower_val(mbb, u_s)
-                        coord_v = self.mf.new_vreg("gp96regs")
                         coord_rc = "gp96regs"
-                        self._emit(
-                            mbb,
-                            "REG_SEQUENCE",
-                            [_vreg_op(coord_v, "gp96regs", is_def=True)],
-                            [
-                                _vreg_op(u_v, "gpregs"), _subreg_op("subreg_0"),
-                                _vreg_op(v_v, "gpregs"), _subreg_op("subreg_1"),
-                                _vreg_op(r_v, "gpregs"), _subreg_op("subreg_2"),
-                            ],
-                        )
+                        _ckey = ("gp96regs", (u_v, v_v, r_v))
+                        if _ckey in self.reg_seq_vreg:
+                            coord_v = self.reg_seq_vreg[_ckey]
+                        else:
+                            coord_v = self.mf.new_vreg("gp96regs")
+                            self._emit(
+                                mbb,
+                                "REG_SEQUENCE",
+                                [_vreg_op(coord_v, "gp96regs", is_def=True)],
+                                [
+                                    _vreg_op(u_v, "gpregs"), _subreg_op("subreg_0"),
+                                    _vreg_op(v_v, "gpregs"), _subreg_op("subreg_1"),
+                                    _vreg_op(r_v, "gpregs"), _subreg_op("subreg_2"),
+                                ],
+                            )
+                            self.reg_seq_vreg[_ckey] = coord_v
                     elif len(args) == 8 and fl_val == 72052992:
                         _, e0_s = _strip_type_prefix(args[5])
                         _, e1_s = _strip_type_prefix(args[6])
@@ -2459,20 +2464,25 @@ class ValhallDAGToDAGISel:
                         e0_v = self._lower_val(mbb, e0_s)
                         v_v = self._lower_val(mbb, v_s)
                         u_v = self._lower_val(mbb, u_s)
-                        coord_v = self.mf.new_vreg("gp160regs")
                         coord_rc = "gp160regs"
-                        self._emit(
-                            mbb,
-                            "REG_SEQUENCE",
-                            [_vreg_op(coord_v, "gp160regs", is_def=True)],
-                            [
-                                _vreg_op(u_v, "gpregs"), _subreg_op("subreg_0"),
-                                _vreg_op(v_v, "gpregs"), _subreg_op("subreg_1"),
-                                _vreg_op(e2_v, "gpregs"), _subreg_op("subreg_2"),
-                                _vreg_op(e1_v, "gpregs"), _subreg_op("subreg_3"),
-                                _vreg_op(e0_v, "gpregs"), _subreg_op("subreg_4"),
-                            ],
-                        )
+                        _ckey = ("gp160regs", (u_v, v_v, e2_v, e1_v, e0_v))
+                        if _ckey in self.reg_seq_vreg:
+                            coord_v = self.reg_seq_vreg[_ckey]
+                        else:
+                            coord_v = self.mf.new_vreg("gp160regs")
+                            self._emit(
+                                mbb,
+                                "REG_SEQUENCE",
+                                [_vreg_op(coord_v, "gp160regs", is_def=True)],
+                                [
+                                    _vreg_op(u_v, "gpregs"), _subreg_op("subreg_0"),
+                                    _vreg_op(v_v, "gpregs"), _subreg_op("subreg_1"),
+                                    _vreg_op(e2_v, "gpregs"), _subreg_op("subreg_2"),
+                                    _vreg_op(e1_v, "gpregs"), _subreg_op("subreg_3"),
+                                    _vreg_op(e0_v, "gpregs"), _subreg_op("subreg_4"),
+                                ],
+                            )
+                            self.reg_seq_vreg[_ckey] = coord_v
                     else:
                         _, e0_s = _strip_type_prefix(args[5])
                         _, e1_s = _strip_type_prefix(args[6])
@@ -2495,19 +2505,24 @@ class ValhallDAGToDAGISel:
                             v_v = self._lower_val(mbb, v_s)
                             u_v = self._lower_val(mbb, u_s)
                             c_ops = [u_v, v_v, e0_v, e1_v]
-                        coord_v = self.mf.new_vreg("gp128regs")
                         coord_rc = "gp128regs"
-                        self._emit(
-                            mbb,
-                            "REG_SEQUENCE",
-                            [_vreg_op(coord_v, "gp128regs", is_def=True)],
-                            [
-                                _vreg_op(c_ops[0], "gpregs"), _subreg_op("subreg_0"),
-                                _vreg_op(c_ops[1], "gpregs"), _subreg_op("subreg_1"),
-                                _vreg_op(c_ops[2], "gpregs"), _subreg_op("subreg_2"),
-                                _vreg_op(c_ops[3], "gpregs"), _subreg_op("subreg_3"),
-                            ],
-                        )
+                        _ckey = ("gp128regs", tuple(c_ops))
+                        if _ckey in self.reg_seq_vreg:
+                            coord_v = self.reg_seq_vreg[_ckey]
+                        else:
+                            coord_v = self.mf.new_vreg("gp128regs")
+                            self._emit(
+                                mbb,
+                                "REG_SEQUENCE",
+                                [_vreg_op(coord_v, "gp128regs", is_def=True)],
+                                [
+                                    _vreg_op(c_ops[0], "gpregs"), _subreg_op("subreg_0"),
+                                    _vreg_op(c_ops[1], "gpregs"), _subreg_op("subreg_1"),
+                                    _vreg_op(c_ops[2], "gpregs"), _subreg_op("subreg_2"),
+                                    _vreg_op(c_ops[3], "gpregs"), _subreg_op("subreg_3"),
+                                ],
+                            )
+                            self.reg_seq_vreg[_ckey] = coord_v
                     desc_hi_val = const_lod_desc_hi if const_lod_desc_hi is not None else 0
                     desc_key = (tbl_val, idx_val, desc_hi_val)
                     if desc_key in self._tex_desc_cache:

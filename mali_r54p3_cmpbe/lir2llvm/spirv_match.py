@@ -877,10 +877,8 @@ def _greedy_bipartite_match(
     # Uncross order inversions when swapping preserves or improves total _score_pair.
     # For fragment inputs (p2.ptr32), libGLES_mali.so allocates SYMBOL UIDs in SPIR-V
     # declaration order (decl_idx), so tie-break by (sym.uid vs decl_idx).
-    _use_uid_order = (not is_output) and all(ls.sym.ty == "p1.ptr32" for ls in lir_sigs)
     matched_list = [ls for ls in lir_sigs if ls.sym.uid in matched_lir]
-    if _use_uid_order:
-        matched_list.sort(key=lambda ls: ls.sym.uid)
+    matched_list.sort(key=lambda ls: (ls.first_use_pos, ls.sym.uid))
     changed = True
     while changed:
         changed = False
@@ -888,7 +886,7 @@ def _greedy_bipartite_match(
             for j in range(i + 1, len(matched_list)):
                 l1, l2 = matched_list[i], matched_list[j]
                 s1, s2 = matched_lir[l1.sym.uid], matched_lir[l2.sym.uid]
-                inverted = (s1.decl_idx > s2.decl_idx) if _use_uid_order else (s1.first_use_pos > s2.first_use_pos)
+                inverted = (s1.first_use_pos, s1.decl_idx) > (s2.first_use_pos, s2.decl_idx)
                 if inverted:
                     cur_sc = _score_pair(l1, s1, is_output=is_output) + _score_pair(l2, s2, is_output=is_output)
                     swp_sc = _score_pair(l1, s2, is_output=is_output) + _score_pair(l2, s1, is_output=is_output)

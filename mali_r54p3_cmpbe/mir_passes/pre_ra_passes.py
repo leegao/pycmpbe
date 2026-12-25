@@ -2044,7 +2044,7 @@ def _tex_combine_dual(
                 seg_id += 1
                 continue
             if (
-                mi.opcode == "TEX_SINGLE_CONV_i128_i64"
+                mi.opcode.startswith("TEX_SINGLE_CONV_i128_")
                 and len(mi.defs) == 1
                 and mi.defs[0].vreg is not None
                 and len(mi.uses) == 5
@@ -2065,7 +2065,7 @@ def _tex_combine_dual(
                 if not (88 in mods and 71 in mods and 328 in mods):
                     continue
                 desc_lo = desc_lo_map[mi.uses[2].vreg]
-                ckey = (mi.uses[0].vreg, mi.uses[0].subreg or "")
+                ckey = (mi.uses[0].vreg, mi.uses[0].subreg or "", mi.opcode.split("_")[-1])
                 entry = (idx_in_bb, seg_id, mi, desc_lo, mods, lanes, ckey)
                 cand_by_id[id(mi)] = entry
                 cands_by_coord.setdefault(ckey, []).append(entry)
@@ -2198,8 +2198,9 @@ def _tex_combine_dual(
                 )
                 coord_op = t1.uses[0].clone()
                 coord_op.is_kill = False
+                coord_w = t1.opcode.split("_")[-1]
                 mi_dual = MachineInstr(
-                    opcode=f"TEX_DUAL_CONV_{width_str}_i64",
+                    opcode=f"TEX_DUAL_CONV_{width_str}_{coord_w}",
                     defs=[MachineOperand(kind="vreg", vreg=v_dual, reg_class=dual_rc, is_def=True)],
                     uses=[
                         coord_op,

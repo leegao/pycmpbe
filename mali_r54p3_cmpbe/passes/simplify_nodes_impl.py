@@ -526,10 +526,12 @@ def transform_bitwise_not(fn: LIRFunction, b: LIRBlock, n: LIRNode, nmap: dict) 
         v = _parse_int_const(sn.imm_text)
         if v is not None:
             mask = (1 << bits) - 1
-            n.op, n.args, n.imm_text = "CONST", [], _format_int_const((~v) & mask, bits)
-            _remove_if_dead(fn, [sn.uid])
-            _sink_before_first_use(b, [n], n.uid)
-            return True
+            vm = v & mask
+            if n.ty.startswith("b") or vm == 0 or vm == mask:
+                n.op, n.args, n.imm_text = "CONST", [], _format_int_const((~v) & mask, bits)
+                _remove_if_dead(fn, [sn.uid])
+                _sink_before_first_use(b, [n], n.uid)
+                return True
     if sn.op == "ICMP" and len(sn.args) == 2 and sn.ty == n.ty:
         pred = next((t[5:] for t in sn.tags if t.startswith("pred:")), None)
         inv = _INVERT_CMP_PRED.get(pred) if pred else None
@@ -684,6 +686,35 @@ def transform_add_and_sub(fn: LIRFunction, b: LIRBlock, n: LIRNode, nmap: dict) 
                     _remove_if_dead(fn, [old_ln, old_c1, old_c2])
                     _sink_before_first_use(b, [new_c, n], n.uid)
                     return True
+        # IADD(IMUL(IADD(x, c1), c2), c3) -> IADD(IMUL(x, c2), c1 * c2 + c3)
+        if ln.op == "IMUL" and len(ln.args) == 2 and rn.op == "CONST" and n.ty in ("i8", "i16", "i32", "i64"):
+            m_l, m_r = nmap.get(ln.args[0]), nmap.get(ln.args[1])
+            if (
+                m_l and m_r and m_l[1].op == "IADD" and len(m_l[1].args) == 2
+                and m_r[1].op == "CONST" and fn.use_counts().get(ln.uid, 0) == 1
+            ):
+                add_l, add_r = nmap.get(m_l[1].args[0]), nmap.get(m_l[1].args[1])
+                if add_l and add_r and add_r[1].op == "CONST":
+                    v1 = _parse_int_const(add_r[1].imm_text)
+                    v2 = _parse_int_const(m_r[1].imm_text)
+                    v3 = _parse_int_const(rn.imm_text)
+                    if v1 is not None and v2 is not None and v3 is not None:
+                        mask = (1 << bits) - 1
+                        new_off = (v1 * v2 + v3) & mask
+                        old_add, old_c1, old_c3 = m_l[1].uid, add_r[1].uid, rn.uid
+                        ln.args = [add_l[1].uid, m_r[1].uid]
+                        if new_off == 0:
+                            fn.replace_all_uses(n.uid, ln.uid)
+                            fn.remove_node(n.uid)
+                            _remove_if_dead(fn, [old_add, old_c1, old_c3])
+                            return True
+                        new_c = LIRNode(uid=fn.alloc_uid(), op="CONST", ty=n.ty, imm_text=_format_int_const(new_off, bits))
+                        pos = b.nodes.index(n)
+                        b.nodes.insert(pos, new_c)
+                        n.args = [ln.uid, new_c.uid]
+                        _remove_if_dead(fn, [old_add, old_c1, old_c3])
+                        _sink_before_first_use(b, [new_c, n], n.uid)
+                        return True
         # IADD(SUB(c1, x), c2) -> SUB(c1 + c2, x) (transform_add 0x1d74f04..0x1d74fd8)
         if ln.op == "op_15" and len(ln.args) == 2 and rn.op == "CONST" and n.ty in ("i8", "i16", "i32", "i64"):
             ln_l = nmap.get(ln.args[0])
@@ -1796,6 +1827,23 @@ def transform_mux(fn: LIRFunction, n: LIRNode, nmap: dict) -> bool:
                     fn.remove_node(n.uid)
                     _remove_if_dead(fn, [cn.uid, c_rec[1].uid, z_rec[1].uid])
                     return True
+        # OpBitFieldInsert guard: op_166(insert, val, ICMP(CONST c, CONST bits)) where 1 <= c < bits -> val
+        if cn.op == "ICMP" and len(cn.args) == 2 and not cn.tags:
+            c0_rec = nmap.get(cn.args[0])
+            c1_rec = nmap.get(cn.args[1])
+            nbits = _scalar_bits(n.ty)
+            if (
+                nbits in (8, 16, 32, 64)
+                and c0_rec is not None and c0_rec[1].op == "CONST"
+                and c1_rec is not None and c1_rec[1].op == "CONST"
+            ):
+                v0 = _parse_int_const(c0_rec[1].imm_text)
+                v1 = _parse_int_const(c1_rec[1].imm_text)
+                if v0 is not None and v1 == nbits and 1 <= v0 < nbits:
+                    fn.replace_all_uses(n.uid, n.args[1])
+                    fn.remove_node(n.uid)
+                    _remove_if_dead(fn, [cn.uid, c0_rec[1].uid, c1_rec[1].uid])
+                    return True
     return False
 
 
@@ -2165,6 +2213,7 @@ def p_simplify_nodes_upstream(mod: LIRModule, cfg: CompilerConfig) -> bool:
                                     b.nodes.insert(idx, mc)
                                     n.op = "IMUL"
                                     n.args = [n.args[0], mc.uid]
+                                    _sink_before_first_use(b, [mc, n], n.uid)
                                 changed = True
                                 nmap = fn.node_map()
                 elif n.op == "EXTRACT" and len(n.args) == 2:

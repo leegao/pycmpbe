@@ -2332,8 +2332,23 @@ class Lir2LlvmLowerer:
                             _asw = _an[1].swizzle if (_an and _an[1].op == "EXTRACT_0" and _an[1].swizzle and len(_an[1].swizzle) == nlanes) else None
                             if _asw and any(s >= 0 for s in _asw):
                                 _take = {j for j in range(nlanes) if _asw[j] >= 0}
-                            elif ai == len(n.args) - 2 and _an and _an[1].op == "CONST":
-                                _take = set(range(nlanes)) - _filled_set
+                            elif _an and _an[1].op == "CONST":
+                                _future_taken: set[int] = set()
+                                _future_unknown = 0
+                                for _fu in n.args[ai + 2:]:
+                                    _fn = self.nmap.get(_fu)
+                                    _fsw = _fn[1].swizzle if (_fn and _fn[1].op == "EXTRACT_0" and _fn[1].swizzle and len(_fn[1].swizzle) == nlanes) else None
+                                    if _fsw and any(s >= 0 for s in _fsw):
+                                        _future_taken |= {j for j in range(nlanes) if _fsw[j] >= 0}
+                                    else:
+                                        _future_unknown += 1
+                                _avail = sorted(set(range(nlanes)) - _filled_set - _future_taken)
+                                if _future_unknown == 0 and _avail:
+                                    _take = set(_avail)
+                                elif _avail:
+                                    _take = set(_avail[:max(1, len(_avail) - _future_unknown)])
+                                else:
+                                    _take = {filled}
                             else:
                                 _rem_lanes = sorted(set(range(nlanes)) - _filled_set)
                                 _take = {_rem_lanes[0]} if _rem_lanes else {filled}

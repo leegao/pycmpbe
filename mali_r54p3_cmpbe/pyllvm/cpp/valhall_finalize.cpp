@@ -1089,7 +1089,7 @@ static bool runValhallFinalize(MachineFunction &MF, AAResults *AA) {
         if (hasMemDep && mayMemAlias(MI, Op, UseMI, UseOp, TII, TRI, AA, /*crossBB=*/false)) {
           usesDef = true;
         }
-        if (UseOp == "BARRIER" || (hasAnyDiscard && UseOp.startswith("ATEST"))) usesDef = true;
+        if (UseOp == "BARRIER" || UseOp.startswith("ATEST")) usesDef = true;
         if (usesDef) {
           uint32_t usePos = InstrPos[&UseMI];
           LR.Segs.push_back({defPos | 2u, usePos | 2u, true, true});
@@ -1132,7 +1132,7 @@ static bool runValhallFinalize(MachineFunction &MF, AAResults *AA) {
             if (hasMemDep && mayMemAlias(MI, Op, UseMI, UseOp, TII, TRI, AA, /*crossBB=*/true)) {
               usesDef = true;
             }
-            if (UseOp == "BARRIER" || (hasAnyDiscard && UseOp.startswith("ATEST"))) {
+            if (UseOp == "BARRIER" || UseOp.startswith("ATEST")) {
               usesDef = true;
             }
             if (usesDef) {
@@ -1373,15 +1373,13 @@ static bool runValhallFinalize(MachineFunction &MF, AAResults *AA) {
               StringRef(TII.getOpcodeName(Nxt->getOpcode()))
                   .startswith("BLEND_FRAG_TERM_")) {
             setWaitMod(MI, MOD_WAIT_ALL);
-          } else {
+          } else if (hasAnyDiscard) {
             setWaitMod(MI, MOD_WAIT0);
           }
-          if (hasAnyDiscard) {
-            if (It != MBB.begin()) {
-              ForceWaitDiscard.insert(&*std::prev(It));
-            } else {
-              EntryWaitDiscard.insert(&MBB);
-            }
+          if (It != MBB.begin()) {
+            ForceWaitDiscard.insert(&*std::prev(It));
+          } else {
+            EntryWaitDiscard.insert(&MBB);
           }
         }
       } else if (Op == "CALL_NOSTACK_NORET_BLEND") {
@@ -1780,17 +1778,15 @@ static bool runValhallFinalize(MachineFunction &MF, AAResults *AA) {
               replaceMod(*CLs[ci], MOD_TEX_LOD_COMPUTED,
                          MOD_TEX_LOD_COMPUTED_FORCE_DELTA);
             }
-            if (CutDef) {
-              auto It = CutDef->getIterator();
-              auto StopIt = EarliestConv->getIterator();
-              while (It != StopIt && hasAnyFlowMod(*It)) {
-                ++It;
-              }
-              if (!hasAnyFlowMod(*It)) {
-                setFlowMod(*It, MOD_FLOW_SKIP);
-              }
-            } else if (!hasAnyFlowMod(*EarliestConv)) {
-              setFlowMod(*EarliestConv, MOD_FLOW_SKIP);
+            auto It = CutDef ? CutDef->getIterator()
+                             : (PrevCrossLane ? PrevCrossLane->getIterator()
+                                              : MBB.begin());
+            auto StopIt = EarliestConv->getIterator();
+            while (It != StopIt && hasAnyFlowMod(*It)) {
+              ++It;
+            }
+            if (!hasAnyFlowMod(*It)) {
+              setFlowMod(*It, MOD_FLOW_SKIP);
             }
             LastCrossLane =
                 CutDef ? CutDef : (PrevCrossLane ? PrevCrossLane : EarliestConv);
@@ -1860,6 +1856,12 @@ static bool runValhallFinalize(MachineFunction &MF, AAResults *AA) {
               // field, check the immediately following instruction once before
               // falling back to NOP 87041 after MBB.front().
               setFlowMod(*NextIt, MOD_FLOW_SKIP);
+            } else if (!MBB.empty() && MBB.succ_size() == 1 &&
+                       StringRef(TII.getOpcodeName(MBB.back().getOpcode()))
+                           .startswith("BLEND_FRAG_TERM_") &&
+                       !(*MBB.succ_begin())->empty() &&
+                       !hasAnyFlowMod((*MBB.succ_begin())->front())) {
+              setFlowMod((*MBB.succ_begin())->front(), MOD_FLOW_SKIP);
             } else if (nopOpc) {
               BuildMI(MBB, NextIt, DL, TII.get(nopOpc))
                   .addImm(packMods64(MOD_FLOW_SKIP));
