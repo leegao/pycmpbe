@@ -1966,6 +1966,36 @@ class ValhallDAGToDAGISel:
                                         [_vreg_op(v_fma, "gpregs"), _imm_op(0), _imm_op(0)],
                                     )
                                     return v_out
+                        # DAGCombiner::visitFMA: fma(x, C, fneg(c)) -> fneg(fma(x, -C, c))
+                        # (and symmetric fma(C, x, fneg(c)) -> fneg(fma(-C, x, c)))
+                        for const_cand, other_cand, const_is_a0 in ((a1, a0, False), (a0, a1, True)):
+                            if (
+                                not const_cand.startswith("%")
+                                and not const_cand.startswith("__u32_fp__:")
+                                and other_cand.startswith("%")
+                            ):
+                                c_u32 = (_float_to_u32(const_cand) & 0xFFFFFFFF) ^ 0x80000000
+                                c_bits = c_u32 - 0x100000000 if c_u32 >= 0x80000000 else c_u32
+                                v_other = self._lower_val(mbb, other_cand)
+                                v_c = self._lower_val(mbb, c_inner)
+                                v_negc = self._emit_mov_imm32(mbb, c_bits, is_fp=True)
+                                v_fma = self.mf.new_vreg("gpregs")
+                                op0, op1 = (v_negc, v_other) if const_is_a0 else (v_other, v_negc)
+                                self._emit(
+                                    mbb,
+                                    "FMA_f32",
+                                    [_vreg_op(v_fma, "gpregs", is_def=True)],
+                                    [_vreg_op(op0, "gpregs"), _imm_op(0), _vreg_op(op1, "gpregs"), _imm_op(0), _vreg_op(v_c, "gpregs"), _imm_op(0), _imm_op(0)],
+                                    flags=_mir_flags(inst.flags),
+                                )
+                                v_out = self.mf.new_vreg("gpregs")
+                                self._emit(
+                                    mbb,
+                                    "FNEG_f32",
+                                    [_vreg_op(v_out, "gpregs", is_def=True)],
+                                    [_vreg_op(v_fma, "gpregs"), _imm_op(0), _imm_op(0)],
+                                )
+                                return v_out
                 # DAGCombiner::visitFMA double-negation: fma(A, B, C) -> fma(-A, -B, C)
                 # when A = single-use fma(x, neg_const, const) and B = single-use fmul(y, fneg(z))
                 a0_i = self.fn.inst_by_lhs.get(a0) if (a0.startswith("%") and self.val_bb.get(a0, self.cur_bb_idx) == self.cur_bb_idx) else None
@@ -3151,6 +3181,7 @@ class ValhallDAGToDAGISel:
                         )
                         return v_out
                 # For select(icmp ult/slt %a, %b), Valhall lowers ICMP_u32/ICMP_s32 %a, %b, 117143554 (unswapped)
+                _select_local_icmp = False
                 if cond_inst and cond_inst.opcode == "icmp" and cond_ll not in self.val_vreg:
                     mi_c = re.match(r"^icmp\s+(ult|slt)\s+i32\s+([^,]+),\s+(.+)$", cond_inst.raw_rhs)
                     if mi_c:
@@ -3161,6 +3192,9 @@ class ValhallDAGToDAGISel:
                         cv = self.mf.new_vreg("gpregs")
                         self._emit(mbb, ic_mop, [_vreg_op(cv, "gpregs", is_def=True)], [_vreg_op(ca_v, "gpregs"), _imm_op(0), _vreg_op(cb_v, "gpregs"), _imm_op(0), _imm_op(117143554)])
                         self.val_vreg[cond_ll] = cv
+                        _term = self.fn.blocks[self.cur_bb_idx].insts[-1] if self.fn.blocks[self.cur_bb_idx].insts else None
+                        if _term and _term.opcode == "br" and re.match(rf"^br\s+i1\s+{re.escape(cond_ll)}\s*,", _term.raw_rhs):
+                            _select_local_icmp = True
                 if cond_ll in self.exported_vregs and cond_inst and cond_inst.opcode in ("and", "or"):
                     cond_raw = self._lower_val(mbb, cond_ll)
                     if cond_raw in self._bb_i1_ne0_cache:
@@ -3223,6 +3257,8 @@ class ValhallDAGToDAGISel:
                     [_vreg_op(cond_v, "gpregs"), _imm_op(0), _imm_op(0), _imm_op(0), _vreg_op(t_v, "gpregs"), _imm_op(0), _vreg_op(f_v, "gpregs"), _imm_op(0), _imm_op(csel_cc)],
                     flags=_mir_flags(inst.flags),
                 )
+                if _select_local_icmp:
+                    self.val_vreg.pop(cond_ll, None)
                 return v_out
 
         if op in ("lshr", "ashr"):
@@ -5804,6 +5840,17 @@ class ValhallDAGToDAGISel:
                                             )
                                             br_cc_noninv = 237569
                             if cond_v is None:
+                                if (
+                                    cond_ll not in self.val_vreg
+                                    and cond_ll in self.fn.inst_by_lhs
+                                    and self.val_bb.get(cond_ll, -1) == bb_idx
+                                    and re.match(r"^icmp\s+(ult|slt)\s+i32\s+", self.fn.inst_by_lhs[cond_ll].raw_rhs)
+                                ):
+                                    for _exp_ll in self.exported_by_bb.get(bb_idx, []):
+                                        if _exp_ll not in self.val_vreg:
+                                            _ei = self.fn.inst_by_lhs.get(_exp_ll)
+                                            if _ei and _ei.opcode == "select" and re.match(rf"^select\s+.*\bi1\s+{re.escape(cond_ll)}\s*,", _ei.raw_rhs):
+                                                self._lower_val(mbb, _exp_ll)
                                 cond_v = self._lower_val(mbb, cond_ll)
                             self._flush_bb_exports(mbb, bb_idx)
                             cond_rc = self.mf.vreg_classes.get(cond_v, "gpregs")
