@@ -1,0 +1,23 @@
+"""Unit tests for general MaliIC fixes from sweep-1000 triage."""
+
+import unittest
+
+from mali_r54p3_cmpbe.llvm_passes.mali_ic import _sweep_newly_dead
+
+
+class TestSweep1000MaliICFixes(unittest.TestCase):
+    def test_sweep_newly_dead_deletes_ld_var_sys(self) -> None:
+        """@llvm.bifrost.ld.var.sys.* is pure/readonly and deleted when it becomes dead."""
+        lines = [
+            "  %1 = call i32 @llvm.bifrost.get.sample.centroid.id()",
+            "  %2 = call float @llvm.bifrost.ld.var.sys.f32(i64 65538, i32 %1)",
+            "  %3 = call i32 @llvm.bifrost.get.attribute.index(metadata !2)",
+            "  ret void",
+        ]
+        out = _sweep_newly_dead(lines, initially_live={"%1", "%2", "%3"})
+        self.assertFalse(any("ld.var.sys" in ln for ln in out))
+        self.assertTrue(any("get.attribute.index" in ln for ln in out))
+
+
+if __name__ == "__main__":
+    unittest.main()

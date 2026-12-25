@@ -193,7 +193,9 @@ def _sweep_newly_dead(lines: list[str], initially_live: set[str]) -> list[str]:
                 if not is_dead and rhs.startswith("load ") and not rhs.startswith("load volatile ") and not rhs.startswith("load atomic "):
                     is_dead = True
                 if not is_dead and rhs.startswith("call ") and (
-                    "@llvm.bifrost.ld.uniform." in rhs or "@llvm.bifrost.get.buffer.of(" in rhs
+                    "@llvm.bifrost.ld.uniform." in rhs
+                    or "@llvm.bifrost.get.buffer.of(" in rhs
+                    or "@llvm.bifrost.ld.var.sys." in rhs
                 ):
                     is_dead = True
                 if is_dead:
