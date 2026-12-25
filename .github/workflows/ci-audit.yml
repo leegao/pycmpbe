@@ -104,13 +104,13 @@ jobs:
           set +e
           { time python3 -m mali_r54p3_cmpbe.tools.gap_finder \
               --corpus sweep-200 \
-              --limit 100 \
+              --limit 200 \
               --stop-at all \
               --cache-dir oracle_cache \
               --out triage_check.md ; } 2> gap_finder_time.log
           GF_RC=$?
           {
-            echo "## Sweep-200 Gap Finder (\`--limit 100 --stop-at MaliSplitSelects\`, exit=${GF_RC})"
+            echo "## Sweep-200 Gap Finder (\`--limit 200 --stop-at MaliSplitSelects\`, exit=${GF_RC})"
             echo '```text'
             cat gap_finder_time.log
             echo '```'
