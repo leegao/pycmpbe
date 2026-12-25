@@ -243,3 +243,4 @@ third_party/prebuilts/llvm-15/
 third_party/llvm-15/include/
 *.o
 docs/*/*.md
+shaders/sweep-1000/
