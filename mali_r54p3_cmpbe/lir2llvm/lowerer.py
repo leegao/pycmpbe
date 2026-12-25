@@ -1520,7 +1520,7 @@ class Lir2LlvmLowerer:
         attr_in_loc: dict[int, int] = dict(self.mod.metadata.get("attr_in_loc", {}))
         _io_sigs = self.mod.metadata.get("_spv_io_sigs")
         _used_spv_match = False
-        if _io_sigs and (len(inp_syms) >= 4 or len(out_syms) > 2):
+        if _io_sigs and (len(inp_syms) >= 4 or len(out_syms) > 2 or (len(inp_syms) >= 2 and len(_io_sigs.get('inputs', [])) == len(inp_syms))):
             _op52_zero = {
                 _n.uid: 0 for _b in ordered_bbs for _n in _b.nodes
                 if _n.st != 2 and _n.op == "op_52"
@@ -3020,7 +3020,7 @@ class Lir2LlvmLowerer:
                         self.next_reg -= 1  # allocate t_v2 before r
                         iname = "llvm.bifrost.texture.conv.v2f32.f32"
                         self._decl(iname, f"declare <2 x float> @{iname}(float, float, i64 immarg, i32, i32, ...) #1")
-                        _conv_samp = 0 if (self._total_op52 == 0 and len(s3bo_syms) == 0) else simg_idx_map.get(n.args[0], 1)
+                        _conv_samp = simg_idx_map[n.args[0]] if (_simg_b_list and n.args[0] in simg_idx_map) else (0 if (self._total_op52 == 0 and len(s3bo_syms) == 0) else simg_idx_map.get(n.args[0], 1))
                         t_v2 = self._alloc()
                         lines.append(f"  {t_v2} = call <2 x float> (float, float, i64, i32, i32, ...) @{iname}(float {u_v}, float {v_v}, i64 73945344, i32 5, i32 {_conv_samp})")
                         r = self._alloc()
@@ -3029,7 +3029,7 @@ class Lir2LlvmLowerer:
                     elif self.cfg.stage == "fragment":
                         iname = "llvm.bifrost.texture.conv.v4f32.f32"
                         self._decl(iname, f"declare <4 x float> @{iname}(float, float, i64 immarg, i32, i32, ...) #1")
-                        _conv_samp = 0 if (self._total_op52 == 0 and len(s3bo_syms) == 0) else simg_idx_map.get(n.args[0], 1)
+                        _conv_samp = simg_idx_map[n.args[0]] if (_simg_b_list and n.args[0] in simg_idx_map) else (0 if (self._total_op52 == 0 and len(s3bo_syms) == 0) else simg_idx_map.get(n.args[0], 1))
                         _off_imm = None
                         if len(n.args) >= 5 and n.args[4] in self.nmap:
                             _off_n = self.nmap[n.args[4]][1]

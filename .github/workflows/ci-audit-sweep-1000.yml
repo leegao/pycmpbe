@@ -1,6 +1,9 @@
 name: PyCMPBE Sweep-1000 Sharded Waterfall Audit
 
 on:
+  push:
+    branches:
+      - "**"
   workflow_dispatch:
 
 jobs:

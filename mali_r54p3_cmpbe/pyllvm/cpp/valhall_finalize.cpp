@@ -987,9 +987,13 @@ static bool runValhallFinalize(MachineFunction &MF, AAResults *AA) {
       MF.getSubtarget().getRegisterInfo());
 
   bool hasAtestImmedBeforeBlend = false;
+  bool hasAnyDiscard = false;
   for (const MachineBasicBlock &MBB : MF) {
     for (auto It = MBB.begin(), End = MBB.end(); It != End; ++It) {
-      if (StringRef(TII.getOpcodeName(It->getOpcode())).startswith("ATEST")) {
+      StringRef OpName = TII.getOpcodeName(It->getOpcode());
+      if (OpName.startswith("DISCARD_")) {
+        hasAnyDiscard = true;
+      } else if (OpName.startswith("ATEST")) {
         auto Nxt = std::next(It);
         if (Nxt != End &&
             StringRef(TII.getOpcodeName(Nxt->getOpcode()))
@@ -1085,7 +1089,7 @@ static bool runValhallFinalize(MachineFunction &MF, AAResults *AA) {
         if (hasMemDep && mayMemAlias(MI, Op, UseMI, UseOp, TII, TRI, AA, /*crossBB=*/false)) {
           usesDef = true;
         }
-        if (UseOp == "BARRIER") usesDef = true;
+        if (UseOp == "BARRIER" || (hasAnyDiscard && UseOp.startswith("ATEST"))) usesDef = true;
         if (usesDef) {
           uint32_t usePos = InstrPos[&UseMI];
           LR.Segs.push_back({defPos | 2u, usePos | 2u, true, true});
@@ -1128,6 +1132,9 @@ static bool runValhallFinalize(MachineFunction &MF, AAResults *AA) {
             if (hasMemDep && mayMemAlias(MI, Op, UseMI, UseOp, TII, TRI, AA, /*crossBB=*/true)) {
               usesDef = true;
             }
+            if (UseOp == "BARRIER" || (hasAnyDiscard && UseOp.startswith("ATEST"))) {
+              usesDef = true;
+            }
             if (usesDef) {
               uint32_t usePos = InstrPos[&UseMI];
               LR.Segs.push_back({BBPos[CurBB].first, usePos | 2u, false, true});
@@ -1157,7 +1164,7 @@ static bool runValhallFinalize(MachineFunction &MF, AAResults *AA) {
           for (const MachineBasicBlock *Succ : MBB.successors()) {
             for (const MachineInstr &SMI : *Succ) {
               if (StringRef(TII.getOpcodeName(SMI.getOpcode())) == "CALL_NOSTACK_NORET_BLEND") {
-                LR.Segs.push_back({BBPos[Succ].first, BBPos[Succ].second | 2u, false, false});
+                LR.Segs.push_back({BBPos[Succ].first, BBPos[Succ].second | 2u, false, true});
                 break;
               }
             }
@@ -1327,16 +1334,6 @@ static bool runValhallFinalize(MachineFunction &MF, AAResults *AA) {
   }
 
   // 5b. Emit slot modifiers and record per-producer wait sites.
-  bool hasAnyDiscard = false;
-  for (const MachineBasicBlock &MBB : MF) {
-    for (const MachineInstr &MI : MBB) {
-      if (StringRef(TII.getOpcodeName(MI.getOpcode())).startswith("DISCARD_")) {
-        hasAnyDiscard = true;
-        break;
-      }
-    }
-    if (hasAnyDiscard) break;
-  }
 
   // Collect wait masks per consumer directly from merged & CFG-trimmed SlotRanges[0..2]
   // (mirrors libGLES_mali.so 0x01e6c4e0..0x01e6c680).

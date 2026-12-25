@@ -168,12 +168,8 @@ def _lower_memcpy_edges(
                 components.append(ce)
 
     lowered_any = False
-    # Lower op_223 edges in forward block/node order so an earlier edge still
-    # sees a later op_223 barrier before the later edge is removed.
-    _all_edges = [e for ce in components for e in ce]
-    _edge_pos = {n.uid: i for e in _all_edges for i, n in enumerate(e.bb.nodes)}
-    for edge in sorted(_all_edges, key=lambda e: (e.bb.bb_id, _edge_pos.get(e.node.uid, 0))):
-        if True:
+    for comp_edges in components:
+        for edge in comp_edges:
             src_inf = info_by_slot.get(edge.src_slot)
             dst_inf = info_by_slot.get(edge.dst_slot)
             if not src_inf or not dst_inf:
@@ -795,6 +791,9 @@ def run_mem2reg_function(fn: LIRFunction) -> bool:
             nmap[n.uid] = (b, n)
             for idx, arg_u in enumerate(n.args):
                 uses_by_uid.setdefault(arg_u, []).append((b, n, idx))
+    # Upstream mem2reg (0x1d658f0) only frees operands whose use count drops to
+    # 0 via cmpbep_node_remove; pre-existing dead nodes are never swept.
+    pre_dead_uids = {uid for uid in nmap if uid not in uses_by_uid}
 
     infos, memcpy_edges = _create_access_intervals(fn, uses_by_uid, nmap)
     if memcpy_edges and _lower_memcpy_edges(fn, infos, memcpy_edges):
@@ -809,7 +808,7 @@ def run_mem2reg_function(fn: LIRFunction) -> bool:
         memcpy_edges = {}
     promotable_infos = [inf for inf in infos if inf.promotable]
     if not promotable_infos:
-        if _sweep_dead_pure_nodes(fn):
+        if changed and _sweep_dead_pure_nodes(fn, protected_uids=pre_dead_uids):
             changed = True
         return changed
 
@@ -828,7 +827,7 @@ def run_mem2reg_function(fn: LIRFunction) -> bool:
         if dead_slot_uids:
             for b in fn.blocks:
                 b.nodes = [n for n in b.nodes if n.uid not in dead_slot_uids]
-        if _sweep_dead_pure_nodes(fn):
+        if _sweep_dead_pure_nodes(fn, protected_uids=pre_dead_uids):
             changed = True
         return changed
 
@@ -1003,7 +1002,7 @@ def run_mem2reg_function(fn: LIRFunction) -> bool:
                 undef_u = iv.val_stack[0]
                 phi.args.extend([undef_u] * (npreds - len(phi.args)))
 
-    protected_uids = {_resolve(u) for u in branch_cond_uids}
+    protected_uids = {_resolve(u) for u in branch_cond_uids} | pre_dead_uids
     uc = fn.use_counts()
     dead_undefs = {u for u in created_undef_uids if uc.get(u, 0) == 0 and u not in protected_uids}
     if dead_undefs:

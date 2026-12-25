@@ -781,9 +781,17 @@ def _score_pair(lsig: LirIOSig, ssig: SpvIOSig, *, is_output: bool) -> int:
     score += 300 * len(lsig.direct_ubo_offs & ssig.direct_ubo_offs)
     score += 100 * len(lsig.sig_ubo_offs & ssig.sig_ubo_offs)
     score += 50 * len(lsig.sig_consts & ssig.sig_consts)
-    score += 500 * len(lsig.sig_ops & ssig.sig_ops)
+    for _op in (lsig.sig_ops & ssig.sig_ops):
+        score += 100 if _op == "clamp" else 500
     if lsig.lanes and ssig.lanes:
-        score += 10 * len(lsig.lanes & ssig.lanes) - 5 * len(lsig.lanes ^ ssig.lanes)
+        _lane_ov = len(lsig.lanes & ssig.lanes)
+        _lane_diff = len(lsig.lanes ^ ssig.lanes)
+        if _lane_ov == 0:
+            score -= 200
+        elif _lane_diff == 0:
+            score += 100 + 20 * _lane_ov
+        else:
+            score += 20 * _lane_ov - 15 * _lane_diff
     if not is_output:
         score += 40 if (lsig.direct_fneg == ssig.direct_fneg) else -40
         score += 40 if (lsig.direct_mul == ssig.direct_mul) else -40
@@ -922,7 +930,7 @@ def order_io_symbols_from_spirv(
                     loc_updates[s.uid] = ssig.location
 
     ordered_out = list(out_syms)
-    if len(out_syms) > 2 and spv_outputs and stage == "vertex":
+    if len(out_syms) >= 2 and spv_outputs and stage == "vertex":
         lir_out_sigs = _collect_lir_io_sigs(fn, ordered_bbs, out_syms, op52_offsets, is_output=True)
         out_match = _greedy_bipartite_match(lir_out_sigs, spv_outputs, is_output=True)
         if len(out_match) == len(out_syms):
