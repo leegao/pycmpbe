@@ -572,9 +572,14 @@ public:
       for (const auto &LI : MBB->liveins()) {
         Register LIReg = LI.PhysReg;
         if (!LIReg.isPhysical()) continue;
-        // If any active staging reg at Pred->end() overlaps LIReg, seed it.
-        for (MCRegUnitIterator U(LIReg, VTRI_); U.isValid(); ++U) {
-          Register SReg = PredTracker.getActiveRegForUnit(*U);
+        // Mirror ScheduleDAGMIValhall::enterRegion (0x1f8ede0 lines 154-170):
+        // respect LI.LaneMask via MCRegUnitMaskIterator so dead subregisters
+        // of partially live super-registers (e.g. $q20:0x3F excluding $r43)
+        // do not spuriously seed active staging registers into MBB.
+        for (MCRegUnitMaskIterator U(LIReg, VTRI_); U.isValid(); ++U) {
+          LaneBitmask Mask = (*U).second;
+          if (Mask.any() && (Mask & LI.LaneMask).none()) continue;
+          Register SReg = PredTracker.getActiveRegForUnit((*U).first);
           if (SReg.isValid()) {
             StagingTracker_.addStagingReg(SReg, VTRI_);
           }

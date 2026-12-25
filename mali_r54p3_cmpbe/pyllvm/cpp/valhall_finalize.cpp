@@ -11,6 +11,7 @@
 #include "llvm/ADT/SmallPtrSet.h"
 #include "llvm/ADT/SmallVector.h"
 #include "llvm/ADT/StringRef.h"
+#include "llvm/Analysis/AliasAnalysis.h"
 #include "llvm/CodeGen/LivePhysRegs.h"
 #include "llvm/CodeGen/MachineBasicBlock.h"
 #include "llvm/CodeGen/MachineFunction.h"
@@ -305,9 +306,144 @@ static bool getThreadLocalStackRange(const MachineInstr &MI, StringRef Op,
   return false;
 }
 
+
+/// Lightweight intra-BB pointer-offset tracer mirroring LLVM BasicAA on
+/// GEP-derived 64-bit addresses: traces `ptr = IADD_u64 Base, 0, IdxPair, mod`
+/// + `idx = IADD_IMM_i32 RootIdx, 0, ImmOff` within the same MBB.
+struct SimpleAddrKey {
+  Register BaseReg;
+  const MachineInstr *BaseDefMI = nullptr;
+  Register IndexReg;
+  const MachineInstr *IndexDefMI = nullptr;
+  int64_t Start = 0;
+  int64_t End = 0;
+};
+
+static bool getSimpleAddrRange(const MachineInstr &MI, StringRef Op,
+                               const ValhallInstrInfo &TII,
+                               const ValhallRegisterInfo &TRI,
+                               SimpleAddrKey &Out) {
+  if (!Op.startswith("STORE_") && !Op.startswith("LOAD_")) return false;
+  unsigned baseOpIdx = Op.startswith("STORE_") ? 2u : 1u;
+  unsigned offOpIdx = baseOpIdx + 2u;
+  if (offOpIdx >= MI.getNumOperands()) return false;
+  if (!MI.getOperand(baseOpIdx).isReg() || !MI.getOperand(offOpIdx).isImm())
+    return false;
+  Register ptrReg = MI.getOperand(baseOpIdx).getReg();
+  if (!ptrReg.isPhysical()) return false;
+  int64_t memOff = MI.getOperand(offOpIdx).getImm();
+  int64_t memSz = getMemOpByteSize(Op);
+
+  const MachineBasicBlock *MBB = MI.getParent();
+  if (!MBB) return false;
+  auto Beg = MBB->begin();
+
+  const MachineInstr *AddMI = nullptr;
+  for (auto It = MI.getIterator(); It != Beg;) {
+    --It;
+    const MachineInstr &Cur = *It;
+    bool defsPtr = false;
+    for (const MachineOperand &MO : Cur.operands()) {
+      if (MO.isReg() && MO.isDef() && MO.getReg().isPhysical() &&
+          TRI.regsOverlap(MO.getReg(), ptrReg)) {
+        defsPtr = true;
+        break;
+      }
+    }
+    if (defsPtr) {
+      if ((StringRef(TII.getOpcodeName(Cur.getOpcode())).startswith("IADD_") && StringRef(TII.getOpcodeName(Cur.getOpcode())).endswith("_u64")) &&
+          Cur.getNumOperands() >= 5 &&
+          Cur.getOperand(0).isReg() && Cur.getOperand(0).getReg() == ptrReg &&
+          Cur.getOperand(1).isReg() && Cur.getOperand(3).isReg() &&
+          Cur.getOperand(4).isImm()) {
+        AddMI = &Cur;
+      }
+      break;
+    }
+  }
+  if (!AddMI) return false;
+
+  Register baseReg = AddMI->getOperand(1).getReg();
+  Register idxPair = AddMI->getOperand(3).getReg();
+  uint32_t laneMod = static_cast<uint32_t>(AddMI->getOperand(4).getImm());
+  std::string idxLaneName = std::string(TRI.getPhysRegName(idxPair));
+  if (laneMod == 359425u || laneMod == 360449u) {
+    StringRef pairName(idxLaneName);
+    if (pairName.startswith("$d")) {
+      unsigned dnum = 0;
+      if (!pairName.drop_front(2).getAsInteger(10, dnum)) {
+        unsigned rnum = dnum * 2u + (laneMod == 360449u ? 1u : 0u);
+        idxLaneName = "$r" + std::to_string(rnum);
+      }
+    }
+  }
+
+  for (auto It = AddMI->getIterator(); It != Beg;) {
+    --It;
+    const MachineInstr &Cur = *It;
+    bool defsLane = false;
+    bool exactLane = false;
+    for (const MachineOperand &MO : Cur.operands()) {
+      if (MO.isReg() && MO.isDef() && MO.getReg().isPhysical()) {
+        if (StringRef(TRI.getPhysRegName(MO.getReg())) == idxLaneName) {
+          defsLane = true;
+          exactLane = true;
+          break;
+        }
+        if (MO.getReg() == idxPair) {
+          defsLane = true;
+        }
+      }
+    }
+    if (defsLane) {
+      if (exactLane &&
+          StringRef(TII.getOpcodeName(Cur.getOpcode())).startswith("IADD_IMM_") &&
+          Cur.getNumOperands() >= 4 &&
+          Cur.getOperand(1).isReg() && Cur.getOperand(3).isImm()) {
+        Register rootIdx = Cur.getOperand(1).getReg();
+        const MachineInstr *RootDef = nullptr;
+        for (auto RIt = Cur.getIterator(); RIt != Beg;) {
+          --RIt;
+          for (const MachineOperand &RMO : RIt->operands()) {
+            if (RMO.isReg() && RMO.isDef() && RMO.getReg().isPhysical() &&
+                TRI.regsOverlap(RMO.getReg(), rootIdx)) {
+              RootDef = &*RIt;
+              break;
+            }
+          }
+          if (RootDef) break;
+        }
+        const MachineInstr *BaseDef = nullptr;
+        for (auto BIt = AddMI->getIterator(); BIt != Beg;) {
+          --BIt;
+          for (const MachineOperand &BMO : BIt->operands()) {
+            if (BMO.isReg() && BMO.isDef() && BMO.getReg().isPhysical() &&
+                TRI.regsOverlap(BMO.getReg(), baseReg)) {
+              BaseDef = &*BIt;
+              break;
+            }
+          }
+          if (BaseDef) break;
+        }
+        Out.BaseReg = baseReg;
+        Out.BaseDefMI = BaseDef;
+        Out.IndexReg = rootIdx;
+        Out.IndexDefMI = RootDef;
+        Out.Start = Cur.getOperand(3).getImm() + memOff;
+        Out.End = Out.Start + memSz;
+        return true;
+      }
+      break;
+    }
+  }
+  return false;
+}
+
 static bool mayMemAlias(const MachineInstr &StoreMI, StringRef StoreOp,
                         const MachineInstr &LoadMI, StringRef LoadOp,
+                        const ValhallInstrInfo &TII,
                         const ValhallRegisterInfo &TRI,
+                        AAResults *AA = nullptr,
                         bool crossBB = false) {
   if (LoadOp == "BARRIER") return true;
   if (!isMemDependencyOp(LoadOp)) return false;
@@ -361,6 +497,20 @@ static bool mayMemAlias(const MachineInstr &StoreMI, StringRef StoreOp,
   unsigned storeAS = (*StoreMI.memoperands_begin())->getAddrSpace();
   unsigned loadAS = (*LoadMI.memoperands_begin())->getAddrSpace();
   if (storeAS != loadAS) return false;
+  if (!crossBB && AA && !StoreMI.mayAlias(AA, LoadMI, /*UseTBAA=*/true)) {
+    return false;
+  }
+  if (!crossBB && StoreMI.getParent() == LoadMI.getParent()) {
+    SimpleAddrKey SK, LK;
+    bool okS = getSimpleAddrRange(StoreMI, StoreOp, TII, TRI, SK);
+    bool okL = getSimpleAddrRange(LoadMI, LoadOp, TII, TRI, LK);
+    if (okS && okL &&
+        SK.BaseReg == LK.BaseReg && SK.BaseDefMI == LK.BaseDefMI && SK.IndexReg == LK.IndexReg && SK.IndexDefMI == LK.IndexDefMI) {
+      if (!(SK.Start < LK.End && LK.Start < SK.End)) {
+        return false;
+      }
+    }
+  }
   return true;
 }
 
@@ -752,7 +902,7 @@ static bool hasOverlap(ArrayRef<unsigned> A, ArrayRef<unsigned> B) {
   return false;
 }
 
-static bool runValhallFinalize(MachineFunction &MF) {
+static bool runValhallFinalize(MachineFunction &MF, AAResults *AA) {
   const auto &TII = *static_cast<const ValhallInstrInfo *>(
       MF.getSubtarget().getInstrInfo());
   const auto &TRI = *static_cast<const ValhallRegisterInfo *>(
@@ -817,7 +967,10 @@ static bool runValhallFinalize(MachineFunction &MF) {
           touchesHiddenReg = true;
           continue;
         }
-        if (MO.isDef()) {
+        // ValhallClauseDepAnalysis (0x1e53600 -> 0x1e5e260) tracks only the
+        // explicit async destination register on the producer side (not
+        // implicit-def super-registers such as $t26/$s19/$s24 on split loads).
+        if (MO.isDef() && !MO.isImplicit()) {
           collectRegUnits(MO, TRI, DefUnits);
         }
       }
@@ -851,7 +1004,7 @@ static bool runValhallFinalize(MachineFunction &MF) {
             usesDef = true;
           }
         }
-        if (hasMemDep && mayMemAlias(MI, Op, UseMI, UseOp, TRI)) {
+        if (hasMemDep && mayMemAlias(MI, Op, UseMI, UseOp, TII, TRI, AA, /*crossBB=*/false)) {
           usesDef = true;
         }
         if (UseOp == "BARRIER") usesDef = true;
@@ -894,7 +1047,7 @@ static bool runValhallFinalize(MachineFunction &MF) {
                 usesDef = true;
               }
             }
-            if (hasMemDep && mayMemAlias(MI, Op, UseMI, UseOp, TRI, /*crossBB=*/true)) {
+            if (hasMemDep && mayMemAlias(MI, Op, UseMI, UseOp, TII, TRI, AA, /*crossBB=*/true)) {
               usesDef = true;
             }
             if (usesDef) {
@@ -1671,8 +1824,15 @@ public:
 
   StringRef getPassName() const override { return "PyLLVM ValhallFinalize"; }
 
+  void getAnalysisUsage(AnalysisUsage &AU) const override {
+    AU.addRequired<AAResultsWrapperPass>();
+    MachineFunctionPass::getAnalysisUsage(AU);
+  }
+
   bool runOnMachineFunction(MachineFunction &MF) override {
-    return runValhallFinalize(MF);
+    auto *AAWP = getAnalysisIfAvailable<AAResultsWrapperPass>();
+    AAResults *AA = AAWP ? &AAWP->getAAResults() : nullptr;
+    return runValhallFinalize(MF, AA);
   }
 };
 
