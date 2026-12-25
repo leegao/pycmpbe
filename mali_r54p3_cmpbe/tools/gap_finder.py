@@ -878,6 +878,7 @@ def main(argv: Optional[list[str]] = None) -> int:
     parser.add_argument("--replay-from", default=None, help="Replay MIR pass(es) from cached oracle dumps starting at this pass")
     parser.add_argument("--only-final-diffs", action="store_true", help="Filter clusters to shaders where final_exact is False")
     parser.add_argument("--out", default=None, help="Write Markdown report to this path")
+    parser.add_argument("--json-out", default=None, help="Write full triage report JSON to this path")
     args = parser.parse_args(argv)
 
     if args.replay_from:
@@ -923,6 +924,11 @@ def main(argv: Optional[list[str]] = None) -> int:
         max_workers=args.workers,
         timeout=args.timeout,
     )
+    if args.json_out:
+        os.makedirs(os.path.dirname(os.path.abspath(args.json_out)), exist_ok=True)
+        with open(args.json_out, "w", encoding="utf-8") as f:
+            json.dump(asdict(rep), f, indent=2)
+        print(f"Wrote triage JSON to {args.json_out}")
     md = format_triage_markdown(rep, only_final_diffs=args.only_final_diffs)
     if args.out:
         os.makedirs(os.path.dirname(os.path.abspath(args.out)), exist_ok=True)

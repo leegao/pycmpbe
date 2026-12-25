@@ -65,21 +65,50 @@ jobs:
           SHARD=${{ matrix.shard }}
           OFFSET=$(( SHARD * 100 ))
           OUT="triage_shard_${SHARD}.md"
+          JSON_OUT="triage_shard_${SHARD}.json"
           LOG="gap_finder_shard_${SHARD}.log"
+          DIV_DIR="diverging_shard_${SHARD}"
+          mkdir -p "$DIV_DIR"
           { time python3 -m mali_r54p3_cmpbe.tools.gap_finder \
               --corpus sweep-1000 \
               --offset "$OFFSET" \
               --limit 100 \
               --stop-at all \
               --cache-dir oracle_cache \
+              --json-out "$JSON_OUT" \
               --out "$OUT" ; } 2> "$LOG"
           RC=$?
           python3 -c '
-          import json, sys
+          import json, os, shutil, sys
           shard, offset, rc = int(sys.argv[1]), int(sys.argv[2]), int(sys.argv[3])
+          json_out, div_dir = sys.argv[4], sys.argv[5]
+          n_diff = n_err = 0
+          if os.path.isfile(json_out):
+              with open(json_out, "r", encoding="utf-8") as f:
+                  data = json.load(f)
+              for r in data.get("results", []):
+                  src = r.get("path", "")
+                  if not src or not os.path.isfile(src):
+                      continue
+                  if r.get("error"):
+                      err_dir = os.path.join(div_dir, "errors")
+                      os.makedirs(err_dir, exist_ok=True)
+                      shutil.copy2(src, os.path.join(err_dir, os.path.basename(src)))
+                      n_err += 1
+                  elif not r.get("exact"):
+                      shutil.copy2(src, os.path.join(div_dir, os.path.basename(src)))
+                      n_diff += 1
           with open(f"shard_{shard}_meta.json", "w", encoding="utf-8") as f:
-              json.dump({"shard": shard, "offset": offset, "limit": 100, "exit_code": rc}, f)
-          ' "$SHARD" "$OFFSET" "$RC"
+              json.dump({
+                  "shard": shard,
+                  "offset": offset,
+                  "limit": 100,
+                  "exit_code": rc,
+                  "collected_diffs": n_diff,
+                  "collected_errors": n_err,
+              }, f)
+          print(f"Collected {n_diff} diverging and {n_err} error shaders into {div_dir}")
+          ' "$SHARD" "$OFFSET" "$RC" "$JSON_OUT" "$DIV_DIR"
           {
             echo "## Sweep-1000 Shard ${SHARD} (offset=${OFFSET}, limit=100, exit=${RC})"
             echo '```text'
@@ -98,8 +127,10 @@ jobs:
           name: sweep-1000-shard-${{ matrix.shard }}
           path: |
             triage_shard_${{ matrix.shard }}.md
+            triage_shard_${{ matrix.shard }}.json
             gap_finder_shard_${{ matrix.shard }}.log
             shard_${{ matrix.shard }}_meta.json
+            diverging_shard_${{ matrix.shard }}/
           if-no-files-found: ignore
 
   collate:
@@ -115,16 +146,20 @@ jobs:
           merge-multiple: true
           path: shards_out
 
-      - name: Collate first-divergence waterfall report
+      - name: Collate first-divergence waterfall report and archive diverging shaders
         run: |
           python3 - <<'PY'
-          import glob
           import json
           import os
           import re
+          import shutil
           from collections import Counter, defaultdict
 
           shards_dir = "shards_out"
+          pkg_dir = "sweep-1000-diverging"
+          err_pkg_dir = os.path.join(pkg_dir, "errors")
+          os.makedirs(pkg_dir, exist_ok=True)
+
           shard_rows = []
           total = runnable = ee_exact = diffs = errors = 0
           final_exact = benign_shifts = final_diffs = 0
@@ -135,37 +170,16 @@ jobs:
           pass_totals = Counter()
           pass_final_diffs = Counter()
           err_clusters = defaultdict(lambda: {"count": 0, "examples": []})
+          manifest_rows = []
+          copied_diffs = 0
+          copied_errors = 0
 
-          def strip_ticks(s: str) -> str:
-              s = s.strip()
-              if s.startswith("`") and s.endswith("`") and len(s) >= 2:
-                  return s[1:-1]
-              return s
-
-          def parse_pass_occ(cell: str) -> tuple[str, int]:
-              m = re.match(r"`?([^`(]+?)`?\s*\(occ=(\d+)\)", cell.strip())
-              if m:
-                  return m.group(1).strip(), int(m.group(2))
-              return strip_ticks(cell), 0
-
-          def parse_examples(cell: str) -> list[str]:
-              return [strip_ticks(x) for x in cell.split(",") if x.strip()]
-
-          re_summary = re.compile(
-              r"\*\*Total:\*\*\s*(\d+)\s*\|\s*\*\*Runnable:\*\*\s*(\d+)\s*\|\s*"
-              r"\*\*Early-Exit Exact[^*]*:\*\*\s*(\d+)/\d+[^|]*\|\s*"
-              r"\*\*Diffs:\*\*\s*(\d+)\s*\|\s*\*\*Errors:\*\*\s*(\d+)\s*\|\s*"
-              r"\*\*Elapsed:\*\*\s*([\d.]+)s"
-          )
-          re_final = re.compile(
-              r"\*\*Final-Stage Exact[^*]*:\*\*\s*(\d+)/\d+[^|]*\|\s*"
-              r"\*\*Benign Pre-Final Shifts:\*\*\s*(\d+)\s*\|\s*"
-              r"\*\*Final-Stage Diffs:\*\*\s*(\d+)"
-          )
+          _SSA_NUM_RE = re.compile(r"%\d+")
 
           for shard in range(10):
               meta_path = os.path.join(shards_dir, f"shard_{shard}_meta.json")
-              md_path = os.path.join(shards_dir, f"triage_shard_{shard}.md")
+              json_path = os.path.join(shards_dir, f"triage_shard_{shard}.json")
+              div_dir = os.path.join(shards_dir, f"diverging_shard_{shard}")
               offset = shard * 100
               rc = None
               if os.path.isfile(meta_path):
@@ -174,106 +188,97 @@ jobs:
                       offset = meta.get("offset", offset)
                       rc = meta.get("exit_code")
 
-              if not os.path.isfile(md_path):
+              if not os.path.isfile(json_path):
                   shard_rows.append((shard, f"{offset}..{offset+99}", str(rc) if rc is not None else "missing", 0, 0, 0, None, 0, 0, 0.0))
                   continue
 
-              with open(md_path, "r", encoding="utf-8") as f:
-                  lines = [ln.rstrip("\n") for ln in f]
+              with open(json_path, "r", encoding="utf-8") as f:
+                  rep = json.load(f)
 
-              s_tot = s_run = s_ee = s_diff = s_err = 0
-              s_fe = None
-              s_el = 0.0
-              section = None
-              cluster_has_final = False
+              results = rep.get("results", [])
+              s_tot = len(results)
+              s_el = float(rep.get("elapsed_sec", 0.0))
+              s_err = sum(1 for r in results if r.get("error"))
+              s_run = s_tot - s_err
+              s_ee = sum(1 for r in results if r.get("exact"))
+              s_diff = sum(1 for r in results if not r.get("exact") and not r.get("error"))
+              s_has_final = any(r.get("final_exact") is not None for r in results if not r.get("error"))
+              s_fe = sum(1 for r in results if not r.get("error") and r.get("final_exact") is True) if s_has_final else None
 
-              for ln in lines:
-                  m = re_summary.search(ln)
-                  if m:
-                      s_tot, s_run, s_ee, s_diff, s_err = (int(m.group(i)) for i in range(1, 6))
-                      s_el = float(m.group(6))
-                      total += s_tot
-                      runnable += s_run
-                      ee_exact += s_ee
-                      diffs += s_diff
-                      errors += s_err
-                      total_elapsed += s_el
-                      continue
+              total += s_tot
+              runnable += s_run
+              ee_exact += s_ee
+              diffs += s_diff
+              errors += s_err
+              total_elapsed += s_el
 
-                  mf = re_final.search(ln)
-                  if mf:
-                      has_final_any = True
-                      s_fe, s_bs, s_fd = (int(mf.group(i)) for i in range(1, 4))
-                      final_exact += s_fe
-                      benign_shifts += s_bs
-                      final_diffs += s_fd
-                      continue
+              if s_has_final:
+                  has_final_any = True
+                  final_exact += s_fe
+                  benign_shifts += sum(1 for r in results if not r.get("exact") and not r.get("error") and r.get("final_exact") is True)
+                  final_diffs += sum(1 for r in results if not r.get("exact") and not r.get("error") and r.get("final_exact") is False)
 
-                  if ln.startswith("## First-Divergence Clusters"):
-                      section = "clusters"
-                      continue
-                  if ln.startswith("## Per-Pass First-Divergence Totals"):
-                      section = "passes"
-                      continue
-                  if ln.startswith("## Error Breakdown"):
-                      section = "errors"
-                      continue
-                  if ln.startswith("## "):
-                      section = None
-                      continue
-
-                  if not ln.startswith("|"):
-                      continue
-                  cells = [c.strip() for c in ln.strip().strip("|").split("|")]
-                  if all(re.fullmatch(r":?-+:?", c) for c in cells):
-                      continue
-
-                  if section == "clusters":
-                      if cells[0] == "Count":
-                          cluster_has_final = (len(cells) >= 5 and "Final-Diff" in cells[1])
-                          continue
-                      if cluster_has_final and len(cells) >= 5:
-                          cnt, fd_cnt = int(cells[0]), int(cells[1])
-                          pname, occ = parse_pass_occ(cells[2])
-                          sig = strip_ticks(cells[3])
-                          exs = parse_examples(cells[4])
-                      elif not cluster_has_final and len(cells) >= 4:
-                          cnt, fd_cnt = int(cells[0]), 0
-                          pname, occ = parse_pass_occ(cells[1])
-                          sig = strip_ticks(cells[2])
-                          exs = parse_examples(cells[3])
-                      else:
-                          continue
+              for r in results:
+                  shader = r.get("shader", "")
+                  if r.get("error"):
+                      esig = _SSA_NUM_RE.sub("%N", r.get("error") or "unknown")
+                      esig = re.sub(r"\b\d+\b", "N", esig)[:96]
+                      entry = err_clusters[esig]
+                      entry["count"] += 1
+                      short = shader[:20]
+                      if short not in entry["examples"] and len(entry["examples"]) < 5:
+                          entry["examples"].append(short)
+                      manifest_rows.append([
+                          shader, str(shard), "error", "", "", "", "", "",
+                          (r.get("error") or "").replace("\t", " ").replace("\n", " "),
+                      ])
+                  elif not r.get("exact"):
+                      pname = r.get("first_pass") or "unknown"
+                      occ = int(r.get("first_occ") or 0)
+                      sig = r.get("diff_signature") or ""
+                      is_fd = r.get("final_exact") is False
                       entry = clusters[(pname, occ, sig)]
-                      entry["count"] += cnt
-                      entry["final_diff"] += fd_cnt
-                      for ex in exs:
-                          if ex not in entry["examples"] and len(entry["examples"]) < 5:
-                              entry["examples"].append(ex)
+                      entry["count"] += 1
+                      if is_fd:
+                          entry["final_diff"] += 1
+                      short = shader[:20]
+                      if short not in entry["examples"] and len(entry["examples"]) < 5:
+                          entry["examples"].append(short)
+                      pass_totals[(pname, occ)] += 1
+                      if is_fd:
+                          pass_final_diffs[(pname, occ)] += 1
+                      manifest_rows.append([
+                          shader, str(shard), "diff", pname, str(occ), sig.replace("\t", " "),
+                          "" if r.get("final_exact") is None else str(r.get("final_exact")),
+                          r.get("final_pass") or "", "",
+                      ])
 
-                  elif section == "passes":
-                      if cells[0] == "Pass (occ)":
-                          continue
-                      if len(cells) >= 2:
-                          pname, occ = parse_pass_occ(cells[0])
-                          pass_totals[(pname, occ)] += int(cells[1])
-                          if len(cells) >= 3:
-                              pass_final_diffs[(pname, occ)] += int(cells[2])
-
-                  elif section == "errors":
-                      if cells[0] == "Count":
-                          continue
-                      if len(cells) >= 3:
-                          cnt = int(cells[0])
-                          esig = strip_ticks(cells[1])
-                          exs = parse_examples(cells[2])
-                          entry = err_clusters[esig]
-                          entry["count"] += cnt
-                          for ex in exs:
-                              if ex not in entry["examples"] and len(entry["examples"]) < 5:
-                                  entry["examples"].append(ex)
+              if os.path.isdir(div_dir):
+                  for fn in sorted(os.listdir(div_dir)):
+                      src = os.path.join(div_dir, fn)
+                      if fn.endswith(".spv") and os.path.isfile(src):
+                          dst = os.path.join(pkg_dir, fn)
+                          if not os.path.exists(dst):
+                              shutil.copy2(src, dst)
+                              copied_diffs += 1
+                  s_err_dir = os.path.join(div_dir, "errors")
+                  if os.path.isdir(s_err_dir):
+                      os.makedirs(err_pkg_dir, exist_ok=True)
+                      for fn in sorted(os.listdir(s_err_dir)):
+                          src = os.path.join(s_err_dir, fn)
+                          if fn.endswith(".spv") and os.path.isfile(src):
+                              dst = os.path.join(err_pkg_dir, fn)
+                              if not os.path.exists(dst):
+                                  shutil.copy2(src, dst)
+                                  copied_errors += 1
 
               shard_rows.append((shard, f"{offset}..{offset+99}", str(rc) if rc is not None else "?", s_tot, s_run, s_ee, s_fe, s_diff, s_err, s_el))
+
+          manifest_path = os.path.join(pkg_dir, "MANIFEST.tsv")
+          with open(manifest_path, "w", encoding="utf-8") as f:
+              f.write("shader\tshard\tstatus\tfirst_pass\tfirst_occ\tdiff_signature\tfinal_exact\tfinal_pass\terror\n")
+              for row in manifest_rows:
+                  f.write("\t".join(row) + "\n")
 
           denom = max(runnable, 1)
           out = [
@@ -288,6 +293,9 @@ jobs:
                   f"**Final-Stage Exact (`all`):** {final_exact}/{runnable} ({100.0*final_exact/denom:.1f}%) | "
                   f"**Benign Pre-Final Shifts:** {benign_shifts} | **Final-Stage Diffs:** {final_diffs}"
               )
+          out.append(
+              f"**Diverging Archive:** `sweep-1000-diverging.tar.xz` (`{copied_diffs}` diff `.spv` + `{copied_errors}` error `.spv` + `MANIFEST.tsv`)"
+          )
 
           out.extend([
               "",
@@ -362,11 +370,15 @@ jobs:
                   f.write(report)
           print(report)
           PY
+          tar -cf - sweep-1000-diverging | xz -9 -T0 > sweep-1000-diverging.tar.xz
+          ls -lh sweep-1000-diverging.tar.xz
 
-      - name: Upload collated waterfall artifact
+      - name: Upload collated waterfall and diverging shaders artifacts
         if: always()
         uses: actions/upload-artifact@v4
         with:
           name: sweep-1000-waterfall-${{ github.sha }}
-          path: sweep_1000_waterfall.md
+          path: |
+            sweep_1000_waterfall.md
+            sweep-1000-diverging.tar.xz
           if-no-files-found: ignore
