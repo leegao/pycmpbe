@@ -1056,6 +1056,96 @@ def annotate_lir_from_spirv(mod: LIRModule, spv_mod: object) -> None:
                             ):
                                 srec[1].tags.add("pos_fifo:PointSize")
 
+    # Annotate op_53 call sites with callee function index when oracle dumps omit targets
+    if len(mod.functions) > 1:
+        _ep_ids = {
+            ins.operands[1].value
+            for ins in insns
+            if ins.opname == "OpEntryPoint" and len(ins.operands) >= 2 and isinstance(ins.operands[1].value, int)
+        }
+        _spv_fns = [
+            ins.result_id
+            for ins in insns
+            if ins.opname == "OpFunction" and isinstance(ins.result_id, int)
+        ]
+        _helpers = [fid for fid in _spv_fns if fid not in _ep_ids]
+        if len(_helpers) == len(mod.functions) - 1 and _ep_ids:
+            # Match SPIR-V helper IDs to LIR helper function indices structurally
+            # (param_count, bb_count, body_size), since oracle dump order can differ
+            # from SPIR-V declaration order.
+            _spv_h_meta: dict[int, tuple[int, int, int]] = {}
+            _cur_h: Optional[int] = None
+            _pc = _bc = _ic = 0
+            for ins in insns:
+                if ins.opname == "OpFunction" and isinstance(ins.result_id, int):
+                    _cur_h = ins.result_id if ins.result_id in _helpers else None
+                    _pc = _bc = _ic = 0
+                elif ins.opname == "OpFunctionEnd":
+                    if _cur_h is not None:
+                        _spv_h_meta[_cur_h] = (_pc, _bc, _ic)
+                    _cur_h = None
+                elif _cur_h is not None:
+                    if ins.opname == "OpFunctionParameter":
+                        _pc += 1
+                    elif ins.opname == "OpLabel":
+                        _bc += 1
+                    else:
+                        _ic += 1
+            _lir_h_meta = [
+                (
+                    sum(1 for blk in hf.blocks for n in blk.nodes if n.op == "op_56"),
+                    len(hf.blocks),
+                    sum(len(blk.nodes) for blk in hf.blocks),
+                    idx,
+                )
+                for idx, hf in enumerate(mod.functions[:-1])
+            ]
+            _spv_sorted = sorted(_helpers, key=lambda fid: _spv_h_meta.get(fid, (0, 0, 0)))
+            _lir_sorted = sorted(_lir_h_meta)
+            _helper_idx = {fid: lmeta[3] for fid, lmeta in zip(_spv_sorted, _lir_sorted)}
+            _ep_calls: list[int] = []
+            _cur_fn: Optional[int] = None
+            for ins in insns:
+                if ins.opname == "OpFunction" and isinstance(ins.result_id, int):
+                    _cur_fn = ins.result_id
+                elif ins.opname == "OpFunctionEnd":
+                    _cur_fn = None
+                elif ins.opname == "OpFunctionCall" and _cur_fn in _ep_ids and len(ins.operands) >= 3:
+                    _callee_fid = ins.operands[2].value
+                    if _callee_fid in _helper_idx:
+                        _ep_calls.append(_helper_idx[_callee_fid])
+            _caller = mod.functions[-1]
+            _entry = _caller.entry_block()
+            if _entry is not None and _ep_calls:
+                _vis: set[int] = set()
+                _po: list[int] = []
+                _bmap = {b.bb_id: b for b in _caller.blocks}
+                _stk: list[tuple[int, bool]] = [(_entry.bb_id, False)]
+                while _stk:
+                    _bid, _done = _stk.pop()
+                    if _done:
+                        _po.append(_bid)
+                        continue
+                    if _bid in _vis:
+                        continue
+                    _vis.add(_bid)
+                    _stk.append((_bid, True))
+                    _blk = _bmap.get(_bid)
+                    if _blk is not None:
+                        for _s in reversed(_blk.succs):
+                            if _s not in _vis:
+                                _stk.append((_s, False))
+                _rpo_ids = list(reversed(_po))
+                _call_nodes = [
+                    nd
+                    for _bid in _rpo_ids
+                    for nd in _bmap[_bid].nodes
+                    if nd.op == "op_53"
+                ]
+                if len(_call_nodes) == len(_ep_calls):
+                    for _nd, _cidx in zip(_call_nodes, _ep_calls):
+                        _nd.tags.add(f"callee_fn:{_cidx}")
+
 
 class Lir2LlvmLowerer:
     """Deterministic Python model of Mali r54p3 `lir2llvm` (0x1c84280)."""

@@ -105,7 +105,11 @@ def do_inline_functions(mod: LIRModule, cfg: CompilerConfig) -> bool:
     if len(mod.functions) <= 1:
         return False
     caller = mod.functions[-1]
-    callee = mod.functions[0]
+    helpers = mod.functions[:-1]
+    helper_param_counts = [
+        sum(1 for blk in hf.blocks for n in blk.nodes if n.op == "op_56")
+        for hf in helpers
+    ]
     changed = False
     while True:
         found_call = None
@@ -118,6 +122,21 @@ def do_inline_functions(mod: LIRModule, cfg: CompilerConfig) -> bool:
             break
         b, call_idx = found_call
         call_node = b.nodes[call_idx]
+        callee = None
+        for tag in call_node.tags:
+            if tag.startswith("callee_fn:"):
+                cidx = int(tag.split(":", 1)[1])
+                if 0 <= cidx < len(helpers):
+                    callee = helpers[cidx]
+                    break
+        if callee is None:
+            nargs = len(call_node.args)
+            for hf, pc in zip(helpers, helper_param_counts):
+                if pc == nargs:
+                    callee = hf
+                    break
+        if callee is None:
+            callee = helpers[0]
         res_node = None
         if call_idx + 1 < len(b.nodes) and b.nodes[call_idx + 1].op == "op_57":
             res_node = b.nodes[call_idx + 1]

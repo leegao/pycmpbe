@@ -1186,15 +1186,15 @@ def transform_fminmax_and_clamp(fn: LIRFunction, b: LIRBlock, n: LIRNode, nmap: 
                             _remove_if_dead(fn, old_uids)
                             _sink_before_first_use(b, [n], n.uid)
                             return True
-                        new_lo = LIRNode(uid=fn.alloc_uid(), op="CONST", ty="f32", imm_text=format_f32_const(new_lo_v))
                         new_hi = LIRNode(uid=fn.alloc_uid(), op="CONST", ty="f32", imm_text=format_f32_const(new_hi_v))
+                        new_lo = LIRNode(uid=fn.alloc_uid(), op="CONST", ty="f32", imm_text=format_f32_const(new_lo_v))
                         pos = b.nodes.index(n)
-                        b.nodes.insert(pos, new_lo)
-                        b.nodes.insert(pos + 1, new_hi)
+                        b.nodes.insert(pos, new_hi)
+                        b.nodes.insert(pos + 1, new_lo)
                         old_uids = [xn.uid, ilo_r[1].uid, ihi_r[1].uid, lo_n.uid, hi_n.uid]
                         n.args = [xn.args[0], new_lo.uid, new_hi.uid]
                         _remove_if_dead(fn, old_uids)
-                        _sink_before_first_use(b, [new_lo, new_hi, n], n.uid)
+                        _sink_before_first_use(b, [new_hi, new_lo, n], n.uid)
                         return True
     return False
 
