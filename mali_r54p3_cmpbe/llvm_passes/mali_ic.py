@@ -2806,9 +2806,10 @@ def _run_mali_ic_once(ir_text: str, allow_bc_commute: bool = True, after_pilot: 
                             _orig = bc_defs[v][1]
                             if sty == "float" and bdty == "i32" and _orig in sel_defs:
                                 _, _osty, _os1, _os2 = sel_defs[_orig]
-                                if (_osty == "i32" and _os1 in bc_defs and _os2 in bc_defs
-                                        and bc_defs[_os1][0] == "float" and bc_defs[_os2][0] == "float"
-                                        and _uses_g.get(_os1, 0) == 1 and _uses_g.get(_os2, 0) == 1):
+                                if _osty == "i32" and (
+                                    (_os1 in bc_defs and bc_defs[_os1][0] == "float" and _uses_g.get(_os1, 0) == 1)
+                                    or (_os2 in bc_defs and bc_defs[_os2][0] == "float" and _uses_g.get(_os2, 0) == 1)
+                                ):
                                     return None
                             return _orig
                         if v in ("undef", "poison"):
@@ -4254,7 +4255,7 @@ def _run_mali_ic_once(ir_text: str, allow_bc_commute: bool = True, after_pilot: 
             _bd, _bs = _mbcf.groups()
             _si, _sc, _sa, _sb = _sel_f32_2h[_bs]
             if _sc not in _fcmp_f32_2h and _sa == "0.000000e+00" and _sb.startswith("%"):
-                if _sb in _bc_i2f_2h and _bc_i2f_2h[_sb][1] in _sel_i32_2h and (not allow_bc_commute or any(f' {_bc_i2f_2h[_sb][1]},' in _lp or f'[{_bc_i2f_2h[_sb][1]},' in _lp for _lp in new_work if '= phi i32 ' in _lp)):
+                if _sb in _bc_i2f_2h and (is_first_iter or (_bc_i2f_2h[_sb][1] in _sel_i32_2h and (not allow_bc_commute or any(f' {_bc_i2f_2h[_sb][1]},' in _lp or f'[{_bc_i2f_2h[_sb][1]},' in _lp for _lp in new_work if '= phi i32 ' in _lp)))):
                     continue
                 _sb_eff = _i2f_cancel_2h.get(_sb, _sb)
                 _bcr = f"%_bcfs_{_i2h}"
