@@ -1,10 +1,18 @@
 """Layer 5: Mali r54p3 NewPM LLVM-IR pass pipeline runner."""
 from __future__ import annotations
 
+import os
 from dataclasses import dataclass
 from typing import Callable, Optional
 
 from mali_r54p3_cmpbe.llvm_passes.dce_gvn import run_dce_pass, run_adce_pass, run_gvn_pass, run_mali_pre
+from mali_r54p3_cmpbe.pyllvm.ffi import (
+    PYLLVM_NEWPM_ADCE,
+    PYLLVM_NEWPM_DCE,
+    PYLLVM_NEWPM_EARLY_CSE,
+    PYLLVM_NEWPM_GVN,
+)
+from mali_r54p3_cmpbe.pyllvm.passes import run_newpm_pass_llvm15
 from mali_r54p3_cmpbe.llvm_passes.index_alloc import run_mali_index_allocation
 from mali_r54p3_cmpbe.llvm_passes.invariant_contract import run_mali_invariant_contract
 from mali_r54p3_cmpbe.llvm_passes.lsv import run_mali_load_store_vectorizer
@@ -454,6 +462,41 @@ DEFAULT_NEWPM_PASS_ORDER: tuple[str, ...] = (
     "SLPVectorizerPass",
 )
 
+def _use_pyllvm_newpm() -> bool:
+    """Return True unless PYCMPBE_USE_PYLLVM_NEWPM=0 forces Python fallback."""
+    return os.environ.get("PYCMPBE_USE_PYLLVM_NEWPM", "1").strip().lower() not in (
+        "0", "false", "no", "off",
+    )
+
+
+def _run_dce_dispatch(ir_text: str) -> tuple[str, bool]:
+    """Run DCEPass via LLVM 15 NewPM (libpyllvm15.so), with Python fallback."""
+    if _use_pyllvm_newpm():
+        return run_newpm_pass_llvm15(ir_text, PYLLVM_NEWPM_DCE)
+    return run_dce_pass(ir_text)
+
+
+def _run_adce_dispatch(ir_text: str) -> tuple[str, bool]:
+    """Run ADCEPass via LLVM 15 NewPM (libpyllvm15.so), with Python fallback."""
+    if _use_pyllvm_newpm():
+        return run_newpm_pass_llvm15(ir_text, PYLLVM_NEWPM_ADCE)
+    return run_adce_pass(ir_text)
+
+
+def _run_early_cse_dispatch(ir_text: str) -> tuple[str, bool]:
+    """Run EarlyCSEPass via LLVM 15 NewPM (libpyllvm15.so), with Python fallback."""
+    if _use_pyllvm_newpm():
+        return run_newpm_pass_llvm15(ir_text, PYLLVM_NEWPM_EARLY_CSE)
+    return run_gvn_pass(ir_text, block_scan_limit=None)
+
+
+def _run_gvn_dispatch(ir_text: str, *, run_pre: bool = True) -> tuple[str, bool]:
+    """Run GVNPass via LLVM 15 NewPM (GVNOptions().setPRE(false)), with Python fallback."""
+    if _use_pyllvm_newpm():
+        return run_newpm_pass_llvm15(ir_text, PYLLVM_NEWPM_GVN)
+    return run_gvn_pass(ir_text, run_pre=run_pre)
+
+
 def _run_mali_find_best_block_fragment(ir_text: str) -> tuple[str, bool]:
     """Run MaliFindBestBlockFragment: pre-UA best-block placement + atest/pure-arith hoisting."""
     ir1, ch1 = run_mali_find_best_block(ir_text)
@@ -467,11 +510,11 @@ NEWPM_PASS_REGISTRY: dict[str, NewPMPassFn] = {
     "mali-simplifycfg": run_mali_simplifycfg,
     "mali-latesimplifycfg": run_mali_simplifycfg,
     "MaliScalarizer": run_mali_scalarizer,
-    "DCEPass": run_dce_pass,
-    "ADCEPass": run_adce_pass,
+    "DCEPass": _run_dce_dispatch,
+    "ADCEPass": _run_adce_dispatch,
     "MaliPRE": run_mali_pre,
-    "GVNPass": run_gvn_pass,
-    "EarlyCSEPass": lambda ir: run_gvn_pass(ir, block_scan_limit=None),
+    "GVNPass": _run_gvn_dispatch,
+    "EarlyCSEPass": _run_early_cse_dispatch,
     "MaliInvariantContract": run_mali_invariant_contract,
     "MaliRemoveFastMathFlags": _noop_pass,
     "MaliTexGatherOptimize": _noop_pass,
@@ -594,7 +637,7 @@ def run_newpm_pipeline(
         elif pname == "MaliUniformAllocation" and has_fbb:
             cur_ir, changed = run_mali_uniform_allocation(cur_ir, bundled=False)
         elif pname == "GVNPass" and has_mali_pre:
-            cur_ir, changed = run_gvn_pass(cur_ir, run_pre=False)
+            cur_ir, changed = _run_gvn_dispatch(cur_ir, run_pre=False)
         else:
             cur_ir, changed = fn(cur_ir)
         changed = changed or _jt_ch

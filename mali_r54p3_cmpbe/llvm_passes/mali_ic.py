@@ -96,6 +96,47 @@ def _count_uses(lines: list[str]) -> dict[str, int]:
     return uses
 
 
+
+_PURE_DEAD_OPS = (
+    "bitcast ", "select ", "sext ", "zext ", "trunc ",
+    "xor ", "and ", "or ", "icmp ", "fcmp ",
+)
+
+
+def _find_transitive_dead_defs(lines: list[str], uses: dict[str, int]) -> set[str]:
+    """Return SSA regs whose definitions are pure and transitively unused."""
+    def_ops: dict[str, str] = {}
+    users_of: dict[str, set[str]] = {}
+    for ln in lines:
+        s = ln.strip()
+        if not s:
+            continue
+        eq = s.find(" = ")
+        if eq == -1:
+            continue
+        lhs = s[:eq].strip()
+        rhs = s[eq + 3:]
+        if lhs.startswith("%"):
+            def_ops[lhs] = rhs
+            for m in re.finditer(r"%[a-zA-Z0-9_.]+", rhs):
+                users_of.setdefault(m.group(0), set()).add(lhs)
+    dead: set[str] = {
+        r for r, rhs in def_ops.items()
+        if uses.get(r, 0) == 0 and rhs.startswith(_PURE_DEAD_OPS)
+    }
+    while True:
+        added = False
+        for r, rhs in def_ops.items():
+            if r in dead or not rhs.startswith(_PURE_DEAD_OPS):
+                continue
+            u = users_of.get(r)
+            if u and len(u) == uses.get(r, 0) and u.issubset(dead):
+                dead.add(r)
+                added = True
+        if not added:
+            break
+    return dead
+
 def _compute_leading_zeros(lines: list[str]) -> dict[str, int]:
     """Track known leading zero bits for integer SSA values (computeKnownBits subset)."""
     lz: dict[str, int] = {}
@@ -1028,8 +1069,17 @@ def _sink_single_bb_uses(
                 return None
             tgt_bid = blocks[tgt_bi][0]
             if single_pred.get(tgt_bid) != bid:
-                return None
-            is_pure = (rhs.startswith(sinkable_pure) or rhs.startswith("extractelement ")) and len(user_locs.get(reg, ())) == 1
+                # Mirror LLVM 15 TryToSinkInstruction: pure fneg dominated by bid
+                # can sink directly to a non-loop single-pred target block when its
+                # sole consumer already sank there in the same worklist wave.
+                if not (
+                    rhs.startswith("fneg ")
+                    and tgt_bid in single_pred
+                    and tgt_bid not in loop_blks
+                    and bid in dom.get(tgt_bid, set())
+                ):
+                    return None
+            is_pure = ((rhs.startswith(sinkable_pure) or rhs.startswith("extractelement ")) and len(user_locs.get(reg, ())) == 1) or (rhs.startswith("fcmp ") and " une " in rhs)
             is_pure_call = rhs.startswith("call ") and any(k in rhs for k in _sinkable_calls) and len(user_locs.get(reg, ())) == 1
             is_load = rhs.startswith("load ") and reg not in phi_used_regs and len(user_locs.get(reg, ())) == 1
             if not (is_pure or is_load or is_pure_call):
@@ -1053,7 +1103,8 @@ def _sink_single_bb_uses(
             loc = def_loc.get(cand)
             if loc is not None:
                 cand_ep = _eff_pos_of(cand, loc[1])
-                if _release_pos and cand in _release_pos and cand_ep > cur_ep:
+                cand_is_fneg = " = fneg " in blocks[loc[0]][2][loc[1]]
+                if _release_pos and cand in _release_pos and cand_ep > cur_ep and not cand_is_fneg:
                     continue
                 ops = _try_sink_at(loc[0], loc[1])
                 if ops is not None:
@@ -2007,14 +2058,14 @@ def _run_mali_ic_once(ir_text: str, allow_bc_commute: bool = True, after_pilot: 
                 fneg_defs[dst] = (fmf, ty, _add_tmp)
                 changed = True
                 continue
-            if b_s in fneg_defs and fneg_defs[b_s][1] == ty:
-                new_work.append(f"  {dst} = fsub{fmf} {ty} {a_s}, {fneg_defs[b_s][2]}")
-                fsub_defs[dst] = (fmf, ty, a_s, fneg_defs[b_s][2])
-                changed = True
-                continue
             if a_s in fneg_defs and fneg_defs[a_s][1] == ty:
                 new_work.append(f"  {dst} = fsub{fmf} {ty} {b_s}, {fneg_defs[a_s][2]}")
                 fsub_defs[dst] = (fmf, ty, b_s, fneg_defs[a_s][2])
+                changed = True
+                continue
+            if b_s in fneg_defs and fneg_defs[b_s][1] == ty:
+                new_work.append(f"  {dst} = fsub{fmf} {ty} {a_s}, {fneg_defs[b_s][2]}")
+                fsub_defs[dst] = (fmf, ty, a_s, fneg_defs[b_s][2])
                 changed = True
                 continue
             if a_s.startswith("%") and not b_s.startswith("%") and b_s not in ("undef", "poison"):
@@ -2041,7 +2092,7 @@ def _run_mali_ic_once(ir_text: str, allow_bc_commute: bool = True, after_pilot: 
                 new_work.append(f"  {dst} = fadd{fmf} {ty} {a_s}, {fneg_defs[b_s][2]}")
                 changed = True
                 continue
-            if a_s in fneg_defs and fneg_defs[a_s][1] == ty:
+            if a_s in fneg_defs and fneg_defs[a_s][1] == ty and _pass1_use_counts.get(a_s, 0) == 1:
                 add_tmp = f"%_ic_fsub_add_{len(new_work)}"
                 new_work.append(f"  {add_tmp} = fadd{fmf} {ty} {b_s}, {fneg_defs[a_s][2]}")
                 new_work.append(f"  {dst} = fneg{fmf} {ty} {add_tmp}")
@@ -4203,6 +4254,8 @@ def _run_mali_ic_once(ir_text: str, allow_bc_commute: bool = True, after_pilot: 
             _bd, _bs = _mbcf.groups()
             _si, _sc, _sa, _sb = _sel_f32_2h[_bs]
             if _sc not in _fcmp_f32_2h and _sa == "0.000000e+00" and _sb.startswith("%"):
+                if _sb in _bc_i2f_2h and _bc_i2f_2h[_sb][1] in _sel_i32_2h and (not allow_bc_commute or any(f' {_bc_i2f_2h[_sb][1]},' in _lp or f'[{_bc_i2f_2h[_sb][1]},' in _lp for _lp in new_work if '= phi i32 ' in _lp)):
+                    continue
                 _sb_eff = _i2f_cancel_2h.get(_sb, _sb)
                 _bcr = f"%_bcfs_{_i2h}"
                 new_work[_si] = ""
@@ -4212,6 +4265,8 @@ def _run_mali_ic_once(ir_text: str, allow_bc_commute: bool = True, after_pilot: 
                 changed = True
                 continue
             if _sc not in _fcmp_f32_2h and _sb == "0.000000e+00" and _sa.startswith("%"):
+                if _sa in _bc_i2f_2h and _bc_i2f_2h[_sa][1] in _sel_i32_2h and (not allow_bc_commute or any(f' {_bc_i2f_2h[_sa][1]},' in _lp or f'[{_bc_i2f_2h[_sa][1]},' in _lp for _lp in new_work if '= phi i32 ' in _lp)):
+                    continue
                 _sa_eff = _i2f_cancel_2h.get(_sa, _sa)
                 _bcr = f"%_bcfs_{_i2h}"
                 new_work[_si] = ""
@@ -4901,6 +4956,7 @@ def _run_mali_ic_once(ir_text: str, allow_bc_commute: bool = True, after_pilot: 
     _cmp_regs_c: set[str] = set()
     _bc_of_phi_or_sel: set[str] = set()
     _sext_i1_c: set[str] = set()
+    _dead_defs_vc = _find_transitive_dead_defs(new_work, _uses_h)
     for _lc in new_work:
         _sc = _lc.strip()
         _mc = re.match(r"^(%[a-zA-Z0-9_.]+)\s*=\s*(\S+)", _sc)
@@ -4939,7 +4995,7 @@ def _run_mali_ic_once(ir_text: str, allow_bc_commute: bool = True, after_pilot: 
                             _rhsc = _usc[_eqc + 3:] if _eqc != -1 else _usc
                             if not _xb_pat.search(_rhsc):
                                 continue
-                            if _eqc != -1 and _uses_h.get(_usc[:_eqc].strip(), 0) == 0:
+                            if _eqc != -1 and (_uses_h.get(_usc[:_eqc].strip(), 0) == 0 or _usc[:_eqc].strip() in _dead_defs_vc):
                                 continue
                             if re.match(
                                 r"^%[a-zA-Z0-9_.]+\s*=\s*select(?:\s+(?:nsz|contract|malinnan|nnan|ninf|arcp|afn|reassoc|fast))*\s+i1\s+"
@@ -5912,6 +5968,14 @@ def _run_mali_ic_once(ir_text: str, allow_bc_commute: bool = True, after_pilot: 
                     new_work[_ifc] = ""
                     changed = True
                 elif _cm in _MASK_TO_FCMP:
+                    if (
+                        is_first_iter
+                        and _mbf.group(2) == "or"
+                        and _MASK_TO_FCMP[_cm] == "one"
+                        and _b1 == "0.000000e+00"
+                        and any(f"{_a1} = call " in _lm and "@llvm.maxnum." in _lm for _lm in new_work)
+                    ):
+                        continue
                     new_work[_ifc] = f"  {_mbf.group(1)} = fcmp {_MASK_TO_FCMP[_cm]} {_t1} {_a1}, {_b1}"
                     _fcmp_ops_h[_mbf.group(1)] = (_MASK_TO_FCMP[_cm], _t1, _a1, _b1)
                     changed = True
@@ -6278,11 +6342,7 @@ def _run_mali_ic_once(ir_text: str, allow_bc_commute: bool = True, after_pilot: 
                     new_work[_ii] = f"  {r} = icmp {_icmp_inv[_ipred]} {_ity} {_ia}, {_ib}"
                     _icmp_defs_h1b[r] = (_ii, _icmp_inv[_ipred], _ity, _ia, _ib)
                     return r
-                _ba_is_not = _ba in _xor_not_h1b
-                _bb_is_not = _bb in _xor_not_h1b
                 _nba, _nbb = _do_inv(_ba), _do_inv(_bb)
-                if _bb_is_not and not _ba_is_not:
-                    _nba, _nbb = _nbb, _nba
                 _invop = "and" if _bop == "or" else "or"
                 new_work[_i1b] = f"  {_xdst} = {_invop} i1 {_nba}, {_nbb}"
                 new_work[_bi] = ""
@@ -6293,6 +6353,8 @@ def _run_mali_ic_once(ir_text: str, allow_bc_commute: bool = True, after_pilot: 
     # (h1c) InstCombinerImpl::foldSelectInstWithICmp:
     # select i1 (icmp sgt/ne (and i32 %x, 1<<k), 0), i32 -1, i32 0 -> ashr(shl(%x, 31-k), 31)
     _uses_h1c = _count_uses(new_work)
+    _dead_h1c = _find_transitive_dead_defs(new_work, _uses_h1c)
+    _live_uses_h1c = _count_uses([_l for _l in new_work if not (_l.strip().startswith("%") and " = " in _l and _l.strip().split(" = ", 1)[0] in _dead_h1c)])
     _and_pow2_h1c: dict[str, tuple[str, int, str]] = {}
     _icmp_pow2_h1c: dict[str, tuple[str, int, str]] = {}
     _abs_only_users_h1c: dict[str, list[tuple[int, str, bool]]] = {}
@@ -6320,7 +6382,7 @@ def _run_mali_ic_once(ir_text: str, allow_bc_commute: bool = True, after_pilot: 
                     _and_pow2_h1c[_ma1c.group(1)] = (_ma1c.group(2), _kbit, _ma1c.group(1))
             continue
         _mi1c = re.match(r"^(%[a-zA-Z0-9_.]+)\s*=\s*icmp\s+(?:sgt|ne)\s+i32\s+(%[a-zA-Z0-9_.]+),\s*0$", _s1c)
-        if _mi1c and _mi1c.group(2) in _and_pow2_h1c and _uses_h1c.get(_mi1c.group(2), 0) == 1:
+        if _mi1c and _mi1c.group(2) in _and_pow2_h1c and _live_uses_h1c.get(_mi1c.group(2), 0) == 1:
             _icmp_pow2_h1c[_mi1c.group(1)] = _and_pow2_h1c[_mi1c.group(2)]
             continue
         _ms1c = re.match(
