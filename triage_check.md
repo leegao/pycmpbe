@@ -1,6 +1,6 @@
 # Early-Exit Divergence Triage (`sweep-200`, stop-at `all`)
 
-**Total:** 100 | **Runnable:** 100 | **Early-Exit Exact (`all`):** 41/100 (41.0%) | **Diffs:** 59 | **Errors:** 0 | **Elapsed:** 121.33s
+**Total:** 100 | **Runnable:** 100 | **Early-Exit Exact (`all`):** 41/100 (41.0%) | **Diffs:** 59 | **Errors:** 0 | **Elapsed:** 140.22s
 **Final-Stage Exact (`all`):** 41/100 (41.0%) | **Benign Pre-Final Shifts:** 0 | **Final-Stage Diffs:** 4
 
 ## First-Divergence Clusters
@@ -59,7 +59,7 @@
 | 1 | 0 | `GVNPass` (occ=1) | `line-diff(br i1 %83, label %2218, labe vs br i1 %83, label %2216, labe)` | `d8dc896d356ab0b979c3` |
 | 1 | 0 | `GVNPass` (occ=1) | `op-mismatch(call vs select)` | `d99fb7cce6a94aba6531` |
 | 1 | 0 | `MaliIC` (occ=1) | `line-diff(br i1 %10, label %903, label vs br i1 %10, label %907, label)` | `d125b0d0946c17e79339` |
-| 1 | 0 | `MaliIC` (occ=1) | `line-diff(br i1 %57, label %414, label vs br i1 %57, label %420, label)` | `d338ddafb18151e6eb6d` |
+| 1 | 0 | `MaliIC` (occ=1) | `line-diff(br i1 %122, label %593, labe vs br i1 %122, label %591, labe)` | `db67dc3b33a7b26113be` |
 | 1 | 0 | `MaliIC` (occ=1) | `operand-diff(phi)` | `d78314fe884a13099fd0` |
 | 1 | 1 | `ValhallDAGToDAGISel` (occ=1) | `op-mismatch(MOV_IMM_i32 vs nnan)` | `d1a9e5ba9485c233d733` |
 

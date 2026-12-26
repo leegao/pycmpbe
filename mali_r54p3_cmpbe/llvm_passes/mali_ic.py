@@ -400,6 +400,8 @@ def _fold_select_value_equivalence(work: list[str]) -> tuple[list[str], bool]:
         """Return effective pick_idx (1 or 2) if op_cond matches outer_cond or its negation, else 0."""
         if op_cond == outer_cond:
             return pick_idx
+        if _not_sve.get(outer_cond) == op_cond or _not_sve.get(op_cond) == outer_cond:
+            return 2 if pick_idx == 1 else 1
         return 0
 
     def _resolve_sel_op(op_reg: str, cond_reg: str, pick_idx: int, want_ty: str) -> str:
@@ -407,14 +409,6 @@ def _fold_select_value_equivalence(work: list[str]) -> tuple[list[str], bool]:
             eff = _match_cond(_sel_sve[op_reg][0], cond_reg, pick_idx)
             if eff:
                 return _sel_sve[op_reg][eff]
-        if op_reg in _bc_sve and _bc_sve[op_reg][2] == want_ty:
-            _inner_r = _bc_sve[op_reg][1]
-            if _inner_r in _sel_sve:
-                eff = _match_cond(_sel_sve[_inner_r][0], cond_reg, pick_idx)
-                if eff:
-                    _picked = _sel_sve[_inner_r][eff]
-                    if _picked in _bc_sve and _bc_sve[_picked][0] == want_ty:
-                        return _bc_sve[_picked][1]
         return op_reg
 
     for _sreg_v, (_sc_v, _stv_v, _sfv_v) in _sel_sve.items():
@@ -463,7 +457,7 @@ def _fold_select_value_equivalence(work: list[str]) -> tuple[list[str], bool]:
     return new_work, changed
 
 
-def _fold_dom_branch_selects(work: list[str]) -> tuple[list[str], bool]:
+def _fold_dom_branch_selects(work: list[str], *, skip_binop_bc_arms: bool = False) -> tuple[list[str], bool]:
     """Simplify select i1 %C, TV, FV defined in B when B ends with `br i1 %C, T, F`
     and all uses of the select lie in a single-predecessor target T (or F).
 
@@ -552,6 +546,30 @@ def _fold_dom_branch_selects(work: list[str]) -> tuple[list[str], bool]:
 
     if not repl_map:
         return work, False
+    if skip_binop_bc_arms:
+        _bc_regs_pre = set()
+        _binop_ops_pre: dict[str, tuple[str, str]] = {}
+        _binop_pre_re = re.compile(
+            r"^(%[a-zA-Z0-9_.]+)\s*=\s*(?:fmul|fadd|fsub|add|sub|mul|shl|lshr|ashr|and|or|xor)"
+            r"(?:\s+(?:nsz|contract|malinnan|nnan|ninf|arcp|afn|reassoc|fast|nuw|nsw|exact))*\s+"
+            r"(?:[a-z0-9_<> *]+?)\s+([^,]+),\s*(.+)$"
+        )
+        for _, _, _body in blocks:
+            for _ln in _body:
+                _s = _ln.strip()
+                _mbc = re.match(r"^(%[a-zA-Z0-9_.]+)\s*=\s*bitcast\s+", _s)
+                if _mbc:
+                    _bc_regs_pre.add(_mbc.group(1))
+                    continue
+                _mbp = _binop_pre_re.match(_s)
+                if _mbp:
+                    _binop_ops_pre[_mbp.group(1)] = (_mbp.group(2).strip(), _mbp.group(3).strip())
+        repl_map = {
+            k: v for k, v in repl_map.items()
+            if not (v in _binop_ops_pre and (_binop_ops_pre[v][0] in _bc_regs_pre or _binop_ops_pre[v][1] in _bc_regs_pre))
+        }
+        if not repl_map:
+            return work, False
 
     # Before eliminating sreg in repl_map, apply 1-hop foldSelectValueEquivalence to its
     # chosen_arm BinaryOperator (mirroring LLVM visitSelectInst running before TryToSinkInstruction).
@@ -1325,6 +1343,7 @@ def _fold_select_bitcast_op_op(lines: list[str]) -> tuple[list[str], bool]:
     uses = _count_uses(lines)
     bc_defs: dict[str, tuple[str, str, str]] = {}
     sel_conds: dict[str, str] = {}
+    phi_used: set[str] = set()
     for ln in lines:
         s = ln.strip()
         m = bc_re.match(s)
@@ -1334,6 +1353,11 @@ def _fold_select_bitcast_op_op(lines: list[str]) -> tuple[list[str], bool]:
         ms0 = sel_re.match(s)
         if ms0:
             sel_conds[ms0.group(1)] = ms0.group(2)
+            continue
+        if "= phi " in s:
+            rhs = s.split("=", 1)[1]
+            for rm in re.finditer(r"%[a-zA-Z0-9_.]+", rhs):
+                phi_used.add(rm.group(0))
     changed = False
     out = list(lines)
     for idx, ln in enumerate(out):
@@ -1352,6 +1376,8 @@ def _fold_select_bitcast_op_op(lines: list[str]) -> tuple[list[str], bool]:
         if uses.get(tv, 0) != 1 and uses.get(fv, 0) != 1:
             continue
         if sel_conds.get(a) == cond or sel_conds.get(b) == cond:
+            continue
+        if dst in phi_used:
             continue
         tmp = f"%_fsbc_{idx}"
         out[idx] = f"  {tmp} = select i1 {cond}, {sty1} {a}, {sty1} {b}\n  {dst} = bitcast {sty1} {tmp} to {ty1}"
@@ -4275,7 +4301,7 @@ def _run_mali_ic_once(ir_text: str, allow_bc_commute: bool = True, after_pilot: 
         new_work = [sub for ln in new_work for sub in ln.split("\n") if sub]
 
     if not single_bb:
-        new_work, _pre2h_dom = _fold_dom_branch_selects(new_work)
+        new_work, _pre2h_dom = _fold_dom_branch_selects(new_work, skip_binop_bc_arms=True)
         if _pre2h_dom:
             new_work = _sweep_newly_dead(new_work, _initially_live)
             changed = True
@@ -4540,28 +4566,7 @@ def _run_mali_ic_once(ir_text: str, allow_bc_commute: bool = True, after_pilot: 
                     _fb = f"%_bcsel_b_{_i2h}"
                     _pre_bc.append(f"  {_fb} = bitcast i32 {_sb} to float")
                 new_work[_si] = ""
-                _fc_olt_2h = {}
-                for _fl2h in new_work:
-                    _mfl2h = re.match(
-                        r"^(%[a-zA-Z0-9_.]+)\s*=\s*fcmp((?:\s+(?:nsz|contract|malinnan|nnan|ninf|arcp|afn|reassoc|fast))+)\s+olt\s+(float|half|double)\s+(%[a-zA-Z0-9_.]+),\s*(%[a-zA-Z0-9_.]+)$",
-                        _fl2h.strip(),
-                    )
-                    if _mfl2h and "nsz" in _mfl2h.group(2) and ("malinnan" in _mfl2h.group(2) or "nnan" in _mfl2h.group(2)):
-                        _fc_olt_2h[_mfl2h.group(1)] = (_mfl2h.group(2), _mfl2h.group(3), _mfl2h.group(4), _mfl2h.group(5))
-                _fc_k2h = _sc if _sc in _fc_olt_2h else (_not_2h.get(_sc) if _not_2h.get(_sc) in _fc_olt_2h else None)
-                _fc_i2h = (_fc_k2h is not None and _fc_k2h != _sc)
-                if _fc_k2h is not None and not _pre_bc:
-                    _ffmf2, _fty2, _flhs2, _frhs2 = _fc_olt_2h[_fc_k2h]
-                    if _fty2 == "float" and ((not _fc_i2h and _fa == _flhs2 and _fb == _frhs2) or (_fc_i2h and _fa == _frhs2 and _fb == _flhs2)):
-                        _ncmp2 = f"%_fmin2h_{_i2h}"
-                        new_work[_i2h] = (
-                            f"  {_ncmp2} = fcmp{_ffmf2} oge float {_flhs2}, {_frhs2}\n"
-                            f"  {_bd} = select{_ffmf2} i1 {_ncmp2}, float {_frhs2}, float {_flhs2}"
-                        )
-                    else:
-                        new_work[_i2h] = "\n".join(_pre_bc + [f"  {_bd} = select i1 {_sc}, float {_fa}, float {_fb}"])
-                else:
-                    new_work[_i2h] = "\n".join(_pre_bc + [f"  {_bd} = select i1 {_sc}, float {_fa}, float {_fb}"])
+                new_work[_i2h] = "\n".join(_pre_bc + [f"  {_bd} = select i1 {_sc}, float {_fa}, float {_fb}"])
                 _2h_changed = True
                 changed = True
                 continue
@@ -4600,12 +4605,8 @@ def _run_mali_ic_once(ir_text: str, allow_bc_commute: bool = True, after_pilot: 
                 _ia, _fa = _bc_f2i_2h[_sa]
                 _ib, _fb = _bc_f2i_2h[_sb]
                 if _fa in _sel_f32_2h and _sel_f32_2h[_fa][1] == _sc:
-                    if _sel_f32_2h[_fa][2].startswith("%"):
-                        continue
                     _fa = _sel_f32_2h[_fa][2]
                 if _fb in _sel_f32_2h and _sel_f32_2h[_fb][1] == _sc:
-                    if _sel_f32_2h[_fb][3].startswith("%"):
-                        continue
                     _fb = _sel_f32_2h[_fb][3]
                 if _eff_use_a == 1:
                     new_work[_ia] = new_work[_ia].rsplit("\n", 1)[0] if "\n" in new_work[_ia] else ""
@@ -6597,6 +6598,10 @@ def _run_mali_ic_once(ir_text: str, allow_bc_commute: bool = True, after_pilot: 
                     new_work[_i1c] = ""
                 changed = True
                 continue
+            if _kbit == 0:
+                new_work[_i1c] = f"  {_sdst} = sub nsw i32 0, {_and_reg}"
+                changed = True
+                continue
             _sh = 31 - _kbit
             _shreg = f"%_shbit_{_i1c}"
             _extra_h1c.setdefault(_i1c, []).append(f"  {_shreg} = shl i32 {_bx}, {_sh}")
@@ -7634,10 +7639,10 @@ def _run_mali_ic_once(ir_text: str, allow_bc_commute: bool = True, after_pilot: 
                         new_work[_ui] = f"  br i1 {sc}, label {_bf}, label {_bt}"
                     changed = True
                     continue
-    # InstCombinerImpl::visitSelectInst (0x22c2d20:1146-1188 + 706-739):
-    # SPF_FMINNUM canonicalization on `select i1 %c, float %a, float %b` where
-    # `%c = fcmp <fmf> olt float %a, %b` (nsz + malinnan) -> `fcmp <fmf> oge float %a, %b`
-    # + `select <fmf> i1 %nc, float %b, float %a` (when %c is multi-use).
+    # InstCombinerImpl::visitSelectInst (canonicalizeSPF / SPF_FMAXNUM):
+    # Canonicalize non-canonical `select i1 %c, float %b, float %a` where
+    # `%c = fcmp <fmf> olt float %a, %b` (nsz + malinnan/nnan, multi-use) ->
+    # `fcmp <fmf> ogt float %a, %b` + `select i1 %nc, float %a, float %b`.
     _fc_olt_h2: dict[str, tuple[str, str, str]] = {}
     _fc_uses_h2 = _count_uses(new_work)
     for _lf_h2 in new_work:
@@ -7657,11 +7662,11 @@ def _run_mali_ic_once(ir_text: str, allow_bc_commute: bool = True, after_pilot: 
             if _ms_h2 and _ms_h2.group(2) in _fc_olt_h2 and _fc_uses_h2.get(_ms_h2.group(2), 0) >= 2:
                 _sd_h2, _sc_h2, _sa_h2, _sb_h2 = _ms_h2.groups()
                 _ff_h2, _fl_h2, _fr_h2 = _fc_olt_h2[_sc_h2]
-                if _sa_h2 == _fl_h2 and _sb_h2 == _fr_h2:
-                    _nc_h2 = f"%_fminh2_{_is_h2}"
+                if _sa_h2 == _fr_h2 and _sb_h2 == _fl_h2:
+                    _nc_h2 = f"%_fmaxh2_{_is_h2}"
                     new_work[_is_h2] = (
-                        f"  {_nc_h2} = fcmp{_ff_h2} oge float {_fl_h2}, {_fr_h2}\n"
-                        f"  {_sd_h2} = select{_ff_h2} i1 {_nc_h2}, float {_fr_h2}, float {_fl_h2}"
+                        f"  {_nc_h2} = fcmp{_ff_h2} ogt float {_fl_h2}, {_fr_h2}\n"
+                        f"  {_sd_h2} = select i1 {_nc_h2}, float {_fl_h2}, float {_fr_h2}"
                     )
                     _fmin_split_h2 = True
                     changed = True
