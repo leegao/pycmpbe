@@ -1125,6 +1125,34 @@ static bool simplify_and_sweep_dead(llvm::Function &F, const llvm::SimplifyQuery
 /* Transform 5 (Cluster A): Replace `select i1 C, TV, FV` with `TV` (or `FV`)
  * whenever every transitive same-BB pure use chain terminates exclusively in
  * the matching arm of `select i1 C, ...` instructions (foldSelectValueEquivalence). */
+/* Direct 1-hop foldSelectValueEquivalence for `select C, BinOp(select C, A, B, X), D`
+ * (and false arm) even when the inner select has multiple uses (6e94d979babc, c9347347d707). */
+static bool fold_select_value_equiv_binop(llvm::Function &F) {
+  bool changed = false;
+  for (auto &BB : F) {
+    for (auto &I : BB) {
+      auto *Outer = llvm::dyn_cast<llvm::SelectInst>(&I);
+      if (!Outer)
+        continue;
+      llvm::Value *Cond = Outer->getCondition();
+      for (int arm = 0; arm < 2; ++arm) {
+        llvm::Value *ArmV = (arm == 0) ? Outer->getTrueValue() : Outer->getFalseValue();
+        auto *BO = llvm::dyn_cast<llvm::BinaryOperator>(ArmV);
+        if (!BO || !BO->hasOneUse() || BO->getParent() != &BB)
+          continue;
+        for (unsigned k = 0; k < 2; ++k) {
+          auto *Inner = llvm::dyn_cast<llvm::SelectInst>(BO->getOperand(k));
+          if (Inner && Inner->getCondition() == Cond) {
+            BO->setOperand(k, (arm == 0) ? Inner->getTrueValue() : Inner->getFalseValue());
+            changed = true;
+          }
+        }
+      }
+    }
+  }
+  return changed;
+}
+
 static bool fold_select_under_same_cond(llvm::Function &F) {
   bool changed = false;
   for (auto &BB : F) {
@@ -1182,7 +1210,8 @@ static bool fold_select_under_same_cond(llvm::Function &F) {
             }
           }
           if (Usr->mayHaveSideEffects() || Usr->isTerminator() ||
-              llvm::isa<llvm::PHINode>(Usr) || llvm::isa<llvm::CallBase>(Usr)) {
+              llvm::isa<llvm::PHINode>(Usr) || llvm::isa<llvm::CallBase>(Usr) ||
+              llvm::isa<llvm::BitCastInst>(Usr)) {
             ok = false;
             break;
           }
@@ -1477,14 +1506,47 @@ static bool cannot_be_ordered_lt_zero(const llvm::Value *V, unsigned depth = 0) 
   return false;
 }
 
-static bool is_bitcast_or_bitcast_select(const llvm::Value *V, llvm::Type *SrcTy, unsigned depth = 0) {
+static bool is_bitcast_or_bitcast_select(const llvm::Value *V, llvm::Type *SrcTy,
+                                         unsigned depth = 0,
+                                         const llvm::Instruction *BeforeCtx = nullptr) {
   if (!V || depth > 3)
     return false;
   if (auto *BC = llvm::dyn_cast<llvm::BitCastInst>(V))
     return BC->getSrcTy() == SrcTy;
   if (auto *SI = llvm::dyn_cast<llvm::SelectInst>(V))
-    return is_bitcast_or_bitcast_select(SI->getTrueValue(), SrcTy, depth + 1) &&
-           is_bitcast_or_bitcast_select(SI->getFalseValue(), SrcTy, depth + 1);
+    return is_bitcast_or_bitcast_select(SI->getTrueValue(), SrcTy, depth + 1,
+                                         BeforeCtx ? SI : nullptr) &&
+           is_bitcast_or_bitcast_select(SI->getFalseValue(), SrcTy, depth + 1,
+                                         BeforeCtx ? SI : nullptr);
+  if (BeforeCtx) {
+    if (auto *PN = llvm::dyn_cast<llvm::PHINode>(V)) {
+      if (PN->getNumIncomingValues() == 0)
+        return false;
+      /* Check if PN has a BitCastInst user to SrcTy that precedes BeforeCtx
+       * (either in a different block or earlier in the same block), so LLVM 15's
+       * forward RPO scan already folded PN before visiting BeforeCtx. */
+      bool has_earlier_bc = false;
+      for (const llvm::User *U : PN->users()) {
+        auto *UBC = llvm::dyn_cast<llvm::BitCastInst>(U);
+        if (!UBC || UBC->getDestTy() != SrcTy)
+          continue;
+        if (UBC->getParent() != BeforeCtx->getParent() || UBC->comesBefore(BeforeCtx)) {
+          has_earlier_bc = true;
+          break;
+        }
+      }
+      if (!has_earlier_bc)
+        return false;
+      for (unsigned i = 0, e = PN->getNumIncomingValues(); i != e; ++i) {
+        const llvm::Value *IV = PN->getIncomingValue(i);
+        if (llvm::isa<llvm::Constant>(IV))
+          continue;
+        if (!is_bitcast_or_bitcast_select(IV, SrcTy, depth + 1, nullptr))
+          return false;
+      }
+      return true;
+    }
+  }
   return false;
 }
 
@@ -1778,6 +1840,28 @@ static bool fold_fneg_of_fmul_native(llvm::Function &F) {
         }
       }
       llvm::BinaryOperator *Bottom = chain.back();
+      /* In LLVM 15 forward RPO order, visitFMul(Bottom) runs before visitFNeg(UO)
+       * and commutes a BitCastInst LHS (complexity 2) past a CallInst RHS
+       * (complexity 3) when the BitCastInst will not fold to SelectInst/PHINode. */
+      if (auto *LBC = llvm::dyn_cast<llvm::BitCastInst>(Bottom->getOperand(0));
+          LBC && llvm::isa<llvm::CallInst>(Bottom->getOperand(1))) {
+        bool will_fold = false;
+        if (auto *LSel = llvm::dyn_cast<llvm::SelectInst>(LBC->getOperand(0))) {
+          llvm::Value *ST = LSel->getTrueValue();
+          llvm::Value *SF = LSel->getFalseValue();
+          llvm::Type *DestTy = LBC->getDestTy();
+          bool has_su =
+              llvm::isa<llvm::Constant>(ST) || llvm::isa<llvm::Constant>(SF) ||
+              (llvm::isa<llvm::BitCastInst>(ST) && ST->hasOneUse()) ||
+              (llvm::isa<llvm::BitCastInst>(SF) && SF->hasOneUse());
+          if (has_su &&
+              (llvm::isa<llvm::Constant>(ST) || is_bitcast_or_bitcast_select(ST, DestTy)) &&
+              (llvm::isa<llvm::Constant>(SF) || is_bitcast_or_bitcast_select(SF, DestTy)))
+            will_fold = true;
+        }
+        if (!will_fold)
+          Bottom->swapOperands();
+      }
       llvm::Value *Leaf = Bottom->getOperand(0);
       /* Position new fneg and rewritten fmul chain at UO (InstCombine Builder
        * insertion point for visitFNeg), preserving exact instruction order. */
@@ -2053,8 +2137,61 @@ static bool fold_icmp_neg_sext_i1(llvm::Function &F) {
   return changed;
 }
 
+/* Fold `fmul nsz nnan X, (select C, 1.0, 0.0)` -> `select nsz nnan C, X, 0.0`
+ * (and 0.0/1.0 or commuted operands) when the select is single-use, before
+ * `fneg(fmul)` push-through can split the chain (09ff37a9f59b). */
+static bool fold_fmul_select_one_zero(llvm::Function &F) {
+  bool changed = false;
+  for (auto &BB : F) {
+    for (auto It = BB.begin(); It != BB.end();) {
+      auto *BO = llvm::dyn_cast<llvm::BinaryOperator>(&*It++);
+      if (!BO || BO->getOpcode() != llvm::Instruction::FMul)
+        continue;
+      if (!BO->hasNoSignedZeros() || !BO->hasNoNaNs())
+        continue;
+      llvm::SelectInst *SI = nullptr;
+      llvm::Value *Other = nullptr;
+      if (auto *S = llvm::dyn_cast<llvm::SelectInst>(BO->getOperand(1))) {
+        SI = S;
+        Other = BO->getOperand(0);
+      } else if (auto *S = llvm::dyn_cast<llvm::SelectInst>(BO->getOperand(0))) {
+        SI = S;
+        Other = BO->getOperand(1);
+      }
+      if (!SI || !SI->hasOneUse() || SI->getParent() != &BB)
+        continue;
+      if (!llvm::isa<llvm::BinaryOperator>(Other) || !Other->hasOneUse())
+        continue;
+      auto *CT = llvm::dyn_cast<llvm::ConstantFP>(SI->getTrueValue());
+      auto *CF = llvm::dyn_cast<llvm::ConstantFP>(SI->getFalseValue());
+      if (!CT || !CF)
+        continue;
+      llvm::Value *NewT = nullptr;
+      llvm::Value *NewF = nullptr;
+      if (CT->isExactlyValue(1.0) && CF->isZero()) {
+        NewT = Other;
+        NewF = CF;
+      } else if (CT->isZero() && CF->isExactlyValue(1.0)) {
+        NewT = CT;
+        NewF = Other;
+      } else {
+        continue;
+      }
+      auto *NewSel = llvm::SelectInst::Create(SI->getCondition(), NewT, NewF, "", BO);
+      NewSel->copyFastMathFlags(BO);
+      BO->replaceAllUsesWith(NewSel);
+      BO->eraseFromParent();
+      if (SI->use_empty())
+        SI->eraseFromParent();
+      changed = true;
+    }
+  }
+  return changed;
+}
+
 static bool run_mali_ic_pre(llvm::Function &F) {
-  bool changed = fold_xor_select_into_phi(F);
+  bool changed = fold_fmul_select_one_zero(F);
+  changed |= fold_xor_select_into_phi(F);
   changed |= fold_logical_or_not_select(F);
   changed |= fold_select_arm_binop_equivalence(F);
   /* Before simplify_complementary_selects drops a second use of LSel, check
@@ -2114,7 +2251,7 @@ static bool run_mali_ic_pre(llvm::Function &F) {
           llvm::Value *V = LPhi->getIncomingValue(i);
           if (llvm::isa<llvm::Constant>(V))
             continue;
-          if (is_bitcast_or_bitcast_select(V, DestTy))
+          if (is_bitcast_or_bitcast_select(V, DestTy, 0, LBC))
             continue;
           if (llvm::BasicBlock *Pred = LPhi->getIncomingBlock(i);
               Pred && Pred->getTerminator() &&
@@ -2133,12 +2270,39 @@ static bool run_mali_ic_pre(llvm::Function &F) {
       if (!LSel)
         continue;
       llvm::Type *DestTy = LBC->getDestTy();
+      std::unordered_set<const llvm::Value *> seen_phi;
+      auto arm_is_bc_or_const = [&](auto &self, llvm::Value *V, unsigned d) -> bool {
+        if (d > 4)
+          return false;
+        if (is_bitcast_or_bitcast_select(V, DestTy, 0, LBC))
+          return true;
+        if (d > 0 && llvm::isa<llvm::Constant>(V))
+          return true;
+        if (auto *PN = llvm::dyn_cast<llvm::PHINode>(V);
+            PN && PN->getNumIncomingValues() > 0) {
+          if (!seen_phi.insert(PN).second)
+            return true;
+          for (unsigned i = 0, e = PN->getNumIncomingValues(); i != e; ++i) {
+            if (!self(self, PN->getIncomingValue(i), d + 1))
+              return false;
+          }
+          return true;
+        }
+        return false;
+      };
       if (is_bitcast_or_bitcast_select(LSel->getTrueValue(), DestTy) &&
           is_bitcast_or_bitcast_select(LSel->getFalseValue(), DestTy))
         continue;
       if (llvm::isa<llvm::CallInst>(R)) {
         BO->swapOperands();
         changed = true;
+      } else if (llvm::isa<llvm::ExtractElementInst>(R) ||
+                 llvm::isa<llvm::PHINode>(R)) {
+        if (!(arm_is_bc_or_const(arm_is_bc_or_const, LSel->getTrueValue(), 0) &&
+              arm_is_bc_or_const(arm_is_bc_or_const, LSel->getFalseValue(), 0))) {
+          BO->swapOperands();
+          changed = true;
+        }
       }
     }
   }
@@ -2431,6 +2595,7 @@ static bool run_mali_ic_native(llvm::Function &F, llvm::DominatorTree &DT) {
     c |= simplify_complementary_selects(F);
     c |= fold_select_bitcast_op_op(F);
     c |= fold_select_under_same_cond(F);
+    c |= fold_select_value_equiv_binop(F);
     c |= fold_binop_into_select(F, SQ);
     c |= fold_fptrunc_fpext_into_select(F, /*do_trunc=*/true, /*do_ext=*/false);
     c |= fold_select_of_select_native(F);

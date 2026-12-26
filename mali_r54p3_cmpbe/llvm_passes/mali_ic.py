@@ -824,7 +824,9 @@ def _fold_select_to_phi(work: list[str], defer_bc_phi_blocks: bool = False) -> t
 
 
 def _compute_sink_release_positions(
-    orig_lines: list[str], cur_lines: list[str]
+    orig_lines: list[str],
+    cur_lines: list[str],
+    pre_orig_lines: Optional[list[str]] = None,
 ) -> tuple[dict[str, int], dict[str, int]]:
     """Compute per-SSA-def original block-local position and LLVM RPO release position.
 
@@ -904,6 +906,152 @@ def _compute_sink_release_positions(
                 max_drop = max(max_drop, u_li)
         if max_drop > orig_pos.get(reg, -1):
             release_pos[reg] = max_drop
+
+    # If `PYLLVM_NEWPM_MALI_IC_PRE` simplified/erased a user (including a cross-block
+    # user in a successor block or a dead bitcast whose user was simplified) before
+    # `orig_lines` was captured, recover its RPO release position in O(N).
+    if pre_orig_lines:
+        def _parse_insts(ls: list[str]) -> list[tuple[str, int, int, Optional[str], str, str]]:
+            out_i: list[tuple[str, int, int, Optional[str], str, str]] = []
+            cb = "0"
+            li = 0
+            for gi, ln in enumerate(ls):
+                st = ln.strip()
+                ml = re.match(r"^(\d+):", st)
+                if ml:
+                    cb = ml.group(1)
+                    li = 0
+                    continue
+                md = re.match(r"^(%[a-zA-Z0-9_.]+)\s*=(.+)$", st)
+                dr = md.group(1) if md else None
+                rh = md.group(2).strip() if md else st
+                key = re.sub(r"%[a-zA-Z0-9_.]+", "%R", rh)
+                out_i.append((cb, li, gi, dr, rh, key))
+                li += 1
+            return out_i
+
+        p_all = _parse_insts(pre_orig_lines)
+        o_all = _parse_insts(orig_lines)
+        # Group by block order
+        p_by_blk: list[list[tuple[str, int, int, Optional[str], str, str]]] = []
+        for item in p_all:
+            if not p_by_blk or p_by_blk[-1][0][0] != item[0]:
+                p_by_blk.append([item])
+            else:
+                p_by_blk[-1].append(item)
+        o_by_blk: list[list[tuple[str, int, int, Optional[str], str, str]]] = []
+        for item in o_all:
+            if not o_by_blk or o_by_blk[-1][0][0] != item[0]:
+                o_by_blk.append([item])
+            else:
+                o_by_blk[-1].append(item)
+
+        if len(p_by_blk) == len(o_by_blk):
+            # O(N) greedy alignment per block (with small lookahead window = 12)
+            pre_reg_to_org: dict[str, str] = {}
+            pre_gi_to_org_li: dict[int, tuple[str, int]] = {}
+            org_blk_len: dict[str, int] = {}
+            for p_items, o_items in zip(p_by_blk, o_by_blk):
+                ob = o_items[0][0]
+                org_blk_len[ob] = len(o_items)
+                if len(p_items) == len(o_items):
+                    for pi_it, oi_it in zip(p_items, o_items):
+                        if pi_it[5] == oi_it[5]:
+                            pre_gi_to_org_li[pi_it[2]] = (ob, oi_it[1])
+                            if pi_it[3] and oi_it[3]:
+                                pre_reg_to_org[pi_it[3]] = oi_it[3]
+                    continue
+                pi_i = 0
+                oi_i = 0
+                np_i = len(p_items)
+                no_i = len(o_items)
+                while pi_i < np_i and oi_i < no_i:
+                    if p_items[pi_i][5] == o_items[oi_i][5]:
+                        pre_gi_to_org_li[p_items[pi_i][2]] = (ob, o_items[oi_i][1])
+                        if p_items[pi_i][3] and o_items[oi_i][3]:
+                            pre_reg_to_org[p_items[pi_i][3]] = o_items[oi_i][3]
+                        pi_i += 1
+                        oi_i += 1
+                    else:
+                        # Look ahead up to 12 in p_items (deletions in pre) or o_items (insertions)
+                        matched = False
+                        for d in range(1, 13):
+                            if pi_i + d < np_i and p_items[pi_i + d][5] == o_items[oi_i][5]:
+                                pi_i += d
+                                matched = True
+                                break
+                            if oi_i + d < no_i and p_items[pi_i][5] == o_items[oi_i + d][5]:
+                                oi_i += d
+                                matched = True
+                                break
+                        if not matched:
+                            pi_i += 1
+                            oi_i += 1
+
+            # Build global uses and bitcast map in p_all
+            p_uses_all: dict[str, list[tuple[str, int, int, Optional[str]]]] = {}
+            p_bc_src_all: dict[str, str] = {}
+            p_def_blk: dict[str, str] = {}
+            for cb, li, gi, dr, rh, _ in p_all:
+                if dr:
+                    p_def_blk[dr] = cb
+                    mbc = re.match(r"^bitcast\s+\S+\s+(%[a-zA-Z0-9_.]+)\s+to\s+\S+$", rh)
+                    if mbc:
+                        p_bc_src_all[dr] = mbc.group(1)
+                for tok in set(_REG_RE.findall(rh)):
+                    p_uses_all.setdefault(tok, []).append((cb, li, gi, dr))
+
+            # Build surviving RHS tokens in orig_lines
+            org_def_toks: dict[str, set[str]] = {}
+            for _, _, _, dr, rh, _ in o_all:
+                if dr:
+                    org_def_toks[dr] = set(_REG_RE.findall(rh))
+
+            for cb, li, gi, pr, _, _ in p_all:
+                if not pr or pr not in pre_reg_to_org:
+                    continue
+                orr = pre_reg_to_org[pr]
+                uses_pr = p_uses_all.get(pr, ())
+                if len(uses_pr) < 2:
+                    continue
+                target_orr = orr
+                if cur_total_uses.get(orr, 0) != 1:
+                    # Check if `orr` was folded in-place into its single bitcast user in `orig_lines`
+                    _bc_users = [
+                        ud for _, ud in orig_uses_in_blk.get(orr, ())
+                        if ud and ud in orig_bc_src and orig_bc_src[ud][1] == orr
+                    ]
+                    if len(_bc_users) == 1 and cur_total_uses.get(_bc_users[0], 0) == 1:
+                        target_orr = _bc_users[0]
+                    else:
+                        continue
+                max_drop_score = -1
+                ob_len = org_blk_len.get(orig_blk.get(orr, cb), 0)
+                for u_cb, u_li, u_gi, u_dr in uses_pr:
+                    dropped = False
+                    drop_cb, drop_li, drop_gi = u_cb, u_li, u_gi
+                    if u_dr and u_dr not in pre_reg_to_org:
+                        dropped = True
+                        if u_dr in p_bc_src_all:
+                            bc_u = p_uses_all.get(u_dr, ())
+                            if bc_u:
+                                last_u = max(bc_u, key=lambda x: x[2])
+                                drop_cb, drop_li, drop_gi = last_u[0], last_u[1], last_u[2]
+                    elif u_dr and u_dr in pre_reg_to_org:
+                        o_udr = pre_reg_to_org[u_dr]
+                        if orr not in org_def_toks.get(o_udr, ()):
+                            dropped = True
+                    if dropped:
+                        if drop_cb == cb:
+                            score = pre_gi_to_org_li.get(drop_gi, (cb, drop_li))[1]
+                        else:
+                            # Cross-block release in a later block: strictly after all
+                            # intra-block positions, ordered by global pre-IR line index.
+                            score = ob_len + 10000 + drop_gi
+                        if score > max_drop_score:
+                            max_drop_score = score
+                if max_drop_score > orig_pos.get(target_orr, -1):
+                    release_pos[target_orr] = max(release_pos.get(target_orr, -1), max_drop_score)
     return orig_pos, release_pos
 
 
@@ -911,6 +1059,7 @@ def _sink_single_bb_uses(
     work: list[str],
     orig_pos: Optional[dict[str, int]] = None,
     release_pos: Optional[dict[str, int]] = None,
+    cross_bb_une_regs: Optional[set[str]] = None,
 ) -> tuple[list[str], bool]:
     """Mirror InstCombinerImpl::TryToSinkInstruction for single-pred successor blocks.
 
@@ -1088,7 +1237,7 @@ def _sink_single_bb_uses(
                 and len(user_locs.get(reg, ())) >= 2
                 and all(" = select " in blocks[ubi][2][uli] for ubi, uli in user_locs.get(reg, ()))
             )
-            is_pure = ((rhs.startswith(sinkable_pure) or rhs.startswith("extractelement ")) and len(user_locs.get(reg, ())) == 1) or _is_multi_bc_sel or (rhs.startswith("fcmp ") and " une " in rhs)
+            is_pure = ((rhs.startswith(sinkable_pure) or rhs.startswith("extractelement ")) and len(user_locs.get(reg, ())) == 1) or _is_multi_bc_sel or (cross_bb_une_regs is not None and reg in cross_bb_une_regs)
             is_pure_call = rhs.startswith("call ") and any(k in rhs for k in _sinkable_calls) and len(user_locs.get(reg, ())) == 1
             is_load = rhs.startswith("load ") and reg not in phi_used_regs and len(user_locs.get(reg, ())) == 1
             if not (is_pure or is_load or is_pure_call):
@@ -1561,18 +1710,26 @@ def run_mali_ic(ir_text: str, *, after_pilot: bool = False) -> tuple[str, bool]:
     """Run MaliIC instruction-combining rules on @__start to fixed point (InstCombinerImpl::run)."""
     any_changed = False
     cur = ir_text
+    pre_orig_ir: Optional[str] = None
     try:
         from mali_r54p3_cmpbe.pyllvm.ffi import PYLLVM_NEWPM_MALI_IC_PRE
         from mali_r54p3_cmpbe.pyllvm.passes import run_newpm_pass_llvm15
 
         pre_out, pre_changed = run_newpm_pass_llvm15(cur, PYLLVM_NEWPM_MALI_IC_PRE)
         if pre_changed:
+            pre_orig_ir = cur
             cur = pre_out
             any_changed = True
     except Exception:
         pass
     for _iter_idx in range(8):
-        nxt, ch = _run_mali_ic_once(cur, allow_bc_commute=False, after_pilot=after_pilot, is_first_iter=(_iter_idx == 0))
+        nxt, ch = _run_mali_ic_once(
+            cur,
+            allow_bc_commute=False,
+            after_pilot=after_pilot,
+            is_first_iter=(_iter_idx == 0),
+            pre_orig_ir=(pre_orig_ir if _iter_idx == 0 else None),
+        )
         if not ch:
             if "= bitcast " in cur and ("= phi " in cur or "= select " in cur):
                 nxt2, ch2 = _run_mali_ic_once(cur, allow_bc_commute=True, after_pilot=after_pilot, is_first_iter=False)
@@ -1599,7 +1756,7 @@ def run_mali_ic(ir_text: str, *, after_pilot: bool = False) -> tuple[str, bool]:
     return cur, any_changed
 
 
-def _run_mali_ic_once(ir_text: str, allow_bc_commute: bool = True, after_pilot: bool = False, is_first_iter: bool = True) -> tuple[str, bool]:
+def _run_mali_ic_once(ir_text: str, allow_bc_commute: bool = True, after_pilot: bool = False, is_first_iter: bool = True, pre_orig_ir: Optional[str] = None) -> tuple[str, bool]:
     """Single iteration of MaliIC instruction-combining rules on @__start."""
     m = re.search(r"(define void @__start\(\)[^{]*\{\n)(.*?)(\n\})", ir_text, re.S)
     if not m:
@@ -6165,6 +6322,7 @@ def _run_mali_ic_once(ir_text: str, allow_bc_commute: bool = True, after_pilot: 
         "ult": "uge", "uge": "ult", "ule": "ugt", "ugt": "ule",
     }
     _uses_h1b = _count_uses(new_work)
+    _cross_bb_une_regs: set[str] = set()
     _fcmp_defs_h1b: dict[str, tuple[int, str, str, str, str, str]] = {}
     _icmp_defs_h1b: dict[str, tuple[int, str, str, str, str]] = {}
     _bin_i1_h1b: dict[str, tuple[int, str, str, str]] = {}
@@ -6223,6 +6381,11 @@ def _run_mali_ic_once(ir_text: str, allow_bc_commute: bool = True, after_pilot: 
                     changed = True
                     continue
             _fi, _ffmf, _fpred, _fty, _fa, _fb = _fcmp_defs_h1b[_xsrc]
+            if _fcmp_inv[_fpred] == "une" and _fi < _i1b and any(
+                _bl and not _bl.startswith(" ") and ":" in _bl
+                for _bl in new_work[_fi + 1 : _i1b]
+            ):
+                _cross_bb_une_regs.add(_xsrc)
             new_work[_fi] = f"  {_xsrc} = fcmp{_ffmf} {_fcmp_inv[_fpred]} {_fty} {_fa}, {_fb}"
             _fcmp_defs_h1b[_xsrc] = (_fi, _ffmf, _fcmp_inv[_fpred], _fty, _fa, _fb)
             new_work = _replace_ssa(new_work, _xdst, _xsrc)
@@ -7931,8 +8094,15 @@ def _run_mali_ic_once(ir_text: str, allow_bc_commute: bool = True, after_pilot: 
 
     # Pass 3b (post-fold/DCE): Sink single-block-used instructions into single-predecessor successor blocks
     if not single_bb:
-        _sink_orig_pos, _sink_rel_pos = _compute_sink_release_positions(raw_lines, new_work)
-        new_work, sank = _sink_single_bb_uses(new_work, orig_pos=_sink_orig_pos, release_pos=_sink_rel_pos)
+        _pre_orig_body_lines: Optional[list[str]] = None
+        if pre_orig_ir is not None:
+            _mp_orig = re.search(r"define void @__start\(\)[^{]*\{\n(.*?)\n\}", pre_orig_ir, re.S)
+            if _mp_orig:
+                _pre_orig_body_lines = [l for l in _mp_orig.group(1).splitlines() if l.strip()]
+        _sink_orig_pos, _sink_rel_pos = _compute_sink_release_positions(
+            raw_lines, new_work, pre_orig_lines=_pre_orig_body_lines
+        )
+        new_work, sank = _sink_single_bb_uses(new_work, orig_pos=_sink_orig_pos, release_pos=_sink_rel_pos, cross_bb_une_regs=_cross_bb_une_regs)
         if sank:
             changed = True
 
