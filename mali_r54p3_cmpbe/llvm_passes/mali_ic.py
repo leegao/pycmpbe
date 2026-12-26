@@ -1052,6 +1052,8 @@ def _sink_single_bb_uses(
             "@llvm.bifrost.isnan.",
             "@llvm.bifrost.texture.",
             "@llvm.abs.",
+            "@llvm.bifrost.cos.gles.",
+            "@llvm.bifrost.sin.gles.",
         )
 
         def _try_sink_at(bi: int, li: int) -> Optional[list[str]]:
@@ -1079,7 +1081,14 @@ def _sink_single_bb_uses(
                     and bid in dom.get(tgt_bid, set())
                 ):
                     return None
-            is_pure = ((rhs.startswith(sinkable_pure) or rhs.startswith("extractelement ")) and len(user_locs.get(reg, ())) == 1) or (rhs.startswith("fcmp ") and " une " in rhs)
+            _is_multi_bc_sel = (
+                rhs.startswith("bitcast i32 ")
+                and rhs.endswith(" to float")
+                and reg not in phi_used_regs
+                and len(user_locs.get(reg, ())) >= 2
+                and all(" = select " in blocks[ubi][2][uli] for ubi, uli in user_locs.get(reg, ()))
+            )
+            is_pure = ((rhs.startswith(sinkable_pure) or rhs.startswith("extractelement ")) and len(user_locs.get(reg, ())) == 1) or _is_multi_bc_sel or (rhs.startswith("fcmp ") and " une " in rhs)
             is_pure_call = rhs.startswith("call ") and any(k in rhs for k in _sinkable_calls) and len(user_locs.get(reg, ())) == 1
             is_load = rhs.startswith("load ") and reg not in phi_used_regs and len(user_locs.get(reg, ())) == 1
             if not (is_pure or is_load or is_pure_call):
@@ -4281,7 +4290,7 @@ def _run_mali_ic_once(ir_text: str, allow_bc_commute: bool = True, after_pilot: 
             _fb_1bc = _sb in _bc_i2f_2h and _use_2h.get(_sb, 0) == 1
             _fa_free = _sa in _bc_i2f_2h or _sa in ("undef", "poison") or _f32_const_to_i32_str(_sa) is not None
             _fb_free = _sb in _bc_i2f_2h or _sb in ("undef", "poison") or _f32_const_to_i32_str(_sb) is not None
-            if _fa_1bc or _fb_1bc or (_fa_free and _fb_free):
+            if _fa_1bc or _fb_1bc or (_fa_free and _fb_free and "select i1 " in new_work[_si]):
                 _pre_bc_f: list[str] = []
                 if _sa in _bc_i2f_2h:
                     if _fa_1bc:
@@ -4729,14 +4738,14 @@ def _run_mali_ic_once(ir_text: str, allow_bc_commute: bool = True, after_pilot: 
             _fd, _fs = _mfp.groups()
             _si, _sc, _sa, _sb = _sel_h_2i[_fs]
             if (
-                (_sb in _sel_h_2i and _sel_h_2i[_sb][2] == _sa and _use_2i.get(_sb, 0) == 1)
-                or (_sa in _sel_h_2i and _sel_h_2i[_sa][3] == _sb and _use_2i.get(_sa, 0) == 1)
+                (_sb in _sel_h_2i and (_sel_h_2i[_sb][2] == _sa or _sel_h_2i[_sb][3] == _sa) and _use_2i.get(_sb, 0) == 1)
+                or (_sa in _sel_h_2i and (_sel_h_2i[_sa][2] == _sb or _sel_h_2i[_sa][3] == _sb) and _use_2i.get(_sa, 0) == 1)
             ):
                 _deferred_fpext_sel.add(_fd)
                 continue
             _ca = _half_hex_to_f32_str(_sa)
             _cb = _half_hex_to_f32_str(_sb)
-            if _ca is not None or _cb is not None:
+            if (_ca is None) != (_cb is None):
                 _pre: list[str] = []
                 if _ca is not None:
                     _fa = _ca
@@ -7354,6 +7363,8 @@ def _run_mali_ic_once(ir_text: str, allow_bc_commute: bool = True, after_pilot: 
     #   - select(icmp ne %x, C), a, b -> select(icmp eq %x, C), b, a (single-use icmp ne)
     #   - and(icmp eq/ne (and %x, M1), 0, icmp eq/ne (and %x, M2), 0) -> icmp eq (and %x, M1|M2), C
     _xor_not_h: dict[str, str] = {}
+    _xor_not_li_h: dict[str, int] = {}
+    _or_i1_h2: dict[str, tuple[str, str]] = {}
     _icmp_ne_h: dict[str, tuple[int, str, str, str]] = {}
     _and_const_h: dict[str, tuple[str, str, int]] = {}
     _bit_test_h: dict[str, tuple[str, str, int, int]] = {}  # reg -> (x, ty, mask, expected_val)
@@ -7361,9 +7372,14 @@ def _run_mali_ic_once(ir_text: str, allow_bc_commute: bool = True, after_pilot: 
     _extra_h2: dict[int, list[str]] = {}
     for idx_xn, lxn in enumerate(new_work):
         sxn = lxn.strip()
+        _mor_h2 = re.match(r"^(%[a-zA-Z0-9_.]+)\s*=\s*or\s+i1\s+(%[a-zA-Z0-9_.]+),\s*(%[a-zA-Z0-9_.]+)$", sxn)
+        if _mor_h2:
+            _or_i1_h2[_mor_h2.group(1)] = (_mor_h2.group(2), _mor_h2.group(3))
+            continue
         mxn = re.match(r"^(%[a-zA-Z0-9_.]+)\s*=\s*xor\s+i1\s+(%[a-zA-Z0-9_.]+),\s*true$", sxn)
         if mxn:
             _xor_not_h[mxn.group(1)] = mxn.group(2)
+            _xor_not_li_h[mxn.group(1)] = idx_xn
             if mxn.group(2) in _bit_test_h:
                 bx, bty, bm, bv = _bit_test_h[mxn.group(2)]
                 if bm > 0 and (bm & (bm - 1)) == 0:
@@ -7402,7 +7418,19 @@ def _run_mali_ic_once(ir_text: str, allow_bc_commute: bool = True, after_pilot: 
                     continue
         mbr_xn = re.match(r"^br\s+i1\s+(%[a-zA-Z0-9_.]+),\s*label\s+(%\d+),\s*label\s+(%\d+)$", sxn)
         if mbr_xn and mbr_xn.group(1) in _xor_not_h:
-            new_work[idx_xn] = f"  br i1 {_xor_not_h[mbr_xn.group(1)]}, label {mbr_xn.group(3)}, label {mbr_xn.group(2)}"
+            _xreg_br = mbr_xn.group(1)
+            _xsrc_br = _xor_not_h[_xreg_br]
+            if (
+                _xsrc_br in _or_i1_h2
+                and _uses_h2.get(_xsrc_br, 0) > 1
+                and _uses_h2.get(_xreg_br, 0) == 1
+                and _xreg_br in _xor_not_li_h
+            ):
+                _oa_br, _ob_br = _or_i1_h2[_xsrc_br]
+                new_work[_xor_not_li_h[_xreg_br]] = f"  {_xreg_br} = or i1 {_oa_br}, {_ob_br}"
+                new_work[idx_xn] = f"  br i1 {_xreg_br}, label {mbr_xn.group(3)}, label {mbr_xn.group(2)}"
+            else:
+                new_work[idx_xn] = f"  br i1 {_xsrc_br}, label {mbr_xn.group(3)}, label {mbr_xn.group(2)}"
             changed = True
             continue
         msxn = _sel_any_re.match(sxn)
