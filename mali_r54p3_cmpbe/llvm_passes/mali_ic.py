@@ -1139,7 +1139,7 @@ def _fold_select_bitcast_op_op(lines: list[str]) -> tuple[list[str], bool]:
         sty2, b, dty2 = bc_defs[fv]
         if sty1 != sty2 or dty1 != ty1 or dty2 != ty1:
             continue
-        if uses.get(tv, 0) != 1 or uses.get(fv, 0) != 1:
+        if uses.get(tv, 0) != 1 and uses.get(fv, 0) != 1:
             continue
         if sel_conds.get(a) == cond or sel_conds.get(b) == cond:
             continue
@@ -1500,6 +1500,16 @@ def run_mali_ic(ir_text: str, *, after_pilot: bool = False) -> tuple[str, bool]:
     """Run MaliIC instruction-combining rules on @__start to fixed point (InstCombinerImpl::run)."""
     any_changed = False
     cur = ir_text
+    try:
+        from mali_r54p3_cmpbe.pyllvm.ffi import PYLLVM_NEWPM_MALI_IC_PRE
+        from mali_r54p3_cmpbe.pyllvm.passes import run_newpm_pass_llvm15
+
+        pre_out, pre_changed = run_newpm_pass_llvm15(cur, PYLLVM_NEWPM_MALI_IC_PRE)
+        if pre_changed:
+            cur = pre_out
+            any_changed = True
+    except Exception:
+        pass
     for _iter_idx in range(8):
         nxt, ch = _run_mali_ic_once(cur, allow_bc_commute=False, after_pilot=after_pilot, is_first_iter=(_iter_idx == 0))
         if not ch:
@@ -1515,6 +1525,16 @@ def run_mali_ic(ir_text: str, *, after_pilot: bool = False) -> tuple[str, bool]:
     cur, shrunk = _shrink_demanded_and_masks(cur)
     if shrunk:
         any_changed = True
+    try:
+        from mali_r54p3_cmpbe.pyllvm.ffi import PYLLVM_NEWPM_MALI_IC
+        from mali_r54p3_cmpbe.pyllvm.passes import run_newpm_pass_llvm15
+
+        native_out, native_changed = run_newpm_pass_llvm15(cur, PYLLVM_NEWPM_MALI_IC)
+        if native_changed:
+            cur = native_out
+            any_changed = True
+    except Exception:
+        pass
     return cur, any_changed
 
 
@@ -1980,7 +2000,7 @@ def _run_mali_ic_once(ir_text: str, allow_bc_commute: bool = True, after_pilot: 
         if m_fa:
             dst, fmf, ty, a_s, b_s = m_fa.groups()
             a_s, b_s = a_s.strip(), b_s.strip()
-            if a_s in fneg_defs and b_s in fneg_defs and fneg_defs[a_s][1] == ty and fneg_defs[b_s][1] == ty:
+            if a_s in fneg_defs and b_s in fneg_defs and fneg_defs[a_s][1] == ty and fneg_defs[b_s][1] == ty and (_pass1_use_counts.get(a_s, 0) == 1 or _pass1_use_counts.get(b_s, 0) == 1):
                 _add_tmp = f"%_ic_fadd_neg_{len(new_work)}"
                 new_work.append(f"  {_add_tmp} = fadd{fmf} {ty} {fneg_defs[b_s][2]}, {fneg_defs[a_s][2]}")
                 new_work.append(f"  {dst} = fneg{fmf} {ty} {_add_tmp}")
@@ -2636,6 +2656,8 @@ def _run_mali_ic_once(ir_text: str, allow_bc_commute: bool = True, after_pilot: 
             return "0.000000e+00"
         if iv == 0x80000000:
             return "-0.000000e+00"
+        if (iv & 0x7FFFFFFF) < 0x00800000:
+            return None
         fv = _struct.unpack("<f", _struct.pack("<I", iv))[0]
         if fv != fv:  # NaN
             return None
@@ -2769,8 +2791,7 @@ def _run_mali_ic_once(ir_text: str, allow_bc_commute: bool = True, after_pilot: 
                         both_single_use_bc = (
                             sv1 in bc_defs
                             and sv2 in bc_defs
-                            and _uses_g.get(sv1, 0) == 1
-                            and _uses_g.get(sv2, 0) == 1
+                            and (_uses_g.get(sv1, 0) == 1 or _uses_g.get(sv2, 0) == 1)
                         )
                         if (
                             is_first_iter
@@ -4239,8 +4260,16 @@ def _run_mali_ic_once(ir_text: str, allow_bc_commute: bool = True, after_pilot: 
         elif _mbcs and _mbcs.group(1) not in _bc_i2f_in_fsel_pair and _mbcs.group(2) in _sel_i32_2h and _use_2h.get(_mbcs.group(2), 0) == 1:
             _bd, _bs = _mbcs.groups()
             _si, _sc, _sa, _sb = _sel_i32_2h[_bs]
-            _a_const = _sa in ("undef", "poison") or _i32_const_to_f32_str(_sa) is not None
-            _b_const = _sb in ("undef", "poison") or _i32_const_to_f32_str(_sb) is not None
+            def _is_non_subnormal_i32(_v: str) -> bool:
+                if _i32_const_to_f32_str(_v) is None:
+                    return False
+                try:
+                    _iv = int(_v) & 0x7FFFFFFF
+                    return _iv == 0 or _iv >= 0x00800000
+                except ValueError:
+                    return True
+            _a_const = _sa in ("undef", "poison") or _is_non_subnormal_i32(_sa)
+            _b_const = _sb in ("undef", "poison") or _is_non_subnormal_i32(_sb)
             _a_1bc = _sa in _bc_f2i_2h and _use_2h.get(_sa, 0) == 1
             _b_1bc = _sb in _bc_f2i_2h and _use_2h.get(_sb, 0) == 1
             _a_phi = _sa in _phi_i32_2e and _use_2h.get(_sa, 0) == 1
@@ -4893,8 +4922,34 @@ def _run_mali_ic_once(ir_text: str, allow_bc_commute: bool = True, after_pilot: 
                         _bc_of_phi_or_sel.add(_mc.group(1))
             elif _op_c == "xor" and (_sc.endswith(", true") or _sc.endswith(", -1")):
                 _mx_c = re.match(r"^%[a-zA-Z0-9_.]+\s*=\s*xor\s+i1\s+(%[a-zA-Z0-9_.]+),\s*true$", _sc)
-                if _mx_c and _mx_c.group(1) in _cmp_regs_c and _uses_h.get(_mx_c.group(1), 0) == 1:
-                    _val_complexity[_mc.group(1)] = 3
+                if _mx_c and _mx_c.group(1) in _cmp_regs_c:
+                    _xbase = _mx_c.group(1)
+                    if _uses_h.get(_xbase, 0) == 1:
+                        _val_complexity[_mc.group(1)] = 3
+                    else:
+                        # Freely-invertible multi-use cmp (all other uses are select conds)
+                        # folds via freelyInvertAllUsersOf before visitOr/visitAnd.
+                        _xb_pat = re.compile(rf"{re.escape(_xbase)}(?![a-zA-Z0-9_.])")
+                        _all_inv_c = True
+                        for _ulc in new_work:
+                            _usc = _ulc.strip()
+                            if not _usc or _usc == _sc:
+                                continue
+                            _eqc = _usc.find(" = ")
+                            _rhsc = _usc[_eqc + 3:] if _eqc != -1 else _usc
+                            if not _xb_pat.search(_rhsc):
+                                continue
+                            if _eqc != -1 and _uses_h.get(_usc[:_eqc].strip(), 0) == 0:
+                                continue
+                            if re.match(
+                                r"^%[a-zA-Z0-9_.]+\s*=\s*select(?:\s+(?:nsz|contract|malinnan|nnan|ninf|arcp|afn|reassoc|fast))*\s+i1\s+"
+                                + re.escape(_xbase) + r",",
+                                _usc,
+                            ):
+                                continue
+                            _all_inv_c = False
+                            break
+                        _val_complexity[_mc.group(1)] = 3 if _all_inv_c else 2
                 else:
                     _val_complexity[_mc.group(1)] = 2
             elif _op_c == "and":
@@ -5770,6 +5825,61 @@ def _run_mali_ic_once(ir_text: str, allow_bc_commute: bool = True, after_pilot: 
             _xor_not_dm[_xd] = _xs
             continue
 
+    # (h1a2b) LLVM 15 InstructionSimplify: fcmp olt X, 0.0 -> false when X cannot be < 0.0
+    _nn_defs: dict[str, tuple[str, tuple[str, ...]]] = {}
+    for _lnn in new_work:
+        _snn = _lnn.strip()
+        _mnn = re.match(r"^(%[a-zA-Z0-9_.]+)\s*=\s*call\s+(?:(?:nsz|contract|malinnan|nnan|ninf|arcp|afn|reassoc|fast)\s+)*float\s+@llvm\.(maxnum|minnum|fabs)\.f32\((.+)\)$", _snn)
+        if _mnn:
+            _args_nn = tuple(a.strip().split()[-1] for a in _mnn.group(3).split(","))
+            _nn_defs[_mnn.group(1)] = (_mnn.group(2), _args_nn)
+            continue
+        _msnn = re.match(r"^(%[a-zA-Z0-9_.]+)\s*=\s*select\s+(?:(?:nsz|contract|malinnan|nnan|ninf|arcp|afn|reassoc|fast)\s+)*i1\s+%[a-zA-Z0-9_.]+,\s*float\s+([^,]+),\s*float\s+(.+)$", _snn)
+        if _msnn:
+            _nn_defs[_msnn.group(1)] = ("select", (_msnn.group(2).strip(), _msnn.group(3).strip()))
+
+    def _cannot_be_lt_zero(_v: str, _d: int = 0) -> bool:
+        if _d > 6:
+            return False
+        if not _v.startswith("%"):
+            try:
+                return float(_v) >= 0.0
+            except ValueError:
+                return False
+        if _v not in _nn_defs:
+            return False
+        _op, _args = _nn_defs[_v]
+        if _op == "fabs":
+            return True
+        if _op == "maxnum":
+            return _cannot_be_lt_zero(_args[0], _d + 1) or _cannot_be_lt_zero(_args[1], _d + 1)
+        if _op in ("minnum", "select"):
+            return _cannot_be_lt_zero(_args[0], _d + 1) and _cannot_be_lt_zero(_args[1], _d + 1)
+        return False
+
+    _false_fcmps: set[str] = set()
+    for _ifc0, _lfc0 in enumerate(new_work):
+        _sfc0 = _lfc0.strip()
+        _mfc0 = re.match(
+            r"^(%[a-zA-Z0-9_.]+)\s*=\s*fcmp(?:\s+(?:nsz|contract|malinnan|nnan|ninf|arcp|afn|reassoc|fast))*\s+olt\s+float\s+(%[a-zA-Z0-9_.]+),\s*0\.000000e\+00$",
+            _sfc0,
+        )
+        if _mfc0 and _cannot_be_lt_zero(_mfc0.group(2)):
+            _false_fcmps.add(_mfc0.group(1))
+    if _false_fcmps:
+        for _ifc0, _lfc0 in enumerate(new_work):
+            _sfc0 = _lfc0.strip()
+            _mor0 = re.match(r"^(%[a-zA-Z0-9_.]+)\s*=\s*or\s+i1\s+(%[a-zA-Z0-9_.]+),\s*(%[a-zA-Z0-9_.]+)$", _sfc0)
+            if _mor0:
+                if _mor0.group(2) in _false_fcmps:
+                    new_work = _replace_ssa(new_work, _mor0.group(1), _mor0.group(3))
+                    new_work[_ifc0] = ""
+                    changed = True
+                elif _mor0.group(3) in _false_fcmps:
+                    new_work = _replace_ssa(new_work, _mor0.group(1), _mor0.group(2))
+                    new_work[_ifc0] = ""
+                    changed = True
+
     # (h1a3) InstCombinerImpl::foldOrOfFCmps / foldAndOfFCmps:
     _FCMP_TO_MASK = {
         "olt": 1, "ogt": 2, "one": 3, "oeq": 4, "ole": 5, "oge": 6, "ord": 7,
@@ -5960,7 +6070,7 @@ def _run_mali_ic_once(ir_text: str, allow_bc_commute: bool = True, after_pilot: 
                 _ci, _cinv = _cmp_sn[_aa]
                 new_work[_xi] = ""
                 new_work[_ci] = _cinv
-                new_work[_ai] = f"  {_cr} = or i1 {_xsrc}, {_aa}"
+                new_work[_ai] = f"  {_cr} = or i1 {_aa}, {_xsrc}"
                 new_work[_isn] = f"  br i1 {_cr}, label {_lf}, label {_lt}"
                 changed = True
 
@@ -6222,6 +6332,7 @@ def _run_mali_ic_once(ir_text: str, allow_bc_commute: bool = True, after_pilot: 
             _sdst, _sc = _ms1c.group(1), _sc1c
             _bx, _kbit, _and_reg = _icmp_pow2_h1c[_sc]
             if _kbit == 0 and _sdst in _abs_only_users_h1c and len(_abs_only_users_h1c[_sdst]) == _uses_h1c.get(_sdst, 0):
+                _emitted_at_sel = False
                 for _abs_li, _abs_dst, _is_abs in _abs_only_users_h1c[_sdst]:
                     _abs_u_li = _abs_arg_line_h1c.get(_abs_dst, -1)
                     _same_blk_abs = (
@@ -6229,12 +6340,20 @@ def _run_mali_ic_once(ir_text: str, allow_bc_commute: bool = True, after_pilot: 
                         and _uses_h1c.get(_abs_dst, 0) == 1
                         and not any(re.match(r"^\d+:", new_work[_k].strip()) for _k in range(_abs_li + 1, _abs_u_li))
                     )
-                    if _is_abs or _same_blk_abs:
+                    if _is_abs:
+                        new_work[_abs_li] = f"  {_abs_dst} = and i32 {_bx}, 1"
+                    elif _same_blk_abs and not _emitted_at_sel:
+                        new_work[_i1c] = f"  {_sdst} = and i32 {_bx}, 1"
+                        new_work = _replace_ssa(new_work, _abs_dst, _sdst)
+                        new_work[_abs_li] = ""
+                        _emitted_at_sel = True
+                    elif _same_blk_abs:
                         new_work[_abs_li] = f"  {_abs_dst} = and i32 {_bx}, 1"
                     else:
                         new_work = _replace_ssa(new_work, _abs_dst, _and_reg)
                         new_work[_abs_li] = ""
-                new_work[_i1c] = ""
+                if not _emitted_at_sel:
+                    new_work[_i1c] = ""
                 changed = True
                 continue
             _sh = 31 - _kbit

@@ -709,3 +709,31 @@ def run_valhall_static_instr_count_llvm15(
     return _run_codegen_pass_llvm15(
         mf, PYLLVM_PASS_VALHALL_STATIC_INSTR_COUNT, verify=verify, sort_liveins=False
     )
+
+
+def run_newpm_pass_llvm15(ir_text: str, pass_id: int) -> tuple[str, bool]:
+    """Run an LLVM 15.0.6 NewPM IR pass via libpyllvm15.so (`newpm_runner.cpp`).
+
+    Accepts either a full LLVM module or a standalone `define ... { ... }`
+    function dump, handles Mali's `malinnan` FMF flag and metadata IDs
+    losslessly, and returns `(updated_ir_text, changed)`.
+    """
+    lib = load_lib()
+    out_ptr = ctypes.c_void_p(0)
+    changed = ctypes.c_uint32(0)
+    err = ctypes.c_void_p(0)
+    rc = lib.pyllvm_run_newpm_pass(
+        ir_text.encode("utf-8"),
+        ctypes.c_uint32(pass_id),
+        ctypes.byref(out_ptr),
+        ctypes.byref(changed),
+        ctypes.byref(err),
+    )
+    if rc != PYLLVM_OK:
+        raise PyLLVMError(rc, _consume_err(lib, err))
+    try:
+        out_str = ctypes.cast(out_ptr, ctypes.c_char_p).value.decode("utf-8")
+    finally:
+        if out_ptr.value:
+            lib.pyllvm_free_string(out_ptr)
+    return out_str, bool(changed.value)

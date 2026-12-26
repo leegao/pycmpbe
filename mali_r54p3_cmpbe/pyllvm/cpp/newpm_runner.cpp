@@ -1,0 +1,1831 @@
+/*
+ * newpm_runner.cpp — LLVM 15.0.6 New Pass Manager (IR-level) runner for pycmpbe.
+ *
+ * Provides:
+ *   1. Lossless Mali r54p3 LLVM-IR <-> llvm::Module round-tripping:
+ *      - Maps Mali's custom `malinnan` FMF flag to/from LLVM's `nnan` flag
+ *        while preserving Mali's canonical FMF print order (`nsz [contract] malinnan`).
+ *      - Synthesizes missing intrinsic/call declarations and distinct metadata
+ *        node stubs (`!N = !{!"__pyllvm_md_N"}`) so bare function IR dumps parse
+ *        cleanly via llvm::parseAssemblyString and restore exact original `!N`
+ *        metadata IDs on export.
+ *      - Calls `ctx.setDiscardValueNames(true)` after parsing so unnamed SSA
+ *        values renumber identically to libGLES_mali.so.
+ *   2. Direct execution of unmodified upstream LLVM 15.0.6 NewPM passes
+ *      (DCE, ADCE, EarlyCSE, GVN, SimplifyCFG, InstCombine, DSE, SROA,
+ *      JumpThreading, IndVarSimplify, LICM) via llvm::PassBuilder.
+ *   3. Native C++ `PYLLVM_NEWPM_MALI_IC` engine (`MaliInstCombiner`) grounded
+ *      in libGLES_mali.so r54p3 disassembly (`Mali::MaliIC::run`, `0x2325970`),
+ *      using real LLVM 15 IR APIs (`PatternMatch`, `IRBuilder`,
+ *      `simplifyInstruction`, `computeKnownBits`, `DominatorTree`).
+ */
+
+#include "pyllvm_c_api.h"
+
+#include "llvm/Analysis/LoopAnalysisManager.h"
+#include "llvm/Analysis/InstructionSimplify.h"
+#include "llvm/Analysis/ValueTracking.h"
+#include "llvm/AsmParser/Parser.h"
+#include "llvm/IR/Constants.h"
+#include "llvm/IR/Dominators.h"
+#include "llvm/IR/IRBuilder.h"
+#include "llvm/IR/Instructions.h"
+#include "llvm/IR/IntrinsicInst.h"
+#include "llvm/IR/LLVMContext.h"
+#include "llvm/IR/Module.h"
+#include "llvm/IR/PassManager.h"
+#include "llvm/IR/PatternMatch.h"
+#include "llvm/Passes/PassBuilder.h"
+#include "llvm/Support/SourceMgr.h"
+#include "llvm/Support/raw_ostream.h"
+#include "llvm/Transforms/InstCombine/InstCombine.h"
+#include "llvm/Transforms/Scalar/ADCE.h"
+#include "llvm/Transforms/Scalar/DCE.h"
+#include "llvm/Transforms/Scalar/DeadStoreElimination.h"
+#include "llvm/Transforms/Scalar/EarlyCSE.h"
+#include "llvm/Transforms/Scalar/GVN.h"
+#include "llvm/Transforms/Scalar/IndVarSimplify.h"
+#include "llvm/Transforms/Scalar/JumpThreading.h"
+#include "llvm/Transforms/Scalar/LICM.h"
+#include "llvm/Transforms/Scalar/SROA.h"
+#include "llvm/Transforms/Scalar/SimplifyCFG.h"
+
+#include <algorithm>
+#include <cctype>
+#include <cstdlib>
+#include <cstring>
+#include <map>
+#include <set>
+#include <sstream>
+#include <string>
+#include <unordered_map>
+#include <unordered_set>
+#include <vector>
+
+namespace {
+
+static char *dup_cstr(const std::string &s) {
+  char *p = static_cast<char *>(std::malloc(s.size() + 1));
+  if (p) {
+    std::memcpy(p, s.data(), s.size());
+    p[s.size()] = '\0';
+  }
+  return p;
+}
+
+static void set_err(char **err_out, const std::string &msg) {
+  if (err_out) {
+    *err_out = dup_cstr(msg);
+  }
+}
+
+static const char *kValhallDataLayout =
+    "e-m:e-p:64:64-p1:64:64-p2:64:64-p3:64:64-p4:64:64-p5:64:64-p6:64:64"
+    "-p7:64:64-p8:64:64-p9:64:64-p10:64:64-p11:64:64-p12:64:64-p13:64:64"
+    "-p14:64:64-p15:64:64-i64:64-v16:16-v24:32-v32:32-v48:64-v96:128"
+    "-v192:256-v256:256-v512:512-v1024:1024-n8:16:32:64";
+
+/* Locate the `define ... { ... }` function span in `ir_text`.
+ * Includes an immediately preceding `; Function Attrs:` comment line if present. */
+struct FuncSpan {
+  size_t start = std::string::npos;
+  size_t end = std::string::npos;
+  bool found = false;
+};
+
+static FuncSpan find_function_span(const std::string &ir) {
+  FuncSpan sp;
+  size_t pos = 0;
+  size_t def_pos = std::string::npos;
+  while (pos < ir.size()) {
+    size_t nl = ir.find('\n', pos);
+    size_t line_end = (nl == std::string::npos) ? ir.size() : nl;
+    size_t first = pos;
+    while (first < line_end && (ir[first] == ' ' || ir[first] == '\t'))
+      ++first;
+    if (line_end - first >= 7 && ir.compare(first, 7, "define ") == 0) {
+      def_pos = pos;
+      break;
+    }
+    if (nl == std::string::npos)
+      break;
+    pos = nl + 1;
+  }
+  if (def_pos == std::string::npos)
+    return sp;
+
+  /* Check if the immediately preceding line is `; Function Attrs:` */
+  size_t start = def_pos;
+  if (def_pos > 0) {
+    size_t prev_end = def_pos - 1;
+    size_t prev_start = ir.rfind('\n', prev_end > 0 ? prev_end - 1 : 0);
+    prev_start = (prev_start == std::string::npos) ? 0 : prev_start + 1;
+    if (ir.compare(prev_start, 17, "; Function Attrs:") == 0) {
+      start = prev_start;
+    }
+  }
+
+  /* Find the closing `}` at column 0 after `def_pos`. */
+  size_t cur = def_pos;
+  while (cur < ir.size()) {
+    size_t nl = ir.find('\n', cur);
+    size_t line_end = (nl == std::string::npos) ? ir.size() : nl;
+    if (line_end > cur && ir[cur] == '}') {
+      sp.start = start;
+      sp.end = line_end;
+      sp.found = true;
+      return sp;
+    }
+    if (nl == std::string::npos)
+      break;
+    cur = nl + 1;
+  }
+  return sp;
+}
+
+static bool is_ident_char(char c) {
+  return std::isalnum(static_cast<unsigned char>(c)) || c == '_' || c == '.' ||
+         c == '-';
+}
+
+/* Rewrite Mali's `malinnan` token to LLVM's `nnan` token on word boundaries. */
+static std::string rewrite_malinnan_to_nnan(const std::string &text) {
+  std::string out;
+  out.reserve(text.size());
+  size_t i = 0;
+  const std::string needle = "malinnan";
+  while (i < text.size()) {
+    size_t p = text.find(needle, i);
+    if (p == std::string::npos) {
+      out.append(text, i, std::string::npos);
+      break;
+    }
+    bool left_ok = (p == 0) || !is_ident_char(text[p - 1]);
+    bool right_ok =
+        (p + needle.size() == text.size()) || !is_ident_char(text[p + needle.size()]);
+    out.append(text, i, p - i);
+    if (left_ok && right_ok) {
+      out.append("nnan");
+    } else {
+      out.append(needle);
+    }
+    i = p + needle.size();
+  }
+  return out;
+}
+
+/* Rewrite LLVM's `nnan` FMF flag back to Mali's `malinnan`, placed LAST in
+ * the fast-math flag list (e.g., `fadd nnan nsz contract float` ->
+ * `fadd nsz contract malinnan float`). */
+static std::string rewrite_nnan_to_malinnan(const std::string &text) {
+  static const std::unordered_set<std::string> kFMF = {
+      "nnan", "ninf", "nsz", "arcp", "contract", "afn", "reassoc", "fast"};
+  std::istringstream iss(text);
+  std::string line;
+  std::string out;
+  out.reserve(text.size() + 128);
+  bool first_line = true;
+  while (std::getline(iss, line)) {
+    if (!first_line)
+      out.push_back('\n');
+    first_line = false;
+
+    size_t pos = line.find(" nnan ");
+    if (pos == std::string::npos) {
+      out.append(line);
+      continue;
+    }
+
+    /* Consume `nnan` and any immediately following FMF tokens, then emit
+     * all other FMF tokens followed by `malinnan`. */
+    size_t cur = pos + 6; /* past " nnan " */
+    std::vector<std::string> other_fmf;
+    while (cur < line.size()) {
+      size_t sp = line.find(' ', cur);
+      std::string tok =
+          (sp == std::string::npos) ? line.substr(cur) : line.substr(cur, sp - cur);
+      if (kFMF.count(tok)) {
+        if (tok != "nnan")
+          other_fmf.push_back(tok);
+        if (sp == std::string::npos) {
+          cur = line.size();
+          break;
+        }
+        cur = sp + 1;
+      } else {
+        break;
+      }
+    }
+    out.append(line, 0, pos);
+    for (const auto &f : other_fmf) {
+      out.push_back(' ');
+      out.append(f);
+    }
+    out.append(" malinnan ");
+    out.append(line, cur, std::string::npos);
+  }
+  if (!text.empty() && text.back() == '\n')
+    out.push_back('\n');
+  return out;
+}
+
+static std::string trim_str(const std::string &s) {
+  size_t a = 0;
+  while (a < s.size() && std::isspace(static_cast<unsigned char>(s[a])))
+    ++a;
+  size_t b = s.size();
+  while (b > a && std::isspace(static_cast<unsigned char>(s[b - 1])))
+    --b;
+  return s.substr(a, b - a);
+}
+
+/* Split a call argument list on top-level commas (respecting <>, {}, ()). */
+static std::vector<std::string> split_top_level_commas(const std::string &s) {
+  std::vector<std::string> parts;
+  int depth_angle = 0, depth_brace = 0, depth_paren = 0;
+  size_t start = 0;
+  for (size_t i = 0; i < s.size(); ++i) {
+    char c = s[i];
+    if (c == '<') ++depth_angle;
+    else if (c == '>') --depth_angle;
+    else if (c == '{') ++depth_brace;
+    else if (c == '}') --depth_brace;
+    else if (c == '(') ++depth_paren;
+    else if (c == ')') --depth_paren;
+    else if (c == ',' && depth_angle == 0 && depth_brace == 0 && depth_paren == 0) {
+      parts.push_back(trim_str(s.substr(start, i - start)));
+      start = i + 1;
+    }
+  }
+  std::string tail = trim_str(s.substr(start));
+  if (!tail.empty())
+    parts.push_back(tail);
+  return parts;
+}
+
+/* Extract the LLVM type prefix from a single call argument like:
+ *   `i32 2`, `float %4`, `<4 x float> %5`, `metadata !2`,
+ *   `i32 addrspace(1)* %p`, `float addrspace(2)* null`, `i1 immarg false`. */
+static std::string extract_arg_type(const std::string &arg) {
+  std::string a = trim_str(arg);
+  if (a.empty())
+    return "";
+  if (a.rfind("metadata ", 0) == 0 || a == "metadata")
+    return "metadata";
+
+  /* Scan forward past the type token(s):
+   *  - `<...>` vector type
+   *  - `{...}` struct type
+   *  - `[...]` array type
+   *  - scalar token (`i32`, `float`, `half`, `double`, `i8`, ...)
+   *  - optional `addrspace(N)` + trailing `*` pointer suffix(es) */
+  size_t i = 0;
+  if (a[0] == '<' || a[0] == '{' || a[0] == '[') {
+    char open = a[0];
+    char close = (open == '<') ? '>' : (open == '{' ? '}' : ']');
+    int depth = 0;
+    while (i < a.size()) {
+      if (a[i] == open) ++depth;
+      else if (a[i] == close) {
+        --depth;
+        if (depth == 0) {
+          ++i;
+          break;
+        }
+      }
+      ++i;
+    }
+  } else {
+    while (i < a.size() && !std::isspace(static_cast<unsigned char>(a[i])) && a[i] != '*')
+      ++i;
+  }
+
+  /* Consume any pointer qualifiers (`*`, `addrspace(N)*`) */
+  while (i < a.size()) {
+    size_t j = i;
+    while (j < a.size() && std::isspace(static_cast<unsigned char>(a[j])))
+      ++j;
+    if (j < a.size() && a[j] == '*') {
+      i = j + 1;
+      continue;
+    }
+    if (a.compare(j, 10, "addrspace(") == 0) {
+      size_t cp = a.find(')', j + 10);
+      if (cp != std::string::npos) {
+        i = cp + 1;
+        while (i < a.size() && a[i] == '*')
+          ++i;
+        continue;
+      }
+    }
+    break;
+  }
+  return trim_str(a.substr(0, i));
+}
+
+/* Synthesize `declare` stubs and `!N = !{!"__pyllvm_md_N"}` metadata stubs
+ * so a standalone Mali function IR parses cleanly via llvm::parseAssemblyString. */
+static std::string build_parseable_module(const std::string &func_ir_nnan,
+                                          std::set<int> &out_md_ids) {
+  std::map<std::string, std::string> decls; /* @name -> full declare line */
+
+  /* 1. Scan for `call ... @name(args)` to synthesize missing declarations. */
+  std::istringstream iss(func_ir_nnan);
+  std::string line;
+  while (std::getline(iss, line)) {
+    size_t cpos = line.find("call ");
+    if (cpos == std::string::npos)
+      continue;
+    /* Make sure it's a call instruction (`call ` preceded by space or `= `) */
+    if (cpos > 0 && !std::isspace(static_cast<unsigned char>(line[cpos - 1])))
+      continue;
+    size_t at = line.find('@', cpos + 5);
+    if (at == std::string::npos)
+      continue;
+    size_t lp = line.find('(', at);
+    if (lp == std::string::npos)
+      continue;
+    std::string callee = line.substr(at, lp - at);
+    if (decls.count(callee))
+      continue;
+
+    /* Find matching ')' for the argument list. */
+    int depth = 0;
+    size_t rp = std::string::npos;
+    for (size_t k = lp; k < line.size(); ++k) {
+      if (line[k] == '(') ++depth;
+      else if (line[k] == ')') {
+        --depth;
+        if (depth == 0) {
+          rp = k;
+          break;
+        }
+      }
+    }
+    if (rp == std::string::npos)
+      continue;
+
+    /* Extract return type between `call [fmf/cc] ` and `@callee`. */
+    std::string prefix = trim_str(line.substr(cpos + 5, at - (cpos + 5)));
+    /* Strip leading FMF flags (nnan, ninf, nsz, arcp, contract, afn, reassoc, fast) */
+    static const std::unordered_set<std::string> kSkipPrefix = {
+        "nnan", "ninf", "nsz", "arcp", "contract", "afn", "reassoc", "fast",
+        "tail", "musttail", "notail"};
+    while (!prefix.empty()) {
+      size_t sp = prefix.find(' ');
+      if (sp == std::string::npos)
+        break;
+      std::string tok = prefix.substr(0, sp);
+      if (kSkipPrefix.count(tok)) {
+        prefix = trim_str(prefix.substr(sp + 1));
+      } else {
+        break;
+      }
+    }
+    std::string ret_ty = prefix;
+    std::string arg_tys;
+    size_t sig_lp = prefix.find('(');
+    if (sig_lp != std::string::npos && prefix.back() == ')') {
+      ret_ty = trim_str(prefix.substr(0, sig_lp));
+      arg_tys = trim_str(prefix.substr(sig_lp + 1, prefix.size() - sig_lp - 2));
+    } else {
+      std::string args_str = line.substr(lp + 1, rp - lp - 1);
+      auto arg_parts = split_top_level_commas(args_str);
+      for (size_t idx = 0; idx < arg_parts.size(); ++idx) {
+        if (idx > 0) arg_tys += ", ";
+        arg_tys += extract_arg_type(arg_parts[idx]);
+      }
+    }
+
+    /* Choose safe attribute group (never `speculatable`!) */
+    std::string attr = "#3";
+    if (callee.rfind("@llvm.bifrost.get.", 0) == 0 ||
+        callee.rfind("@llvm.bifrost.ld.", 0) == 0 ||
+        callee.rfind("@llvm.bifrost.tex", 0) == 0) {
+      attr = "#2"; /* nounwind readonly willreturn */
+    } else if (callee.rfind("@llvm.fma.", 0) == 0 ||
+               callee.rfind("@llvm.fabs.", 0) == 0 ||
+               callee.rfind("@llvm.minnum.", 0) == 0 ||
+               callee.rfind("@llvm.maxnum.", 0) == 0 ||
+               callee.rfind("@llvm.ctlz.", 0) == 0 ||
+               callee.rfind("@llvm.cttz.", 0) == 0 ||
+               callee.rfind("@llvm.ctpop.", 0) == 0 ||
+               callee.rfind("@llvm.bitreverse.", 0) == 0 ||
+               callee.rfind("@llvm.bswap.", 0) == 0 ||
+               callee.rfind("@llvm.fshl.", 0) == 0 ||
+               callee.rfind("@llvm.fshr.", 0) == 0 ||
+               callee.rfind("@llvm.smin.", 0) == 0 ||
+               callee.rfind("@llvm.smax.", 0) == 0 ||
+               callee.rfind("@llvm.umin.", 0) == 0 ||
+               callee.rfind("@llvm.umax.", 0) == 0 ||
+               callee.rfind("@llvm.abs.", 0) == 0) {
+      attr = "#1"; /* nounwind readnone willreturn */
+    }
+    decls[callee] = "declare " + ret_ty + " " + callee + "(" + arg_tys + ") " + attr;
+  }
+
+  /* 2. Scan for all `!<digits>` metadata IDs referenced in the function. */
+  for (size_t i = 0; i < func_ir_nnan.size(); ++i) {
+    if (func_ir_nnan[i] == '!' && i + 1 < func_ir_nnan.size() &&
+        std::isdigit(static_cast<unsigned char>(func_ir_nnan[i + 1]))) {
+      /* Ensure not preceded by an identifier char */
+      if (i > 0 && is_ident_char(func_ir_nnan[i - 1]))
+        continue;
+      size_t j = i + 1;
+      while (j < func_ir_nnan.size() &&
+             std::isdigit(static_cast<unsigned char>(func_ir_nnan[j])))
+        ++j;
+      int id = std::stoi(func_ir_nnan.substr(i + 1, j - (i + 1)));
+      out_md_ids.insert(id);
+      i = j - 1;
+    }
+  }
+
+  /* 3. Auto-declare non-intrinsic globals (e.g. workgroup shared memory `@_51`). */
+  std::map<std::string, std::string> globals;
+  {
+    size_t pos = 0;
+    while ((pos = func_ir_nnan.find("@", pos)) != std::string::npos) {
+      size_t j = pos + 1;
+      while (j < func_ir_nnan.size() && is_ident_char(func_ir_nnan[j]))
+        ++j;
+      std::string gname = func_ir_nnan.substr(pos, j - pos);
+      if (gname.size() > 1 && gname.rfind("@llvm.", 0) != 0 &&
+          gname != "@__start" && !decls.count(gname) && !globals.count(gname)) {
+        /* Look backwards for `<type> [addrspace(N)]* ` immediately before `@gname` */
+        size_t p = pos;
+        while (p > 0 && func_ir_nnan[p - 1] == ' ') --p;
+        if (p > 0 && func_ir_nnan[p - 1] == '*') {
+          size_t star = p - 1;
+          std::string as_str;
+          size_t ty_end = star;
+          /* Check for `addrspace(N)` right before `*` */
+          size_t as_pos = func_ir_nnan.rfind("addrspace(", star);
+          if (as_pos != std::string::npos && star - as_pos < 20 &&
+              func_ir_nnan[star - 1] == ')') {
+            as_str = func_ir_nnan.substr(as_pos, star - as_pos) + " ";
+            ty_end = as_pos;
+            while (ty_end > 0 && func_ir_nnan[ty_end - 1] == ' ') --ty_end;
+          }
+          /* Walk backwards over type (`[...]`, `<...>`, `{...}`, or scalar) */
+          size_t ty_start = ty_end;
+          if (ty_end > 0 && (func_ir_nnan[ty_end - 1] == ']' ||
+                             func_ir_nnan[ty_end - 1] == '>' ||
+                             func_ir_nnan[ty_end - 1] == '}')) {
+            char close = func_ir_nnan[ty_end - 1];
+            char open = (close == ']') ? '[' : (close == '>' ? '<' : '{');
+            int depth = 0;
+            size_t k = ty_end;
+            while (k > 0) {
+              --k;
+              if (func_ir_nnan[k] == close) ++depth;
+              else if (func_ir_nnan[k] == open) {
+                --depth;
+                if (depth == 0) { ty_start = k; break; }
+              }
+            }
+          } else {
+            while (ty_start > 0 && !std::isspace(static_cast<unsigned char>(func_ir_nnan[ty_start - 1])) &&
+                   func_ir_nnan[ty_start - 1] != '(' && func_ir_nnan[ty_start - 1] != ',')
+              --ty_start;
+          }
+          std::string gty = trim_str(func_ir_nnan.substr(ty_start, ty_end - ty_start));
+          if (!gty.empty()) {
+            globals[gname] = gname + " = external " + as_str + "global " + gty;
+          }
+        }
+      }
+      pos = j;
+    }
+  }
+
+  std::ostringstream oss;
+  oss << "target datalayout = \"" << kValhallDataLayout << "\"\n\n";
+  for (const auto &kv : globals) {
+    oss << kv.second << "\n";
+  }
+  if (!globals.empty()) oss << "\n";
+  oss << func_ir_nnan << "\n\n";
+  for (const auto &kv : decls) {
+    oss << kv.second << "\n";
+  }
+  oss << "\n";
+  oss << "attributes #0 = { willreturn }\n";
+  oss << "attributes #1 = { nounwind readnone willreturn }\n";
+  oss << "attributes #2 = { nounwind readonly willreturn }\n";
+  oss << "attributes #3 = { nounwind willreturn }\n\n";
+  for (int id : out_md_ids) {
+    oss << "!" << id << " = !{!\"__pyllvm_md_" << id << "\"}\n";
+  }
+  return oss.str();
+}
+
+/* Extract printed function from `M->print(os)` and remap printed `!<new_id>`
+ * metadata numbers back to their original `!<orig_id>` numbers using the
+ * `!<new_id> = !{!"__pyllvm_md_<orig_id>"}` table emitted at the bottom. */
+static std::string extract_and_remap_function(const std::string &printed_mod) {
+  std::unordered_map<int, int> md_remap;
+  {
+    std::vector<std::pair<int, int>> tbaa_wrappers; /* (printed_id, child_id) */
+    std::istringstream iss(printed_mod);
+    std::string line;
+    const std::string tag = "!\"__pyllvm_md_";
+    while (std::getline(iss, line)) {
+      if (line.size() > 2 && line[0] == '!' &&
+          std::isdigit(static_cast<unsigned char>(line[1]))) {
+        size_t eq = line.find(" = ");
+        if (eq == std::string::npos)
+          continue;
+        int printed_id = std::stoi(line.substr(1, eq - 1));
+        size_t tp = line.find(tag);
+        if (tp != std::string::npos) {
+          size_t orig_start = tp + tag.size();
+          size_t orig_end = line.find('"', orig_start);
+          if (orig_end != std::string::npos) {
+            int orig_id = std::stoi(line.substr(orig_start, orig_end - orig_start));
+            md_remap[printed_id] = orig_id;
+          }
+        } else {
+          /* Upgraded TBAA tag wrapper: `!2 = !{!3, !3, i64 0}` */
+          size_t lb = line.find("!{!", eq);
+          if (lb != std::string::npos && lb + 3 < line.size() &&
+              std::isdigit(static_cast<unsigned char>(line[lb + 3]))) {
+            size_t j = lb + 3;
+            while (j < line.size() && std::isdigit(static_cast<unsigned char>(line[j])))
+              ++j;
+            int child_id = std::stoi(line.substr(lb + 3, j - (lb + 3)));
+            tbaa_wrappers.push_back({printed_id, child_id});
+          }
+        }
+      }
+    }
+    for (const auto &kv : tbaa_wrappers) {
+      auto it = md_remap.find(kv.second);
+      if (it != md_remap.end() && !md_remap.count(kv.first)) {
+        md_remap[kv.first] = it->second;
+      }
+    }
+  }
+
+  FuncSpan sp = find_function_span(printed_mod);
+  if (!sp.found)
+    return printed_mod;
+  std::string fn_text = printed_mod.substr(sp.start, sp.end - sp.start);
+
+  /* Remap `!<printed_id>` -> `!<orig_id>` */
+  if (!md_remap.empty()) {
+    std::string remapped;
+    remapped.reserve(fn_text.size());
+    for (size_t i = 0; i < fn_text.size(); ++i) {
+      if (fn_text[i] == '!' && i + 1 < fn_text.size() &&
+          std::isdigit(static_cast<unsigned char>(fn_text[i + 1])) &&
+          (i == 0 || !is_ident_char(fn_text[i - 1]))) {
+        size_t j = i + 1;
+        while (j < fn_text.size() &&
+               std::isdigit(static_cast<unsigned char>(fn_text[j])))
+          ++j;
+        int pid = std::stoi(fn_text.substr(i + 1, j - (i + 1)));
+        auto it = md_remap.find(pid);
+        remapped.push_back('!');
+        if (it != md_remap.end()) {
+          remapped.append(std::to_string(it->second));
+        } else {
+          remapped.append(fn_text, i + 1, j - (i + 1));
+        }
+        i = j - 1;
+      } else {
+        remapped.push_back(fn_text[i]);
+      }
+    }
+    fn_text = std::move(remapped);
+  }
+
+
+  return rewrite_nnan_to_malinnan(fn_text);
+}
+
+/* ============================================================================
+ * Native C++ MaliIC Engine (`PYLLVM_NEWPM_MALI_IC`)
+ *
+ * Grounded in libGLES_mali.so r54p3 (`Mali::MaliIC::run` @ 0x2325970,
+ * `Mali::MaliInstCombiner` subclass of `llvm::InstCombinerImpl`).
+ * Uses real LLVM 15 IR APIs: PatternMatch, IRBuilder, simplifyInstruction,
+ * computeKnownBits, DominatorTree.
+ * ========================================================================== */
+/* Helper: check whether `SI` is an integer min/max select pattern
+ * (`icmp slt/sle/sgt/sge/ult/ule/ugt/uge A, B` feeding `select C, A, B` or `B, A`). */
+static bool is_int_minmax_select(const llvm::SelectInst *SI) {
+  const auto *IC = llvm::dyn_cast<llvm::ICmpInst>(SI->getCondition());
+  if (!IC || IC->isEquality())
+    return false;
+  const llvm::Value *L = IC->getOperand(0);
+  const llvm::Value *R = IC->getOperand(1);
+  const llvm::Value *TV = SI->getTrueValue();
+  const llvm::Value *FV = SI->getFalseValue();
+  return (TV == L && FV == R) || (TV == R && FV == L);
+}
+
+/* Helper: check whether `V` can be inverted for free (`hasOneUse()` ICmp, FCmp,
+ * or `xor i1 X, true`), matching Mali's `freelyInvertAllUsersOf` (0x22608a0). */
+static bool can_freely_invert(llvm::Value *V) {
+  if (!V || !V->hasOneUse())
+    return false;
+  if (llvm::isa<llvm::CmpInst>(V))
+    return true;
+  llvm::Value *X = nullptr;
+  if (llvm::PatternMatch::match(V, llvm::PatternMatch::m_Not(llvm::PatternMatch::m_Value(X))))
+    return true;
+  return false;
+}
+
+/* Invert a freely-invertible i1 value in-place (or unwrap `xor X, true`). */
+static llvm::Value *do_freely_invert(llvm::Value *V) {
+  if (auto *Cmp = llvm::dyn_cast<llvm::CmpInst>(V)) {
+    Cmp->setPredicate(Cmp->getInversePredicate());
+    return Cmp;
+  }
+  llvm::Value *X = nullptr;
+  if (llvm::PatternMatch::match(V, llvm::PatternMatch::m_Not(llvm::PatternMatch::m_Value(X)))) {
+    return X;
+  }
+  return nullptr;
+}
+
+/* Transform 1: InstCombinerImpl::foldPHIArgOpIntoPHI (0x2318a30) for BitCastInst.
+ * Rewrites `phi DstTy [ (bitcast SrcTy %x to DstTy), %BB1 ], [ ConstC, %BB2 ]`
+ * into `phi SrcTy [ %x, %BB1 ], [ bitcast(ConstC), %BB2 ]` + trailing bitcast
+ * (canceling reverse bitcast users of the PHI directly). */
+static bool fold_phi_arg_bitcast(llvm::Function &F, const llvm::DataLayout &DL) {
+  bool changed = false;
+  std::vector<llvm::PHINode *> phis;
+  for (auto &BB : F) {
+    for (auto &PN : BB.phis()) {
+      phis.push_back(&PN);
+    }
+  }
+
+  for (llvm::PHINode *PN : phis) {
+    if (PN->getNumIncomingValues() < 2)
+      continue;
+    llvm::Type *DstTy = PN->getType();
+    if (!DstTy->isIntegerTy() && !DstTy->isFloatingPointTy() && !DstTy->isVectorTy())
+      continue;
+
+    llvm::Type *SrcTy = nullptr;
+    bool all_ok = true;
+    bool any_one_use_bc = false;
+    std::vector<llvm::BitCastInst *> incoming_bcs;
+
+    for (unsigned i = 0; i < PN->getNumIncomingValues(); ++i) {
+      llvm::Value *InV = PN->getIncomingValue(i);
+      if (auto *BC = llvm::dyn_cast<llvm::BitCastInst>(InV)) {
+        llvm::Type *T = BC->getSrcTy();
+        if (!SrcTy) {
+          SrcTy = T;
+        } else if (SrcTy != T) {
+          all_ok = false;
+          break;
+        }
+        if (BC->hasOneUse())
+          any_one_use_bc = true;
+        incoming_bcs.push_back(BC);
+      } else if (auto *C = llvm::dyn_cast<llvm::Constant>(InV)) {
+        (void)C;
+      } else {
+        all_ok = false;
+        break;
+      }
+    }
+
+    if (!all_ok || !SrcTy || SrcTy == DstTy || incoming_bcs.empty())
+      continue;
+    if (DL.getTypeSizeInBits(SrcTy) != DL.getTypeSizeInBits(DstTy))
+      continue;
+    if (!SrcTy->isFirstClassType() || SrcTy->isPointerTy() || DstTy->isPointerTy())
+      continue;
+
+    /* Check if all users of PN are BitCastInst back to SrcTy, or at least one
+     * incoming BitCastInst is single-use. */
+    bool all_users_reverse_bc = !PN->use_empty();
+    for (llvm::User *U : PN->users()) {
+      auto *UBC = llvm::dyn_cast<llvm::BitCastInst>(U);
+      if (!UBC || UBC->getDestTy() != SrcTy) {
+        all_users_reverse_bc = false;
+        break;
+      }
+    }
+    if (!any_one_use_bc && !all_users_reverse_bc)
+      continue;
+    if (incoming_bcs.size() == 1 && !all_users_reverse_bc)
+      continue;
+
+    /* Verify all constant incoming values can be bitcast to SrcTy. */
+    std::vector<llvm::Value *> new_incomings;
+    new_incomings.reserve(PN->getNumIncomingValues());
+    for (unsigned i = 0; i < PN->getNumIncomingValues(); ++i) {
+      llvm::Value *InV = PN->getIncomingValue(i);
+      if (auto *BC = llvm::dyn_cast<llvm::BitCastInst>(InV)) {
+        new_incomings.push_back(BC->getOperand(0));
+      } else if (auto *C = llvm::dyn_cast<llvm::Constant>(InV)) {
+        if (!llvm::CastInst::isBitCastable(C->getType(), SrcTy)) {
+          all_ok = false;
+          break;
+        }
+        new_incomings.push_back(llvm::ConstantExpr::getBitCast(C, SrcTy));
+      }
+    }
+    if (!all_ok)
+      continue;
+
+    llvm::IRBuilder<> B(PN);
+    llvm::PHINode *NewPN = B.CreatePHI(SrcTy, PN->getNumIncomingValues());
+    for (unsigned i = 0; i < PN->getNumIncomingValues(); ++i) {
+      NewPN->addIncoming(new_incomings[i], PN->getIncomingBlock(i));
+    }
+
+    /* Replace reverse-bitcast users directly with NewPN; create a single
+     * post-PHI bitcast for any remaining users. */
+    std::unordered_set<llvm::BitCastInst *> rev_bcs;
+    bool has_other_users = false;
+    for (llvm::User *U : PN->users()) {
+      if (auto *UBC = llvm::dyn_cast<llvm::BitCastInst>(U);
+          UBC && UBC->getDestTy() == SrcTy) {
+        rev_bcs.insert(UBC);
+      } else {
+        has_other_users = true;
+      }
+    }
+    for (llvm::BitCastInst *UBC : rev_bcs) {
+      UBC->replaceAllUsesWith(NewPN);
+      UBC->eraseFromParent();
+    }
+    if (has_other_users) {
+      llvm::IRBuilder<> PostB(&*PN->getParent()->getFirstInsertionPt());
+      llvm::Value *CastBack = PostB.CreateBitCast(NewPN, DstTy);
+      PN->replaceAllUsesWith(CastBack);
+    }
+    PN->eraseFromParent();
+    std::unordered_set<llvm::BitCastInst *> unique_in_bcs(
+        incoming_bcs.begin(), incoming_bcs.end());
+    for (llvm::BitCastInst *BC : unique_in_bcs) {
+      if (BC->use_empty())
+        BC->eraseFromParent();
+    }
+    return true;
+  }
+
+  /* Also handle PHI whose ONLY users are BitCastInst to the same TargetTy and
+   * all incoming values except 1 are Constant (e.g. poison/undef): sink/hoist
+   * a single bitcast to the end of that predecessor block. */
+  for (llvm::PHINode *PN : phis) {
+    if (PN->getNumIncomingValues() < 2 || PN->use_empty())
+      continue;
+    llvm::Type *DstTy = PN->getType();
+    if (!DstTy->isIntegerTy() && !DstTy->isFloatingPointTy())
+      continue;
+    llvm::Type *TargetTy = nullptr;
+    bool all_same_bc = true;
+    std::unordered_set<llvm::BitCastInst *> rev_bcs;
+    for (llvm::User *U : PN->users()) {
+      auto *UBC = llvm::dyn_cast<llvm::BitCastInst>(U);
+      if (!UBC) { all_same_bc = false; break; }
+      if (!TargetTy) TargetTy = UBC->getDestTy();
+      else if (TargetTy != UBC->getDestTy()) { all_same_bc = false; break; }
+      rev_bcs.insert(UBC);
+    }
+    if (!all_same_bc || !TargetTy || TargetTy == DstTy ||
+        !llvm::CastInst::isBitCastable(DstTy, TargetTy))
+      continue;
+    int non_const_idx = -1;
+    bool ok = true;
+    for (unsigned i = 0; i < PN->getNumIncomingValues(); ++i) {
+      llvm::Value *InV = PN->getIncomingValue(i);
+      if (llvm::isa<llvm::Constant>(InV))
+        continue;
+      if (non_const_idx != -1) { ok = false; break; }
+      non_const_idx = static_cast<int>(i);
+    }
+    if (!ok || non_const_idx == -1)
+      continue;
+    llvm::BasicBlock *PredBB = PN->getIncomingBlock(non_const_idx);
+    llvm::Value *InVal = PN->getIncomingValue(non_const_idx);
+    llvm::Instruction *Term = PredBB->getTerminator();
+    if (!Term)
+      continue;
+    llvm::IRBuilder<> PredB(Term);
+    llvm::Value *HoistedBC = PredB.CreateBitCast(InVal, TargetTy);
+    llvm::IRBuilder<> PhiB(PN);
+    llvm::PHINode *NewPN = PhiB.CreatePHI(TargetTy, PN->getNumIncomingValues());
+    for (unsigned i = 0; i < PN->getNumIncomingValues(); ++i) {
+      if (static_cast<int>(i) == non_const_idx) {
+        NewPN->addIncoming(HoistedBC, PredBB);
+      } else {
+        auto *C = llvm::cast<llvm::Constant>(PN->getIncomingValue(i));
+        NewPN->addIncoming(llvm::ConstantExpr::getBitCast(C, TargetTy),
+                           PN->getIncomingBlock(i));
+      }
+    }
+    for (llvm::BitCastInst *UBC : rev_bcs) {
+      UBC->replaceAllUsesWith(NewPN);
+      UBC->eraseFromParent();
+    }
+    PN->eraseFromParent();
+    return true;
+  }
+  return changed;
+}
+
+/* Transform 2: InstCombinerImpl::foldOpIntoSelect (0x22bc490) for BinaryOperator
+ * with a single-use SelectInst operand and a Constant operand where one arm of
+ * the SelectInst is also a Constant. Preserves Mali's no-FMF-on-select rule. */
+static bool fold_binop_into_select(llvm::Function &F, const llvm::SimplifyQuery &SQ) {
+  bool changed = false;
+  std::vector<llvm::BinaryOperator *> work;
+  for (auto &BB : F) {
+    for (auto &I : BB) {
+      if (auto *BO = llvm::dyn_cast<llvm::BinaryOperator>(&I))
+        work.push_back(BO);
+    }
+  }
+
+  for (llvm::BinaryOperator *BO : work) {
+    if (BO->use_empty())
+      continue;
+    llvm::Value *Op0 = BO->getOperand(0);
+    llvm::Value *Op1 = BO->getOperand(1);
+    llvm::SelectInst *SI = nullptr;
+    llvm::Constant *OtherC = nullptr;
+    bool sel_is_lhs = true;
+
+    if (auto *S = llvm::dyn_cast<llvm::SelectInst>(Op0)) {
+      if (auto *C = llvm::dyn_cast<llvm::Constant>(Op1)) {
+        SI = S;
+        OtherC = C;
+        sel_is_lhs = true;
+      }
+    } else if (auto *S = llvm::dyn_cast<llvm::SelectInst>(Op1)) {
+      if (auto *C = llvm::dyn_cast<llvm::Constant>(Op0)) {
+        SI = S;
+        OtherC = C;
+        sel_is_lhs = false;
+      }
+    }
+    if (!SI || !SI->hasOneUse() || SI->getParent() != BO->getParent())
+      continue;
+    if (is_int_minmax_select(SI))
+      continue;
+
+    llvm::Value *TV = SI->getTrueValue();
+    llvm::Value *FV = SI->getFalseValue();
+    bool tv_const = llvm::isa<llvm::Constant>(TV);
+    bool fv_const = llvm::isa<llvm::Constant>(FV);
+    if (!tv_const && !fv_const)
+      continue; /* Need at least one constant arm to avoid duplicating ops. */
+
+    if (tv_const && fv_const) {
+      llvm::FastMathFlags FMF =
+          llvm::isa<llvm::FPMathOperator>(BO) ? BO->getFastMathFlags() : llvm::FastMathFlags();
+      llvm::Value *FT = sel_is_lhs ? llvm::simplifyBinOp(BO->getOpcode(), TV, OtherC, FMF, SQ)
+                                   : llvm::simplifyBinOp(BO->getOpcode(), OtherC, TV, FMF, SQ);
+      llvm::Value *FF = sel_is_lhs ? llvm::simplifyBinOp(BO->getOpcode(), FV, OtherC, FMF, SQ)
+                                   : llvm::simplifyBinOp(BO->getOpcode(), OtherC, FV, FMF, SQ);
+      if (FT && FF && llvm::isa<llvm::Constant>(FT) && llvm::isa<llvm::Constant>(FF)) {
+        llvm::SelectInst *NewSel = llvm::SelectInst::Create(SI->getCondition(), FT, FF, "", BO);
+        BO->replaceAllUsesWith(NewSel);
+        BO->eraseFromParent();
+        if (SI->use_empty())
+          SI->eraseFromParent();
+        changed = true;
+      }
+      continue;
+    }
+
+    /* Only fold safe FP/int ops where constant arm simplifies cleanly. */
+    llvm::Value *ConstArm = tv_const ? TV : FV;
+    llvm::Value *FoldedArm =
+        sel_is_lhs
+            ? llvm::simplifyBinOp(BO->getOpcode(), ConstArm, OtherC,
+                                  llvm::isa<llvm::FPMathOperator>(BO)
+                                      ? BO->getFastMathFlags()
+                                      : llvm::FastMathFlags(),
+                                  SQ)
+            : llvm::simplifyBinOp(BO->getOpcode(), OtherC, ConstArm,
+                                  llvm::isa<llvm::FPMathOperator>(BO)
+                                      ? BO->getFastMathFlags()
+                                      : llvm::FastMathFlags(),
+                                  SQ);
+    if (!FoldedArm || !llvm::isa<llvm::Constant>(FoldedArm))
+      continue;
+
+    llvm::Value *VarArm = tv_const ? FV : TV;
+    llvm::IRBuilder<> B(BO);
+    llvm::Instruction *NewOp = llvm::BinaryOperator::Create(
+        BO->getOpcode(), sel_is_lhs ? VarArm : OtherC, sel_is_lhs ? OtherC : VarArm,
+        "", BO);
+    NewOp->copyIRFlags(BO);
+    llvm::Value *NewT = tv_const ? FoldedArm : NewOp;
+    llvm::Value *NewF = tv_const ? NewOp : FoldedArm;
+    /* MaliInstCombiner does NOT propagate FMF onto SelectInst here. */
+    llvm::SelectInst *NewSel = llvm::SelectInst::Create(SI->getCondition(), NewT, NewF, "", BO);
+    BO->replaceAllUsesWith(NewSel);
+    BO->eraseFromParent();
+    if (SI->use_empty())
+      SI->eraseFromParent();
+    changed = true;
+  }
+  return changed;
+}
+
+/* Transform 3: MaliInstCombiner boolean select -> or/and & De Morgan's Law
+ * (0x2277db0, 0x22608a0 freelyInvertAllUsersOf, 0x22a37c0 sinkNotIntoOtherHandOfAndOrOr). */
+static bool fold_bool_select_and_demorgan(llvm::Function &F) {
+  using namespace llvm::PatternMatch;
+  bool changed = false;
+
+  for (auto &BB : F) {
+    for (auto It = BB.begin(); It != BB.end();) {
+      llvm::Instruction &I = *It++;
+
+      /* 3a. select i1 C, i1 true, i1 Y  -> or i1 C, Y
+       *     select i1 C, i1 Y, i1 false -> and i1 C, Y
+       *     select i1 C, i1 Y, i1 true  -> or i1 !C, Y (when C freely invertible)
+       *     select i1 C, i1 false, i1 Y -> and i1 !C, Y (when C freely invertible) */
+      if (auto *SI = llvm::dyn_cast<llvm::SelectInst>(&I)) {
+        if (SI->getType()->isIntegerTy(1)) {
+          llvm::Value *C = SI->getCondition();
+          llvm::Value *TV = SI->getTrueValue();
+          llvm::Value *FV = SI->getFalseValue();
+          llvm::IRBuilder<> B(SI);
+          if (match(TV, m_One())) {
+            llvm::Value *OrV = B.CreateOr(C, FV);
+            SI->replaceAllUsesWith(OrV);
+            SI->eraseFromParent();
+            changed = true;
+            continue;
+          }
+          if (match(FV, m_Zero())) {
+            llvm::Value *AndV = B.CreateAnd(C, TV);
+            SI->replaceAllUsesWith(AndV);
+            SI->eraseFromParent();
+            changed = true;
+            continue;
+          }
+          if (match(FV, m_One()) && can_freely_invert(C)) {
+            llvm::Value *InvC = do_freely_invert(C);
+            llvm::Value *OrV = B.CreateOr(InvC, TV);
+            SI->replaceAllUsesWith(OrV);
+            SI->eraseFromParent();
+            changed = true;
+            continue;
+          }
+          if (match(TV, m_Zero()) && can_freely_invert(C)) {
+            llvm::Value *InvC = do_freely_invert(C);
+            llvm::Value *AndV = B.CreateAnd(InvC, FV);
+            SI->replaceAllUsesWith(AndV);
+            SI->eraseFromParent();
+            changed = true;
+            continue;
+          }
+        }
+      }
+
+      /* 3b. De Morgan's Law:
+       *     xor (or (xor A, true), B), true  -> and A, !B  (B freely invertible)
+       *     xor (and (xor A, true), B), true -> or  A, !B  (B freely invertible) */
+      llvm::Value *Inner = nullptr;
+      if (match(&I, m_Not(m_Value(Inner))) && I.getType()->isIntegerTy(1) &&
+          Inner->hasOneUse()) {
+        auto *BO = llvm::dyn_cast<llvm::BinaryOperator>(Inner);
+        if (BO && (BO->getOpcode() == llvm::Instruction::Or ||
+                   BO->getOpcode() == llvm::Instruction::And)) {
+          llvm::Value *L = BO->getOperand(0);
+          llvm::Value *R = BO->getOperand(1);
+          llvm::Value *A = nullptr;
+          llvm::Value *B = nullptr;
+          bool a_is_lhs = false;
+          if (match(L, m_Not(m_Value(A))) && can_freely_invert(R)) {
+            B = R;
+            a_is_lhs = true;
+          } else if (match(R, m_Not(m_Value(A))) && can_freely_invert(L)) {
+            B = L;
+            a_is_lhs = false;
+          }
+          if (A && B) {
+            llvm::Value *InvB = do_freely_invert(B);
+            llvm::Value *NewL = a_is_lhs ? A : InvB;
+            llvm::Value *NewR = a_is_lhs ? InvB : A;
+            llvm::IRBuilder<> Builder(&I);
+            llvm::Value *NewV =
+                (BO->getOpcode() == llvm::Instruction::Or)
+                    ? Builder.CreateAnd(NewL, NewR)
+                    : Builder.CreateOr(NewL, NewR);
+            I.replaceAllUsesWith(NewV);
+            I.eraseFromParent();
+            changed = true;
+            continue;
+          }
+        }
+      }
+
+      /* 3c. De Morgan on single-use `or/and (xor A, true), B` feeding a SelectInst
+       *     or BranchInst condition (`freelyInvertAllUsersOf` 0x22608a0). */
+      if (auto *BO = llvm::dyn_cast<llvm::BinaryOperator>(&I);
+          BO && (BO->getOpcode() == llvm::Instruction::Or ||
+                 BO->getOpcode() == llvm::Instruction::And) &&
+          BO->getType()->isIntegerTy(1) && BO->hasOneUse()) {
+        llvm::User *OnlyU = *BO->user_begin();
+        auto *UseSel = llvm::dyn_cast<llvm::SelectInst>(OnlyU);
+        auto *UseBr = llvm::dyn_cast<llvm::BranchInst>(OnlyU);
+        bool is_sel_cond = (UseSel && UseSel->getCondition() == BO);
+        bool is_br_cond = (UseBr && UseBr->isConditional() && UseBr->getCondition() == BO);
+        if (is_sel_cond || is_br_cond) {
+          llvm::Value *L = BO->getOperand(0);
+          llvm::Value *R = BO->getOperand(1);
+          llvm::Value *A = nullptr;
+          llvm::Value *B = nullptr;
+          if (match(L, m_Not(m_Value(A))) && can_freely_invert(R)) {
+            B = R;
+          } else if (match(R, m_Not(m_Value(A))) && can_freely_invert(L)) {
+            B = L;
+          }
+          if (A && B) {
+            llvm::Value *InvB = do_freely_invert(B);
+            llvm::IRBuilder<> Builder(BO);
+            llvm::Value *NewV =
+                (BO->getOpcode() == llvm::Instruction::Or)
+                    ? Builder.CreateAnd(A, InvB)
+                    : Builder.CreateOr(A, InvB);
+            BO->replaceAllUsesWith(NewV);
+            if (is_sel_cond) {
+              UseSel->swapValues();
+            } else if (is_br_cond) {
+              UseBr->swapSuccessors();
+            }
+            BO->eraseFromParent();
+            changed = true;
+            continue;
+          }
+        }
+      }
+    }
+  }
+  return changed;
+}
+
+/* Transform 4: Safe llvm::simplifyInstruction + dead-instruction sweep. */
+static bool simplify_and_sweep_dead(llvm::Function &F, const llvm::SimplifyQuery &SQ) {
+  bool changed = false;
+  for (auto &BB : F) {
+    for (auto It = BB.begin(); It != BB.end();) {
+      llvm::Instruction &I = *It++;
+      if (llvm::isa<llvm::PHINode>(&I))
+        continue;
+      if (I.use_empty() && !I.mayHaveSideEffects() && !I.isTerminator()) {
+        I.eraseFromParent();
+        changed = true;
+        continue;
+      }
+      /* Only apply strictly safe identity simplifications that never alter
+       * Mali's custom canonicalization (bitcast(bitcast), xor(xor), select x,x). */
+      if (llvm::isa<llvm::BitCastInst>(&I) || llvm::isa<llvm::SelectInst>(&I) ||
+          (I.getOpcode() == llvm::Instruction::Xor && I.getType()->isIntegerTy(1))) {
+        if (llvm::Value *V = llvm::simplifyInstruction(&I, SQ)) {
+          I.replaceAllUsesWith(V);
+          I.eraseFromParent();
+          changed = true;
+        }
+      }
+    }
+  }
+  return changed;
+}
+
+/* Transform 5 (Cluster A): Replace `select i1 C, TV, FV` with `TV` (or `FV`)
+ * whenever every transitive same-BB pure use chain terminates exclusively in
+ * the matching arm of `select i1 C, ...` instructions (foldSelectValueEquivalence). */
+static bool fold_select_under_same_cond(llvm::Function &F) {
+  bool changed = false;
+  for (auto &BB : F) {
+    for (auto It = BB.begin(); It != BB.end();) {
+      auto *SI = llvm::dyn_cast<llvm::SelectInst>(&*It++);
+      if (!SI || !SI->hasOneUse())
+        continue;
+      if (!llvm::isa<llvm::Constant>(SI->getTrueValue()) &&
+          !llvm::isa<llvm::Constant>(SI->getFalseValue()))
+        continue;
+      llvm::Value *Cond = SI->getCondition();
+
+      bool saw_true = false;
+      bool saw_false = false;
+      bool ok = true;
+      std::vector<llvm::Value *> queue;
+      std::unordered_set<llvm::Value *> visited;
+      queue.push_back(SI);
+      visited.insert(SI);
+
+      for (size_t qi = 0; qi < queue.size() && ok; ++qi) {
+        if (visited.size() > 32) {
+          ok = false;
+          break;
+        }
+        llvm::Value *Cur = queue[qi];
+        if (Cur->use_empty()) {
+          ok = false;
+          break;
+        }
+        for (llvm::Use &U : Cur->uses()) {
+          auto *Usr = llvm::dyn_cast<llvm::Instruction>(U.getUser());
+          if (!Usr || Usr->getParent() != &BB) {
+            ok = false;
+            break;
+          }
+          if (auto *LeafSel = llvm::dyn_cast<llvm::SelectInst>(Usr)) {
+            if (LeafSel->getCondition() == Cond && U.getOperandNo() != 0) {
+              if (U.getOperandNo() == 1)
+                saw_true = true;
+              else if (U.getOperandNo() == 2)
+                saw_false = true;
+              continue;
+            }
+          }
+          /* First hop from SI must be a SelectInst or BinaryOperator with a Constant
+           * operand (so foldOpIntoSelect fires before foldSelectValueEquivalence);
+           * subsequent hops may traverse any pure arithmetic/cast/select. */
+          if (Cur == SI) {
+            auto *BO = llvm::dyn_cast<llvm::BinaryOperator>(Usr);
+            if (!BO || (!llvm::isa<llvm::Constant>(BO->getOperand(0)) &&
+                        !llvm::isa<llvm::Constant>(BO->getOperand(1)))) {
+              ok = false;
+              break;
+            }
+          }
+          if (Usr->mayHaveSideEffects() || Usr->isTerminator() ||
+              llvm::isa<llvm::PHINode>(Usr) || llvm::isa<llvm::CallBase>(Usr)) {
+            ok = false;
+            break;
+          }
+          if (visited.insert(Usr).second) {
+            queue.push_back(Usr);
+          }
+        }
+      }
+
+      if (ok && (saw_true != saw_false)) {
+        llvm::Value *Repl = saw_true ? SI->getTrueValue() : SI->getFalseValue();
+        SI->replaceAllUsesWith(Repl);
+        SI->eraseFromParent();
+        changed = true;
+      }
+    }
+  }
+  return changed;
+}
+
+/* Transform 6 (Cluster D): SimplifyAssociativeOrCommutative for `or`:
+ * `or (or X, ConstC), Y` (where inner `or` is single-use and `Y` is non-const)
+ * -> `or (or X, Y), ConstC`. */
+static bool reassociate_const_or(llvm::Function &F) {
+  bool changed = false;
+  for (auto &BB : F) {
+    for (auto It = BB.begin(); It != BB.end();) {
+      auto *BO = llvm::dyn_cast<llvm::BinaryOperator>(&*It++);
+      if (!BO || BO->getOpcode() != llvm::Instruction::Or)
+        continue;
+      llvm::Value *Op0 = BO->getOperand(0);
+      llvm::Value *Op1 = BO->getOperand(1);
+      if (llvm::isa<llvm::Constant>(Op0) || llvm::isa<llvm::Constant>(Op1))
+        continue;
+
+      llvm::BinaryOperator *Inner = nullptr;
+      llvm::Value *Other = nullptr;
+      if (auto *B0 = llvm::dyn_cast<llvm::BinaryOperator>(Op0);
+          B0 && B0->getOpcode() == llvm::Instruction::Or && B0->hasOneUse() &&
+          B0->getParent() == &BB && llvm::isa<llvm::ConstantInt>(B0->getOperand(1))) {
+        Inner = B0;
+        Other = Op1;
+      } else if (auto *B1 = llvm::dyn_cast<llvm::BinaryOperator>(Op1);
+                 B1 && B1->getOpcode() == llvm::Instruction::Or && B1->hasOneUse() &&
+                 B1->getParent() == &BB && llvm::isa<llvm::ConstantInt>(B1->getOperand(1))) {
+        Inner = B1;
+        Other = Op0;
+      }
+      if (!Inner || llvm::isa<llvm::SelectInst>(Other))
+        continue;
+
+      llvm::Value *X = Inner->getOperand(0);
+      llvm::Value *C = Inner->getOperand(1);
+      llvm::IRBuilder<> B(BO);
+      llvm::Value *NewInner = B.CreateOr(X, Other);
+      llvm::Value *NewOuter = B.CreateOr(NewInner, C);
+      BO->replaceAllUsesWith(NewOuter);
+      BO->eraseFromParent();
+      changed = true;
+    }
+  }
+  return changed;
+}
+
+/* Transform 7 (Cluster G): Floating-point fneg/fmul/fcmp canonicalizations:
+ *  - `fneg ConstantFP C` -> `-C`
+ *  - `fmul [fmf] X, -1.0` -> `fneg [fmf] X`
+ *  - `fcmp [fmf] Pred (fneg X), ConstantFP C` (1-use fneg) -> `fcmp [fmf] swap(Pred) X, -C`
+ *  - `fneg (fadd [fmf] (fneg A), B)` (1-use fadd) -> `fsub [fmf] A, B` */
+static bool fold_fneg_fmul_fcmp(llvm::Function &F) {
+  bool changed = false;
+  for (auto &BB : F) {
+    for (auto It = BB.begin(); It != BB.end();) {
+      llvm::Instruction &I = *It++;
+
+      if (auto *UO = llvm::dyn_cast<llvm::UnaryOperator>(&I);
+          UO && UO->getOpcode() == llvm::Instruction::FNeg) {
+        if (auto *CFP = llvm::dyn_cast<llvm::ConstantFP>(UO->getOperand(0))) {
+          llvm::Constant *NegC = llvm::ConstantExpr::getFNeg(CFP);
+          UO->replaceAllUsesWith(NegC);
+          UO->eraseFromParent();
+          changed = true;
+          continue;
+        }
+        /* fneg (fadd (fneg A), B) -> fsub A, B */
+        if (auto *Add = llvm::dyn_cast<llvm::BinaryOperator>(UO->getOperand(0));
+            Add && Add->getOpcode() == llvm::Instruction::FAdd && Add->hasOneUse()) {
+          llvm::Value *A = nullptr;
+          llvm::Value *B = nullptr;
+          if (auto *NegA = llvm::dyn_cast<llvm::UnaryOperator>(Add->getOperand(0));
+              NegA && NegA->getOpcode() == llvm::Instruction::FNeg) {
+            A = NegA->getOperand(0);
+            B = Add->getOperand(1);
+          } else if (auto *NegB = llvm::dyn_cast<llvm::UnaryOperator>(Add->getOperand(1));
+                     NegB && NegB->getOpcode() == llvm::Instruction::FNeg) {
+            A = NegB->getOperand(0);
+            B = Add->getOperand(0);
+          }
+          if (A && B) {
+            llvm::IRBuilder<> Builder(UO);
+            Builder.setFastMathFlags(UO->getFastMathFlags());
+            llvm::Value *Sub = Builder.CreateFSub(A, B);
+            UO->replaceAllUsesWith(Sub);
+            UO->eraseFromParent();
+            changed = true;
+            continue;
+          }
+        }
+      }
+
+      /* fmul X, -1.0 -> fneg X; fmul (fneg X), ConstFP C (1-use fneg) -> fmul X, -C */
+      if (auto *BO = llvm::dyn_cast<llvm::BinaryOperator>(&I);
+          BO && BO->getOpcode() == llvm::Instruction::FMul) {
+        if (auto *CFP = llvm::dyn_cast<llvm::ConstantFP>(BO->getOperand(1))) {
+          if (CFP->isExactlyValue(-1.0)) {
+            llvm::IRBuilder<> Builder(BO);
+            Builder.setFastMathFlags(BO->getFastMathFlags());
+            llvm::Value *Neg = Builder.CreateFNeg(BO->getOperand(0));
+            BO->replaceAllUsesWith(Neg);
+            BO->eraseFromParent();
+            changed = true;
+            continue;
+          }
+          if (auto *Neg = llvm::dyn_cast<llvm::UnaryOperator>(BO->getOperand(0));
+              Neg && Neg->getOpcode() == llvm::Instruction::FNeg && Neg->hasOneUse()) {
+            llvm::IRBuilder<> Builder(BO);
+            Builder.setFastMathFlags(BO->getFastMathFlags());
+            llvm::Constant *NegC = llvm::ConstantExpr::getFNeg(CFP);
+            llvm::Value *NewMul = Builder.CreateFMul(Neg->getOperand(0), NegC);
+            BO->replaceAllUsesWith(NewMul);
+            BO->eraseFromParent();
+            changed = true;
+            continue;
+          }
+        }
+      }
+
+      /* fcmp Pred (fneg X), ConstC -> fcmp swap(Pred) X, -ConstC */
+      if (auto *FC = llvm::dyn_cast<llvm::FCmpInst>(&I)) {
+        if (auto *Neg = llvm::dyn_cast<llvm::UnaryOperator>(FC->getOperand(0));
+            Neg && Neg->getOpcode() == llvm::Instruction::FNeg && Neg->hasOneUse()) {
+          if (auto *CFP = llvm::dyn_cast<llvm::ConstantFP>(FC->getOperand(1))) {
+            llvm::IRBuilder<> Builder(FC);
+            Builder.setFastMathFlags(FC->getFastMathFlags());
+            llvm::Constant *NegC = llvm::ConstantExpr::getFNeg(CFP);
+            llvm::Value *NewFC =
+                Builder.CreateFCmp(FC->getSwappedPredicate(), Neg->getOperand(0), NegC);
+            FC->replaceAllUsesWith(NewFC);
+            FC->eraseFromParent();
+            changed = true;
+            continue;
+          }
+        }
+      }
+    }
+  }
+  return changed;
+}
+
+/* Transform 8: InstCombinerImpl::foldSelectOpOp (0x227d910) for BitCastInst.
+ * Folds `select i1 C, (bitcast SrcTy A to DstTy), (bitcast SrcTy B to DstTy)`
+ * when at least one bitcast arm is single-use and all users of the select are
+ * reverse bitcasts back to SrcTy. */
+static bool fold_select_bitcast_op_op(llvm::Function &F) {
+  bool changed = false;
+  for (auto &BB : F) {
+    for (auto It = BB.begin(); It != BB.end();) {
+      auto *SI = llvm::dyn_cast<llvm::SelectInst>(&*It++);
+      if (!SI || SI->use_empty())
+        continue;
+      auto *BC1 = llvm::dyn_cast<llvm::BitCastInst>(SI->getTrueValue());
+      auto *BC2 = llvm::dyn_cast<llvm::BitCastInst>(SI->getFalseValue());
+      if (!BC1 || !BC2 || BC1->getSrcTy() != BC2->getSrcTy())
+        continue;
+      if (!BC1->hasOneUse() && !BC2->hasOneUse())
+        continue;
+      llvm::Type *SrcTy = BC1->getSrcTy();
+      bool all_rev = true;
+      std::unordered_set<llvm::BitCastInst *> rev_bcs;
+      for (llvm::User *U : SI->users()) {
+        auto *UBC = llvm::dyn_cast<llvm::BitCastInst>(U);
+        if (!UBC || UBC->getDestTy() != SrcTy) {
+          all_rev = false;
+          break;
+        }
+        rev_bcs.insert(UBC);
+      }
+      if (!all_rev || rev_bcs.empty())
+        continue;
+      llvm::SelectInst *NewSel = llvm::SelectInst::Create(
+          SI->getCondition(), BC1->getOperand(0), BC2->getOperand(0), "", SI);
+      for (llvm::BitCastInst *UBC : rev_bcs) {
+        UBC->replaceAllUsesWith(NewSel);
+        UBC->eraseFromParent();
+      }
+      SI->eraseFromParent();
+      return true;
+    }
+  }
+  return changed;
+}
+
+/* Transform 9: InstCombinerImpl::foldOpIntoSelect for FPTruncInst / FPExtInst
+ * when the select is single-use in the same BB and at least one arm is a
+ * ConstantFP (e.g., `fptrunc float (select C, -1.0, %x) to half` ->
+ * `select C, half -1.0, half (fptrunc %x)`). */
+static bool fold_fptrunc_fpext_into_select(llvm::Function &F) {
+  bool changed = false;
+  for (auto &BB : F) {
+    for (auto It = BB.begin(); It != BB.end();) {
+      auto *CI = llvm::dyn_cast<llvm::CastInst>(&*It++);
+      if (!CI)
+        continue;
+      bool is_trunc = llvm::isa<llvm::FPTruncInst>(CI);
+      bool is_ext = llvm::isa<llvm::FPExtInst>(CI);
+      if (!is_trunc && !is_ext)
+        continue;
+      auto *SI = llvm::dyn_cast<llvm::SelectInst>(CI->getOperand(0));
+      if (!SI || !SI->hasOneUse() || SI->getParent() != &BB)
+        continue;
+      llvm::Value *TV = SI->getTrueValue();
+      llvm::Value *FV = SI->getFalseValue();
+      auto *CT = llvm::dyn_cast<llvm::ConstantFP>(TV);
+      auto *CF = llvm::dyn_cast<llvm::ConstantFP>(FV);
+      /* Require exactly one constant arm for FPExt (so 2-const half selects
+       * stay as `select half; fpext` matching MaliIC), or >=1 for FPTrunc. */
+      if (is_ext && (!CT == !CF))
+        continue;
+      if (is_trunc && !CT && !CF)
+        continue;
+      llvm::Type *DstTy = CI->getDestTy();
+      llvm::IRBuilder<> B(CI);
+      llvm::Value *NewT =
+          CT ? llvm::ConstantExpr::getCast(CI->getOpcode(), CT, DstTy)
+             : B.CreateCast(CI->getOpcode(), TV, DstTy);
+      llvm::Value *NewF =
+          CF ? llvm::ConstantExpr::getCast(CI->getOpcode(), CF, DstTy)
+             : B.CreateCast(CI->getOpcode(), FV, DstTy);
+      llvm::SelectInst *NewSel =
+          llvm::SelectInst::Create(SI->getCondition(), NewT, NewF, "", CI);
+      CI->replaceAllUsesWith(NewSel);
+      CI->eraseFromParent();
+      if (SI->use_empty())
+        SI->eraseFromParent();
+      return true;
+    }
+  }
+  return changed;
+}
+
+/* Helper: recursively check whether `V` is guaranteed non-negative (>= 0.0 or NaN),
+ * matching LLVM 15 `cannotBeOrderedLessThanZero` (ValueTracking.cpp). */
+static bool cannot_be_ordered_lt_zero(const llvm::Value *V, unsigned depth = 0) {
+  if (!V || depth > 6)
+    return false;
+  if (auto *CFP = llvm::dyn_cast<llvm::ConstantFP>(V)) {
+    return !CFP->isNegative() || CFP->isZero();
+  }
+  if (auto *II = llvm::dyn_cast<llvm::IntrinsicInst>(V)) {
+    switch (II->getIntrinsicID()) {
+    case llvm::Intrinsic::fabs:
+      return true;
+    case llvm::Intrinsic::maxnum:
+      return cannot_be_ordered_lt_zero(II->getArgOperand(0), depth + 1) ||
+             cannot_be_ordered_lt_zero(II->getArgOperand(1), depth + 1);
+    case llvm::Intrinsic::minnum:
+      return cannot_be_ordered_lt_zero(II->getArgOperand(0), depth + 1) &&
+             cannot_be_ordered_lt_zero(II->getArgOperand(1), depth + 1);
+    default:
+      return false;
+    }
+  }
+  if (auto *SI = llvm::dyn_cast<llvm::SelectInst>(V)) {
+    return cannot_be_ordered_lt_zero(SI->getTrueValue(), depth + 1) &&
+           cannot_be_ordered_lt_zero(SI->getFalseValue(), depth + 1);
+  }
+  if (auto *BC = llvm::dyn_cast<llvm::BitCastInst>(V)) {
+    if (auto *InnerSel = llvm::dyn_cast<llvm::SelectInst>(BC->getOperand(0))) {
+      auto *B1 = llvm::dyn_cast<llvm::BitCastInst>(InnerSel->getTrueValue());
+      auto *B2 = llvm::dyn_cast<llvm::BitCastInst>(InnerSel->getFalseValue());
+      if (B1 && B2 && B1->getSrcTy() == BC->getDestTy() && B2->getSrcTy() == BC->getDestTy()) {
+        return cannot_be_ordered_lt_zero(B1->getOperand(0), depth + 1) &&
+               cannot_be_ordered_lt_zero(B2->getOperand(0), depth + 1);
+      }
+    }
+  }
+  return false;
+}
+
+static bool is_bitcast_or_bitcast_select(const llvm::Value *V, llvm::Type *SrcTy, unsigned depth = 0) {
+  if (!V || depth > 3)
+    return false;
+  if (auto *BC = llvm::dyn_cast<llvm::BitCastInst>(V))
+    return BC->getSrcTy() == SrcTy;
+  if (auto *SI = llvm::dyn_cast<llvm::SelectInst>(V))
+    return is_bitcast_or_bitcast_select(SI->getTrueValue(), SrcTy, depth + 1) &&
+           is_bitcast_or_bitcast_select(SI->getFalseValue(), SrcTy, depth + 1);
+  return false;
+}
+
+/* Pre-pass (`PYLLVM_NEWPM_MALI_IC_PRE`): LLVM 15 `getComplexity` canonicalization
+ * on `fmul` before `bitcast(select)` folds away: BitCastInst (complexity 2) on
+ * LHS vs CallInst/BinaryOperator/SelectInst/PHINode/ExtractElementInst (3) on RHS. */
+static bool run_mali_ic_pre(llvm::Function &F) {
+  bool changed = false;
+  for (auto &BB : F) {
+    for (auto &I : BB) {
+      auto *BO = llvm::dyn_cast<llvm::BinaryOperator>(&I);
+      if (!BO || BO->getOpcode() != llvm::Instruction::FMul)
+        continue;
+      llvm::Value *L = BO->getOperand(0);
+      llvm::Value *R = BO->getOperand(1);
+      auto *LBC = llvm::dyn_cast<llvm::BitCastInst>(L);
+      if (!LBC)
+        continue;
+      auto *LSel = llvm::dyn_cast<llvm::SelectInst>(LBC->getOperand(0));
+      if (!LSel)
+        continue;
+      llvm::Type *DestTy = LBC->getDestTy();
+      if (is_bitcast_or_bitcast_select(LSel->getTrueValue(), DestTy) &&
+          is_bitcast_or_bitcast_select(LSel->getFalseValue(), DestTy))
+        continue;
+      if (llvm::isa<llvm::CallInst>(R)) {
+        BO->swapOperands();
+        changed = true;
+      }
+    }
+  }
+  /* InstCombinerImpl::foldSelectOpOp (0x227d910) for multi-use BitCast selects:
+   * Fold `select i1 C, (bitcast SrcTy A to DstTy), (bitcast SrcTy B to DstTy)`
+   * -> `bitcast SrcTy (select i1 C, A, B) to DstTy` at the select's position
+   * whenever at least one bitcast arm has a single use. */
+  for (auto &BB : F) {
+    for (auto It = BB.begin(); It != BB.end();) {
+      auto *SI = llvm::dyn_cast<llvm::SelectInst>(&*It++);
+      if (!SI || SI->use_empty() || SI->hasOneUse())
+        continue;
+      auto *BC1 = llvm::dyn_cast<llvm::BitCastInst>(SI->getTrueValue());
+      auto *BC2 = llvm::dyn_cast<llvm::BitCastInst>(SI->getFalseValue());
+      if (!BC1 || !BC2 || BC1->getSrcTy() != BC2->getSrcTy())
+        continue;
+      if (!BC1->hasOneUse() && !BC2->hasOneUse())
+        continue;
+      llvm::Value *A = BC1->getOperand(0);
+      llvm::Value *B = BC2->getOperand(0);
+      if (auto *SA = llvm::dyn_cast<llvm::SelectInst>(A); SA && SA->getCondition() == SI->getCondition())
+        continue;
+      if (auto *SB = llvm::dyn_cast<llvm::SelectInst>(B); SB && SB->getCondition() == SI->getCondition())
+        continue;
+      std::unordered_set<llvm::BitCastInst *> rev_bcs;
+      bool has_other = false;
+      bool has_phi = false;
+      for (llvm::User *U : SI->users()) {
+        if (auto *UBC = llvm::dyn_cast<llvm::BitCastInst>(U);
+            UBC && UBC->getDestTy() == BC1->getSrcTy()) {
+          rev_bcs.insert(UBC);
+        } else {
+          if (llvm::isa<llvm::PHINode>(U)) has_phi = true;
+          if (auto *USel = llvm::dyn_cast<llvm::SelectInst>(U);
+              USel && USel->getCondition() == SI->getCondition()) {
+            llvm::Value *OtherArm =
+                (USel->getTrueValue() == SI) ? USel->getFalseValue() : USel->getTrueValue();
+            if (auto *OBC = llvm::dyn_cast<llvm::BitCastInst>(OtherArm);
+                OBC && OBC->getSrcTy() == BC1->getSrcTy()) {
+              for (llvm::User *UU : USel->users()) {
+                if (llvm::isa<llvm::PHINode>(UU)) {
+                  has_phi = true;
+                  break;
+                }
+              }
+            }
+          }
+          has_other = true;
+        }
+      }
+      if (rev_bcs.empty() || has_phi)
+        continue;
+      llvm::SelectInst *NewSel = llvm::SelectInst::Create(SI->getCondition(), A, B, "", SI);
+      for (llvm::BitCastInst *UBC : rev_bcs) {
+        if (&*It == UBC) ++It;
+        UBC->replaceAllUsesWith(NewSel);
+        UBC->eraseFromParent();
+      }
+      if (has_other) {
+        llvm::Instruction *InsertPt = SI;
+        if (SI->hasOneUse()) {
+          if (auto *OnlyU = llvm::dyn_cast<llvm::Instruction>(*SI->user_begin());
+              OnlyU && OnlyU->getParent() == SI->getParent() && !llvm::isa<llvm::PHINode>(OnlyU)) {
+            InsertPt = OnlyU;
+          }
+        }
+        llvm::IRBuilder<> Builder(InsertPt);
+        llvm::Value *CastBack = Builder.CreateBitCast(NewSel, SI->getType());
+        SI->replaceAllUsesWith(CastBack);
+      }
+      SI->eraseFromParent();
+      if (BC1->use_empty()) {
+        if (&*It == BC1) ++It;
+        BC1->eraseFromParent();
+      }
+      if (BC2 != BC1 && BC2->use_empty()) {
+        if (&*It == BC2) ++It;
+        BC2->eraseFromParent();
+      }
+      changed = true;
+    }
+  }
+  /* Simplify `fcmp olt X, 0.0 -> false` when `cannot_be_ordered_lt_zero(X)`
+   * (LLVM 15 InstructionSimplify, before foldOrOfFCmps can collapse to `one`). */
+  for (auto &BB : F) {
+    for (auto It = BB.begin(); It != BB.end();) {
+      auto *FC = llvm::dyn_cast<llvm::FCmpInst>(&*It++);
+      if (!FC || FC->getPredicate() != llvm::CmpInst::FCMP_OLT)
+        continue;
+      auto *CFP = llvm::dyn_cast<llvm::ConstantFP>(FC->getOperand(1));
+      if (!CFP || !CFP->isZero())
+        continue;
+      if (cannot_be_ordered_lt_zero(FC->getOperand(0))) {
+        FC->replaceAllUsesWith(llvm::ConstantInt::getFalse(F.getContext()));
+        FC->eraseFromParent();
+        changed = true;
+      }
+    }
+  }
+  return changed;
+}
+
+/* Preserve the input IR's exact `; preds =` order per basic block index when
+ * the block count is unchanged (LLVM's Value use-list reverses/reorders preds). */
+static std::string restore_input_preds_order(const std::string &orig_fn,
+                                             const std::string &new_fn) {
+  auto parse_blocks = [](const std::string &s) {
+    std::vector<std::pair<std::string, std::vector<std::string>>> blks;
+    std::istringstream iss(s);
+    std::string line;
+    blks.push_back({"%0", {}});
+    while (std::getline(iss, line)) {
+      if (!line.empty() && std::isdigit(static_cast<unsigned char>(line[0]))) {
+        size_t col = line.find(':');
+        if (col != std::string::npos) {
+          std::string lbl = "%" + line.substr(0, col);
+          std::vector<std::string> preds;
+          size_t pp = line.find("; preds = ");
+          if (pp != std::string::npos) {
+            std::string rest = line.substr(pp + 10);
+            size_t st = 0;
+            while (st < rest.size()) {
+              size_t cm = rest.find(", ", st);
+              if (cm == std::string::npos) { preds.push_back(rest.substr(st)); break; }
+              preds.push_back(rest.substr(st, cm - st));
+              st = cm + 2;
+            }
+          }
+          blks.push_back({lbl, std::move(preds)});
+        }
+      }
+    }
+    return blks;
+  };
+  auto ob = parse_blocks(orig_fn);
+  auto nb = parse_blocks(new_fn);
+  if (ob.size() != nb.size())
+    return new_fn;
+  std::unordered_map<std::string, std::string> old_to_new;
+  for (size_t i = 0; i < ob.size(); ++i)
+    old_to_new[ob[i].first] = nb[i].first;
+
+  std::istringstream iss(new_fn);
+  std::ostringstream oss;
+  std::string line;
+  bool first = true;
+  size_t bi = 1;
+  while (std::getline(iss, line)) {
+    if (!first) oss << '\n';
+    first = false;
+    if (!line.empty() && std::isdigit(static_cast<unsigned char>(line[0]))) {
+      size_t pp = line.find("; preds = ");
+      if (pp != std::string::npos && bi < ob.size() && !ob[bi].second.empty()) {
+        std::vector<std::string> mapped;
+        bool ok = true;
+        for (const auto &op : ob[bi].second) {
+          auto it = old_to_new.find(op);
+          if (it == old_to_new.end()) { ok = false; break; }
+          mapped.push_back(it->second);
+        }
+        if (ok && mapped.size() == nb[bi].second.size()) {
+          oss << line.substr(0, pp + 10);
+          for (size_t k = 0; k < mapped.size(); ++k) {
+            if (k) oss << ", ";
+            oss << mapped[k];
+          }
+          ++bi;
+          continue;
+        }
+      }
+      ++bi;
+    }
+    oss << line;
+  }
+  return oss.str();
+}
+
+static bool run_mali_ic_native(llvm::Function &F, llvm::DominatorTree &DT) {
+  const llvm::DataLayout &DL = F.getParent()->getDataLayout();
+  llvm::SimplifyQuery SQ(DL, /*TLI=*/nullptr, &DT);
+  bool any_changed = false;
+  for (int iter = 0; iter < 6; ++iter) {
+    bool c = false;
+    c |= fold_phi_arg_bitcast(F, DL);
+    c |= fold_select_bitcast_op_op(F);
+    c |= fold_select_under_same_cond(F);
+    c |= fold_binop_into_select(F, SQ);
+    c |= fold_fptrunc_fpext_into_select(F);
+    c |= reassociate_const_or(F);
+    c |= fold_fneg_fmul_fcmp(F);
+    c |= fold_bool_select_and_demorgan(F);
+    c |= simplify_and_sweep_dead(F, SQ);
+    if (!c)
+      break;
+    any_changed = true;
+  }
+  return any_changed;
+}
+
+} /* anonymous namespace */
+
+extern "C" int pyllvm_run_newpm_pass(const char *ir_text,
+                                     uint32_t pass_id,
+                                     char **out_ir_text,
+                                     uint32_t *out_changed,
+                                     char **err_out) {
+  if (!ir_text || !out_ir_text) {
+    set_err(err_out, "pyllvm_run_newpm_pass: null ir_text or out_ir_text");
+    return PYLLVM_ERR_INVALID_INPUT;
+  }
+  *out_ir_text = nullptr;
+  if (out_changed)
+    *out_changed = 0;
+
+  std::string orig_ir(ir_text);
+  FuncSpan orig_span = find_function_span(orig_ir);
+  if (!orig_span.found) {
+    set_err(err_out, "pyllvm_run_newpm_pass: no `define ... { ... }` function found");
+    return PYLLVM_ERR_INVALID_INPUT;
+  }
+
+  std::string orig_fn = orig_ir.substr(orig_span.start, orig_span.end - orig_span.start);
+  std::string fn_nnan = rewrite_malinnan_to_nnan(orig_fn);
+  std::set<int> md_ids;
+  std::string wrapped = build_parseable_module(fn_nnan, md_ids);
+
+  llvm::LLVMContext ctx;
+  llvm::SMDiagnostic sm_err;
+  auto M = llvm::parseAssemblyString(wrapped, sm_err, ctx);
+  if (!M) {
+    std::string err_str;
+    llvm::raw_string_ostream eos(err_str);
+    sm_err.print("pyllvm_newpm", eos);
+    set_err(err_out, "parseAssemblyString failed: " + err_str);
+    return PYLLVM_ERR_INVALID_INPUT;
+  }
+
+  /* Match libGLES_mali.so: discard value names AFTER parsing textual IR. */
+  ctx.setDiscardValueNames(true);
+
+  bool changed = false;
+
+  if (pass_id == PYLLVM_NEWPM_ROUNDTRIP) {
+    changed = false;
+  } else if (pass_id == PYLLVM_NEWPM_MALI_IC_PRE) {
+    for (auto &F : *M) {
+      if (F.isDeclaration())
+        continue;
+      if (run_mali_ic_pre(F))
+        changed = true;
+    }
+  } else if (pass_id == PYLLVM_NEWPM_MALI_IC) {
+    for (auto &F : *M) {
+      if (F.isDeclaration())
+        continue;
+      llvm::DominatorTree DT(F);
+      if (run_mali_ic_native(F, DT))
+        changed = true;
+    }
+  } else {
+    llvm::PassBuilder PB;
+    llvm::LoopAnalysisManager LAM;
+    llvm::FunctionAnalysisManager FAM;
+    llvm::CGSCCAnalysisManager CGAM;
+    llvm::ModuleAnalysisManager MAM;
+    PB.registerModuleAnalyses(MAM);
+    PB.registerCGSCCAnalyses(CGAM);
+    PB.registerFunctionAnalyses(FAM);
+    PB.registerLoopAnalyses(LAM);
+    PB.crossRegisterProxies(LAM, FAM, CGAM, MAM);
+
+    llvm::FunctionPassManager FPM;
+    switch (pass_id) {
+      case PYLLVM_NEWPM_DCE:
+        FPM.addPass(llvm::DCEPass());
+        break;
+      case PYLLVM_NEWPM_ADCE:
+        FPM.addPass(llvm::ADCEPass());
+        break;
+      case PYLLVM_NEWPM_EARLY_CSE:
+        FPM.addPass(llvm::EarlyCSEPass());
+        break;
+      case PYLLVM_NEWPM_GVN:
+        FPM.addPass(llvm::GVNPass());
+        break;
+      case PYLLVM_NEWPM_SIMPLIFY_CFG:
+        FPM.addPass(llvm::SimplifyCFGPass());
+        break;
+      case PYLLVM_NEWPM_INST_COMBINE:
+        FPM.addPass(llvm::InstCombinePass());
+        break;
+      case PYLLVM_NEWPM_DSE:
+        FPM.addPass(llvm::DSEPass());
+        break;
+      case PYLLVM_NEWPM_SROA:
+        FPM.addPass(llvm::SROAPass());
+        break;
+      case PYLLVM_NEWPM_JUMP_THREADING:
+        FPM.addPass(llvm::JumpThreadingPass());
+        break;
+      case PYLLVM_NEWPM_INDVAR_SIMPLIFY:
+        FPM.addPass(llvm::createFunctionToLoopPassAdaptor(llvm::IndVarSimplifyPass()));
+        break;
+      case PYLLVM_NEWPM_LICM:
+        FPM.addPass(llvm::createFunctionToLoopPassAdaptor(
+            llvm::LICMPass(llvm::LICMOptions())));
+        break;
+      default:
+        set_err(err_out, "pyllvm_run_newpm_pass: unknown pass_id " +
+                             std::to_string(pass_id));
+        return PYLLVM_ERR_INVALID_INPUT;
+    }
+
+    for (auto &F : *M) {
+      if (F.isDeclaration())
+        continue;
+      auto PA = FPM.run(F, FAM);
+      if (!PA.areAllPreserved())
+        changed = true;
+    }
+  }
+
+  std::string printed_mod;
+  llvm::raw_string_ostream os(printed_mod);
+  M->print(os, nullptr);
+  os.flush();
+
+  std::string new_fn = extract_and_remap_function(printed_mod);
+  new_fn = restore_input_preds_order(orig_fn, new_fn);
+  if (new_fn != orig_fn)
+    changed = true;
+
+  std::string result_ir;
+  result_ir.reserve(orig_ir.size() + new_fn.size());
+  result_ir.append(orig_ir, 0, orig_span.start);
+  result_ir.append(new_fn);
+  result_ir.append(orig_ir, orig_span.end, std::string::npos);
+
+  *out_ir_text = dup_cstr(result_ir);
+  if (out_changed)
+    *out_changed = changed ? 1u : 0u;
+  return PYLLVM_OK;
+}

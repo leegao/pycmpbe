@@ -346,6 +346,33 @@ int pyllvm_run_pipeline_35_to_46_with_snapshots(const PyLLVMFunction *fn,
                                                 PyLLVMMIRResult *out,
                                                 char **err_out);
 
+/* LLVM 15 New Pass Manager (IR-level) passes backed by libLLVM-15.so. */
+typedef enum PyLLVMNewPMPass {
+  PYLLVM_NEWPM_ROUNDTRIP       = 0,  /* lossless IR parse + print */
+  PYLLVM_NEWPM_MALI_IC         = 1,  /* Mali::MaliIC native C++ engine */
+  PYLLVM_NEWPM_MALI_IC_PRE     = 13, /* Mali::MaliIC pre-pass complexity canonicalizer */
+  PYLLVM_NEWPM_DCE             = 2,  /* llvm::DCEPass */
+  PYLLVM_NEWPM_ADCE            = 3,  /* llvm::ADCEPass */
+  PYLLVM_NEWPM_EARLY_CSE       = 4,  /* llvm::EarlyCSEPass */
+  PYLLVM_NEWPM_GVN             = 5,  /* llvm::GVNPass */
+  PYLLVM_NEWPM_SIMPLIFY_CFG    = 6,  /* llvm::SimplifyCFGPass */
+  PYLLVM_NEWPM_INST_COMBINE    = 7,  /* stock llvm::InstCombinePass */
+  PYLLVM_NEWPM_DSE             = 8,  /* llvm::DSEPass */
+  PYLLVM_NEWPM_SROA            = 9,  /* llvm::SROAPass */
+  PYLLVM_NEWPM_JUMP_THREADING  = 10, /* llvm::JumpThreadingPass */
+  PYLLVM_NEWPM_INDVAR_SIMPLIFY = 11, /* llvm::IndVarSimplifyPass */
+  PYLLVM_NEWPM_LICM            = 12, /* llvm::LICMPass */
+} PyLLVMNewPMPass;
+
+/* Run an LLVM 15 NewPM IR pass on `ir_text` (module or bare function).
+ * On success returns PYLLVM_OK, allocates `*out_ir_text` (free with
+ * `pyllvm_free_string`), and sets `*out_changed` (0 or 1). */
+int pyllvm_run_newpm_pass(const char *ir_text,
+                          uint32_t pass_id,
+                          char **out_ir_text,
+                          uint32_t *out_changed,
+                          char **err_out);
+
 void pyllvm_free_sched_result(PyLLVMSchedResult *res);
 void pyllvm_free_live_result(PyLLVMLiveInfoResult *res);
 void pyllvm_free_mir_result(PyLLVMMIRResult *res);

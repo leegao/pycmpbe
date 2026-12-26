@@ -50,6 +50,21 @@ PYLLVM_PASS_VALHALL_EXPAND_VIEWPORT_TRANSFORM = 33
 PYLLVM_PASS_VALHALL_FIXED_WAITS = 34
 PYLLVM_PASS_VALHALL_STATIC_INSTR_COUNT = 35
 
+PYLLVM_NEWPM_ROUNDTRIP = 0
+PYLLVM_NEWPM_MALI_IC = 1
+PYLLVM_NEWPM_MALI_IC_PRE = 13
+PYLLVM_NEWPM_DCE = 2
+PYLLVM_NEWPM_ADCE = 3
+PYLLVM_NEWPM_EARLY_CSE = 4
+PYLLVM_NEWPM_GVN = 5
+PYLLVM_NEWPM_SIMPLIFY_CFG = 6
+PYLLVM_NEWPM_INST_COMBINE = 7
+PYLLVM_NEWPM_DSE = 8
+PYLLVM_NEWPM_SROA = 9
+PYLLVM_NEWPM_JUMP_THREADING = 10
+PYLLVM_NEWPM_INDVAR_SIMPLIFY = 11
+PYLLVM_NEWPM_LICM = 12
+
 _REPO_ROOT = Path(__file__).resolve().parents[2]
 _CMAKE_SO_PATH = _REPO_ROOT / "build" / "libpyllvm15.so"
 _LEGACY_CPP_SO_PATH = Path(__file__).resolve().parent / "cpp" / "libpyllvm15.so"
@@ -486,6 +501,15 @@ def load_lib(so_path: Optional[Path] = None) -> ctypes.CDLL:
         ctypes.POINTER(ctypes.c_void_p),
     ]
     lib.pyllvm_run_pipeline_35_to_46_with_snapshots.restype = ctypes.c_int
+
+    lib.pyllvm_run_newpm_pass.argtypes = [
+        ctypes.c_char_p,
+        ctypes.c_uint32,
+        ctypes.POINTER(ctypes.c_void_p),
+        ctypes.POINTER(ctypes.c_uint32),
+        ctypes.POINTER(ctypes.c_void_p),
+    ]
+    lib.pyllvm_run_newpm_pass.restype = ctypes.c_int
 
     lib.pyllvm_free_sched_result.argtypes = [ctypes.POINTER(C_PyLLVMSchedResult)]
     lib.pyllvm_free_sched_result.restype = None
