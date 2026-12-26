@@ -857,13 +857,13 @@ def _compute_sink_release_positions(
             mbc = re.match(r"^\s*bitcast\s+\S+\s+(%[a-zA-Z0-9_.]+)\s+to\s+\S+$", rhs)
             if mbc:
                 orig_bc_src[def_r] = (cur_b, mbc.group(1))
-        for tok in _REG_RE.findall(rhs):
+        for tok in set(_REG_RE.findall(rhs)):
             orig_total_uses[tok] = orig_total_uses.get(tok, 0) + 1
             if orig_blk.get(tok) == cur_b:
                 orig_uses_in_blk.setdefault(tok, []).append((b_li, def_r))
         b_li += 1
 
-    # Map surviving defs -> their current RHS tokens, and count current uses
+    # Map surviving defs -> their current RHS tokens, and count distinct current user instructions
     cur_def_rhs_toks: dict[str, set[str]] = {}
     cur_total_uses: dict[str, int] = {}
     for l in cur_lines:
@@ -873,9 +873,9 @@ def _compute_sink_release_positions(
         md = re.match(r"^(%[a-zA-Z0-9_.]+)\s*=(.+)$", s)
         def_r = md.group(1) if md else None
         rhs = md.group(2) if md else s
-        toks = _REG_RE.findall(rhs)
+        toks = set(_REG_RE.findall(rhs))
         if def_r:
-            cur_def_rhs_toks[def_r] = set(toks)
+            cur_def_rhs_toks[def_r] = toks
         for tok in toks:
             cur_total_uses[tok] = cur_total_uses.get(tok, 0) + 1
 
@@ -1119,9 +1119,10 @@ def _sink_single_bb_uses(
                         range(len(body)),
                         key=lambda li: (
                             _eff_pos_of(
-                                m.group(1) if (m := re.match(r"^(%[a-zA-Z0-9_.]+)\s*=", body[li].strip())) else "",
+                                (r := m.group(1) if (m := re.match(r"^(%[a-zA-Z0-9_.]+)\s*=", body[li].strip())) else ""),
                                 li,
                             ),
+                            1 if r in _release_pos else 0,
                             li,
                         ),
                     )
@@ -6412,6 +6413,11 @@ def _run_mali_ic_once(ir_text: str, allow_bc_commute: bool = True, after_pilot: 
                         _emitted_at_sel = True
                     elif _same_blk_abs:
                         new_work[_abs_li] = f"  {_abs_dst} = and i32 {_bx}, 1"
+                    elif not _emitted_at_sel:
+                        new_work[_i1c] = f"  {_sdst} = and i32 {_bx}, 1"
+                        new_work = _replace_ssa(new_work, _abs_dst, _sdst)
+                        new_work[_abs_li] = ""
+                        _emitted_at_sel = True
                     else:
                         new_work = _replace_ssa(new_work, _abs_dst, _and_reg)
                         new_work[_abs_li] = ""
@@ -7133,11 +7139,13 @@ def _run_mali_ic_once(ir_text: str, allow_bc_commute: bool = True, after_pilot: 
             new_work[_ie4] = f"  {_mm16.group(1)} = mul nuw i32 {_mm16.group(2)}, {_mm16.group(3)}"
             changed = True
 
-    # (h1f) InstCombinerImpl::visitFSub on fsub C, select(cond, fneg X, X) -> fadd (select fmf cond, X, fneg X), C
-    _uses_h1f = _count_uses(new_work)
+    # (h1f) InstCombinerImpl::visitFNeg on fneg(select(cond, fneg X, X)) -> select(cond, X, fneg X)
+    # Only fires on iter 0 when the fneg directly consumed the select (not on later iters after
+    # fadd+fneg->fsub ran while a multi-use bitcast still wrapped the select).
+    _uses_h1f = _count_uses(new_work) if is_first_iter else {}
     _fneg_h1f: dict[str, tuple[int, str, str]] = {}  # dst -> (idx, fmf, src)
     _sel_f_h1f: dict[str, tuple[int, str, str, str, str]] = {}  # dst -> (idx, cond, fty, tv, fv)
-    for _i1f, _l1f in enumerate(new_work):
+    for _i1f, _l1f in (enumerate(new_work) if is_first_iter else ()):
         _s1f = _l1f.strip()
         _mn1f = re.match(r"^(%[a-zA-Z0-9_.]+)\s*=\s*fneg((?:\s+(?:nsz|contract|malinnan|nnan|ninf|arcp|afn|reassoc|fast))*)\s+(float|half)\s+(%[a-zA-Z0-9_.]+)$", _s1f)
         if _mn1f:

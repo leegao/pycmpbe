@@ -1802,8 +1802,73 @@ static bool fold_fneg_of_fmul_native(llvm::Function &F) {
   return changed;
 }
 
+/* Mirror MaliInstCombiner's logical-or + not + select lowering:
+ * When `%s = select i1 %a, i1 true, i1 %b` (non-poison %b, >=2 uses) feeds
+ * `%n = xor i1 %s, true` whose sole user is `select i1 %n, %tv, %fv`,
+ * MaliIC lowers `%s` to `or i1 %a, %b` and separately inverts `%n` into a
+ * fresh `or i1 %a, %b` while swapping the outer select arms (without CSE, so
+ * nested same-condition select simplification does not fire). */
+static bool fold_logical_or_not_select(llvm::Function &F) {
+  using namespace llvm::PatternMatch;
+  bool changed = false;
+  for (auto &BB : F) {
+    for (auto It = BB.begin(); It != BB.end();) {
+      auto *SI = llvm::dyn_cast<llvm::SelectInst>(&*It++);
+      if (!SI || !SI->getType()->isIntegerTy(1) || SI->use_empty() || SI->hasOneUse())
+        continue;
+      if (!match(SI->getTrueValue(), m_One()))
+        continue;
+      llvm::Value *A = SI->getCondition();
+      llvm::Value *B = SI->getFalseValue();
+      auto *FC = llvm::dyn_cast<llvm::FCmpInst>(B);
+      if (!FC || FC->hasNoInfs())
+        continue;
+      llvm::Instruction *NotUser = nullptr;
+      llvm::SelectInst *OuterSel = nullptr;
+      for (llvm::User *U : SI->users()) {
+        auto *UI = llvm::dyn_cast<llvm::Instruction>(U);
+        llvm::Value *Inner = nullptr;
+        if (UI && match(UI, m_Not(m_Value(Inner))) && Inner == SI && UI->hasOneUse()) {
+          if (auto *OS = llvm::dyn_cast<llvm::SelectInst>(*UI->user_begin());
+              OS && OS->getCondition() == UI) {
+            NotUser = UI;
+            OuterSel = OS;
+            break;
+          }
+        }
+      }
+      if (!NotUser || !OuterSel)
+        continue;
+      if (auto *IC = llvm::dyn_cast<llvm::ICmpInst>(A);
+          IC && IC->getPredicate() == llvm::ICmpInst::ICMP_UGT &&
+          match(IC->getOperand(1), m_Zero()) && IC->hasOneUse()) {
+        IC->setPredicate(llvm::ICmpInst::ICMP_NE);
+      }
+      llvm::IRBuilder<> B1(SI);
+      llvm::Value *Or1 = B1.CreateOr(A, B);
+      llvm::IRBuilder<> B2(NotUser);
+      llvm::Value *Or2 = B2.CreateOr(A, B);
+      OuterSel->setCondition(Or2);
+      llvm::Value *OldT = OuterSel->getTrueValue();
+      llvm::Value *OldF = OuterSel->getFalseValue();
+      OuterSel->setTrueValue(OldF);
+      OuterSel->setFalseValue(OldT);
+      SI->replaceAllUsesWith(Or1);
+      if (NotUser->use_empty()) {
+        if (It != BB.end() && &*It == NotUser)
+          ++It;
+        NotUser->eraseFromParent();
+      }
+      SI->eraseFromParent();
+      changed = true;
+    }
+  }
+  return changed;
+}
+
 static bool run_mali_ic_pre(llvm::Function &F) {
-  bool changed = fold_select_arm_binop_equivalence(F);
+  bool changed = fold_logical_or_not_select(F);
+  changed |= fold_select_arm_binop_equivalence(F);
   changed |= simplify_complementary_selects(F);
   changed |= fold_multiuse_pow2_sext_abs(F);
   if (fold_fneg_of_fmul_native(F))
@@ -1822,6 +1887,32 @@ static bool run_mali_ic_pre(llvm::Function &F) {
       auto *LBC = llvm::dyn_cast<llvm::BitCastInst>(L);
       if (!LBC)
         continue;
+      if (auto *LPhi = llvm::dyn_cast<llvm::PHINode>(LBC->getOperand(0))) {
+        /* When foldOpIntoPhi cannot promote LPhi on the first visit because an
+         * incoming arm is not yet a Constant or reverse BitCast, LBC remains a
+         * BitCastInst (complexity 2) when FMul is visited, so LLVM 15 commutes
+         * it past a SelectInst RHS (complexity 3). */
+        llvm::Type *DestTy = LBC->getDestTy();
+        bool all_easy = true;
+        for (unsigned i = 0, e = LPhi->getNumIncomingValues(); i != e; ++i) {
+          llvm::Value *V = LPhi->getIncomingValue(i);
+          if (llvm::isa<llvm::Constant>(V))
+            continue;
+          if (is_bitcast_or_bitcast_select(V, DestTy))
+            continue;
+          if (llvm::BasicBlock *Pred = LPhi->getIncomingBlock(i);
+              Pred && Pred->getTerminator() &&
+              Pred->getTerminator()->getNumSuccessors() == 1)
+            continue;
+          all_easy = false;
+          break;
+        }
+        if (!all_easy && llvm::isa<llvm::SelectInst>(R)) {
+          BO->swapOperands();
+          changed = true;
+        }
+        continue;
+      }
       auto *LSel = llvm::dyn_cast<llvm::SelectInst>(LBC->getOperand(0));
       if (!LSel)
         continue;
