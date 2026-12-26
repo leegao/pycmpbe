@@ -193,7 +193,9 @@ def _sweep_newly_dead(lines: list[str], initially_live: set[str]) -> list[str]:
                 if not is_dead and rhs.startswith("load ") and not rhs.startswith("load volatile ") and not rhs.startswith("load atomic "):
                     is_dead = True
                 if not is_dead and rhs.startswith("call ") and (
-                    "@llvm.bifrost.ld.uniform." in rhs or "@llvm.bifrost.get.buffer.of(" in rhs
+                    "@llvm.bifrost.ld.uniform." in rhs
+                    or "@llvm.bifrost.get.buffer.of(" in rhs
+                    or "@llvm.bifrost.ld.var.sys." in rhs
                 ):
                     is_dead = True
                 if is_dead:
@@ -4117,7 +4119,7 @@ def _run_mali_ic_once(ir_text: str, allow_bc_commute: bool = True, after_pilot: 
         if _msh0:
             _sel_i32_2h[_msh0.group(1)] = (_i2h, _msh0.group(2), _msh0.group(3).strip(), _msh0.group(4).strip())
             continue
-        _mshf = re.match(r"^(%[a-zA-Z0-9_.]+)\s*=\s*select\s+i1\s+(%[a-zA-Z0-9_.]+),\s*float\s+([^,]+),\s*float\s+(.+)$", _l2h.strip())
+        _mshf = re.match(r"^(%[a-zA-Z0-9_.]+)\s*=\s*select(?:\s+(?:nsz|contract|malinnan|nnan|ninf|arcp|afn|reassoc|fast))*\s+i1\s+(%[a-zA-Z0-9_.]+),\s*float\s+([^,]+),\s*float\s+(.+)$", _l2h.strip())
         if _mshf:
             _sel_f32_2h[_mshf.group(1)] = (_i2h, _mshf.group(2), _mshf.group(3).strip(), _mshf.group(4).strip())
     _2h_changed = False
@@ -4355,6 +4357,7 @@ def _run_mali_ic_once(ir_text: str, allow_bc_commute: bool = True, after_pilot: 
                 if _eff_use_b == 1:
                     new_work[_ib] = new_work[_ib].rsplit("\n", 1)[0] if "\n" in new_work[_ib] else ""
                 _fsel = f"%_fsel_{_i2h}"
+                _sel_i32_2h.pop(_sd, None)
                 _f2i_sel_2h[_sd] = _fsel
                 _bc_f2i_2h[_sd] = (_i2h, _fsel)
                 _sel_f32_2h[_fsel] = (_i2h, _sc, _fa, _fb)
@@ -4811,6 +4814,9 @@ def _run_mali_ic_once(ir_text: str, allow_bc_commute: bool = True, after_pilot: 
     _sel_any_re = re.compile(
         r"^(%[a-zA-Z0-9_.]+)\s*=\s*select\s+i1\s+(%[a-zA-Z0-9_.]+|true|false),\s*(\S+)\s+([^,]+),\s*(\S+)\s+(.+)$"
     )
+    _sel_fmf_const_re = re.compile(
+        r"^(%[a-zA-Z0-9_.]+)\s*=\s*select(?:\s+(?:nsz|contract|malinnan|nnan|ninf|arcp|afn|reassoc|fast))+\s+i1\s+(%[a-zA-Z0-9_.]+),\s*(float|half|double)\s+([^%][^,]*),\s*(float|half|double)\s+([^%].*)$"
+    )
     _fmul_const_re = re.compile(
         r"^(%[a-zA-Z0-9_.]+)\s*=\s*fmul((?:\s+(?:nsz|contract|malinnan|nnan|ninf|arcp|afn|reassoc|fast))*)\s+(float|half|double)\s+([^,]+),\s*(.+)$"
     )
@@ -4963,6 +4969,23 @@ def _run_mali_ic_once(ir_text: str, allow_bc_commute: bool = True, after_pilot: 
             new_work[idx_h] = ""
             changed = True
             continue
+        # 2a0. FoldOpIntoSelect (0x2260d50) via visitZExt:
+        # zext iN (single-use select i1 %c, iN C1, iN C2) to iM -> select i1 %c, iM C1, iM C2
+        _mzsel = re.match(r"^(%[a-zA-Z0-9_.]+)\s*=\s*zext\s+(i\d+)\s+(%[a-zA-Z0-9_.]+)\s+to\s+(i\d+)$", sh)
+        if _mzsel:
+            _zdst, _zsrc_ty, _zsrc, _zdst_ty = _mzsel.groups()
+            if _zsrc in _sel_map and _uses_h.get(_zsrc, 0) == 1:
+                _zsc, _zsty, _zsv1, _zsv2 = _sel_map[_zsrc]
+                if _zsty == _zsrc_ty and re.match(r"^-?\d+$", _zsv1) and re.match(r"^-?\d+$", _zsv2):
+                    _zbits = int(_zsrc_ty[1:])
+                    _zmask = (1 << _zbits) - 1
+                    _zv1 = str(int(_zsv1) & _zmask)
+                    _zv2 = str(int(_zsv2) & _zmask)
+                    new_work[idx_h] = f"  {_zdst} = select i1 {_zsc}, {_zdst_ty} {_zv1}, {_zdst_ty} {_zv2}"
+                    _sel_map[_zdst] = (_zsc, _zdst_ty, _zv1, _zv2)
+                    _sel_blk[_zdst] = _cur_b
+                    changed = True
+                    continue
         # 2a1a. InstCombinerImpl::visitFCmpInst: fcmp (oeq|une|ueq|one) (fabs X), 0.0 -> fcmp pred X, 0.0
         _m_fcmp0 = re.match(
             r"^(%[a-zA-Z0-9_.]+)\s*=\s*fcmp((?:\s+(?:nsz|contract|malinnan|nnan|ninf|arcp|afn|reassoc|fast))*)\s+(oeq|une|ueq|one)\s+(float|half|double)\s+(%[a-zA-Z0-9_.]+),\s*(?:0\.000000e\+00|-0\.000000e\+00|0xH0000|0xH8000)$",
@@ -5088,6 +5111,11 @@ def _run_mali_ic_once(ir_text: str, allow_bc_commute: bool = True, after_pilot: 
                 changed = True
                 continue
 
+        # 2b0. Record FMF-annotated constant-arm FP selects for FoldOpIntoSelect(FMul)
+        _msel_fc = _sel_fmf_const_re.match(sh)
+        if _msel_fc and _msel_fc.group(3) == _msel_fc.group(5):
+            _sel_map[_msel_fc.group(1)] = (_msel_fc.group(2), _msel_fc.group(3), _msel_fc.group(4).strip(), _msel_fc.group(6).strip())
+            _sel_blk[_msel_fc.group(1)] = _cur_b
         # 2b. SimplifySelectInst + dominating branch condition
         msel = _sel_any_re.match(sh)
         if msel:
@@ -5128,13 +5156,15 @@ def _run_mali_ic_once(ir_text: str, allow_bc_commute: bool = True, after_pilot: 
                 nsv1 = _sel_map[nsv1][2]
             if nsv2 in _sel_map and _sel_map[nsv2][0] == sc and _sel_map[nsv2][1] == st2:
                 nsv2 = _sel_map[nsv2][3]
+            _sel_fmf_m = re.match(r"^%[a-zA-Z0-9_.]+\s*=\s*select((?:\s+(?:nsz|contract|malinnan|nnan|ninf|arcp|afn|reassoc|fast))*)\s+i1\s+", sh)
+            _sel_fmf = _sel_fmf_m.group(1) if _sel_fmf_m else ""
             if nsv1 != sv1 or nsv2 != sv2:
                 if nsv1 == nsv2:
                     new_work = _replace_ssa(new_work, sdst, nsv1)
                     new_work[idx_h] = ""
                     changed = True
                     continue
-                new_work[idx_h] = f"  {sdst} = select i1 {sc}, {st1} {nsv1}, {st2} {nsv2}"
+                new_work[idx_h] = f"  {sdst} = select{_sel_fmf} i1 {sc}, {st1} {nsv1}, {st2} {nsv2}"
                 sv1, sv2 = nsv1, nsv2
                 changed = True
             _sel_map[sdst] = (sc, st1, sv1, sv2)
@@ -5248,11 +5278,42 @@ def _run_mali_ic_once(ir_text: str, allow_bc_commute: bool = True, after_pilot: 
                         _sel_blk[fdst] = _cur_b
                         changed = True
                         continue
-            if "nsz" in ffmf:
-                # Check LHS is single-use select-zero
-                if fa_s in _sel_map and _uses_h.get(fa_s, 0) == 1 and (not fb_s.startswith("%") or ("malinnan" in ffmf and _sel_blk.get(fa_s) == _cur_b and not (_uses_h.get(fdst, 0) == 1 and fdst in _bitcast_srcs_h))):
-                    sc, sty, sv1, sv2 = _sel_map[fa_s]
-                    if sty == fty:
+            def _eval_f32_mul_lit(a_tok: str, b_tok: str) -> Optional[str]:
+                if a_tok == one_lit:
+                    return b_tok
+                if b_tok == one_lit:
+                    return a_tok
+                if "nsz" in ffmf and (a_tok == zero_lit or b_tok == zero_lit):
+                    return zero_lit
+                if a_tok.startswith("%") or b_tok.startswith("%") or fty != "float":
+                    return None
+                ia = _f32_const_to_i32_str(a_tok)
+                ib = _f32_const_to_i32_str(b_tok)
+                if ia is None or ib is None:
+                    return None
+                fa_v = _struct.unpack("<f", _struct.pack("<i", int(ia)))[0]
+                fb_v = _struct.unpack("<f", _struct.pack("<i", int(ib)))[0]
+                prod = _struct.unpack("<f", _struct.pack("<f", fa_v * fb_v))[0]
+                if prod != prod:
+                    return None
+                pi = _struct.unpack("<i", _struct.pack("<f", prod))[0]
+                return _i32_const_to_f32_str(str(pi))
+
+            # FoldOpIntoSelect (0x2260d50) via foldBinOpIntoSelectOrPhi (0x2262400):
+            # Requires the non-select operand to be a Constant (isa<Constant>(RHS) at 0x2262410).
+            if fa_s in _sel_map and _uses_h.get(fa_s, 0) == 1 and not fb_s.startswith("%"):
+                sc, sty, sv1, sv2 = _sel_map[fa_s]
+                if sty == fty:
+                    if not sv1.startswith("%") and not sv2.startswith("%"):
+                        r1 = _eval_f32_mul_lit(sv1, fb_s)
+                        r2 = _eval_f32_mul_lit(sv2, fb_s)
+                        if r1 is not None and r2 is not None:
+                            new_work[idx_h] = f"  {fdst} = select i1 {sc}, {fty} {r1}, {fty} {r2}"
+                            _sel_map[fdst] = (sc, fty, r1, r2)
+                            _sel_blk[fdst] = _cur_b
+                            changed = True
+                            continue
+                    if "nsz" in ffmf:
                         if sv2 == zero_lit and sv1.startswith("%"):
                             mreg = f"%_bsel_{idx_h}"
                             _extra_before.setdefault(idx_h, []).append(
@@ -5273,10 +5334,19 @@ def _run_mali_ic_once(ir_text: str, allow_bc_commute: bool = True, after_pilot: 
                             _sel_blk[fdst] = _cur_b
                             changed = True
                             continue
-                # Check RHS is single-use select-zero
-                if fb_s in _sel_map and _uses_h.get(fb_s, 0) == 1 and (not fa_s.startswith("%") or ("malinnan" in ffmf and _sel_blk.get(fb_s) == _cur_b and not (_uses_h.get(fdst, 0) == 1 and fdst in _bitcast_srcs_h))):
-                    sc, sty, sv1, sv2 = _sel_map[fb_s]
-                    if sty == fty:
+            if fb_s in _sel_map and _uses_h.get(fb_s, 0) == 1 and not fa_s.startswith("%"):
+                sc, sty, sv1, sv2 = _sel_map[fb_s]
+                if sty == fty:
+                    if not sv1.startswith("%") and not sv2.startswith("%"):
+                        r1 = _eval_f32_mul_lit(fa_s, sv1)
+                        r2 = _eval_f32_mul_lit(fa_s, sv2)
+                        if r1 is not None and r2 is not None:
+                            new_work[idx_h] = f"  {fdst} = select i1 {sc}, {fty} {r1}, {fty} {r2}"
+                            _sel_map[fdst] = (sc, fty, r1, r2)
+                            _sel_blk[fdst] = _cur_b
+                            changed = True
+                            continue
+                    if "nsz" in ffmf:
                         if sv2 == zero_lit and sv1.startswith("%"):
                             mreg = f"%_bsel_{idx_h}"
                             _extra_before.setdefault(idx_h, []).append(
@@ -7346,6 +7416,7 @@ def _run_mali_ic_once(ir_text: str, allow_bc_commute: bool = True, after_pilot: 
         "@llvm.fma.",
         "@llvm.bifrost.get.buffer.of",
         "@llvm.bifrost.get.attribute.index",
+        "@llvm.bifrost.ld.var.sys.",
         "@llvm.bifrost.recip.fast.",
         "@llvm.bifrost.rsqrt.fast.",
         "@llvm.bifrost.sqrt.fast.",
