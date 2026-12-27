@@ -736,9 +736,7 @@ def annotate_lir_from_spirv(mod: LIRModule, spv_mod: object) -> None:
     # bb_id>=4 map in declaration order to SPIR-V OpLabels). Recovers hidden [node+0x90] payloads
     # omitted from text LIR dumps: ICMP/FCMP predicates (for node_cse_equal 0x1d9eaa0) and scalar
     # OpCompositeExtract lane indices (for transform_vector_combine 0x1d71710).
-    if len(mod.functions) == 1:
-        fn0 = mod.functions[0]
-        lir_bbs_sorted = sorted(fn0.blocks, key=lambda blk: blk.bb_id)
+    if mod.functions:
         vec_type_ids = {
             ins.result_id for ins in insns
             if ins.opname == "OpTypeVector" and ins.result_id is not None
@@ -748,18 +746,22 @@ def annotate_lir_from_spirv(mod: LIRModule, spv_mod: object) -> None:
             for ins in insns
             if ins.result_id is not None and ins.operands
         }
-        spv_bbs: list[dict[str, list]] = []
+        spv_fn_bbs_list: list[list[dict[str, list]]] = []
         in_fn_bb = False
+        cur_fn_bbs: Optional[list[dict[str, list]]] = None
         cur_bb: Optional[dict[str, list]] = None
         for ins in insns:
             if ins.opname == "OpFunction":
                 in_fn_bb = True
+                cur_fn_bbs = []
+                spv_fn_bbs_list.append(cur_fn_bbs)
             elif ins.opname == "OpFunctionEnd":
                 in_fn_bb = False
+                cur_fn_bbs = None
                 cur_bb = None
-            elif in_fn_bb and ins.opname == "OpLabel":
+            elif in_fn_bb and cur_fn_bbs is not None and ins.opname == "OpLabel":
                 cur_bb = {"icmps": [], "fcmps": [], "extracts": []}
-                spv_bbs.append(cur_bb)
+                cur_fn_bbs.append(cur_bb)
             elif in_fn_bb and cur_bb is not None:
                 opn = ins.opname
                 if opn in _SPV_ICMP_PRED:
@@ -775,8 +777,27 @@ def annotate_lir_from_spirv(mod: LIRModule, spv_mod: object) -> None:
                     idx_val = ins.operands[3].value
                     if res_type_map.get(comp_id) in vec_type_ids and isinstance(idx_val, int):
                         cur_bb["extracts"].append(idx_val)
-        if len(spv_bbs) == len(lir_bbs_sorted) - 2 and len(lir_bbs_sorted) >= 3:
-            nmap0 = fn0.node_map()
+        # Match each LIRFunction to its corresponding SPIR-V OpFunction by exact BB count
+        # (SPIR-V OpLabels + 2 legalize_cfg wrapper BBs), using declaration order for ties.
+        used_spv_fns: set[int] = set()
+        for fn_cur in sorted(
+            mod.functions,
+            key=lambda f: min((b.bb_id for b in f.blocks), default=0),
+        ):
+            lir_bbs_sorted = sorted(fn_cur.blocks, key=lambda blk: blk.bb_id)
+            if len(lir_bbs_sorted) < 3:
+                continue
+            want_n = len(lir_bbs_sorted) - 2
+            match_idx = next(
+                (idx for idx, sbs in enumerate(spv_fn_bbs_list)
+                 if idx not in used_spv_fns and len(sbs) == want_n),
+                None,
+            )
+            if match_idx is None:
+                continue
+            used_spv_fns.add(match_idx)
+            spv_bbs = spv_fn_bbs_list[match_idx]
+            nmap0 = fn_cur.node_map()
             for sb, lb in zip(spv_bbs, lir_bbs_sorted[2:]):
                 lb_icmps = [n for n in lb.nodes if n.op == "ICMP" and len(n.args) == 2]
                 if sb["icmps"] and len(sb["icmps"]) == len(lb_icmps):

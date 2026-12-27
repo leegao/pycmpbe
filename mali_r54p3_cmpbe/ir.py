@@ -126,15 +126,34 @@ class LIRFunction:
             b.nodes = [n for n in b.nodes if n.uid != uid]
 
     def sweep_st2(self) -> bool:
+        """Sweep removed (st==2) nodes and cascade unused pure/read-only operands (cmpbep_node_free_unused 0x1da7700)."""
         changed = False
+        cond_uids = {b.cond_uid for b in self.blocks if b.cond_uid is not None}
         while True:
             uc = self.use_counts()
-            dead = [n.uid for b in self.blocks for n in b.nodes if n.st == 2 and uc.get(n.uid, 0) == 0]
-            if not dead:
+            dead_nodes = [
+                n for b in self.blocks for n in b.nodes
+                if n.st == 2 and uc.get(n.uid, 0) == 0
+            ]
+            if not dead_nodes:
                 break
-            for uid in dead:
-                self.remove_node(uid)
+            cand_children: set[int] = set()
+            for n in dead_nodes:
+                cand_children.update(n.args)
+                self.remove_node(n.uid)
             changed = True
+            if cand_children:
+                uc2 = self.use_counts()
+                nmap = self.node_map()
+                for cuid in cand_children:
+                    if cuid in cond_uids or uc2.get(cuid, 0) != 0:
+                        continue
+                    rec = nmap.get(cuid)
+                    if rec is None:
+                        continue
+                    cn = rec[1]
+                    if cn.st == 0 and cn.op not in _FREE_UNUSED_KEEP_OPS:
+                        cn.st = 2
         return changed
 
     def compute_dominators(self) -> dict[int, set[int]]:
@@ -215,4 +234,9 @@ PURE_OPS = {
 }
 SIDE_EFFECT_OPS = {"ST_BUF", "ST_TILE", "BLEND", "DISCARD", "ATEST", "CALL", "op_53", "ATOMIC", "BARRIER"}
 DCE_PURE_OPS = PURE_OPS | {"LD_BUF", "EXTRACT_0"}
+_FREE_UNUSED_KEEP_OPS = SIDE_EFFECT_OPS | {
+    "PHI", "UNDEF", "ST_ATTR", "ST_VAR", "ST_IMAGE", "MEMCPY",
+    "op_196", "op_200", "op_201", "op_202", "op_208", "op_209", "op_210",
+    "op_216", "op_217", "op_219", "op_223", "op_236",
+}
 

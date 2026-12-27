@@ -771,7 +771,15 @@ def _cse_function(fn: LIRFunction) -> bool:
                 if (
                     p1.ty == p2.ty
                     and len(p1.args) == len(p2.args)
-                    and all(node_cse_equal(a1, a2, 10) for a1, a2 in zip(p1.args, p2.args))
+                    and all(
+                        node_cse_equal(a1, a2, 10)
+                        or (
+                            (uid_to_node.get(a1) is not None and uid_to_node.get(a2) is not None)
+                            and uid_to_node[a1].op == "UNDEF" and uid_to_node[a2].op == "UNDEF"
+                            and uid_to_node[a1].ty == uid_to_node[a2].ty
+                        )
+                        for a1, a2 in zip(p1.args, p2.args)
+                    )
                 ):
                     _cmpbep_node_replace(fn, p2, p1, uid_to_bb, uid_to_node)
                     changed = True

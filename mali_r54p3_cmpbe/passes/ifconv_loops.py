@@ -115,17 +115,42 @@ def p_loop_unroll(mod: LIRModule, cfg: CompilerConfig) -> bool:
         # to the loop header (e.g. header itself exits the loop), cmpbep_sim_loop_iterations
         # allocates 4 scratch BBs from fn.next_bb_id (preheader, header, latch, exit) before
         # discarding the scratch CFG if unrolling does not trigger.
+        pm = fn.preds_map()
+        by_id = {b.bb_id: b for b in fn.blocks}
+
+        def _postdominates(pdom_bid: int, target_bid: int) -> bool:
+            if pdom_bid == target_bid:
+                return True
+            seen = {pdom_bid}
+            stack = [target_bid]
+            while stack:
+                cur = stack.pop()
+                if cur in seen:
+                    continue
+                seen.add(cur)
+                cbb = by_id.get(cur)
+                if cbb is None or not cbb.succs:
+                    return False
+                for sc in cbb.succs:
+                    if sc not in seen:
+                        stack.append(sc)
+            return True
+
         for lp in inner_loops:
+            if len(pm.get(lp.header, [])) != 2:
+                continue
             body_set = set(lp.blocks)
             has_ce_exit = False
             for bid in lp.blocks:
-                bb = fn.block_by_id(bid)
+                bb = by_id.get(bid)
                 if bb is None or len(bb.succs) != 2:
                     continue
                 in_cnt = sum(1 for sc in bb.succs if sc in body_set)
-                if in_cnt == 1 and (bid == lp.header or lp.header in bb.succs):
+                if in_cnt == 1:
+                    if not _postdominates(bid, lp.header):
+                        has_ce_exit = False
+                        break
                     has_ce_exit = True
-                    break
             if has_ce_exit:
                 fn.next_bb_id += 4
     mod.metadata["loop_unroll_checked"] = True
