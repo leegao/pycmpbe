@@ -936,7 +936,10 @@ def transform_int_to_float_roundtrip(fn: LIRFunction, b: LIRBlock, n: LIRNode, n
     if n.op in ("op_48", "op_49") and len(n.args) == 1:
         want_inner = "op_38" if n.op == "op_48" else "op_39"
         si = nmap.get(n.args[0])
-        if si and si[1].op == want_inner and len(si[1].args) == 1:
+        if (
+            si and si[1].op == want_inner and len(si[1].args) == 1
+            and "f2i_rnd:up" not in si[1].tags and "f2i_rnd:down" not in si[1].tags
+        ):
             inner_r = nmap.get(si[1].args[0])
             if inner_r is not None:
                 in_node = inner_r[1]
@@ -1250,12 +1253,16 @@ def transform_fminmax_and_clamp(fn: LIRFunction, b: LIRBlock, n: LIRNode, nmap: 
                         new_hi = LIRNode(uid=fn.alloc_uid(), op="CONST", ty="f32", imm_text=format_f32_const(new_hi_v))
                         new_lo = LIRNode(uid=fn.alloc_uid(), op="CONST", ty="f32", imm_text=format_f32_const(new_lo_v))
                         pos = b.nodes.index(n)
-                        b.nodes.insert(pos, new_hi)
-                        b.nodes.insert(pos + 1, new_lo)
+                        has_same_bb_user = any(
+                            x.st != 2 and x.op != "PHI" and n.uid in x.args for x in b.nodes
+                        )
+                        pair = [new_hi, new_lo] if has_same_bb_user else [new_lo, new_hi]
+                        b.nodes.insert(pos, pair[0])
+                        b.nodes.insert(pos + 1, pair[1])
                         old_uids = [xn.uid, ilo_r[1].uid, ihi_r[1].uid, lo_n.uid, hi_n.uid]
                         n.args = [xn.args[0], new_lo.uid, new_hi.uid]
                         _remove_if_dead(fn, old_uids)
-                        _sink_before_first_use(b, [new_hi, new_lo, n], n.uid)
+                        _sink_before_first_use(b, [*pair, n], n.uid)
                         return True
     return False
 
@@ -1339,6 +1346,9 @@ def transform_clamped_fround(fn: LIRFunction, b: LIRBlock, n: LIRNode, nmap: dic
     inner_nmap = fn.node_map()
     if not cmpbep_constant_fold_node(fn, b, inner_clamp, inner_nmap):
         transform_fminmax_and_clamp(fn, b, inner_clamp, inner_nmap, cfg)
+    if n in b.nodes:
+        to_move = ([inner_clamp] if inner_clamp in b.nodes else []) + [n]
+        _sink_before_first_use(b, to_move, n.uid)
     return True
 
 
@@ -2042,7 +2052,7 @@ def transform_phi(fn: LIRFunction, b: LIRBlock, n: LIRNode, nmap: dict) -> bool:
             first = nodes[0]
             # All incoming values are identical CONSTs (0x1d7ce64..0x1d7cebc)
             if first.op == "CONST" and all(
-                x.op == "CONST" and x.ty == first.ty and x.imm_text == first.imm_text and x.const_lanes == first.const_lanes
+                are_equivalent_constants(first, x)
                 for x in nodes[1:]
             ):
                 n.op = "CONST"
@@ -2218,6 +2228,10 @@ def p_simplify_nodes_upstream(mod: LIRModule, cfg: CompilerConfig) -> bool:
                             nmap = fn.node_map()
                         elif transform_add_and_sub(fn, b, n, nmap):
                             nmap = fn.node_map()
+                        elif transform_bitwise_or(fn, b, n, nmap):
+                            nmap = fn.node_map()
+                        elif transform_bitwise_xor(fn, b, n, nmap):
+                            nmap = fn.node_map()
                 elif transform_fadd(fn, b, b.nodes.index(n), nmap, cfg):
                     changed = True
                     nmap = fn.node_map()
@@ -2324,18 +2338,19 @@ def p_simplify_nodes_upstream(mod: LIRModule, cfg: CompilerConfig) -> bool:
                             _sink_before_first_use(b, [n], n.uid)
                         changed = True
                         nmap = fn.node_map()
-                elif n.op == "AND" and n.ty == "i32" and len(n.args) == 2:
+                elif n.op == "AND" and n.ty in ("i32", "i16") and len(n.args) == 2:
+                    # Upstream transform_bitwise_and (0x1d73d90..0x1d73dc8):
+                    # half-width mask -> TRUNC + ZEXT (i32 & 0xffff -> i16; i16 & 0xff -> i8).
                     ci = nmap.get(n.args[1])
-                    xi = nmap.get(n.args[0])
                     if (
                         ci and ci[1].op == "CONST"
                         and (
-                            ci[1].imm_text == "65535 (0xffff)"
-                            or (ci[1].imm_text == "255 (0xff)" and not (xi and xi[1].op == "op_39"))
+                            (n.ty == "i32" and ci[1].imm_text == "65535 (0xffff)")
+                            or (n.ty == "i16" and ci[1].imm_text == "255 (0xff)")
                         )
                     ):
                         cn = ci[1]
-                        narrow_ty = "i16" if cn.imm_text == "65535 (0xffff)" else "i8"
+                        narrow_ty = "i16" if n.ty == "i32" else "i8"
                         idx = b.nodes.index(n)
                         tr = LIRNode(uid=fn.alloc_uid(), op="TRUNC", ty=narrow_ty, args=[n.args[0]])
                         n.op = "ZEXT"
@@ -2351,21 +2366,24 @@ def p_simplify_nodes_upstream(mod: LIRModule, cfg: CompilerConfig) -> bool:
                             _sink_before_first_use(b, [n], n.uid)
                         changed = True
                         nmap = fn.node_map()
-                elif n.op == "op_39" and n.ty in ("i8", "i16", "i32") and len(n.args) == 1:
-                    # FPTOUI(FFLOOR(x)) -> FPTOUI(x) when x is proven >= 0 (e.g. op_145(y, >=0))
-                    fl_rec = nmap.get(n.args[0])
-                    if fl_rec and fl_rec[1].op == "op_158" and len(fl_rec[1].args) == 1:
-                        in_rec = nmap.get(fl_rec[1].args[0])
-                        if in_rec and in_rec[1].op == "op_145" and len(in_rec[1].args) == 2:
-                            c_rec = nmap.get(in_rec[1].args[1])
-                            cv = parse_f32_const(c_rec[1].imm_text) if (c_rec and c_rec[1].op == "CONST") else None
-                            if cv is not None and cv >= 0.0:
-                                old_fl = fl_rec[1].uid
-                                n.args = [in_rec[1].uid]
-                                _remove_if_dead(fn, [old_fl])
-                                _sink_before_first_use(b, [n], n.uid)
-                                changed = True
-                                nmap = fn.node_map()
+                elif (
+                    n.op in ("op_38", "op_39")
+                    and len(n.args) == 1
+                    and "f2i_rnd:up" not in n.tags
+                    and "f2i_rnd:down" not in n.tags
+                ):
+                    # cmpbe_optimize_node 0x1d70418..0x1d70504:
+                    # FPTOSI/FPTOUI (rnd==2, RTZ) of FCEIL (op_152) -> rnd=0 (up),
+                    # or FFLOOR (op_158) -> rnd=1 (down).
+                    rnd_rec = nmap.get(n.args[0])
+                    if rnd_rec and rnd_rec[1].op in ("op_152", "op_158") and len(rnd_rec[1].args) == 1:
+                        old_rnd = rnd_rec[1].uid
+                        n.tags.add("f2i_rnd:up" if rnd_rec[1].op == "op_152" else "f2i_rnd:down")
+                        n.args = [rnd_rec[1].args[0]]
+                        _remove_if_dead(fn, [old_rnd])
+                        _sink_before_first_use(b, [n], n.uid)
+                        changed = True
+                        nmap = fn.node_map()
                 elif n.op == "TRUNC" and len(n.args) == 1:
                     si = nmap.get(n.args[0])
                     if si and si[1].op in ("ZEXT", "SEXT") and len(si[1].args) == 1:
@@ -2391,62 +2409,47 @@ def p_simplify_nodes_upstream(mod: LIRModule, cfg: CompilerConfig) -> bool:
                     elif n.ty == "v2f16" and si and si[1].op == "op_66" and si[1].ty == "v2f32" and len(si[1].args) == 2:
                         vc = si[1]
                         e0, e1 = nmap.get(vc.args[0]), nmap.get(vc.args[1])
-                        if (
-                            e0
-                            and e1
-                            and e0[1].op == "EXTRACT_0"
-                            and e1[1].op == "EXTRACT_0"
-                            and len(e0[1].args) == 1
-                            and len(e1[1].args) == 1
-                        ):
-                            a_u, b_u = e0[1].args[0], e1[1].args[0]
-                            a_rec, b_rec = nmap.get(a_u), nmap.get(b_u)
-                            a_len = _vec_len(a_rec[1].ty) if a_rec else 1
-                            b_len = _vec_len(b_rec[1].ty) if b_rec else 1
-                            a_f16_ty = "f16" if a_len == 1 else f"v{a_len}f16"
-                            b_f16_ty = "f16" if b_len == 1 else f"v{b_len}f16"
+                        def _is_f16_push_arg(rec):
+                            if not rec:
+                                return False
+                            nd = rec[1]
+                            if nd.op == "EXTRACT_0" and len(nd.args) == 1:
+                                return True
+                            if nd.op == "op_32" and len(nd.args) == 1 and nmap.get(nd.args[0]) and nmap[nd.args[0]][1].ty == "v2f16":
+                                return True
+                            return False
+                        if _is_f16_push_arg(e0) and _is_f16_push_arg(e1):
                             idx = b.nodes.index(n)
                             inserted: list[LIRNode] = []
-                            # Fold op_40(op_32(x)) -> x inline if applicable
-                            if b_rec and b_rec[1].op == "op_32" and len(b_rec[1].args) == 1 and nmap.get(b_rec[1].args[0]) and nmap[b_rec[1].args[0]][1].ty == b_f16_ty:
-                                b_src_u = b_rec[1].args[0]
-                                b_old_w = b_rec[1].uid
-                                if b_f16_ty == "v2f16" and (e1[1].swizzle is None or all(sv == -1 or sv == li for li, sv in enumerate(e1[1].swizzle))):
-                                    rhs_u = b_src_u
-                                else:
-                                    ex_b = LIRNode(uid=fn.alloc_uid(), op="EXTRACT_0", ty="v2f16", args=[b_src_u], swizzle=list(e1[1].swizzle) if e1[1].swizzle else None)
-                                    inserted.append(ex_b)
-                                    rhs_u = ex_b.uid
-                            else:
-                                b_old_w = None
-                                cv_b = LIRNode(uid=fn.alloc_uid(), op="op_40", ty=b_f16_ty, args=[b_u])
-                                ex_b = LIRNode(uid=fn.alloc_uid(), op="EXTRACT_0", ty="v2f16", args=[cv_b.uid], swizzle=list(e1[1].swizzle) if e1[1].swizzle else None)
-                                inserted.extend((cv_b, ex_b))
-                                rhs_u = ex_b.uid
-                            if a_rec and a_rec[1].op == "op_32" and len(a_rec[1].args) == 1 and nmap.get(a_rec[1].args[0]) and nmap[a_rec[1].args[0]][1].ty == a_f16_ty:
-                                a_src_u = a_rec[1].args[0]
-                                a_old_w = a_rec[1].uid
-                                if a_f16_ty == "v2f16" and (e0[1].swizzle is None or all(sv == -1 or sv == li for li, sv in enumerate(e0[1].swizzle))):
-                                    lhs_u = a_src_u
-                                else:
-                                    ex_a = LIRNode(uid=fn.alloc_uid(), op="EXTRACT_0", ty="v2f16", args=[a_src_u], swizzle=list(e0[1].swizzle) if e0[1].swizzle else None)
-                                    inserted.append(ex_a)
-                                    lhs_u = ex_a.uid
-                            else:
-                                a_old_w = None
-                                cv_a = LIRNode(uid=fn.alloc_uid(), op="op_40", ty=a_f16_ty, args=[a_u])
-                                ex_a = LIRNode(uid=fn.alloc_uid(), op="EXTRACT_0", ty="v2f16", args=[cv_a.uid], swizzle=list(e0[1].swizzle) if e0[1].swizzle else None)
-                                inserted.extend((cv_a, ex_a))
-                                lhs_u = ex_a.uid
+                            dead: list[int] = [vc.uid]
+                            def _lower_push_arg(rec):
+                                nd = rec[1]
+                                if nd.op == "op_32":
+                                    dead.append(nd.uid)
+                                    return nd.args[0]
+                                dead.append(nd.uid)
+                                u = nd.args[0]
+                                u_rec = nmap.get(u)
+                                u_len = _vec_len(u_rec[1].ty) if u_rec else 1
+                                u_f16_ty = "f16" if u_len == 1 else f"v{u_len}f16"
+                                if u_rec and u_rec[1].op == "op_32" and len(u_rec[1].args) == 1 and nmap.get(u_rec[1].args[0]) and nmap[u_rec[1].args[0]][1].ty == u_f16_ty:
+                                    dead.append(u_rec[1].uid)
+                                    src_u = u_rec[1].args[0]
+                                    if u_f16_ty == "v2f16" and (nd.swizzle is None or all(sv == -1 or sv == li for li, sv in enumerate(nd.swizzle))):
+                                        return src_u
+                                    ex = LIRNode(uid=fn.alloc_uid(), op="EXTRACT_0", ty="v2f16", args=[src_u], swizzle=list(nd.swizzle) if nd.swizzle else None)
+                                    inserted.append(ex)
+                                    return ex.uid
+                                cv = LIRNode(uid=fn.alloc_uid(), op="op_40", ty=u_f16_ty, args=[u])
+                                ex = LIRNode(uid=fn.alloc_uid(), op="EXTRACT_0", ty="v2f16", args=[cv.uid], swizzle=list(nd.swizzle) if nd.swizzle else None)
+                                inserted.extend((cv, ex))
+                                return ex.uid
+                            rhs_u = _lower_push_arg(e1)
+                            lhs_u = _lower_push_arg(e0)
                             n.op = "op_66"
                             n.args = [lhs_u, rhs_u]
                             for offset, node in enumerate(inserted):
                                 b.nodes.insert(idx + offset, node)
-                            dead = [vc.uid, e0[1].uid, e1[1].uid]
-                            if b_old_w is not None:
-                                dead.append(b_old_w)
-                            if a_old_w is not None:
-                                dead.append(a_old_w)
                             _remove_if_dead(fn, dead)
                             changed = True
                             nmap = fn.node_map()
@@ -2486,11 +2489,7 @@ def p_simplify_nodes_upstream(mod: LIRModule, cfg: CompilerConfig) -> bool:
                             if next_cdep is not None:
                                 b.nodes.insert(b.nodes.index(next_cdep), n)
                             else:
-                                # Keep trailing 2-succ branch condition at the very end if present
-                                if len(b.succs) == 2 and b.nodes and b.nodes[-1].ty in ("b8", "b16", "b32", "i1"):
-                                    b.nodes.insert(len(b.nodes) - 1, n)
-                                else:
-                                    b.nodes.append(n)
+                                b.nodes.append(n)
                             if src_i[1].op == "op_66" and len(src_i[1].args) == 2:
                                 e0i, e1i = nmap.get(src_i[1].args[0]), nmap.get(src_i[1].args[1])
                                 if (

@@ -795,6 +795,28 @@ def annotate_lir_from_spirv(mod: LIRModule, spv_mod: object) -> None:
                     for nd, lane_idx in zip(lb_exts, sb["extracts"]):
                         if nd.swizzle is None:
                             nd.swizzle = [lane_idx]
+    # Enrich EXTRACT_0.f32(op_32.v2f32(BITCAST.v2f16)) lanes from SPIR-V UnpackHalf2x16 across all functions
+    _unpack_ids: set[int] = set()
+    _unpack_lanes: list[int] = []
+    for _ins in insns:
+        _vals = [o.value for o in _ins.operands]
+        if _ins.opcode == 12 and len(_vals) >= 4 and _vals[3] == 62:
+            _unpack_ids.add(_vals[1])
+        elif _ins.opcode == 81 and len(_vals) == 4 and _vals[2] in _unpack_ids and isinstance(_vals[3], int):
+            _unpack_lanes.append(_vals[3])
+    if _unpack_lanes:
+        _lir_unpack_exts: list[LIRNode] = []
+        for _fn in mod.functions:
+            _nm = _fn.node_map()
+            for _b in sorted(_fn.blocks, key=lambda x: x.bb_id):
+                for _n in _b.nodes:
+                    if _n.op == "EXTRACT_0" and _n.ty == "f32" and len(_n.args) == 1 and _n.swizzle is None:
+                        _s1 = _nm.get(_n.args[0])
+                        if _s1 and _s1[1].op == "op_32" and _s1[1].ty == "v2f32":
+                            _lir_unpack_exts.append(_n)
+        if len(_lir_unpack_exts) == len(_unpack_lanes):
+            for _nd, _li in zip(_lir_unpack_exts, _unpack_lanes):
+                _nd.swizzle = [_li]
 
     if icmp_preds:
         mod.metadata["icmp_preds"] = icmp_preds

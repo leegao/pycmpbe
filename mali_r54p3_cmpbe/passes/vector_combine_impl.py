@@ -19,7 +19,7 @@ _VEC_TY_RE = re.compile(r"^v(\d+)([fib])(\d+)$")
 _SCALAR_TY_RE = re.compile(r"^([fib])(\d+)$")
 _HEX_IMM_RE = re.compile(r"\(0x([0-9a-fA-F]+)\)")
 
-_REMOVABLE_PURE_OPS = PURE_OPS | {"EXTRACT_0", "op_66", "UNDEF", "op_8", "op_15", "op_189", "op_48", "op_49", "op_32", "op_40", "op_33", "op_36", "op_38", "op_39", "op_144", "op_145", "op_147", "op_150", "op_152", "op_158", "op_164", "op_166", "op_169", "op_173", "ICMP", "FCMP", "LD_BUF_BASE", "op_248"}
+_REMOVABLE_PURE_OPS = PURE_OPS | {"EXTRACT_0", "op_66", "UNDEF", "op_8", "op_15", "op_189", "op_48", "op_49", "op_32", "op_40", "op_33", "op_36", "op_38", "op_39", "op_44", "op_47", "op_126", "op_144", "op_145", "op_147", "op_149", "op_150", "op_152", "op_158", "op_164", "op_166", "op_169", "op_173", "ICMP", "FCMP", "LD_BUF_BASE", "op_248"}
 
 
 def _vec_len(ty: str) -> int:
@@ -715,6 +715,19 @@ def transform_vector_combine_upstream(
         fn.replace_all_uses(n.uid, single_uid)
         fn.remove_node(n.uid)
         remove_dead_pure_tree(fn, [u for u in old_args if u != single_uid])
+        if ordered_created:
+            group = [cn for cn in ordered_created if cn in b.nodes]
+            if group:
+                gset = {g.uid for g in group}
+                rest = [x for x in b.nodes if x.uid not in gset]
+                first_use_idx = next(
+                    (idx for idx, x in enumerate(rest) if x.st != 2 and x.op != "PHI" and single_uid in x.args),
+                    None,
+                )
+                if first_use_idx is None:
+                    b.nodes = rest + group
+                else:
+                    b.nodes = rest[:first_use_idx] + group + rest[first_use_idx:]
         return True
 
     n.args = new_children
