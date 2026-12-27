@@ -342,6 +342,14 @@ def _cse_function(fn: LIRFunction) -> bool:
     # Execute Phase 1 hoisting / cloning into entry_bb.
     hoisted_builtins: dict[str, LIRNode] = {}
     hoisted_sym_loads: dict[tuple[str, int, Optional[str]], LIRNode] = {}
+    hoisted_sym_users: dict[int, list[LIRNode]] = {}
+
+    def _record_hoisted_users(orig_uid: int, hoisted_uid: int) -> None:
+        lst = hoisted_sym_users.setdefault(hoisted_uid, [])
+        for blk in fn.blocks:
+            for cand in blk.nodes:
+                if cand.st != 2 and orig_uid in cand.args:
+                    lst.insert(0, cand)
     for n in phase1_nodes:
         if n.op in ("LD_GLOBAL_ID", "op_248", "op_249", "op_250"):
             prev = hoisted_builtins.get(n.op)
@@ -405,6 +413,7 @@ def _cse_function(fn: LIRFunction) -> bool:
                 uid_to_bb[hoisted.uid] = entry_bb
                 uid_to_node[hoisted.uid] = hoisted
                 hoisted_sym_loads[skey] = hoisted
+            _record_hoisted_users(n.uid, hoisted.uid)
             _cmpbep_node_replace(fn, n, hoisted, uid_to_bb, uid_to_node)
             changed = True
         elif n.op == "op_214":
@@ -445,6 +454,7 @@ def _cse_function(fn: LIRFunction) -> bool:
                 uid_to_bb[hoisted.uid] = entry_bb
                 uid_to_node[hoisted.uid] = hoisted
                 hoisted_sym_loads[skey] = hoisted
+            _record_hoisted_users(n.uid, hoisted.uid)
             _cmpbep_node_replace(fn, n, hoisted, uid_to_bb, uid_to_node)
             changed = True
 
@@ -477,7 +487,7 @@ def _cse_function(fn: LIRFunction) -> bool:
             p2 = {t for t in n2.tags if t.startswith(("pred:", "cse_pred:", "deriv:", "swizzle:", "builtin:", "lane:"))}
             if not p1 or not p2 or p1 != p2:
                 return False
-        if n1.op == "PHI":
+        if n1.op in ("PHI", "UNDEF"):
             return False
         if n1.op == "SYMBOL":
             return sym_identity.get(u1, u1) == sym_identity.get(u2, u2)
@@ -600,10 +610,20 @@ def _cse_function(fn: LIRFunction) -> bool:
             if use_counts.get(dom_node.uid, 0) == 0:
                 return True
             dom_set = {d.uid for d in dominated_eq}
-            next_users = [
-                cand for blk in fn.blocks for cand in blk.nodes
-                if cand.st != 2 and (dom_node.uid in cand.args or any(a in dom_set for a in cand.args))
-            ]
+            # Mirror sym.traverse_list_do_cse (0x1d617f0..0x1d618a8): prepend users of
+            # each node in dominated_eq (iterated in `users` order), then prepend users
+            # of `dom_node`.
+            next_users: list[LIRNode] = []
+            for u in users:
+                if u.uid in dom_set:
+                    for blk in reversed(fn.blocks):
+                        for cand in reversed(blk.nodes):
+                            if cand.st != 2 and u.uid in cand.args:
+                                next_users.insert(0, cand)
+            for blk in reversed(fn.blocks):
+                for cand in reversed(blk.nodes):
+                    if cand.st != 2 and dom_node.uid in cand.args:
+                        next_users.insert(0, cand)
             should_replace_here = cse_users_rec(next_users, depth + 1)
             if should_replace_here:
                 use_counts = fn.use_counts()
@@ -615,10 +635,7 @@ def _cse_function(fn: LIRFunction) -> bool:
             return False
 
         for hoisted in hoisted_sym_loads.values():
-            direct_users = [
-                cand for blk in fn.blocks for cand in blk.nodes
-                if cand.st != 2 and hoisted.uid in cand.args
-            ]
+            direct_users = hoisted_sym_users.get(hoisted.uid, [])
             if len(direct_users) >= 2:
                 cse_users_rec(direct_users, 0)
 
@@ -883,6 +900,10 @@ def _op66_lane_sources(
                         owners[lane] = (ai, lane)
             else:
                 if unmasked_idx is not None:
+                    if len(arg_nodes) == out_len and all(
+                        not (a.op == "EXTRACT_0" and a.swizzle is not None) for a in arg_nodes
+                    ):
+                        return [(i, i) for i in range(out_len)]
                     return None
                 unmasked_idx = ai
         if unmasked_idx is not None:
@@ -1095,12 +1116,17 @@ def _dce_simplify_swizzle(
         return src
 
     # 3. Swizzle-of-swizzle (0x1d6e8d0 -> optimize_swizzle_of_swizzle 0x1d6dfc0)
-    if src.op == "EXTRACT_0" and len(src.args) == 1 and src.swizzle is not None:
+    if src.op == "EXTRACT_0" and len(src.args) == 1:
         inner = uid_to_node.get(src.args[0])
         if inner is not None:
             _, inner_len = _elem_ty_and_len(inner.ty)
+            src_swz = src.swizzle if src.swizzle is not None else (
+                list(range(src_len)) if src_len == inner_len else ([0] * src_len if inner_len == 1 else None)
+            )
+            if src_swz is None:
+                return swz_node
             composed = [
-                src.swizzle[l] if (0 <= l < len(src.swizzle) and src.swizzle[l] >= 0) else -1
+                src_swz[l] if (0 <= l < len(src_swz) and src_swz[l] >= 0) else -1
                 for l in swz_node.swizzle
             ]
             if inner.ty == swz_node.ty and composed == list(range(inner_len)):
@@ -1168,6 +1194,7 @@ def p_remove_dead_code(mod: LIRModule, cfg: CompilerConfig) -> bool:
         in_progress: set[int] = set()
 
         def narrow_node(node: LIRNode) -> None:
+            nonlocal changed
             if node.uid in processed or node.uid in in_progress or node.st == 2:
                 return
             in_progress.add(node.uid)
@@ -1211,8 +1238,52 @@ def p_remove_dead_code(mod: LIRModule, cfg: CompilerConfig) -> bool:
                         uid_to_node[widen.uid] = widen
                         live[widen.uid] = mask
                         _cmpbep_node_replace(fn, node, widen, uid_to_bb, uid_to_node)
-                        nonlocal changed
                         changed = True
+                elif len(used_ais) > 1:
+                    new_comb_args: list[int] = []
+                    for ai in used_ais:
+                        src = uid_to_node[node.args[ai]]
+                        src_bb = uid_to_bb[src.uid]
+                        src_elem, _ = _elem_ty_and_len(src.ty)
+                        # Build swizzle of length len(narrow_swz) taking lanes owned by ai
+                        arg_swz = [
+                            owners[l][1] if owners[l][0] == ai else -1
+                            for l in narrow_swz
+                        ]
+                        tmp = LIRNode(
+                            uid=fn.alloc_uid(),
+                            op="EXTRACT_0",
+                            ty=_make_vec_ty(src_elem, len(narrow_swz)),
+                            args=[src.uid],
+                            swizzle=arg_swz,
+                        )
+                        src_bb.nodes.append(tmp)
+                        uid_to_bb[tmp.uid] = src_bb
+                        uid_to_node[tmp.uid] = tmp
+                        res = _dce_simplify_swizzle(fn, tmp, uid_to_bb, uid_to_node)
+                        new_comb_args.append(res.uid)
+                    narrow_comb = LIRNode(
+                        uid=fn.alloc_uid(),
+                        op="op_66",
+                        ty=narrow_ty,
+                        args=new_comb_args,
+                    )
+                    node_bb.nodes.append(narrow_comb)
+                    uid_to_bb[narrow_comb.uid] = node_bb
+                    uid_to_node[narrow_comb.uid] = narrow_comb
+                    widen = LIRNode(
+                        uid=fn.alloc_uid(),
+                        op="EXTRACT_0",
+                        ty=node.ty,
+                        args=[narrow_comb.uid],
+                        swizzle=widen_swz,
+                    )
+                    node_bb.nodes.append(widen)
+                    uid_to_bb[widen.uid] = node_bb
+                    uid_to_node[widen.uid] = widen
+                    live[widen.uid] = mask
+                    _cmpbep_node_replace(fn, node, widen, uid_to_bb, uid_to_node)
+                    changed = True
                 return
 
             # Case 2: PHI narrowing (0x1d844f0..0x1d8458c + 0x1d857f8..0x1d85864)
@@ -1224,12 +1295,15 @@ def p_remove_dead_code(mod: LIRModule, cfg: CompilerConfig) -> bool:
                 )
                 if len(pred_ids) != len(node.args):
                     return
-                # Only narrow when all users are EXTRACT_0 with known swizzles
                 users = [
                     u for blk in fn.blocks for u in blk.nodes
                     if u.st != 2 and node.uid in u.args
                 ]
-                if not users or not all(u.op == "EXTRACT_0" and u.swizzle is not None for u in users):
+                if not users or not all(
+                    (u.op == "EXTRACT_0" and u.swizzle is not None)
+                    or (u.op == "op_66" and _op66_lane_sources(u, uid_to_node) is not None)
+                    for u in users
+                ):
                     return
                 new_phi = LIRNode(uid=fn.alloc_uid(), op="PHI", ty=narrow_ty, args=[])
                 phi_pos = node_bb.nodes.index(node)
@@ -1290,14 +1364,19 @@ def p_remove_dead_code(mod: LIRModule, cfg: CompilerConfig) -> bool:
             )
             if not is_lanewise:
                 return
-            # Skip op_5(LD_VAR, op_85) here; handled by the existing perspective-interp path below
-            # when swizzles on users are not yet populated.
+            # Skip op_5(LD_VAR, op_85) here only when users lack swizzle metadata
+            # (fallback heuristic below handles legacy swizzle-less dumps).
             if node.op == "op_5" and len(node.args) == 2:
                 r1 = uid_to_node.get(node.args[1])
                 if r1 is not None and r1.op == "EXTRACT_0" and len(r1.args) == 1:
                     r1_in = uid_to_node.get(r1.args[0])
                     if r1_in is not None and r1_in.op == "op_85" and r1_in.ty == "f32":
-                        return
+                        op5_users = [
+                            u for blk in fn.blocks for u in blk.nodes
+                            if u.st != 2 and node.uid in u.args
+                        ]
+                        if any(u.op == "EXTRACT_0" and u.swizzle is None for u in op5_users):
+                            return
 
             new_args: list[int] = []
             for arg_uid in list(node.args):
@@ -1381,7 +1460,10 @@ def p_remove_dead_code(mod: LIRModule, cfg: CompilerConfig) -> bool:
                 ]
                 if not users:
                     continue
-                if all(u.op == "EXTRACT_0" and u.ty in ("v2f32", "v3f32", "f32") for u in users):
+                if (
+                    any(u.swizzle is None for u in users)
+                    and all(u.op == "EXTRACT_0" and u.ty in ("v2f32", "v3f32", "f32") for u in users)
+                ):
                     has_v3 = any(u.ty == "v3f32" for u in users)
                     has_v2 = any(u.ty == "v2f32" for u in users)
                     f32_cnt = sum(1 for u in users if u.ty == "f32")
