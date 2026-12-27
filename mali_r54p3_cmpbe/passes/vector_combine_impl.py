@@ -19,7 +19,7 @@ _VEC_TY_RE = re.compile(r"^v(\d+)([fib])(\d+)$")
 _SCALAR_TY_RE = re.compile(r"^([fib])(\d+)$")
 _HEX_IMM_RE = re.compile(r"\(0x([0-9a-fA-F]+)\)")
 
-_REMOVABLE_PURE_OPS = PURE_OPS | {"EXTRACT_0", "op_66", "UNDEF", "op_8", "op_15", "op_189", "op_48", "op_49", "op_32", "op_40", "op_33", "op_36", "op_38", "op_39", "op_44", "op_47", "op_126", "op_144", "op_145", "op_147", "op_149", "op_150", "op_152", "op_158", "op_164", "op_166", "op_169", "op_173", "ICMP", "FCMP", "LD_BUF_BASE", "op_248"}
+_REMOVABLE_PURE_OPS = PURE_OPS | {"EXTRACT_0", "op_66", "UNDEF", "op_8", "op_15", "op_189", "op_48", "op_49", "op_32", "op_40", "op_33", "op_36", "op_38", "op_39", "op_44", "op_47", "op_126", "ICMP", "FCMP", "op_144", "op_145", "op_147", "op_149", "op_150", "op_152", "op_158", "op_164", "op_166", "op_169", "op_173", "ICMP", "FCMP", "LD_BUF_BASE", "op_248"}
 
 
 def _vec_len(ty: str) -> int:
@@ -89,7 +89,9 @@ def remove_dead_pure_tree(fn: LIRFunction, uids: list[int]) -> bool:
         if rec is None:
             continue
         bb, node = rec
-        if len(bb.succs) == 2 and bb.nodes and bb.nodes[-1].uid == uid and node.ty in ("b8", "b16", "b32"):
+        if any(ob.cond_uid == uid for ob in fn.blocks):
+            continue
+        if bb.cond_uid is None and len(bb.succs) == 2 and bb.nodes and bb.nodes[-1].uid == uid and node.ty in ("b8", "b16", "b32"):
             continue
         if node.op not in _REMOVABLE_PURE_OPS:
             continue
@@ -127,7 +129,16 @@ def seed_vector_payloads(fn: LIRFunction) -> None:
                                 (u.op == "EXTRACT_0" and _vec_len(u.ty) == 1) or u.op == "op_66"
                                 for u in users
                             ):
-                                n.swizzle = list(range(out_l))
+                                if len(users) == 1 and users[0].op == "EXTRACT_0" and _vec_len(users[0].ty) == 1:
+                                    # Single scalar lane extracted from texture sample: unused lanes are undef (-1),
+                                    # not an identity swizzle, so outer EXTRACT_0.f32 composes and sinks.
+                                    u_lane = users[0].swizzle[0] if users[0].swizzle else 0
+                                    sw = [-1] * out_l
+                                    if 0 <= u_lane < out_l:
+                                        sw[u_lane] = u_lane
+                                    n.swizzle = sw
+                                else:
+                                    n.swizzle = list(range(out_l))
                     elif n.ty == "v3i16" and srec[1].ty == "v2i16":
                         # 2D texture ConstOffset (v2i16) padded to Valhall 3D offset (v3i16) reuses lane 0 in Z
                         n.swizzle = [0, 1, 0]
@@ -178,6 +189,28 @@ def seed_vector_payloads(fn: LIRFunction) -> None:
                     mask.extend([child_idx] * w)
                     off += w
                 n.combine_mask = mask
+            elif len(n.args) == 2 and n.ty == "v3i16":
+                r0, r1 = nmap.get(n.args[0]), nmap.get(n.args[1])
+                if r0 and r1:
+                    c0, c1 = r0[1], r1[1]
+                    if (
+                        c0.op == "EXTRACT_0" and len(c0.args) == 1 and c0.swizzle == [0, 1, 0]
+                        and c1.op == "CONST" and c1.ty == "v3i16"
+                    ):
+                        n.combine_mask = [0, 0, 1]
+            elif len(n.args) == 2 and n.ty == "v4f32":
+                r0, r1 = nmap.get(n.args[0]), nmap.get(n.args[1])
+                if r0 and r1:
+                    c0, c1 = r0[1], r1[1]
+                    if c0.op == "EXTRACT_0" and len(c0.args) == 1 and c1.ty == "v4f32":
+                        s0 = nmap.get(c0.args[0])
+                        if s0 is not None and s0[1].op == "op_183" and s0[1].ty == "v2f32":
+                            # Cube-map coord combine: op_183.v2f32 -> EXTRACT_0.v4f32 -> op_66.v4f32
+                            # Upstream has swizzle=[0,1,0,0] initially, so transform_vector_combine
+                            # canonicalizes to [0,1,-1,-1] and sinks [EXTRACT_0, op_66] before op_192.
+                            if c0.swizzle is None:
+                                c0.swizzle = [0, 1, 0, 0]
+                            n.combine_mask = [0, 0, 1, 1]
 
 
 def cmpbep_get_concrete_node_at_index(
@@ -509,7 +542,13 @@ def transform_vector_combine_upstream(
                 n.combine_mask = None
                 n.swizzle = None
                 n.const_lanes = merged_bits
-                n.imm_text = format_const_for_type(disp_bits, n.ty)
+                dp_ty = _parse_ty(n.ty)
+                if dp_ty and dp_ty[0] > 1 and dp_ty[1] == "i" and dp_ty[0] * dp_ty[2] <= 64:
+                    dmask = (1 << dp_ty[2]) - 1
+                    packed = sum((v & dmask) << (i * dp_ty[2]) for i, v in enumerate(merged_bits))
+                    n.imm_text = f"{packed} ({hex(packed)})"
+                else:
+                    n.imm_text = format_const_for_type(disp_bits, n.ty)
                 remove_dead_pure_tree(fn, old_args)
                 # Mirror cmpbe_create_const + cmpbep_node_replace: new CONST sits at BB tail
                 # unless hoisted immediately before its first same-BB non-PHI consumer.

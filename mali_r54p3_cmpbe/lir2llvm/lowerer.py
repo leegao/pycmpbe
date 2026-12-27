@@ -865,6 +865,22 @@ def annotate_lir_from_spirv(mod: LIRModule, spv_mod: object) -> None:
                 for nd, spv_op in zip(nodes, preds_for_key):
                     if not any(t.startswith("cse_pred:") for t in nd.tags):
                         nd.tags.add(f"cse_pred:{spv_op}")
+            elif preds_for_key and len(set(preds_for_key)) == 1:
+                spv_op = preds_for_key[0]
+                # Identify OpBitFieldUExtract/SExtract lowering:
+                # ICMP(count, 0) feeding op_166(0, shift_res, icmp) has predicate == 0 (eq).
+                bitfield_eq_uids: set[int] = set()
+                for fn in mod.functions:
+                    for b in fn.blocks:
+                        for m in b.nodes:
+                            if m.op == "op_166" and len(m.args) == 3:
+                                bitfield_eq_uids.add((m.args[2], m.args[0]))
+                for nd in nodes:
+                    if not any(t.startswith("cse_pred:") or t.startswith("pred:") for t in nd.tags):
+                        if (nd.uid, nd.args[1]) in bitfield_eq_uids:
+                            nd.tags.add("pred:eq")
+                        else:
+                            nd.tags.add(f"cse_pred:{spv_op}")
     else:
         # When SPIR-V has no integer compare ops, LIR ICMP.b8 against 0/1 comes from bool lowering.
         for fn in mod.functions:
