@@ -545,6 +545,78 @@ def triage_corpus(
     )
 
 
+def build_canonical_pass_order() -> dict[tuple[str, int], tuple[int, str]]:
+    """Build canonical `(pass_name, occ) -> (order_idx, stage)` mapping from repo pipelines."""
+    from mali_r54p3_cmpbe.config import CompilerConfig
+    from mali_r54p3_cmpbe.llvm_passes.pipeline import DEFAULT_NEWPM_PASS_ORDER
+    from mali_r54p3_cmpbe.mir_passes.pipeline import DEFAULT_VALHALL_MIR_PASS_ORDER
+    from mali_r54p3_cmpbe.schedules import SPIRV_EARLY_TABLE, SPIRV_LATE_TABLE
+
+    order: dict[tuple[str, int], tuple[int, str]] = {}
+    idx = 0
+    occ_map: dict[str, int] = {}
+    cfg = CompilerConfig()
+    cfg.optimization_level = 2
+    for stage_name, table in (("LIR-early", SPIRV_EARLY_TABLE), ("LIR-late", SPIRV_LATE_TABLE)):
+        for pname, min_opt, _pred in table:
+            if pname == "optimize_basic_block_sequences" and min_opt == 0:
+                continue
+            if pname == "remove_dead_code" and min_opt == 2 and not cfg.enable_early_dce_pred:
+                continue
+            occ = occ_map.get(pname, 0) + 1
+            occ_map[pname] = occ
+            idx += 1
+            order[(pname, occ)] = (idx, stage_name)
+    idx += 1
+    order[("DummyModulePass", 1)] = (idx, "LLVM-bridge")
+    for pname in DEFAULT_NEWPM_PASS_ORDER:
+        occ = occ_map.get(pname, 0) + 1
+        occ_map[pname] = occ
+        idx += 1
+        order[(pname, occ)] = (idx, "NewPM")
+    for pname in DEFAULT_VALHALL_MIR_PASS_ORDER:
+        occ = occ_map.get(pname, 0) + 1
+        occ_map[pname] = occ
+        idx += 1
+        order[(pname, occ)] = (idx, "MIR")
+    return order
+
+
+def format_topo_waterfall_lines(
+    pass_totals: Counter[tuple[str, int]],
+    pass_final_diffs: Counter[tuple[str, int]],
+    *,
+    topo_order: Optional[dict[tuple[str, int], tuple[int, str]]] = None,
+    bar_width: int = 24,
+) -> list[str]:
+    """Render Markdown lines for the topological-order first-divergence waterfall table."""
+    if topo_order is None:
+        topo_order = build_canonical_pass_order()
+    lines = [
+        "## Per-Pass First-Divergence Waterfall (Topological Order)",
+        "",
+        "| # | Stage | Pass (occ) | First-Diffs | Final-Diffs | % of Diffs | Waterfall |",
+        "| ---: | :--- | :--- | ---: | ---: | ---: | :--- |",
+    ]
+    if not pass_totals:
+        return lines
+    max_cnt = max(pass_totals.values())
+    diff_denom = max(sum(pass_totals.values()), 1)
+    topo_items = sorted(
+        pass_totals.items(),
+        key=lambda kv: (topo_order.get(kv[0], (10**9, "unknown"))[0], kv[0][0], kv[0][1]),
+    )
+    for (pname, occ), cnt in topo_items:
+        t_idx, stage_name = topo_order.get((pname, occ), (None, "unknown"))
+        idx_str = str(t_idx) if t_idx is not None else "?"
+        filled = max(1, round(bar_width * cnt / max(max_cnt, 1)))
+        bar = "█" * filled + "░" * (bar_width - filled)
+        pct = 100.0 * cnt / diff_denom
+        fd = pass_final_diffs[(pname, occ)]
+        lines.append(f"| {idx_str} | `{stage_name}` | `{pname}` (occ={occ}) | {cnt} | {fd} | {pct:.1f}% | `{bar}` |")
+    return lines
+
+
 def format_triage_markdown(report: CorpusTriageReport, *, only_final_diffs: bool = False) -> str:
     """Render a clustered first-divergence summary table in Markdown."""
     total = len(report.results)
@@ -613,6 +685,9 @@ def format_triage_markdown(report: CorpusTriageReport, *, only_final_diffs: bool
         for (pname, occ), cnt in by_pass.most_common():
             lines.append(f"| `{pname}` (occ={occ}) | {cnt} |")
     lines.append("")
+    if by_pass:
+        lines.extend(format_topo_waterfall_lines(by_pass, by_pass_final_diff))
+        lines.append("")
     if errors:
         lines.append("## Error Breakdown")
         lines.append("")

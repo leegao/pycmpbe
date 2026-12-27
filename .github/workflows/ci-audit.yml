@@ -98,28 +98,6 @@ jobs:
           } >> "$GITHUB_STEP_SUMMARY"
           exit 0
 
-      - name: Run sweep-200 gap_finder to MaliSplitSelects
-        if: steps.oracle_check.outputs.available == 'true'
-        run: |
-          set +e
-          { time python3 -m mali_r54p3_cmpbe.tools.gap_finder \
-              --corpus sweep-200 \
-              --limit 200 \
-              --stop-at all \
-              --cache-dir oracle_cache \
-              --out triage_check.md ; } 2> gap_finder_time.log
-          GF_RC=$?
-          {
-            echo "## Sweep-200 Gap Finder (\`--limit 200 --stop-at MaliSplitSelects\`, exit=${GF_RC})"
-            echo '```text'
-            cat gap_finder_time.log
-            echo '```'
-            if [ -f triage_check.md ]; then
-              cat triage_check.md
-            fi
-          } >> "$GITHUB_STEP_SUMMARY"
-          exit 0
-
       - name: Run waterfalls on 5 selected sweep-200 shaders
         if: steps.oracle_check.outputs.available == 'true'
         run: |
@@ -176,7 +154,307 @@ jobs:
             unittest.log
             audit_golden.md
             audit_full.md
-            triage_check.md
-            gap_finder_time.log
             waterfall_logs/
+          if-no-files-found: ignore
+
+  sweep-200-shard:
+    name: Sweep-200 Shard ${{ matrix.shard }} (${{ matrix.shard }}00..${{ matrix.shard }}99)
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [0, 1]
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Download and extract prebuilt oracle
+        run: |
+          mkdir -p predownloaded oracle_cache
+          curl -fsSL -o predownloaded/pycmpbe-prebuilts-r54p3-bookworm.tar.xz \
+            "https://github.com/leegao/mali_ddk_compilers-x86-64/releases/download/release-v0.66-pycmpbe-prebuilts/pycmpbe-prebuilts-r54p3-bookworm.tar.xz"
+          tar -xf predownloaded/pycmpbe-prebuilts-r54p3-bookworm.tar.xz -C .
+          chmod +x third_party/prebuilts/r54p3/ddk_google_r54p3_compiler \
+                   third_party/prebuilts/r54p3/ddk_google_r54p3_compiler_tracing
+
+      - name: Restore oracle cache
+        uses: actions/cache@v4
+        with:
+          path: oracle_cache
+          key: pycmpbe-oracle-cache-slp-s${{ matrix.shard }}-${{ hashFiles('third_party/prebuilts/ddk/libGLES_mali.so', 'shaders/sweep-200/*.spv') }}
+          restore-keys: |
+            pycmpbe-oracle-cache-slp-s${{ matrix.shard }}-
+            pycmpbe-oracle-cache-slp-
+
+      - name: Install test dependencies
+        run: pip install pyelftools capstone
+
+      - name: Install LLVM 15 and CMake
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends llvm-15 llvm-15-dev cmake build-essential
+
+      - name: Build libpyllvm15.so
+        run: |
+          cmake -B build -DLLVM15_DIR=/usr/lib/llvm-15
+          cmake --build build -j"$(nproc)"
+          ls -la build/libpyllvm15.so
+
+      - name: Run sweep-200 gap_finder shard ${{ matrix.shard }}
+        run: |
+          set +e
+          SHARD=${{ matrix.shard }}
+          OFFSET=$(( SHARD * 100 ))
+          OUT="triage_shard_${SHARD}.md"
+          JSON_OUT="triage_shard_${SHARD}.json"
+          LOG="gap_finder_shard_${SHARD}.log"
+          { time python3 -m mali_r54p3_cmpbe.tools.gap_finder \
+              --corpus sweep-200 \
+              --offset "$OFFSET" \
+              --limit 100 \
+              --stop-at all \
+              --cache-dir oracle_cache \
+              --json-out "$JSON_OUT" \
+              --out "$OUT" ; } 2> "$LOG"
+          RC=$?
+          python3 -c '
+          import json, sys
+          shard, offset, rc = int(sys.argv[1]), int(sys.argv[2]), int(sys.argv[3])
+          with open(f"shard_{shard}_meta.json", "w", encoding="utf-8") as f:
+              json.dump({"shard": shard, "offset": offset, "limit": 100, "exit_code": rc}, f)
+          ' "$SHARD" "$OFFSET" "$RC"
+          {
+            echo "## Sweep-200 Shard ${SHARD} (offset=${OFFSET}, limit=100, exit=${RC})"
+            echo '```text'
+            cat "$LOG"
+            echo '```'
+            if [ -f "$OUT" ]; then
+              cat "$OUT"
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
+          exit 0
+
+      - name: Upload shard artifact
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: sweep-200-shard-${{ matrix.shard }}
+          path: |
+            triage_shard_${{ matrix.shard }}.md
+            triage_shard_${{ matrix.shard }}.json
+            gap_finder_shard_${{ matrix.shard }}.log
+            shard_${{ matrix.shard }}_meta.json
+          if-no-files-found: ignore
+
+  collate:
+    name: Collate 2-Shard Sweep-200 Waterfall Report
+    needs: sweep-200-shard
+    if: always()
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Download shard artifacts
+        uses: actions/download-artifact@v4
+        with:
+          pattern: sweep-200-shard-*
+          merge-multiple: true
+          path: shards_out
+
+      - name: Collate sweep-200 waterfall report
+        run: |
+          python3 - <<'PY'
+          import json
+          import os
+          import re
+          from collections import Counter, defaultdict
+
+          shards_dir = "shards_out"
+          shard_rows = []
+          total = runnable = ee_exact = diffs = errors = 0
+          final_exact = benign_shifts = final_diffs = 0
+          has_final_any = False
+          total_elapsed = 0.0
+
+          clusters = defaultdict(lambda: {"count": 0, "final_diff": 0, "examples": []})
+          pass_totals = Counter()
+          pass_final_diffs = Counter()
+          err_clusters = defaultdict(lambda: {"count": 0, "examples": []})
+          _SSA_NUM_RE = re.compile(r"%\d+")
+
+          for shard in range(2):
+              meta_path = os.path.join(shards_dir, f"shard_{shard}_meta.json")
+              json_path = os.path.join(shards_dir, f"triage_shard_{shard}.json")
+              offset = shard * 100
+              rc = None
+              if os.path.isfile(meta_path):
+                  with open(meta_path, "r", encoding="utf-8") as f:
+                      meta = json.load(f)
+                      offset = meta.get("offset", offset)
+                      rc = meta.get("exit_code")
+
+              if not os.path.isfile(json_path):
+                  shard_rows.append((shard, f"{offset}..{offset+99}", str(rc) if rc is not None else "missing", 0, 0, 0, None, 0, 0, 0.0))
+                  continue
+
+              with open(json_path, "r", encoding="utf-8") as f:
+                  rep = json.load(f)
+
+              results = rep.get("results", [])
+              s_tot = len(results)
+              s_el = float(rep.get("elapsed_sec", 0.0))
+              s_err = sum(1 for r in results if r.get("error"))
+              s_run = s_tot - s_err
+              s_ee = sum(1 for r in results if r.get("exact"))
+              s_diff = sum(1 for r in results if not r.get("exact") and not r.get("error"))
+              s_has_final = any(r.get("final_exact") is not None for r in results if not r.get("error"))
+              s_fe = sum(1 for r in results if not r.get("error") and r.get("final_exact") is True) if s_has_final else None
+
+              total += s_tot
+              runnable += s_run
+              ee_exact += s_ee
+              diffs += s_diff
+              errors += s_err
+              total_elapsed += s_el
+
+              if s_has_final:
+                  has_final_any = True
+                  final_exact += s_fe
+                  benign_shifts += sum(1 for r in results if not r.get("exact") and not r.get("error") and r.get("final_exact") is True)
+                  final_diffs += sum(1 for r in results if not r.get("exact") and not r.get("error") and r.get("final_exact") is False)
+
+              for r in results:
+                  shader = r.get("shader", "")
+                  if r.get("error"):
+                      esig = _SSA_NUM_RE.sub("%N", r.get("error") or "unknown")
+                      esig = re.sub(r"\b\d+\b", "N", esig)[:96]
+                      entry = err_clusters[esig]
+                      entry["count"] += 1
+                      short = shader[:20]
+                      if short not in entry["examples"] and len(entry["examples"]) < 5:
+                          entry["examples"].append(short)
+                  elif not r.get("exact"):
+                      pname = r.get("first_pass") or "unknown"
+                      occ = int(r.get("first_occ") or 0)
+                      sig = r.get("diff_signature") or ""
+                      is_fd = r.get("final_exact") is False
+                      entry = clusters[(pname, occ, sig)]
+                      entry["count"] += 1
+                      if is_fd:
+                          entry["final_diff"] += 1
+                      short = shader[:20]
+                      if short not in entry["examples"] and len(entry["examples"]) < 5:
+                          entry["examples"].append(short)
+                      pass_totals[(pname, occ)] += 1
+                      if is_fd:
+                          pass_final_diffs[(pname, occ)] += 1
+
+              shard_rows.append((shard, f"{offset}..{offset+99}", str(rc) if rc is not None else "?", s_tot, s_run, s_ee, s_fe, s_diff, s_err, s_el))
+
+          denom = max(runnable, 1)
+          out = [
+              "# Sweep-200 Collated First-Divergence Waterfall Report",
+              "",
+              f"**Shards:** 2 × 100 | **Total:** {total} | **Runnable:** {runnable} | "
+              f"**Early-Exit Exact (`all`):** {ee_exact}/{runnable} ({100.0*ee_exact/denom:.1f}%) | "
+              f"**Diffs:** {diffs} | **Errors:** {errors} | **Sum Elapsed:** {total_elapsed:.2f}s",
+          ]
+          if has_final_any:
+              out.append(
+                  f"**Final-Stage Exact (`all`):** {final_exact}/{runnable} ({100.0*final_exact/denom:.1f}%) | "
+                  f"**Benign Pre-Final Shifts:** {benign_shifts} | **Final-Stage Diffs:** {final_diffs}"
+              )
+
+          out.extend([
+              "",
+              "## Per-Pass First-Divergence Waterfall",
+              "",
+          ])
+          if pass_totals:
+              max_cnt = max(pass_totals.values())
+              bar_width = 24
+              out.append("| Pass (occ) | First-Diffs | Final-Diffs | % of Diffs | Waterfall |")
+              out.append("| :--- | ---: | ---: | ---: | :--- |")
+              diff_denom = max(sum(pass_totals.values()), 1)
+              for (pname, occ), cnt in pass_totals.most_common():
+                  filled = max(1, round(bar_width * cnt / max(max_cnt, 1)))
+                  bar = "█" * filled + "░" * (bar_width - filled)
+                  pct = 100.0 * cnt / diff_denom
+                  fd = pass_final_diffs[(pname, occ)]
+                  out.append(f"| `{pname}` (occ={occ}) | {cnt} | {fd} | {pct:.1f}% | `{bar}` |")
+              try:
+                  from mali_r54p3_cmpbe.tools.gap_finder import format_topo_waterfall_lines
+                  out.append("")
+                  out.extend(format_topo_waterfall_lines(pass_totals, pass_final_diffs, bar_width=bar_width))
+              except Exception:
+                  pass
+          else:
+              out.append("All runnable shaders matched across both shards with zero first-divergences.")
+
+          out.extend([
+              "",
+              "## Collated First-Divergence Clusters",
+              "",
+          ])
+          if clusters:
+              if has_final_any:
+                  out.append("| Count | Final-Diff | Pass (occ) | Signature | Example Shaders |")
+                  out.append("| ---: | ---: | :--- | :--- | :--- |")
+                  for (pname, occ, sig), data in sorted(clusters.items(), key=lambda kv: (-kv[1]["count"], -kv[1]["final_diff"], kv[0])):
+                      ex = ", ".join(f"`{e}`" for e in data["examples"][:5])
+                      out.append(f"| {data['count']} | {data['final_diff']} | `{pname}` (occ={occ}) | `{sig}` | {ex} |")
+              else:
+                  out.append("| Count | Pass (occ) | Signature | Example Shaders |")
+                  out.append("| ---: | :--- | :--- | :--- |")
+                  for (pname, occ, sig), data in sorted(clusters.items(), key=lambda kv: (-kv[1]["count"], kv[0])):
+                      ex = ", ".join(f"`{e}`" for e in data["examples"][:5])
+                      out.append(f"| {data['count']} | `{pname}` (occ={occ}) | `{sig}` | {ex} |")
+          else:
+              out.append("No divergence clusters reported.")
+
+          out.extend([
+              "",
+              "## Shard Summary",
+              "",
+              "| Shard | Range | Exit | Total | Runnable | Early-Exit Exact | Final-Stage Exact | Diffs | Errors | Elapsed |",
+              "| ---: | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
+          ])
+          for shard, rng, rc, s_tot, s_run, s_ee, s_fe, s_diff, s_err, s_el in shard_rows:
+              fe_str = str(s_fe) if s_fe is not None else "n/a"
+              out.append(f"| {shard} | `{rng}` | {rc} | {s_tot} | {s_run} | {s_ee} | {fe_str} | {s_diff} | {s_err} | {s_el:.1f}s |")
+
+          if err_clusters:
+              out.extend([
+                  "",
+                  "## Collated Error Breakdown",
+                  "",
+                  "| Count | Error Signature | Example Shaders |",
+                  "| ---: | :--- | :--- |",
+              ])
+              for esig, data in sorted(err_clusters.items(), key=lambda kv: (-kv[1]["count"], kv[0])):
+                  ex = ", ".join(f"`{e}`" for e in data["examples"][:5])
+                  out.append(f"| {data['count']} | `{esig}` | {ex} |")
+
+          report = "\n".join(out) + "\n"
+          with open("sweep_200_waterfall.md", "w", encoding="utf-8") as f:
+              f.write(report)
+          summary_path = os.environ.get("GITHUB_STEP_SUMMARY")
+          if summary_path:
+              with open(summary_path, "a", encoding="utf-8") as f:
+                  f.write(report)
+          print(report)
+          PY
+
+      - name: Upload collated sweep-200 waterfall artifact
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: sweep-200-waterfall-${{ github.sha }}
+          path: sweep_200_waterfall.md
           if-no-files-found: ignore
