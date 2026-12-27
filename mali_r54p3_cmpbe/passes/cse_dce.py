@@ -1426,7 +1426,13 @@ def p_remove_dead_code(mod: LIRModule, cfg: CompilerConfig) -> bool:
             _cmpbep_node_replace(fn, node, widen, uid_to_bb, uid_to_node)
             changed = True
 
-        for b in fn.blocks:
+        from mali_r54p3_cmpbe.passes.cfg_legalize import compute_dominance_information
+        rpo_ids = compute_dominance_information(fn).rpo_order
+        rpo_blocks = [fn.block_by_id(bid) for bid in rpo_ids if fn.block_by_id(bid) is not None]
+        if len(rpo_blocks) < len(fn.blocks):
+            seen_bids = {blk.bb_id for blk in rpo_blocks}
+            rpo_blocks.extend(blk for blk in fn.blocks if blk.bb_id not in seen_bids)
+        for b in rpo_blocks:
             for nd in list(b.nodes):
                 if nd.st != 2 and nd.uid not in initial_dead:
                     narrow_node(nd)

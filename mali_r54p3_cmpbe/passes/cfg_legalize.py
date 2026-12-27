@@ -908,6 +908,7 @@ def p_optimize_basic_block_joins(mod: LIRModule, cfg: CompilerConfig) -> bool:
             move_to_p0_uids: set[int] = set()
             p0_blk = fn.block_by_id(preds_b[0])
 
+            removed_b_phis: list[LIRNode] = []
             for phi_s in succ_phis:
                 b_idx = phi_b_indices.get(phi_s.uid)
                 if b_idx is None:
@@ -926,6 +927,18 @@ def p_optimize_basic_block_joins(mod: LIRModule, cfg: CompilerConfig) -> bool:
                         phi_s.phi_preds = new_preds
                     else:
                         phi_s.phi_preds = None
+                    # 0x1d6b058..0x1d6b064: if phi_b now has zero uses, immediately call
+                    # cmpbep_node_remove(phi_b), which turns it into UNDEF [st=2] and
+                    # unlinks + appends it to the tail of b.nodes (0x1da5e80).
+                    still_used = any(
+                        nd.st != 2 and phi_b.uid in nd.args
+                        for blk in fn.blocks for nd in blk.nodes
+                    )
+                    if not still_used and phi_b.st != 2:
+                        phi_b.op = "UNDEF"
+                        phi_b.args = []
+                        phi_b.st = 2
+                        removed_b_phis.append(phi_b)
                 elif in_node is not None and def_bb.get(in_uid) == b.bb_id:
                     if in_uid not in move_to_p0_uids:
                         move_to_p0_uids.add(in_uid)
@@ -963,17 +976,26 @@ def p_optimize_basic_block_joins(mod: LIRModule, cfg: CompilerConfig) -> bool:
                     p0_blk.nodes.append(n)
                     def_bb[n.uid] = p0_blk.bb_id
 
-            # Turn dead PHIs in b into UNDEF [st=2] (0x1d6b058..0x1d6b064)
+            # Re-link removed PHIs to the tail of b.nodes in exact cmpbep_node_remove order
+            # (0x1da5e80), then handle any remaining dead PHIs in b.
+            if removed_b_phis:
+                rem_ids = {n.uid for n in removed_b_phis}
+                b.nodes = [n for n in b.nodes if n.uid not in rem_ids] + removed_b_phis
             live_uses: set[int] = set()
             for blk in fn.blocks:
                 for nd in blk.nodes:
                     if nd.st != 2:
                         live_uses.update(nd.args)
+            extra_dead_phis: list[LIRNode] = []
             for n in b.nodes:
                 if n.op == "PHI" and n.uid not in live_uses:
                     n.op = "UNDEF"
                     n.args = []
                     n.st = 2
+                    extra_dead_phis.append(n)
+            if extra_dead_phis:
+                extra_ids = {n.uid for n in extra_dead_phis}
+                b.nodes = [n for n in b.nodes if n.uid not in extra_ids] + extra_dead_phis
 
             # Step C: Append remaining non-PHI nodes in b to succ (0x1d6b06c / sub_01d6b1c0)
             for n in b.nodes:

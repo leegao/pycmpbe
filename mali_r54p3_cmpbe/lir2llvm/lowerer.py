@@ -990,12 +990,18 @@ def annotate_lir_from_spirv(mod: LIRModule, spv_mod: object) -> None:
                     for nd in bb.nodes:
                         if nd.op == "EXTRACT_0" and nd.ty == "i32" and nd.swizzle is None and len(nd.args) == 1:
                             s0 = nmap.get(nd.args[0])
-                            if s0 is None or s0[1].op != "op_131" or s0[1].ty != "v2i32" or not s0[1].args:
+                            if s0 is None or s0[1].ty != "v2i32" or not s0[1].args:
                                 continue
-                            s1 = nmap.get(s0[1].args[0])
-                            if s1 is None or s1[1].op != "op_150" or s1[1].ty != "v2i32" or len(s1[1].args) < 2:
+                            s1 = None
+                            if s0[1].op == "op_131":
+                                s1 = nmap.get(s0[1].args[0])
+                                if s1 is None or s1[1].op != "op_150" or s1[1].ty != "v2i32" or len(s1[1].args) < 2:
+                                    continue
+                                s2 = nmap.get(s1[1].args[0])
+                            elif s0[1].op == "IADD":
+                                s2 = s0
+                            else:
                                 continue
-                            s2 = nmap.get(s1[1].args[0])
                             if s2 is not None and s2[1].op == "EXTRACT_0" and s2[1].ty == "v2i32" and len(s2[1].args) == 1:
                                 s2 = nmap.get(s2[1].args[0])
                             if s2 is None or s2[1].op != "IADD" or s2[1].ty != "v2i32" or not s2[1].args:
@@ -1013,9 +1019,10 @@ def annotate_lir_from_spirv(mod: LIRModule, spv_mod: object) -> None:
                                 c1 = nmap.get(s4[1].args[1])
                                 if c1 is not None and c1[1].op == "EXTRACT_0" and c1[1].ty == "v2i16" and c1[1].swizzle is None:
                                     c1[1].swizzle = [-1, 0]
-                                lod_b = nmap.get(s1[1].args[1])
-                                if lod_b is not None and lod_b[1].op == "EXTRACT_0" and lod_b[1].ty == "v2i32" and lod_b[1].swizzle is None:
-                                    lod_b[1].swizzle = [0, 0]
+                                if s1 is not None:
+                                    lod_b = nmap.get(s1[1].args[1])
+                                    if lod_b is not None and lod_b[1].op == "EXTRACT_0" and lod_b[1].ty == "v2i32" and lod_b[1].swizzle is None:
+                                        lod_b[1].swizzle = [0, 0]
 
 
     # Annotate general 2-source OpVectorShuffle -> op_66(EXTRACT_0(v1), EXTRACT_0(v2))

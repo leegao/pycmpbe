@@ -444,6 +444,53 @@ def transform_imul(fn: LIRFunction, b: LIRBlock, n: LIRNode, nmap: dict) -> bool
                 fn.remove_node(n.uid)
                 _remove_if_dead(fn, [const_n.uid])
                 return True
+            # IMUL(IADD(x, c1), c2) -> IADD(IMUL(x, c2), c1 * c2) when IADD has single use
+            if (
+                v is not None and other_n.op == "IADD" and len(other_n.args) == 2
+                and fn.use_counts().get(other_n.uid, 0) == 1
+            ):
+                add_l, add_r = nmap.get(other_n.args[0]), nmap.get(other_n.args[1])
+                if add_l and add_r and add_r[1].op == "CONST":
+                    v1 = _parse_int_const(add_r[1].imm_text)
+                    if v1 is not None:
+                        mask = (1 << bits) - 1
+                        prod = (v1 * v) & mask
+                        old_add, old_c1 = other_n.uid, add_r[1].uid
+                        if prod == 0:
+                            n.args = [add_l[1].uid, const_n.uid]
+                            _remove_if_dead(fn, [old_add, old_c1])
+                            return True
+                        new_mul = LIRNode(uid=fn.alloc_uid(), op="IMUL", ty=n.ty, args=[add_l[1].uid, const_n.uid])
+                        new_c = LIRNode(uid=fn.alloc_uid(), op="CONST", ty=n.ty, imm_text=_format_int_const(prod, bits))
+                        pos = b.nodes.index(n)
+                        b.nodes.insert(pos, new_mul)
+                        b.nodes.insert(pos + 1, new_c)
+                        n.op = "IADD"
+                        n.args = [new_mul.uid, new_c.uid]
+                        _remove_if_dead(fn, [old_add, old_c1])
+                        _sink_before_first_use(b, [new_mul, new_c, n], n.uid)
+                        return True
+                elif add_l and add_r and add_l[1].op == "IADD" and len(add_l[1].args) == 2 and add_r[1].op != "CONST":
+                    # IMUL(IADD(IADD(x, c1), y), c2) -> IADD(IMUL(IADD(y, x), c2), c1 * c2)
+                    il, ir = nmap.get(add_l[1].args[0]), nmap.get(add_l[1].args[1])
+                    if il and ir and ir[1].op == "CONST" and il[1].op != "CONST":
+                        v1 = _parse_int_const(ir[1].imm_text)
+                        if v1 is not None:
+                            mask = (1 << bits) - 1
+                            prod = (v1 * v) & mask
+                            old_outer_add = other_n.uid
+                            inner_add = LIRNode(uid=fn.alloc_uid(), op="IADD", ty=n.ty, args=[add_r[1].uid, il[1].uid])
+                            new_mul = LIRNode(uid=fn.alloc_uid(), op="IMUL", ty=n.ty, args=[inner_add.uid, const_n.uid])
+                            new_c = LIRNode(uid=fn.alloc_uid(), op="CONST", ty=n.ty, imm_text=_format_int_const(prod, bits))
+                            pos = b.nodes.index(n)
+                            b.nodes.insert(pos, inner_add)
+                            b.nodes.insert(pos + 1, new_mul)
+                            b.nodes.insert(pos + 2, new_c)
+                            n.op = "IADD"
+                            n.args = [new_mul.uid, new_c.uid]
+                            _remove_if_dead(fn, [old_outer_add])
+                            _sink_before_first_use(b, [inner_add, new_mul, new_c, n], n.uid)
+                            return True
             # IMUL.i32(ZEXT.i32(x:i16), 65536) -> op_41.i32(x)
             if n.ty == "i32" and v == 65536 and other_n.op == "ZEXT" and len(other_n.args) == 1:
                 inner_i = nmap.get(other_n.args[0])
@@ -713,40 +760,6 @@ def transform_add_and_sub(fn: LIRFunction, b: LIRBlock, n: LIRNode, nmap: dict) 
                     _remove_if_dead(fn, [old_ln, old_c1, old_c2])
                     _sink_before_first_use(b, [new_c, n], n.uid)
                     return True
-        # IADD(IMUL(IADD(x, c1), c2), c3) -> IADD(IMUL(x, c2), c1 * c2 + c3)
-        # Note: upstream distributes IMUL(IADD(x, c1), c2) inside transform_imul on native IMULs,
-        # not on SHL->IMUL conversions performed in the same simplify_nodes pass.
-        if (
-            ln.op == "IMUL" and "from_shl" not in ln.tags
-            and len(ln.args) == 2 and rn.op == "CONST" and n.ty in ("i8", "i16", "i32", "i64")
-        ):
-            m_l, m_r = nmap.get(ln.args[0]), nmap.get(ln.args[1])
-            if (
-                m_l and m_r and m_l[1].op == "IADD" and len(m_l[1].args) == 2
-                and m_r[1].op == "CONST" and fn.use_counts().get(ln.uid, 0) == 1
-            ):
-                add_l, add_r = nmap.get(m_l[1].args[0]), nmap.get(m_l[1].args[1])
-                if add_l and add_r and add_r[1].op == "CONST":
-                    v1 = _parse_int_const(add_r[1].imm_text)
-                    v2 = _parse_int_const(m_r[1].imm_text)
-                    v3 = _parse_int_const(rn.imm_text)
-                    if v1 is not None and v2 is not None and v3 is not None:
-                        mask = (1 << bits) - 1
-                        new_off = (v1 * v2 + v3) & mask
-                        old_add, old_c1, old_c3 = m_l[1].uid, add_r[1].uid, rn.uid
-                        ln.args = [add_l[1].uid, m_r[1].uid]
-                        if new_off == 0:
-                            fn.replace_all_uses(n.uid, ln.uid)
-                            fn.remove_node(n.uid)
-                            _remove_if_dead(fn, [old_add, old_c1, old_c3])
-                            return True
-                        new_c = LIRNode(uid=fn.alloc_uid(), op="CONST", ty=n.ty, imm_text=_format_int_const(new_off, bits))
-                        pos = b.nodes.index(n)
-                        b.nodes.insert(pos, new_c)
-                        n.args = [ln.uid, new_c.uid]
-                        _remove_if_dead(fn, [old_add, old_c1, old_c3])
-                        _sink_before_first_use(b, [new_c, n], n.uid)
-                        return True
         # IADD(SUB(c1, x), c2) -> SUB(c1 + c2, x) (transform_add 0x1d74f04..0x1d74fd8)
         if ln.op == "op_15" and len(ln.args) == 2 and rn.op == "CONST" and n.ty in ("i8", "i16", "i32", "i64"):
             ln_l = nmap.get(ln.args[0])
