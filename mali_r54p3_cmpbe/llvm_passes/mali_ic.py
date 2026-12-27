@@ -1845,10 +1845,10 @@ def _run_mali_ic_once(ir_text: str, allow_bc_commute: bool = True, after_pilot: 
                     _ic_defs_p0[_xsrc0] = (_ii0, _icmp_inv_p0[_ipred0], _ity0, _ia0, _ib0)
                     for _ui0, _new_br0 in _br_users0:
                         work[_ui0] = _new_br0
-                    work[_xi0] = ""
+                    work[_xi0] = None  # type: ignore[assignment]
                     changed = True
             if changed:
-                work = [l for l in work if l]
+                work = [l for l in work if l is not None]
 
     # Pass 1: Canonicalize extractelement / insertelement constant i32 indices to i64
     for i, l in enumerate(work):
@@ -3004,6 +3004,15 @@ def _run_mali_ic_once(ir_text: str, allow_bc_commute: bool = True, after_pilot: 
                                     or (_os2 in bc_defs and bc_defs[_os2][0] == "float" and _uses_g.get(_os2, 0) == 1)
                                 ):
                                     return None
+                            if sty == "float" and bdty == "i32" and _orig in phi_defs_g and _uses_g.get(_orig, 0) == 1:
+                                _, _opty, _opairs = phi_defs_g[_orig]
+                                if _opty == "i32" and all(
+                                    (_ov in bc_defs and bc_defs[_ov][0] == "float" and bc_defs[_ov][2] == "i32")
+                                    or _ov in ("undef", "poison")
+                                    or _i32_const_to_f32_str(_ov) is not None
+                                    for _ov, _ in _opairs
+                                ):
+                                    return None
                             return _orig
                         if v in ("undef", "poison"):
                             return v
@@ -3047,29 +3056,11 @@ def _run_mali_ic_once(ir_text: str, allow_bc_commute: bool = True, after_pilot: 
                             )
                         ):
                             continue
-                        _spf_fmin_emitted = False
-                        _fc_key = scond if scond in fcmp_olt_2a else (xor_not_2a.get(scond) if xor_not_2a.get(scond) in fcmp_olt_2a else None)
-                        _fc_inv = (_fc_key is not None and _fc_key != scond)
-                        if sty == "i32" and bdty == "float" and _fc_key is not None:
-                            _ffmf, _fty, _flhs, _frhs = fcmp_olt_2a[_fc_key]
-                            if _fty == "float" and ((not _fc_inv and r1 == _flhs and r2 == _frhs) or (_fc_inv and r1 == _frhs and r2 == _flhs)):
-                                _ncmp = f"%_fmin_c_{idx_g}"
-                                _rep_str = (
-                                    f"  {_ncmp} = fcmp{_ffmf} oge float {_flhs}, {_frhs}\n"
-                                    f"  {bdst} = select{_ffmf} i1 {_ncmp}, float {_frhs}, float {_flhs}"
-                                )
-                                if both_single_use_bc and s_li_g >= 0:
-                                    new_work[s_li_g] = _rep_str
-                                    new_work[idx_g] = ""
-                                else:
-                                    new_work[idx_g] = _rep_str
-                                _spf_fmin_emitted = True
-                        if not _spf_fmin_emitted:
-                            if both_single_use_bc and s_li_g >= 0:
-                                new_work[s_li_g] = f"  {bdst} = select i1 {scond}, {bdty} {r1}, {bdty} {r2}"
-                                new_work[idx_g] = ""
-                            else:
-                                new_work[idx_g] = f"  {bdst} = select i1 {scond}, {bdty} {r1}, {bdty} {r2}"
+                        if both_single_use_bc and s_li_g >= 0:
+                            new_work[s_li_g] = f"  {bdst} = select i1 {scond}, {bdty} {r1}, {bdty} {r2}"
+                            new_work[idx_g] = ""
+                        else:
+                            new_work[idx_g] = f"  {bdst} = select i1 {scond}, {bdty} {r1}, {bdty} {r2}"
                         bc_defs.pop(bdst, None)
                         changed = True
                         continue
@@ -3472,29 +3463,7 @@ def _run_mali_ic_once(ir_text: str, allow_bc_commute: bool = True, after_pilot: 
                     elif _cn in _web_sels:
                         _cli, _sc, _sa, _sb = _web_sels[_cn]
                         _ma2c, _mb2c = _map_web_val(_sa), _map_web_val(_sb)
-                        _fc_olt_2c = {}
-                        for _fl2c in new_work:
-                            _mfl2c = re.match(
-                                r"^(%[a-zA-Z0-9_.]+)\s*=\s*fcmp((?:\s+(?:nsz|contract|malinnan|nnan|ninf|arcp|afn|reassoc|fast))+)\s+olt\s+(float|half|double)\s+(%[a-zA-Z0-9_.]+),\s*(%[a-zA-Z0-9_.]+)$",
-                                _fl2c.strip(),
-                            )
-                            if _mfl2c and "nsz" in _mfl2c.group(2) and ("malinnan" in _mfl2c.group(2) or "nnan" in _mfl2c.group(2)):
-                                _fc_olt_2c[_mfl2c.group(1)] = (_mfl2c.group(2), _mfl2c.group(3), _mfl2c.group(4), _mfl2c.group(5))
-                        _fc_k2c = _sc if _sc in _fc_olt_2c else (xor_not_2a.get(_sc) if xor_not_2a.get(_sc) in _fc_olt_2c else None)
-                        _fc_i2c = (_fc_k2c is not None and _fc_k2c != _sc)
-                        if _fc_k2c is not None:
-                            _ffmf2c, _fty2c, _flhs2c, _frhs2c = _fc_olt_2c[_fc_k2c]
-                            if _fty2c == "float" and ((not _fc_i2c and _ma2c == _flhs2c and _mb2c == _frhs2c) or (_fc_i2c and _ma2c == _frhs2c and _mb2c == _flhs2c)):
-                                _ncmp2c = f"%_fmin2c_{_cli}"
-                                new_work[_cli] = (
-                                    f"  {_ncmp2c} = fcmp{_ffmf2c} oge float {_flhs2c}, {_frhs2c}\n"
-                                    f"  {_cn} = select{_ffmf2c} i1 {_ncmp2c}, float {_frhs2c}, float {_flhs2c}"
-                                )
-                                _cyc_cloned = True
-                            else:
-                                new_work[_cli] = f"  {_cn} = select i1 {_sc}, float {_ma2c}, float {_mb2c}"
-                        else:
-                            new_work[_cli] = f"  {_cn} = select i1 {_sc}, float {_ma2c}, float {_mb2c}"
+                        new_work[_cli] = f"  {_cn} = select i1 {_sc}, float {_ma2c}, float {_mb2c}"
                 for _uli, _udst, _usrc in _ext_i2f:
                     new_work[_uli] = ""
                     new_work = _replace_ssa(new_work, _udst, _usrc)
@@ -5123,6 +5092,7 @@ def _run_mali_ic_once(ir_text: str, allow_bc_commute: bool = True, after_pilot: 
     _val_complexity: dict[str, int] = {}
     _phi_or_sel_regs: set[str] = set()
     _cmp_regs_c: set[str] = set()
+    _fcmp_regs_c: set[str] = set()
     _bc_of_phi_or_sel: set[str] = set()
     _sext_i1_c: set[str] = set()
     _dead_defs_vc = _find_transitive_dead_defs(new_work, _uses_h)
@@ -5137,8 +5107,11 @@ def _run_mali_ic_once(ir_text: str, allow_bc_commute: bool = True, after_pilot: 
                     _sext_i1_c.add(_mc.group(1))
             if _op_c == "sext" and " i1 " in _sc:
                 _sext_i1_c.add(_mc.group(1))
-            if _op_c in ("icmp", "fcmp"):
+            if _op_c == "icmp":
                 _cmp_regs_c.add(_mc.group(1))
+            elif _op_c == "fcmp":
+                _cmp_regs_c.add(_mc.group(1))
+                _fcmp_regs_c.add(_mc.group(1))
             if _op_c in ("bitcast", "zext", "sext", "trunc", "fpext", "fptrunc", "sitofp", "uitofp", "fptosi", "fptoui", "fneg") and _mc.group(1) not in _deferred_fpext_sel:
                 _val_complexity[_mc.group(1)] = 2
                 if _op_c == "bitcast":
@@ -5151,6 +5124,8 @@ def _run_mali_ic_once(ir_text: str, allow_bc_commute: bool = True, after_pilot: 
                     _xbase = _mx_c.group(1)
                     if _uses_h.get(_xbase, 0) == 1:
                         _val_complexity[_mc.group(1)] = 3
+                    elif _xbase in _fcmp_regs_c:
+                        _val_complexity[_mc.group(1)] = 2
                     else:
                         # Freely-invertible multi-use cmp (all other uses are select conds)
                         # folds via freelyInvertAllUsersOf before visitOr/visitAnd.
@@ -5185,6 +5160,49 @@ def _run_mali_ic_once(ir_text: str, allow_bc_commute: bool = True, after_pilot: 
                     _val_complexity[_mc.group(1)] = 3
             else:
                 _val_complexity[_mc.group(1)] = 3
+    # InstCombinerImpl::foldICmpAndConstConst: icmp eq (and X, 1<<k), 1<<k -> icmp ne (and X, 1<<k), 0
+    _and_pow2_h: dict[str, tuple[str, int]] = {}
+    _icmp_ne_cand_h: set[str] = set()
+    for _ih_ic, _lh_ic in enumerate(new_work):
+        _sh_ic = _lh_ic.strip()
+        _mand_p2 = re.match(r"^(%[a-zA-Z0-9_.]+)\s*=\s*and\s+(i\d+)\s+%[a-zA-Z0-9_.]+,\s*(\d+)$", _sh_ic)
+        if _mand_p2:
+            _p2v = int(_mand_p2.group(3))
+            if _p2v > 0 and (_p2v & (_p2v - 1)) == 0:
+                _and_pow2_h[_mand_p2.group(1)] = (_mand_p2.group(2), _p2v)
+            continue
+        _mic_p2 = re.match(r"^(%[a-zA-Z0-9_.]+)\s*=\s*icmp\s+(eq|ne)\s+(i\d+)\s+(%[a-zA-Z0-9_.]+),\s*(\d+)$", _sh_ic)
+        if _mic_p2:
+            _id_p2, _pr_p2, _ty_p2, _src_p2, _cv_p2 = _mic_p2.group(1), _mic_p2.group(2), _mic_p2.group(3), _mic_p2.group(4), int(_mic_p2.group(5))
+            if _pr_p2 == "eq" and _src_p2 in _and_pow2_h and _and_pow2_h[_src_p2] == (_ty_p2, _cv_p2):
+                new_work[_ih_ic] = f"  {_id_p2} = icmp ne {_ty_p2} {_src_p2}, 0"
+                _icmp_ne_cand_h.add(_id_p2)
+                changed = True
+            elif _pr_p2 == "ne":
+                _icmp_ne_cand_h.add(_id_p2)
+    _icmp_ne_freely_inv_h: set[str] = set()
+    for _ne_r in _icmp_ne_cand_h:
+        _ne_pat = re.compile(rf"(?<![a-zA-Z0-9_.]){re.escape(_ne_r)}(?![a-zA-Z0-9_.])")
+        _has_xor_u = False
+        _all_fi = True
+        for _ul_fi in new_work:
+            _us_fi = _ul_fi.strip()
+            if not _us_fi or _us_fi.startswith(f"{_ne_r} ="):
+                continue
+            _rhs_fi = _us_fi.split("=", 1)[1] if "=" in _us_fi else _us_fi
+            if not _ne_pat.search(_rhs_fi):
+                continue
+            if _sel_any_re.match(_us_fi) and _sel_any_re.match(_us_fi).group(2) == _ne_r:
+                continue
+            if re.match(r"^br\s+i1\s+" + re.escape(_ne_r) + r",\s*label\s+%\d+,\s*label\s+%\d+$", _us_fi):
+                continue
+            if re.match(r"^%[a-zA-Z0-9_.]+\s*=\s*xor\s+i1\s+" + re.escape(_ne_r) + r",\s*true$", _us_fi):
+                _has_xor_u = True
+                continue
+            _all_fi = False
+            break
+        if _all_fi and _has_xor_u:
+            _icmp_ne_freely_inv_h.add(_ne_r)
     _cur_b = "0"
 
     for idx_h in range(len(new_work)):
@@ -5406,7 +5424,16 @@ def _run_mali_ic_once(ir_text: str, allow_bc_commute: bool = True, after_pilot: 
             sv1, sv2 = sv1.strip(), sv2.strip()
             if sc.startswith("%") and st1 == st2 and re.match(r"^i\d+$", st1):
                 if sv1 == "-1" and sv2 == "0":
-                    new_work[idx_h] = f"  {sdst} = sext i1 {sc} to {st1}"
+                    if sc in _icmp_ne_freely_inv_h:
+                        pass
+                    else:
+                        new_work[idx_h] = f"  {sdst} = sext i1 {sc} to {st1}"
+                        changed = True
+                        continue
+                if sv1 == "0" and sv2 == "-1" and _uses_h.get(sc, 0) > 1:
+                    _not_r = f"%_snot_{idx_h}"
+                    _extra_before.setdefault(idx_h, []).append(f"  {_not_r} = xor i1 {sc}, true")
+                    new_work[idx_h] = f"  {sdst} = sext i1 {_not_r} to {st1}"
                     changed = True
                     continue
                 if sv1 == "1" and sv2 == "0":
@@ -7115,7 +7142,7 @@ def _run_mali_ic_once(ir_text: str, allow_bc_commute: bool = True, after_pilot: 
                     if _ity1 == _st1 and _iv1 == _sv1 and _ic1 != _sc and not (_ic1 in _icmp_ne_h1e and _uses_h1e.get(_ic1, 0) == 1):
                         _or_r = f"%_selor_{_i1e}"
                         if (
-                            _st1 == "i16"
+                            _st1 in ("i8", "i16", "i32", "i64")
                             and _sv1 == "0"
                             and _iv2 == "1"
                             and _sc in _or_i1_h1e
@@ -7612,6 +7639,7 @@ def _run_mali_ic_once(ir_text: str, allow_bc_commute: bool = True, after_pilot: 
                 _pat_ne = re.compile(rf"(?<![a-zA-Z0-9_.]){re.escape(sc)}(?![a-zA-Z0-9_.])")
                 _sel_use_idxs: list[tuple[int, str, str, str, str, str]] = []
                 _br_use_idxs: list[tuple[int, str, str]] = []
+                _xor_use_idxs: list[tuple[int, str]] = []
                 _all_sel_ne = True
                 for _ui, _ul in enumerate(new_work):
                     if _ui == _icmp_ne_h[sc][0] or not _ul:
@@ -7627,6 +7655,10 @@ def _run_mali_ic_once(ir_text: str, allow_bc_commute: bool = True, after_pilot: 
                     if _mbru and _mbru.group(1) == sc:
                         _br_use_idxs.append((_ui, _mbru.group(2), _mbru.group(3)))
                         continue
+                    _mxru = re.match(r"^(%[a-zA-Z0-9_.]+)\s*=\s*xor\s+i1\s+(%[a-zA-Z0-9_.]+),\s*true$", _ul.strip())
+                    if _mxru and _mxru.group(2) == sc:
+                        _xor_use_idxs.append((_ui, _mxru.group(1)))
+                        continue
                     _all_sel_ne = False
                     break
                 if _all_sel_ne and _sel_use_idxs:
@@ -7637,6 +7669,9 @@ def _run_mali_ic_once(ir_text: str, allow_bc_commute: bool = True, after_pilot: 
                         new_work[_ui] = f"  {_usd} = select i1 {sc}, {_ust2} {_usv2}, {_ust1} {_usv1}"
                     for _ui, _bt, _bf in _br_use_idxs:
                         new_work[_ui] = f"  br i1 {sc}, label {_bf}, label {_bt}"
+                    for _ui, _xd in _xor_use_idxs:
+                        new_work[_ui] = ""
+                        new_work = _replace_ssa(new_work, _xd, sc)
                     changed = True
                     continue
     # InstCombinerImpl::visitSelectInst (canonicalizeSPF / SPF_FMAXNUM):
@@ -7645,6 +7680,9 @@ def _run_mali_ic_once(ir_text: str, allow_bc_commute: bool = True, after_pilot: 
     # `fcmp <fmf> ogt float %a, %b` + `select i1 %nc, float %a, float %b`.
     _fc_olt_h2: dict[str, tuple[str, str, str]] = {}
     _fc_uses_h2 = _count_uses(new_work)
+    _live_xor_src_h2 = {
+        _xsrc for _xreg, _xsrc in _xor_not_h.items() if _fc_uses_h2.get(_xreg, 0) > 0
+    }
     for _lf_h2 in new_work:
         _mf_h2 = re.match(
             r"^(%[a-zA-Z0-9_.]+)\s*=\s*fcmp((?:\s+(?:nsz|contract|malinnan|nnan|ninf|arcp|afn|reassoc|fast))+)\s+olt\s+float\s+(%[a-zA-Z0-9_.]+),\s*(%[a-zA-Z0-9_.]+)$",
@@ -7659,7 +7697,7 @@ def _run_mali_ic_once(ir_text: str, allow_bc_commute: bool = True, after_pilot: 
                 r"^(%[a-zA-Z0-9_.]+)\s*=\s*select\s+i1\s+(%[a-zA-Z0-9_.]+),\s*float\s+(%[a-zA-Z0-9_.]+),\s*float\s+(%[a-zA-Z0-9_.]+)$",
                 _ls_h2.strip(),
             )
-            if _ms_h2 and _ms_h2.group(2) in _fc_olt_h2 and _fc_uses_h2.get(_ms_h2.group(2), 0) >= 2:
+            if _ms_h2 and _ms_h2.group(2) in _fc_olt_h2 and _fc_uses_h2.get(_ms_h2.group(2), 0) >= 2 and _ms_h2.group(2) not in _live_xor_src_h2:
                 _sd_h2, _sc_h2, _sa_h2, _sb_h2 = _ms_h2.groups()
                 _ff_h2, _fl_h2, _fr_h2 = _fc_olt_h2[_sc_h2]
                 if _sa_h2 == _fr_h2 and _sb_h2 == _fl_h2:
