@@ -415,7 +415,11 @@ def _fold_select_value_equivalence(work: list[str]) -> tuple[list[str], bool]:
         if _uses_sve.get(_sreg_v, 0) == 0:
             continue
         for _arm_raw, _pick_idx in ((_stv_v, 1), (_sfv_v, 2)):
-            if _arm_raw in _bc_sve and _bc_sve[_arm_raw][1] in _sel_sve:
+            if (
+                _arm_raw in _bc_sve
+                and _bc_sve[_arm_raw][1] in _sel_sve
+                and _uses_sve.get(_bc_sve[_arm_raw][1], 0) == 1
+            ):
                 _eff_bc = _match_cond(_sel_sve[_bc_sve[_arm_raw][1]][0], _sc_v, _pick_idx)
                 if _eff_bc:
                     _picked_arm = _sel_sve[_bc_sve[_arm_raw][1]][_eff_bc]
@@ -3657,59 +3661,42 @@ def _run_mali_ic_once(ir_text: str, allow_bc_commute: bool = True, after_pilot: 
         except (ValueError, OverflowError):
             return None
 
-    _sel_i32_2d: dict[str, tuple[str, str, str]] = {}
-    _sel_f32_2d: dict[str, str] = {}
-    _def_rhs_2d: dict[str, str] = {}
-    _phi_i32_2d_set: set[str] = set()
-    for _l2dx in new_work:
-        _s2dx = _l2dx.strip()
-        if not _s2dx:
-            continue
-        _mdx = re.match(r"^(%[a-zA-Z0-9_.]+)\s*=\s*(.+)$", _s2dx)
-        if _mdx:
-            _def_rhs_2d[_mdx.group(1)] = _mdx.group(2)
-        _msix = re.match(r"^(%[a-zA-Z0-9_.]+)\s*=\s*select\s+i1\s+(%[a-zA-Z0-9_.]+),\s*i32\s+([^,]+),\s*i32\s+(.+)$", _s2dx)
-        if _msix:
-            _sel_i32_2d[_msix.group(1)] = (_msix.group(2), _msix.group(3).strip(), _msix.group(4).strip())
-        _msfx = re.match(r"^(%[a-zA-Z0-9_.]+)\s*=\s*select\s+i1\s+(%[a-zA-Z0-9_.]+),\s*float\s+", _s2dx)
-        if _msfx:
-            _sel_f32_2d[_msfx.group(1)] = _msfx.group(2)
-        _mpix = re.match(r"^(%[a-zA-Z0-9_.]+)\s*=\s*phi\s+i32\s+", _s2dx)
-        if _mpix:
-            _phi_i32_2d_set.add(_mpix.group(1))
+    # Build CFG successor map for LLVM 15 llvm::isPotentiallyReachable (Analysis/CFG.cpp, Limit=32).
+    # In LLVM 15 InstructionCombining.cpp::foldOpIntoPhi, hoisting a non-simplifying op (e.g. bitcast)
+    # into a predecessor block InBB is rejected when isPotentiallyReachable(PN->getParent(), InBB)
+    # returns true (either a real backedge/cycle or the 32-block DFS search cap is hit).
+    _cfg_succs_2d: dict[str, list[str]] = {}
+    for _bb_lbl_2d, (_bb_s_2d, _bb_e_2d) in _blk_ranges_2d.items():
+        _ti_2d = _bb_e_2d - 1
+        while _ti_2d >= _bb_s_2d and not new_work[_ti_2d].strip():
+            _ti_2d -= 1
+        if _ti_2d >= _bb_s_2d:
+            _tline_2d = new_work[_ti_2d].splitlines()[-1].strip()
+            if _tline_2d.startswith(("br ", "switch ")):
+                _cfg_succs_2d[_bb_lbl_2d] = re.findall(r"label\s+%(\d+)", _tline_2d)
+            else:
+                _cfg_succs_2d[_bb_lbl_2d] = []
+        else:
+            _cfg_succs_2d[_bb_lbl_2d] = []
 
-    def _find_same_cond_fsel_root(val: str, cond: str, depth: int = 3) -> Optional[str]:
-        if val in _sel_f32_2d and _sel_f32_2d[val] == cond:
-            return val
-        if depth <= 0 or val not in _def_rhs_2d:
-            return None
-        rhs = _def_rhs_2d[val]
-        if not rhs.startswith(("fmul ", "fadd ", "fsub ", "fdiv ")):
-            return None
-        for op in re.findall(r"%[a-zA-Z0-9_.]+", rhs):
-            if op in _sel_f32_2d and _sel_f32_2d[op] == cond:
-                return val
-            r = _find_same_cond_fsel_root(op, cond, depth - 1)
-            if r is not None:
-                return r
-        return None
-
-    def _depends_on_same_cond_fsel(val: str, cond: str) -> bool:
-        root = _find_same_cond_fsel_root(val, cond)
-        if root is None:
-            return False
-        # Only preserve float domain if every sibling fmul->bitcast->select i32 consumer of `root`
-        # also has both arms as bitcast float->i32 (so the shared select can fully simplify away).
-        for _, u_fmul in _web_uses_map.get(root, []):
-            for _, u_bc in _web_uses_map.get(u_fmul, []):
-                if u_bc in _f2i_2d:
-                    for _, u_sel in _web_uses_map.get(u_bc, []):
-                        if u_sel in _sel_i32_2d:
-                            _, sa_s, sb_s = _sel_i32_2d[u_sel]
-                            other_s = sb_s if sa_s == u_bc else sa_s
-                            if other_s not in _f2i_2d:
-                                return False
-        return True
+    def _is_potentially_reachable_2d(start_bb: str, target_bb: str, limit: int = 32) -> bool:
+        # Exact mirror of LLVM 15 isPotentiallyReachableFromMany (SmallVector LIFO DFS, Limit=32).
+        wl = [start_bb]
+        vis: set[str] = set()
+        rem = limit
+        while wl:
+            bb = wl.pop()
+            if bb in vis:
+                continue
+            vis.add(bb)
+            if bb == target_bb:
+                return True
+            rem -= 1
+            if rem == 0:
+                return True
+            for succ in _cfg_succs_2d.get(bb, ()):
+                wl.append(succ)
+        return False
 
     _f2i_2d_created: set[str] = set()
     for _bc_dst, (_bc_li, _bc_src) in (list(_f2i_2d.items()) if is_first_iter else []):
@@ -3726,28 +3713,10 @@ def _run_mali_ic_once(ir_text: str, allow_bc_commute: bool = True, after_pilot: 
             for _, _u_dst in _bc_dst_uses
         ):
             continue
-        # Guard against breaking float-domain select->phi->bitcast cancellation when the sibling
-        # arm is already a bitcast of a same-condition float select expression (d4ff409e, dd6b215a),
-        # while preserving eager phi-i32 folding when the sibling arm is not (d8e271e1).
-        _skip_sel_phi_cancel = False
-        for _, _u_dst in _bc_dst_uses:
-            if _u_dst in _sel_i32_2d:
-                _sc_u, _sa_u, _sb_u = _sel_i32_2d[_u_dst]
-                _other_u = _sb_u if _sa_u == _bc_dst else _sa_u
-                if _other_u in _f2i_2d and _depends_on_same_cond_fsel(_f2i_2d[_other_u][1], _sc_u):
-                    for _, _su_dst in _web_uses_map.get(_u_dst, []):
-                        if _su_dst in _phi_i32_2d_set and any(
-                            _pu in _i2f_2d_src for _, _pu in _web_uses_map.get(_su_dst, [])
-                        ):
-                            _skip_sel_phi_cancel = True
-                            break
-            if _skip_sel_phi_cancel:
-                break
-        if _skip_sel_phi_cancel:
-            continue
         _p_li, _p_pairs = _fphis_2d[_bc_src]
         if not _p_pairs or not new_work[_p_li].strip() or not new_work[_bc_li].strip():
             continue
+        _phi_bb_2d = _def_blk_2d.get(_bc_src)
         _has_cheap = False
         _need_bc: list[tuple[int, str, str]] = []
         _ok_2df = True
@@ -3763,6 +3732,9 @@ def _run_mali_ic_once(ir_text: str, allow_bc_commute: bool = True, after_pilot: 
                 while _term_i > _brng[0] and not new_work[_term_i].strip():
                     _term_i -= 1
                 if not new_work[_term_i].splitlines()[-1].strip().startswith("br label %"):
+                    _ok_2df = False
+                    break
+                if _phi_bb_2d is not None and _is_potentially_reachable_2d(_phi_bb_2d, _ab):
                     _ok_2df = False
                     break
                 _need_bc.append((_ai, _av, _ab))
@@ -6350,6 +6322,11 @@ def _run_mali_ic_once(ir_text: str, allow_bc_commute: bool = True, after_pilot: 
         "ult": "uge", "uge": "ult", "ule": "ugt", "ugt": "ule",
     }
     _uses_h1b = _count_uses(new_work)
+    _dead_h1b = _find_transitive_dead_defs(new_work, _uses_h1b)
+    _live_uses_h1b = _count_uses([
+        _l for _l in new_work
+        if not (_l.strip().startswith("%") and " = " in _l and _l.strip().split(" = ", 1)[0] in _dead_h1b)
+    ])
     _cross_bb_une_regs: set[str] = set()
     _fcmp_defs_h1b: dict[str, tuple[int, str, str, str, str, str]] = {}
     _icmp_defs_h1b: dict[str, tuple[int, str, str, str, str]] = {}
@@ -6379,7 +6356,7 @@ def _run_mali_ic_once(ir_text: str, allow_bc_commute: bool = True, after_pilot: 
         if not _mx1b:
             continue
         _xdst, _xsrc = _mx1b.group(1), _mx1b.group(2)
-        if _xsrc in _fcmp_defs_h1b and _uses_h1b.get(_xsrc, 0) == 1:
+        if _xsrc in _fcmp_defs_h1b and (_uses_h1b.get(_xsrc, 0) == 1 or _live_uses_h1b.get(_xsrc, 0) == 1):
             if _pass1_use_counts.get(_xsrc, 0) > 1:
                 _xdst_pat_f = re.compile(rf"{re.escape(_xdst)}(?![a-zA-Z0-9_.])")
                 _xdst_sel_f: list[tuple[int, str]] = []
@@ -6544,7 +6521,11 @@ def _run_mali_ic_once(ir_text: str, allow_bc_commute: bool = True, after_pilot: 
                     new_work[_ii] = f"  {r} = icmp {_icmp_inv[_ipred]} {_ity} {_ia}, {_ib}"
                     _icmp_defs_h1b[r] = (_ii, _icmp_inv[_ipred], _ity, _ia, _ib)
                     return r
+                _ba_is_not = _ba in _xor_not_h1b
+                _bb_is_not = _bb in _xor_not_h1b
                 _nba, _nbb = _do_inv(_ba), _do_inv(_bb)
+                if _bb_is_not and not _ba_is_not:
+                    _nba, _nbb = _nbb, _nba
                 _invop = "and" if _bop == "or" else "or"
                 new_work[_i1b] = f"  {_xdst} = {_invop} i1 {_nba}, {_nbb}"
                 new_work[_bi] = ""
@@ -6995,9 +6976,11 @@ def _run_mali_ic_once(ir_text: str, allow_bc_commute: bool = True, after_pilot: 
     # (h1d) InstCombinerImpl::visitCallInst (Intrinsic::abs):
     #   abs(ashr(shl(%x, 31), 31)) -> and i32 %x, 1
     #   abs(sext i1 %c to iN) -> zext i1 %c to iN
+    _uses_h1d = _count_uses(new_work)
     _shl31_d: dict[str, str] = {}
     _ashr31_d: dict[str, str] = {}
     _sext_i1_d: dict[str, tuple[str, str]] = {}
+    _abs_sext1_d: dict[str, tuple[str, str]] = {}
     for _id1 in range(len(new_work)):
         _sd1 = new_work[_id1].strip()
         _msh = re.match(r"^(%[a-zA-Z0-9_.]+)\s*=\s*shl\s+i32\s+(%[a-zA-Z0-9_.]+),\s*31$", _sd1)
@@ -7017,14 +7000,37 @@ def _run_mali_ic_once(ir_text: str, allow_bc_commute: bool = True, after_pilot: 
             new_work[_id1] = f"  {_msub_sh.group(1)} = and i32 {_ashr31_d[_msub_sh.group(2)]}, 1"
             changed = True
             continue
-        _mab = re.match(r"^(%[a-zA-Z0-9_.]+)\s*=\s*call\s+(i\d+)\s+@llvm\.abs\.i\d+\(i\d+\s+(%[a-zA-Z0-9_.]+),\s*i1\s+(?:true|false)\)$", _sd1)
+        _msub_abs = re.match(r"^(%[a-zA-Z0-9_.]+)\s*=\s*sub(?:\s+(?:nuw|nsw))*\s+(i\d+)\s+1,\s*(%[a-zA-Z0-9_.]+)$", _sd1)
+        if _msub_abs:
+            _sdst, _sty, _ssrc = _msub_abs.groups()
+            if _ssrc in _abs_sext1_d and _abs_sext1_d[_ssrc][1] == _sty and _uses_h1d.get(_ssrc, 0) == 1:
+                _inv_r = f"%_inv_abs_{_id1}"
+                new_work[_id1] = (
+                    f"  {_inv_r} = xor i1 {_abs_sext1_d[_ssrc][0]}, true\n"
+                    f"  {_sdst} = zext i1 {_inv_r} to {_sty}"
+                )
+                changed = True
+                continue
+        _mab = re.match(r"^(%[a-zA-Z0-9_.]+)\s*=\s*call\s+(i\d+)\s+@llvm\.abs\.i\d+\(i\d+\s+(%[a-zA-Z0-9_.]+),\s*i1\s+(true|false)\)$", _sd1)
         if _mab:
-            _adst, _aty, _asrc = _mab.groups()
+            _adst, _aty, _asrc, _apoison = _mab.groups()
             if _aty == "i32" and _asrc in _ashr31_d:
                 new_work[_id1] = f"  {_adst} = and i32 {_ashr31_d[_asrc]}, 1"
                 changed = True
                 continue
-            if _asrc in _sext_i1_d and _sext_i1_d[_asrc][1] == _aty:
+            if _apoison == "false" and _asrc in _sext_i1_d and _sext_i1_d[_asrc][1] == _aty and _uses_h1d.get(_asrc, 0) == 1:
+                # Check if single user is `sub [nsw] iN 1, _adst`: LLVM 15 visitSub folds
+                # `sub 1, abs(sext i1 %c, false)` -> `zext i1 (xor i1 %c, true)` instead of `@llvm.abs.i1`.
+                _sub1_only = (
+                    _uses_h1d.get(_adst, 0) == 1
+                    and any(
+                        re.match(rf"^%[a-zA-Z0-9_.]+\s*=\s*sub(?:\s+(?:nuw|nsw))*\s+{re.escape(_aty)}\s+1,\s*{re.escape(_adst)}$", _ln.strip())
+                        for _ln in new_work[_id1 + 1:]
+                    )
+                )
+                if _sub1_only:
+                    _abs_sext1_d[_adst] = (_sext_i1_d[_asrc][0], _aty)
+                    continue
                 _abs_i1 = f"%_abs1_{_id1}"
                 new_work[_id1] = (
                     f"  {_abs_i1} = call i1 @llvm.abs.i1(i1 {_sext_i1_d[_asrc][0]}, i1 false)\n"

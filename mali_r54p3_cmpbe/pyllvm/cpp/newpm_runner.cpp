@@ -1131,21 +1131,49 @@ static bool fold_select_value_equiv_binop(llvm::Function &F) {
   bool changed = false;
   for (auto &BB : F) {
     for (auto &I : BB) {
-      auto *Outer = llvm::dyn_cast<llvm::SelectInst>(&I);
-      if (!Outer)
+      auto *BO = llvm::dyn_cast<llvm::BinaryOperator>(&I);
+      if (!BO || BO->use_empty())
         continue;
-      llvm::Value *Cond = Outer->getCondition();
-      for (int arm = 0; arm < 2; ++arm) {
-        llvm::Value *ArmV = (arm == 0) ? Outer->getTrueValue() : Outer->getFalseValue();
-        auto *BO = llvm::dyn_cast<llvm::BinaryOperator>(ArmV);
-        if (!BO || !BO->hasOneUse() || BO->getParent() != &BB)
+      /* Check if BO has at least one SelectInst operand Inner(Cond, T, F). */
+      for (unsigned k = 0; k < 2; ++k) {
+        auto *Inner = llvm::dyn_cast<llvm::SelectInst>(BO->getOperand(k));
+        if (!Inner)
           continue;
-        for (unsigned k = 0; k < 2; ++k) {
-          auto *Inner = llvm::dyn_cast<llvm::SelectInst>(BO->getOperand(k));
-          if (Inner && Inner->getCondition() == Cond) {
-            BO->setOperand(k, (arm == 0) ? Inner->getTrueValue() : Inner->getFalseValue());
-            changed = true;
+        llvm::Value *Cond = Inner->getCondition();
+        /* Verify every user of BO (directly or through a single-use BitCastInst)
+         * is the same arm (true or false) of a SelectInst on Cond in BB. */
+        int common_arm = -1;
+        bool all_ok = true;
+        auto check_sel_use = [&](const llvm::Use &U) -> bool {
+          auto *Outer = llvm::dyn_cast<llvm::SelectInst>(U.getUser());
+          if (!Outer || Outer->getParent() != &BB || Outer->getCondition() != Cond)
+            return false;
+          int arm = -1;
+          if (U.getOperandNo() == 1) arm = 0;
+          else if (U.getOperandNo() == 2) arm = 1;
+          else return false;
+          if (common_arm == -1) common_arm = arm;
+          else if (common_arm != arm) return false;
+          return true;
+        };
+        bool has_direct_sel = false;
+        for (const llvm::Use &U : BO->uses()) {
+          if (auto *BC = llvm::dyn_cast<llvm::BitCastInst>(U.getUser());
+              BC && BC->hasOneUse() && BC->getParent() == &BB) {
+            if (!check_sel_use(*BC->use_begin())) {
+              all_ok = false;
+              break;
+            }
+          } else if (check_sel_use(U)) {
+            has_direct_sel = true;
+          } else {
+            all_ok = false;
+            break;
           }
+        }
+        if (all_ok && has_direct_sel && common_arm != -1) {
+          BO->setOperand(k, (common_arm == 0) ? Inner->getTrueValue() : Inner->getFalseValue());
+          changed = true;
         }
       }
     }
@@ -1511,8 +1539,54 @@ static bool is_bitcast_or_bitcast_select(const llvm::Value *V, llvm::Type *SrcTy
                                          const llvm::Instruction *BeforeCtx = nullptr) {
   if (!V || depth > 3)
     return false;
-  if (auto *BC = llvm::dyn_cast<llvm::BitCastInst>(V))
-    return BC->getSrcTy() == SrcTy;
+  if (auto *BC = llvm::dyn_cast<llvm::BitCastInst>(V)) {
+    if (BC->getSrcTy() != SrcTy)
+      return false;
+    if (depth > 0 && BeforeCtx && !BC->hasOneUse()) {
+      /* Check if BC still has another live user when BeforeCtx (the SelectInst)
+       * is visited in LLVM 15 forward RPO order. A PHINode in an earlier block
+       * with a BitCast user to SrcTy, or an earlier same-condition SelectInst
+       * in the same block, has already folded and dropped its use of BC. */
+      const llvm::BasicBlock *CtxBB = BeforeCtx->getParent();
+      const llvm::Function *Fn = CtxBB->getParent();
+      auto bb_precedes = [&](const llvm::BasicBlock *A, const llvm::BasicBlock *B) {
+        if (A == B) return false;
+        for (const auto &BB : *Fn) {
+          if (&BB == A) return true;
+          if (&BB == B) return false;
+        }
+        return false;
+      };
+      const auto *CtxSel = llvm::dyn_cast<llvm::SelectInst>(BeforeCtx);
+      for (const llvm::User *U : BC->users()) {
+        if (U == BeforeCtx)
+          continue;
+        if (auto *UPN = llvm::dyn_cast<llvm::PHINode>(U)) {
+          if (bb_precedes(UPN->getParent(), CtxBB)) {
+            bool phi_has_bc = false;
+            for (const llvm::User *PU : UPN->users()) {
+              if (auto *PBC = llvm::dyn_cast<llvm::BitCastInst>(PU);
+                  PBC && PBC->getDestTy() == SrcTy) {
+                phi_has_bc = true;
+                break;
+              }
+            }
+            if (phi_has_bc)
+              continue;
+          }
+        }
+        if (CtxSel) {
+          if (auto *USI = llvm::dyn_cast<llvm::SelectInst>(U);
+              USI && USI->getParent() == CtxBB && USI->comesBefore(BeforeCtx) &&
+              USI->getCondition() == CtxSel->getCondition()) {
+            continue;
+          }
+        }
+        return false;
+      }
+    }
+    return true;
+  }
   if (auto *SI = llvm::dyn_cast<llvm::SelectInst>(V))
     return is_bitcast_or_bitcast_select(SI->getTrueValue(), SrcTy, depth + 1,
                                          BeforeCtx ? SI : nullptr) &&
@@ -1537,6 +1611,16 @@ static bool is_bitcast_or_bitcast_select(const llvm::Value *V, llvm::Type *SrcTy
       }
       if (!has_earlier_bc)
         return false;
+      if (depth > 0) {
+        unsigned non_bc_uses = 0;
+        for (const llvm::User *U : PN->users()) {
+          auto *UBC = llvm::dyn_cast<llvm::BitCastInst>(U);
+          if (UBC && UBC->getDestTy() == SrcTy)
+            continue;
+          if (++non_bc_uses > 1)
+            return false;
+        }
+      }
       for (unsigned i = 0, e = PN->getNumIncomingValues(); i != e; ++i) {
         const llvm::Value *IV = PN->getIncomingValue(i);
         if (llvm::isa<llvm::Constant>(IV))
@@ -1688,9 +1772,29 @@ static bool fold_multiuse_pow2_sext_abs(llvm::Function &F) {
         continue;
       auto *CZ = llvm::dyn_cast<llvm::ConstantInt>(Sub->getOperand(0));
       auto *IntMinPoison = llvm::dyn_cast<llvm::ConstantInt>(CI->getArgOperand(1));
-      auto *SubOp = llvm::dyn_cast<llvm::BinaryOperator>(Sub->getOperand(1));
-      if (CZ && CZ->isZero() && IntMinPoison && IntMinPoison->isZero() &&
-          SubOp && SubOp->getOpcode() == llvm::Instruction::AShr) {
+      llvm::Value *SubOp = Sub->getOperand(1);
+      bool subop_ok = false;
+      if (auto *BOp = llvm::dyn_cast<llvm::BinaryOperator>(SubOp);
+          BOp && BOp->getOpcode() == llvm::Instruction::AShr) {
+        subop_ok = true;
+      } else if (auto *SI = llvm::dyn_cast<llvm::SelectInst>(SubOp); SI && !SI->hasOneUse()) {
+        auto *TC = llvm::dyn_cast<llvm::ConstantInt>(SI->getTrueValue());
+        auto *FC = llvm::dyn_cast<llvm::ConstantInt>(SI->getFalseValue());
+        bool is_and1_cond = false;
+        if (auto *IC = llvm::dyn_cast<llvm::ICmpInst>(SI->getCondition())) {
+          if (auto *C0 = llvm::dyn_cast<llvm::ConstantInt>(IC->getOperand(1)); C0 && C0->isZero()) {
+            if (auto *AI = llvm::dyn_cast<llvm::BinaryOperator>(IC->getOperand(0));
+                AI && AI->getOpcode() == llvm::Instruction::And) {
+              if (auto *M = llvm::dyn_cast<llvm::ConstantInt>(AI->getOperand(1)); M && M->isOne())
+                is_and1_cond = true;
+            }
+          }
+        }
+        if (!is_and1_cond && TC && FC && ((TC->isAllOnesValue() && FC->isZero()) ||
+                                          (FC->isAllOnesValue() && TC->isZero())))
+          subop_ok = true;
+      }
+      if (CZ && CZ->isZero() && IntMinPoison && IntMinPoison->isZero() && subop_ok) {
         CI->setArgOperand(0, SubOp);
         if (Sub->use_empty()) {
           if (&*It == Sub) ++It;
@@ -1698,6 +1802,32 @@ static bool fold_multiuse_pow2_sext_abs(llvm::Function &F) {
         }
         changed = true;
       }
+    }
+  }
+  /* InstCombinerImpl::visitAShr / SimplifyDemandedBits:
+   * ashr [exact] (and iN X, INT_MIN), N-1 -> ashr iN X, N-1 (sign bit only). */
+  for (auto &BB : F) {
+    for (auto It = BB.begin(); It != BB.end();) {
+      auto *AShr = llvm::dyn_cast<llvm::BinaryOperator>(&*It++);
+      if (!AShr || AShr->getOpcode() != llvm::Instruction::AShr)
+        continue;
+      auto *ShAmt = llvm::dyn_cast<llvm::ConstantInt>(AShr->getOperand(1));
+      unsigned BW = AShr->getType()->getIntegerBitWidth();
+      if (!ShAmt || ShAmt->getZExtValue() != BW - 1)
+        continue;
+      auto *AndI = llvm::dyn_cast<llvm::BinaryOperator>(AShr->getOperand(0));
+      if (!AndI || AndI->getOpcode() != llvm::Instruction::And)
+        continue;
+      auto *Mask = llvm::dyn_cast<llvm::ConstantInt>(AndI->getOperand(1));
+      if (!Mask || !Mask->isMinValue(/*isSigned=*/true))
+        continue;
+      AShr->setOperand(0, AndI->getOperand(0));
+      AShr->setIsExact(false);
+      if (AndI->use_empty()) {
+        if (&*It == AndI) ++It;
+        AndI->eraseFromParent();
+      }
+      changed = true;
     }
   }
   return changed;
@@ -1726,6 +1856,24 @@ static bool simplify_complementary_selects(llvm::Function &F) {
               InnerBC && InnerBC->getSrcTy() == SI->getType()) {
             /* select C, A, (bitcast (select C, X, (bitcast B))) -> select C, A, B */
             SI->setFalseValue(InnerBC->getOperand(0));
+            push_if_inst(FBC);
+            changed = true;
+            continue;
+          }
+        }
+        if (auto *FSI = llvm::dyn_cast<llvm::SelectInst>(FBC->getOperand(0));
+            SI->hasOneUse() && FSI && FSI->hasOneUse() &&
+            FSI->getParent() == SI->getParent() && NotC &&
+            FSI->getCondition() == NotC) {
+          /* select !X, A, (bitcast (select X, ConstFP B, dead)) -> select X, bitcast(B), A */
+          if (auto *CFP = llvm::dyn_cast<llvm::ConstantFP>(FSI->getTrueValue());
+              CFP && SI->getType()->isIntegerTy(32) && CFP->getType()->isFloatTy()) {
+            uint32_t bits = static_cast<uint32_t>(
+                CFP->getValueAPF().bitcastToAPInt().getZExtValue());
+            SI->setCondition(NotC);
+            SI->setTrueValue(llvm::ConstantInt::get(SI->getType(), bits));
+            SI->setFalseValue(TV);
+            push_if_inst(C);
             push_if_inst(FBC);
             changed = true;
             continue;
@@ -2260,7 +2408,7 @@ static bool run_mali_ic_pre(llvm::Function &F) {
           all_easy = false;
           break;
         }
-        if (!all_easy && llvm::isa<llvm::SelectInst>(R)) {
+        if (!all_easy && (llvm::isa<llvm::SelectInst>(R) || llvm::isa<llvm::CallInst>(R))) {
           BO->swapOperands();
           changed = true;
         }
@@ -2294,8 +2442,12 @@ static bool run_mali_ic_pre(llvm::Function &F) {
           is_bitcast_or_bitcast_select(LSel->getFalseValue(), DestTy))
         continue;
       if (llvm::isa<llvm::CallInst>(R)) {
-        BO->swapOperands();
-        changed = true;
+        if (!(LSel->hasOneUse() &&
+              arm_is_bc_or_const(arm_is_bc_or_const, LSel->getTrueValue(), 0) &&
+              arm_is_bc_or_const(arm_is_bc_or_const, LSel->getFalseValue(), 0))) {
+          BO->swapOperands();
+          changed = true;
+        }
       } else if (llvm::isa<llvm::ExtractElementInst>(R) ||
                  llvm::isa<llvm::PHINode>(R)) {
         if (!(arm_is_bc_or_const(arm_is_bc_or_const, LSel->getTrueValue(), 0) &&
@@ -2582,11 +2734,20 @@ static bool run_mali_ic_native(llvm::Function &F, llvm::DominatorTree &DT) {
           continue;
         if (LC->isMinValue(/*isSigned=*/true))
           continue;
-        auto *AShr = llvm::dyn_cast<llvm::BinaryOperator>(CI->getArgOperand(0));
-        if (!AShr || AShr->getOpcode() != llvm::Instruction::AShr)
-          continue;
-        auto *ShAmt = llvm::dyn_cast<llvm::ConstantInt>(AShr->getOperand(1));
-        if (ShAmt && ShAmt->getZExtValue() == Sub->getType()->getIntegerBitWidth() - 1) {
+        bool is_m1_0 = false;
+        if (auto *AShr = llvm::dyn_cast<llvm::BinaryOperator>(CI->getArgOperand(0));
+            AShr && AShr->getOpcode() == llvm::Instruction::AShr) {
+          auto *ShAmt = llvm::dyn_cast<llvm::ConstantInt>(AShr->getOperand(1));
+          if (ShAmt && ShAmt->getZExtValue() == Sub->getType()->getIntegerBitWidth() - 1)
+            is_m1_0 = true;
+        } else if (auto *SI = llvm::dyn_cast<llvm::SelectInst>(CI->getArgOperand(0))) {
+          auto *TC = llvm::dyn_cast<llvm::ConstantInt>(SI->getTrueValue());
+          auto *FC = llvm::dyn_cast<llvm::ConstantInt>(SI->getFalseValue());
+          if (TC && FC && ((TC->isAllOnesValue() && FC->isZero()) ||
+                           (FC->isAllOnesValue() && TC->isZero())))
+            is_m1_0 = true;
+        }
+        if (is_m1_0) {
           Sub->setHasNoSignedWrap(true);
           c = true;
         }
