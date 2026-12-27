@@ -631,7 +631,7 @@ def _calc_op_weight(
             "op_22", "op_23", "op_24", "op_25", "op_26", "op_27",
             "op_124", "op_125", "op_127", "op_128", "op_131", "op_132",
             "op_134", "op_135", "op_142", "op_145", "op_147", "op_166",
-            "LD_BUF_BASE", "LD_BUF", "LD_GLOBAL_ID", "EXTRACT_0",
+            "LD_BUF_BASE", "LD_BUF", "LD_GLOBAL_ID",
         ):
             w = 0
     for a in node.args:
@@ -642,7 +642,14 @@ def _calc_op_weight(
 
 
 def _mark_dead_branch_cond(fn: LIRFunction, p_blk: LIRBlock) -> None:
-    """Mark a collapsed 2-succ -> 1-succ block's unused branch condition [st=2] (0x1da7940)."""
+    """Mark a collapsed 2-succ -> 1-succ block's unused branch condition [st=2] (0x1da7940).
+
+    Since LIR dumps do not print branch-condition operand UIDs explicitly, a
+    condition defined in ``p_blk`` may still be live as the branch condition of
+    a downstream 2-succ block that defines no boolean of its own. Count how
+    many such blocks ``p_blk`` dominates (or directly reaches via its collapsed
+    successor) and avoid marking conditions that must feed those branches.
+    """
     if not p_blk.nodes:
         return
     used_uids: set[int] = set()
@@ -650,13 +657,53 @@ def _mark_dead_branch_cond(fn: LIRFunction, p_blk: LIRBlock) -> None:
         for nd in blk.nodes:
             if nd.st != 2:
                 used_uids.update(nd.args)
-    for nd in reversed(p_blk.nodes):
-        if nd.st == 2:
+
+    cands = [
+        nd for nd in p_blk.nodes
+        if nd.st != 2
+        and (nd.ty in ("b32", "b16", "b8", "i1") or nd.op in ("FCMP", "ICMP", "op_126"))
+        and nd.uid not in used_uids
+    ]
+    if not cands:
+        return
+
+    # Check if any dominated downstream 2-succ block lacks its own b32/i1 condition
+    dom = compute_dominance_information(fn)
+    dom_empty_2succ = 0
+    for blk in fn.blocks:
+        if blk.bb_id == p_blk.bb_id or len(blk.succs) != 2:
             continue
-        if nd.ty in ("b32", "b16", "b8", "i1") or nd.op in ("FCMP", "ICMP", "op_126"):
-            if nd.uid not in used_uids:
-                nd.st = 2
-            break
+        if p_blk.bb_id not in dom.dom.get(blk.bb_id, set()):
+            continue
+        has_cond = any(
+            nd.st != 2 and (nd.ty in ("b32", "b16", "b8", "i1") or nd.op in ("FCMP", "ICMP", "op_126"))
+            for nd in blk.nodes
+        )
+        if not has_cond:
+            dom_empty_2succ += 1
+
+    if dom_empty_2succ == 0:
+        cands[-1].st = 2
+    elif len(cands) > 1:
+        # When p_blk has multiple unused booleans and a dominated downstream 2-succ
+        # block borrows one, the trailing condition was hoisted for the downstream
+        # branch while the earlier boolean (typically op_126) was p_blk's own cond.
+        cands[-2].st = 2
+    else:
+        # Single unused boolean: keep live only if p_blk's immediate successor is a
+        # 2-succ block lacking its own condition (shared FCMP/ICMP branch cond).
+        succ_blk = fn.block_by_id(p_blk.succs[0]) if p_blk.succs else None
+        succ_borrows = (
+            succ_blk is not None
+            and len(succ_blk.succs) == 2
+            and cands[0].op != "op_126"
+            and not any(
+                nd.st != 2 and (nd.ty in ("b32", "b16", "b8", "i1") or nd.op in ("FCMP", "ICMP", "op_126"))
+                for nd in succ_blk.nodes
+            )
+        )
+        if not succ_borrows:
+            cands[0].st = 2
 
 
 def p_optimize_basic_block_joins(mod: LIRModule, cfg: CompilerConfig) -> bool:
@@ -936,18 +983,20 @@ def p_optimize_basic_block_joins(mod: LIRModule, cfg: CompilerConfig) -> bool:
             b.nodes = []
 
             # Step D: Rewire CFG edges and collapse duplicate 2-succ -> 1-succ (0x1d6b08c..0x1d6b16c)
+            collapsed_preds: list[LIRBlock] = []
             for p_id in preds_b:
                 p_blk = fn.block_by_id(p_id)
                 if p_blk is not None:
                     new_succs = [succ.bb_id if s == b.bb_id else s for s in p_blk.succs]
                     if len(new_succs) == 2 and new_succs[0] == new_succs[1]:
-                        new_succs = [new_succs[0]]
-                        p_blk.succs = new_succs
+                        p_blk.succs = [new_succs[0]]
                         p_blk.cond_uid = None
-                        _mark_dead_branch_cond(fn, p_blk)
+                        collapsed_preds.append(p_blk)
                     else:
                         p_blk.succs = new_succs
             fn.blocks = [blk for blk in fn.blocks if blk.bb_id != b.bb_id]
+            for p_blk in collapsed_preds:
+                _mark_dead_branch_cond(fn, p_blk)
             fn_changed = True
             changed = True
 

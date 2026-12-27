@@ -97,7 +97,7 @@ def _is_memory_cdep_op(op: str) -> bool:
             code = int(op[3:])
         except ValueError:
             return False
-        if 0xDE <= code <= 0xF6:
+        if 0xDE <= code <= 0xF6 and code != 0xE2:
             return True
         if 0x108 <= code <= 0x11E and ((1 << (code - 0x108)) & 0x007FD1E1):
             return True
@@ -135,10 +135,18 @@ def _lower_memcpy_edges(
     info_by_slot = {inf.slot_uid: inf for inf in infos if inf.promotable}
     in_edges: dict[int, list[_MemcpyEdge]] = {}
     out_edges: dict[int, list[_MemcpyEdge]] = {}
+    # Mirror 0x1d65ba8..0x1d65cf8: insert dst then src into FIFO node_set ([sp, 0x210]),
+    # and prepend each edge via _essl_graph_api_new_edge (LIFO in_edges / out_edges).
+    node_set: list[int] = []
+    node_seen: set[int] = set()
     for edge in memcpy_edges.values():
         if edge.dst_slot in info_by_slot and edge.src_slot in info_by_slot:
-            in_edges.setdefault(edge.dst_slot, []).append(edge)
-            out_edges.setdefault(edge.src_slot, []).append(edge)
+            for slot in (edge.dst_slot, edge.src_slot):
+                if slot not in node_seen:
+                    node_seen.add(slot)
+                    node_set.append(slot)
+            in_edges.setdefault(edge.dst_slot, []).insert(0, edge)
+            out_edges.setdefault(edge.src_slot, []).insert(0, edge)
 
     visited: set[int] = set()
     components: list[list[_MemcpyEdge]] = []
@@ -158,14 +166,13 @@ def _lower_memcpy_edges(
             if e.dst_slot is not None and e.dst_slot not in visited:
                 _find_component(e.dst_slot, comp_edges, seen_edges)
 
-    for inf in infos:
-        if not inf.promotable or inf.slot_uid in visited:
+    for slot in node_set:
+        if slot in visited:
             continue
-        if inf.slot_uid in in_edges or inf.slot_uid in out_edges:
-            ce: list[_MemcpyEdge] = []
-            _find_component(inf.slot_uid, ce, set())
-            if ce:
-                components.append(ce)
+        ce: list[_MemcpyEdge] = []
+        _find_component(slot, ce, set())
+        if ce:
+            components.append(ce)
 
     lowered_any = False
     for comp_edges in components:
@@ -360,14 +367,30 @@ def _create_access_intervals(
     nmap: dict[int, tuple[LIRBlock, LIRNode]],
 ) -> tuple[list[_AllocaInfo], dict[int, _MemcpyEdge]]:
     """Mirror `create_access_intervals_recurse` (0x1d68880) + `find_components` (0x1d68ce0)."""
+    # Mirror upstream _essl_graph_api_new_edge LIFO prepend within each block
+    # and fn+0x68 FIFO alloca creation order (pre-split_blocks bb_id asc, entry tls2alloca last).
+    lifo_uses: dict[int, list[tuple[LIRBlock, LIRNode, int]]] = {}
+    for b in fn.blocks:
+        for n in reversed(b.nodes):
+            for idx, arg_u in enumerate(n.args):
+                lifo_uses.setdefault(arg_u, []).append((b, n, idx))
+
+    entry_bb = fn.entry_block()
+    entry_id = entry_bb.bb_id if entry_bb is not None else -1
+    alloca_nodes = [
+        (b, ni, n)
+        for b in fn.blocks
+        for ni, n in enumerate(b.nodes)
+        if n.op in ("SYMBOL", "op_196") and n.ty.startswith("p5.")
+    ]
+    alloca_nodes.sort(key=lambda x: (1 if x[0].bb_id == entry_id else 0, x[0].bb_id, x[1]))
+
     infos: list[_AllocaInfo] = []
     memcpy_edges: dict[int, _MemcpyEdge] = {}
-    for b in reversed(fn.blocks):
-        for n in b.nodes:
-            if n.op in ("SYMBOL", "op_196") and n.ty.startswith("p5."):
-                info = _AllocaInfo(slot_uid=n.uid)
-                _walk_access_intervals(n.uid, 0, info, uses_by_uid, nmap, memcpy_edges)
-                infos.append(info)
+    for _b, _ni, n in alloca_nodes:
+        info = _AllocaInfo(slot_uid=n.uid)
+        _walk_access_intervals(n.uid, 0, info, lifo_uses, nmap, memcpy_edges)
+        infos.append(info)
 
     if not memcpy_edges:
         return infos, {}

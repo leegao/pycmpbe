@@ -953,6 +953,33 @@ def mark_all_liveness(fn: LIRFunction, live: dict[int, int]) -> list[LIRNode]:
             )
             if not is_pure_for_liveness or is_branch_cond:
                 process_node(n, live, worklist, uid_to_node)
+
+    # Preserve zero-use boolean conditions in blocks that strictly dominate a 2-succ
+    # block lacking its own boolean condition (branch condition borrowed across CFG).
+    empty_2succ = [
+        b.bb_id for b in fn.blocks
+        if len(b.succs) == 2 and not any(
+            nd.st != 2 and nd.op != "CONST" and nd.ty in ("b8", "b16", "b32", "i1")
+            for nd in b.nodes
+        )
+    ]
+    if empty_2succ:
+        from mali_r54p3_cmpbe.passes.cfg_legalize import compute_dominance_information
+        dom = compute_dominance_information(fn)
+        dom_of_empty: set[int] = set()
+        for bid in empty_2succ:
+            dom_of_empty |= (dom.dom.get(bid, set()) - {bid})
+        for b in fn.blocks:
+            if b.bb_id in dom_of_empty:
+                for nd in b.nodes:
+                    if (
+                        nd.st != 2
+                        and nd.op != "CONST"
+                        and nd.ty in ("b8", "b16", "b32", "i1")
+                        and uc.get(nd.uid, 0) == 0
+                    ):
+                        process_node(nd, live, worklist, uid_to_node)
+
     return worklist
 
 
