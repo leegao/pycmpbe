@@ -56,6 +56,118 @@ def remove_truncation_extension(fn, node: LIRNode, nmap: dict) -> LIRNode | None
     return None
 
 
+
+def _f32_imm_to_f16_imm(imm_text: str) -> Optional[str]:
+    """Convert a CONST.f32 immediate string to CONST.f16 immediate string."""
+    import re
+    import struct
+    m = re.search(r"\(0x([0-9a-fA-F]+)\)", imm_text)
+    if not m:
+        return None
+    bits32 = int(m.group(1), 16)
+    fval = struct.unpack("<f", struct.pack("<I", bits32))[0]
+    try:
+        bits16 = struct.unpack("<H", struct.pack("<e", fval))[0]
+    except OverflowError:
+        bits16 = 0xFC00 if (bits32 & 0x80000000) else 0x7C00
+    return f"{bits16} (0x{bits16:x})"
+
+
+def _is_free_to_truncate_f32(nd: LIRNode) -> bool:
+    """Mirrors sym.is_free_to_truncate (0x1d70278): CONST.f32 or FPEXT (op_32) from f16."""
+    return (nd.op == "CONST" and nd.ty == "f32") or (nd.op == "op_32" and nd.ty == "f32" and len(nd.args) == 1)
+
+
+def _simplify_fptrunc_select(
+    fn: LIRFunction,
+    b: LIRBlock,
+    n: LIRNode,
+    nmap: dict[int, tuple[LIRBlock, LIRNode]],
+) -> bool:
+    """Push op_40.f16 through op_166.f32(a, b, cond) when arms are free to truncate (0x1d70278)."""
+    if n.ty != "f16" or len(n.args) != 1:
+        return False
+    srec = nmap.get(n.args[0])
+    if srec is None:
+        return False
+    sel = srec[1]
+    if sel.op != "op_166" or sel.ty != "f32" or len(sel.args) != 3:
+        return False
+    r0 = nmap.get(sel.args[0])
+    r1 = nmap.get(sel.args[1])
+    rc = nmap.get(sel.args[2])
+    if r0 is None or r1 is None or rc is None:
+        return False
+    n0, n1, nc = r0[1], r1[1], rc[1]
+    if not (_is_free_to_truncate_f32(n0) and _is_free_to_truncate_f32(n1)):
+        return False
+    if not nc.ty.startswith("b"):
+        return False
+
+    created_in_b: list[LIRNode] = []
+
+    def _trunc_f32_to_f16(arm: LIRNode) -> Optional[LIRNode]:
+        if arm.op == "op_32" and len(arm.args) == 1:
+            inner = nmap.get(arm.args[0])
+            if inner is not None and inner[1].ty == "f16":
+                return inner[1]
+        if arm.op == "CONST" and arm.imm_text:
+            h_imm = _f32_imm_to_f16_imm(arm.imm_text)
+            if h_imm is not None:
+                c = LIRNode(uid=fn.alloc_uid(), op="CONST", ty="f16", args=[], imm_text=h_imm)
+                created_in_b.append(c)
+                return c
+        return None
+
+    # Truncate cond to b16 (cmpbep_get_truncated_node 0x24 = op_36):
+    # built in nc's defining BB; if same BB as `b`, hoisted before new_sel.
+    cond_b16: LIRNode
+    if nc.ty == "b16":
+        cond_b16 = nc
+    elif nc.op in ("op_33", "op_36") and len(nc.args) == 1 and nc.args[0] in nmap and nmap[nc.args[0]][1].ty == "b16":
+        cond_b16 = nmap[nc.args[0]][1]
+    else:
+        cond_b16 = LIRNode(uid=fn.alloc_uid(), op="op_36", ty="b16", args=[nc.uid])
+        if rc[0].bb_id == b.bb_id:
+            created_in_b.append(cond_b16)
+        else:
+            rc[0].nodes.append(cond_b16)
+
+    # Order matches upstream 0x1d70278 + cmpbep_node_replace hoist:
+    # cond_b16 (if in b), arm1 (false), arm0 (true), new_sel placed right before earliest same-BB user of `n`
+    t1 = _trunc_f32_to_f16(n1)
+    t0 = _trunc_f32_to_f16(n0)
+    if t0 is None or t1 is None:
+        return False
+
+    new_sel = LIRNode(
+        uid=fn.alloc_uid(),
+        op="op_166",
+        ty="f16",
+        args=[t0.uid, t1.uid, cond_b16.uid],
+        tags=set(sel.tags),
+    )
+    first_use_idx = next(
+        (idx for idx, x in enumerate(b.nodes) if x.st != 2 and x.op != "PHI" and n.uid in x.args),
+        b.nodes.index(n),
+    )
+    for k, cnd in enumerate(created_in_b):
+        b.nodes.insert(first_use_idx + k, cnd)
+    b.nodes.insert(first_use_idx + len(created_in_b), new_sel)
+    fn.replace_all_uses(n.uid, new_sel.uid)
+    fn.remove_node(n.uid)
+    # Remove dead sel and its dead arm constants
+    uc = fn.use_counts()
+    if uc.get(sel.uid, 0) == 0:
+        dead_arms = [sel.args[0], sel.args[1]]
+        fn.remove_node(sel.uid)
+        uc2 = fn.use_counts()
+        for du in dead_arms:
+            if uc2.get(du, 0) == 0 and du in nmap and nmap[du][1].op == "CONST":
+                fn.remove_node(du)
+    return True
+
+
 def p_optimize_precision(mod: LIRModule, cfg: CompilerConfig) -> bool:
     """Narrow eligible output stores and simplify precision-adjacent ops (optimize_precision 0x1d6c374)."""
     if not cfg.allow_fp16():
@@ -81,6 +193,8 @@ def p_optimize_precision(mod: LIRModule, cfg: CompilerConfig) -> bool:
                 # 0x1d6c4a0 -> 0x1d6c600: simplify FPTRUNC (op_40), SWIZZLE (EXTRACT_0), VECTOR_COMBINE (op_66)
                 if n.op == "op_40":
                     if cmpbep_constant_fold_node(fn, b, n, nmap):
+                        changed = True
+                    elif _simplify_fptrunc_select(fn, b, n, nmap):
                         changed = True
                 elif n.op == "EXTRACT_0" and len(n.args) == 1:
                     if simplify_swizzle_node(fn, b, n, nmap):

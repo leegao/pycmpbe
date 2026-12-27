@@ -239,8 +239,6 @@ def _branch_source(
         if blk.cond_uid is not None and blk.cond_uid in nmap:
             cur = nmap[blk.cond_uid][1]
             if cur.st != 2:
-                while cur.op in ("op_33", "op_36") and cur.args and cur.args[0] in nmap:
-                    cur = nmap[cur.args[0]][1]
                 return cur
         used_in_blk = {a for x in blk.nodes if x.st != 2 for a in x.args}
         # Prefer a bool node with no same-BB consumer (true branch source, not MUX selector)
@@ -699,6 +697,7 @@ def run_conditional_select(mod: LIRModule, cfg: CompilerConfig) -> bool:
             if false_bb is not None and not _can_speculate_arm(false_bb, head.bb_id, preds_map):
                 continue
 
+            # Upstream bb->num_nodes (bb + 0xc4) counts all nodes in bb's list (including [st=2] tombstones)
             total_nodes = (
                 len(head.nodes)
                 + len(join.nodes)
@@ -715,19 +714,27 @@ def run_conditional_select(mod: LIRModule, cfg: CompilerConfig) -> bool:
             true_pred_id = true_bb.bb_id if true_bb is not None else head.bb_id
             false_pred_id = false_bb.bb_id if false_bb is not None else head.bb_id
 
-            w_true = 0
-            w_false = 0
-            vis_t: set[int] = set()
-            vis_f: set[int] = set()
+            # Upstream (0x1d3a0dc..0x1d3a2c8) accumulates by PHI operand slot (w20 for arg[0],
+            # w19 for arg[1]) using a single shared visited marker, and aborts as soon as either
+            # reaches max_weight (b.hs).
+            w0 = 0
+            w1 = 0
+            vis_w: set[int] = set()
             for phi in phis:
                 if len(phi.args) != 2:
                     continue
-                for a_uid in phi.args:
-                    if true_bb is not None and a_uid in true_nodes:
-                        w_true += _calc_op_weight(a_uid, true_bb, true_nodes, vis_t)
-                    elif false_bb is not None and a_uid in false_nodes:
-                        w_false += _calc_op_weight(a_uid, false_bb, false_nodes, vis_f)
-            if w_true >= max_weight or w_false >= max_weight:
+                a0, a1 = phi.args[0], phi.args[1]
+                if true_bb is not None and a0 in true_nodes:
+                    w0 += _calc_op_weight(a0, true_bb, true_nodes, vis_w)
+                elif false_bb is not None and a0 in false_nodes:
+                    w0 += _calc_op_weight(a0, false_bb, false_nodes, vis_w)
+                if true_bb is not None and a1 in true_nodes:
+                    w1 += _calc_op_weight(a1, true_bb, true_nodes, vis_w)
+                elif false_bb is not None and a1 in false_nodes:
+                    w1 += _calc_op_weight(a1, false_bb, false_nodes, vis_w)
+                if w0 >= max_weight or w1 >= max_weight:
+                    break
+            if w0 >= max_weight or w1 >= max_weight:
                 continue
 
             # Replace each PHI in join with op_166 (MUX) (0x1d3a320..0x1d3a470)
@@ -802,11 +809,17 @@ def run_conditional_select(mod: LIRModule, cfg: CompilerConfig) -> bool:
                     p.phi_preds.reverse()
                 join.nodes.insert(0, p)
             uc_after_mux = fn.use_counts()
+            other_cond_uids = {
+                ob.cond_uid
+                for ob in fn.blocks
+                if ob.bb_id != head.bb_id and ob.bb_id not in deleted_ids and ob.cond_uid is not None
+            }
             for nd in list(head_rest):
                 if (
                     nd.uid == head.cond_uid
                     and nd.op in ("op_33", "op_36")
                     and uc_after_mux.get(nd.uid, 0) == 0
+                    and nd.uid not in other_cond_uids
                 ):
                     head.nodes = [x for x in head.nodes if x.uid != nd.uid]
                     continue

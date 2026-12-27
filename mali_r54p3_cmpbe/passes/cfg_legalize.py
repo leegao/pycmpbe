@@ -22,17 +22,22 @@ from mali_r54p3_cmpbe.ir import (
 DEFAULT_MAX_NODES_IN_BB = 1024
 
 _MEMORY_LOAD_OPS: frozenset[str] = frozenset({
-    "LD_BUF", "LD_VAR", "LD_ATTR", "LD_UNIFORM", "LD_TILE",
+    "LD_BUF", "LD_ATTR", "LD_UNIFORM", "LD_TILE",
     "op_214", "op_215", "op_220", "op_222", "op_225", "op_226", "op_227",
 })
 _MEMORY_STORE_OPS: frozenset[str] = frozenset({
     "ST_BUF", "ST_TILE", "ST_ATTR", "ST_VAR", "ST_IMAGE", "MEMCPY", "op_216", "op_217", "op_219", "op_223",
 })
+# Implicit-derivative texture ops (0xbc, 0xbd, 0xbf -> op_188, op_189, op_191).
+# Mirrors do_nodes_depend_on_each_other (0x1d5f5d0..0x1d5f630): an earlier implicit-deriv
+# tex op depends ONLY on a later DISCARD (0x1c); nothing depends on a later implicit-deriv tex op.
+_IMPLICIT_DERIV_TEX_OPS: frozenset[str] = frozenset({"op_188", "op_189", "op_191"})
+
 _VOLATILE_OR_BARRIER_OPS: frozenset[str] = frozenset({
     "BARRIER", "DISCARD", "ATEST", "BLEND", "ATOMIC_ADD", "ATOMIC_MIN",
     "ATOMIC_MAX", "ATOMIC_AND", "ATOMIC_OR", "ATOMIC_XOR", "ATOMIC_XCHG",
-    "ATOMIC_CMPXCHG", "op_197", "op_208", "op_209", "op_210",
-    "op_231", "op_232", "op_236",
+    "ATOMIC_CMPXCHG", "op_197", "op_205", "op_206", "op_207", "op_208", "op_209", "op_210",
+    "op_211", "op_212", "op_213", "op_231", "op_232", "op_236",
 })
 
 
@@ -382,6 +387,10 @@ def do_nodes_depend_on_each_other(
     uid_to_node: dict[int, LIRNode],
 ) -> bool:
     """Check control/memory dependency between two cdep nodes (0x1d5f5d0)."""
+    if a.op in _IMPLICIT_DERIV_TEX_OPS:
+        return b.op == "DISCARD"
+    if b.op in _IMPLICIT_DERIV_TEX_OPS:
+        return False
     a_mem = a.op in _MEMORY_LOAD_OPS or a.op in _MEMORY_STORE_OPS
     b_mem = b.op in _MEMORY_LOAD_OPS or b.op in _MEMORY_STORE_OPS
     if a_mem and b_mem:
@@ -396,21 +405,85 @@ def cdep_tracker_add(
     node: LIRNode,
     uid_to_node: dict[int, LIRNode],
 ) -> None:
-    """Register a control-dependent node and record ordering edges (0x1d5f340 / 0x1d5f920)."""
+    """Register a control-dependent node with transitive-reduction frontier (0x1d5f340 / 0x1d5f920)."""
+    # Clear stale cdep edges on `node` (_essl_graph_delete_edges_in_space 0x1d5f35c..0x1d5f380)
+    for su in list(node.cdep_srcs):
+        sn = uid_to_node.get(su)
+        if sn is not None and node.uid in sn.cdep_uses:
+            sn.cdep_uses.remove(node.uid)
+    for uu in list(node.cdep_uses):
+        un = uid_to_node.get(uu)
+        if un is not None and node.uid in un.cdep_srcs:
+            un.cdep_srcs.remove(node.uid)
+    node.cdep_srcs.clear()
+    node.cdep_uses.clear()
+
     if (
         node.op not in _MEMORY_LOAD_OPS
         and node.op not in _MEMORY_STORE_OPS
         and node.op not in _VOLATILE_OR_BARRIER_OPS
+        and node.op not in _IMPLICIT_DERIV_TEX_OPS
         and node.op not in SIDE_EFFECT_OPS
     ):
         return
-    for prev in reversed(tracker.tracked):
+
+    frontier: list[LIRNode] = getattr(tracker, "frontier", None)
+    if frontier is None:
+        frontier = []
+        tracker.frontier = frontier  # type: ignore[attr-defined]
+
+    visited: set[int] = set()
+    covered: set[int] = set()
+    extra_deps: list[LIRNode] = []
+
+    def _mark_covered(cur: LIRNode) -> None:
+        if cur.uid in covered:
+            return
+        covered.add(cur.uid)
+        visited.add(cur.uid)
+        for su in cur.cdep_srcs:
+            sn = uid_to_node.get(su)
+            if sn is not None:
+                _mark_covered(sn)
+
+    def _walk_preds(cur: LIRNode) -> None:
+        for su in cur.cdep_srcs:
+            if su in visited:
+                continue
+            visited.add(su)
+            sn = uid_to_node.get(su)
+            if sn is None:
+                continue
+            if do_nodes_depend_on_each_other(sn, node, uid_to_node):
+                extra_deps.append(sn)
+                _mark_covered(sn)
+            else:
+                _walk_preds(sn)
+
+    new_frontier: list[LIRNode] = []
+    for prev in frontier:
         if do_nodes_depend_on_each_other(prev, node, uid_to_node):
             tracker.edges.append((prev.uid, node.uid))
             if node.uid not in prev.cdep_uses:
                 prev.cdep_uses.append(node.uid)
             if prev.uid not in node.cdep_srcs:
                 node.cdep_srcs.append(prev.uid)
+            _mark_covered(prev)
+        else:
+            new_frontier.append(prev)
+            if prev.uid not in visited:
+                visited.add(prev.uid)
+                _walk_preds(prev)
+
+    for sn in extra_deps:
+        if sn.uid not in covered or sn.uid in extra_deps:
+            if node.uid not in sn.cdep_uses:
+                sn.cdep_uses.append(node.uid)
+            if sn.uid not in node.cdep_srcs:
+                node.cdep_srcs.append(sn.uid)
+                tracker.edges.append((sn.uid, node.uid))
+
+    tracker.frontier = [node] + new_frontier  # type: ignore[attr-defined]
     tracker.tracked.append(node)
 
 

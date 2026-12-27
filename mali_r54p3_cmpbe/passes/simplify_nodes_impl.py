@@ -1999,6 +1999,70 @@ def transform_mux(fn: LIRFunction, n: LIRNode, nmap: dict) -> bool:
         fn.remove_node(n.uid)
         _remove_if_dead(fn, [cond_uid, other_uid])
         return True
+    # transform_mux (0x1d78f30): op_166.f32(op_8(x), x, cond) -> op_5.f32(x, op_166.f32(-1.0, 1.0, cond))
+    # (and symmetric op_166.f32(x, op_8(x), cond) -> op_5.f32(x, op_166.f32(1.0, -1.0, cond)))
+    if t_rec and f_rec and n.ty in ("f32", "f16", "v2f32", "v3f32", "v4f32", "v2f16", "v3f16", "v4f16"):
+        tn, fn_arm = t_rec[1], f_rec[1]
+        fneg_is_t = tn.op == "op_8" and len(tn.args) == 1
+        fneg_is_f = (not fneg_is_t) and fn_arm.op == "op_8" and len(fn_arm.args) == 1
+        if fneg_is_t or fneg_is_f:
+            fneg_node = tn if fneg_is_t else fn_arm
+            other_node = fn_arm if fneg_is_t else tn
+            inner_rec = nmap.get(fneg_node.args[0])
+            if inner_rec is not None:
+                inner_nd = inner_rec[1]
+                # node_cse_equal(inner_nd, other_node, depth=5)
+                def _cse_eq(a: LIRNode, b_nd: LIRNode, depth: int = 5) -> bool:
+                    if a.uid == b_nd.uid:
+                        return True
+                    if depth <= 0 or a.op != b_nd.op or a.ty != b_nd.ty or len(a.args) != len(b_nd.args):
+                        return False
+                    if a.op == "CONST":
+                        return are_equivalent_constants(a, b_nd)
+                    if a.op not in ("BITCAST", "EXTRACT_0", "op_32", "op_33", "op_36", "op_40"):
+                        return False
+                    for ua, ub in zip(a.args, b_nd.args):
+                        if ua == ub:
+                            continue
+                        ra, rb = nmap.get(ua), nmap.get(ub)
+                        if ra is None or rb is None or not _cse_eq(ra[1], rb[1], depth - 1):
+                            return False
+                    return True
+
+                if _cse_eq(inner_nd, other_node) and n.ty == "f32":
+                    b_cur = nmap[n.uid][0]
+                    c0_imm = "-1 (0xbf800000)" if fneg_is_t else "1 (0x3f800000)"
+                    c1_imm = "1 (0x3f800000)" if fneg_is_t else "-1 (0xbf800000)"
+                    c0 = LIRNode(uid=fn.alloc_uid(), op="CONST", ty="f32", args=[], imm_text=c0_imm)
+                    c1 = LIRNode(uid=fn.alloc_uid(), op="CONST", ty="f32", args=[], imm_text=c1_imm)
+                    new_sel = LIRNode(
+                        uid=fn.alloc_uid(),
+                        op="op_166",
+                        ty="f32",
+                        args=[c0.uid, c1.uid, n.args[2]],
+                        tags=set(n.tags),
+                    )
+                    new_mul = LIRNode(
+                        uid=fn.alloc_uid(),
+                        op="op_5",
+                        ty="f32",
+                        args=[other_node.uid, new_sel.uid],
+                        tags=set(n.tags),
+                    )
+                    # cmpbep_build_node appends at tail of b_cur; cmpbep_node_replace hoists before earliest same-BB user
+                    first_use = next(
+                        (idx for idx, x in enumerate(b_cur.nodes) if x.st != 2 and x.op != "PHI" and n.uid in x.args),
+                        None,
+                    )
+                    ins = first_use if first_use is not None else len(b_cur.nodes)
+                    for k, nd_new in enumerate((c0, c1, new_sel, new_mul)):
+                        b_cur.nodes.insert(ins + k, nd_new)
+                    old_fneg_uid = fneg_node.uid
+                    old_inner_uid = inner_nd.uid
+                    fn.replace_all_uses(n.uid, new_mul.uid)
+                    fn.remove_node(n.uid)
+                    _remove_if_dead(fn, [old_fneg_uid, old_inner_uid])
+                    return True
     ci = nmap.get(n.args[2])
     if ci is not None:
         cn = ci[1]
@@ -2334,11 +2398,17 @@ def p_simplify_nodes_upstream(mod: LIRModule, cfg: CompilerConfig) -> bool:
             blk for blk in reversed(fn.blocks) if blk.bb_id not in seen_bids
         ]
         for b in ordered_blocks:
-            if len(b.succs) == 2 and b.nodes and b.nodes[-1].op in ("op_33", "op_36") and b.nodes[-1].args:
-                bsrc = b.nodes[-1]
-                if fn.use_counts().get(bsrc.uid, 0) == 0:
+            if len(b.succs) == 2:
+                nmap_bc = fn.node_map()
+                bsrc: Optional[LIRNode] = None
+                if b.cond_uid is not None and b.cond_uid in nmap_bc:
+                    cand = nmap_bc[b.cond_uid][1]
+                    if cand.st != 2:
+                        bsrc = cand
+                elif b.nodes and b.nodes[-1].op in ("op_33", "op_36") and b.nodes[-1].args:
+                    bsrc = b.nodes[-1]
+                if bsrc is not None and bsrc.op in ("op_33", "op_36") and bsrc.args:
                     cur = bsrc
-                    nmap_bc = fn.node_map()
                     dropped: list[int] = []
                     while cur.op in ("op_33", "op_36") and cur.args:
                         dropped.append(cur.uid)
@@ -2346,10 +2416,18 @@ def p_simplify_nodes_upstream(mod: LIRModule, cfg: CompilerConfig) -> bool:
                         if nxt is None:
                             break
                         cur = nxt[1]
-                    if dropped:
-                        # Unlink the old branch source(s) (cmpbep_bb_set_source 0x1da7940 -> 0x1da7700)
+                    if cur.uid != bsrc.uid:
+                        b.cond_uid = cur.uid
+                        # Unlink the old branch source(s) if no remaining data or branch-cond uses
+                        # (cmpbep_bb_set_source 0x1da7940 -> 0x1da7700)
+                        other_cond_uids = {
+                            ob.cond_uid
+                            for ob in fn.blocks
+                            if ob.bb_id != b.bb_id and ob.cond_uid is not None
+                        }
+                        uc = fn.use_counts()
                         for du in dropped:
-                            if fn.use_counts().get(du, 0) == 0:
+                            if uc.get(du, 0) == 0 and du not in other_cond_uids:
                                 fn.remove_node(du)
                                 changed = True
             nmap = fn.node_map()
