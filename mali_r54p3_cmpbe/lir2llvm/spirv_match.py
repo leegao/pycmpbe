@@ -62,6 +62,8 @@ class LirIOSig:
     direct_ubo_offs: set[int] = field(default_factory=set)
     sig_ops: set[str] = field(default_factory=set)
     first_use_pos: int = 10**9
+    first_use_bb: int = -1
+    min_tex_sym_uid: int = 10**9
     feed_inputs: set[int] = field(default_factory=set)
 
 
@@ -387,7 +389,7 @@ def extract_spirv_io_signatures(
         queue: list[tuple[int, int]] = [(lid, 0) for lid in load_ids]
         while queue:
             cur, depth = queue.pop(0)
-            if cur in seen or depth > 3:
+            if cur in seen or depth > 6:
                 continue
             seen.add(cur)
             for _, u in uses.get(cur, []):
@@ -431,20 +433,22 @@ def extract_spirv_io_signatures(
                                 sig.sig_ubo_offs.add(_uo)
                                 if _uo not in spv_ubo_depth or depth < spv_ubo_depth[_uo]:
                                     spv_ubo_depth[_uo] = depth
-                            cbits = ext_const_bits.get(ov)
-                            if cbits is not None:
-                                sig.sig_consts.add((cat, cbits))
-                    if uop in _SPV_DISTINCT_OPS:
+                            if depth <= 3:
+                                cbits = ext_const_bits.get(ov)
+                                if cbits is not None:
+                                    sig.sig_consts.add((cat, cbits))
+                    if depth <= 3 and uop in _SPV_DISTINCT_OPS:
                         sig.sig_ops.add(_SPV_DISTINCT_OPS[uop])
                     if u.result_id is not None:
                         queue.append((u.result_id, depth + 1))
                 elif uop in _SPV_DISTINCT_OPS:
-                    sig.sig_ops.add(_SPV_DISTINCT_OPS[uop])
+                    if depth <= 3:
+                        sig.sig_ops.add(_SPV_DISTINCT_OPS[uop])
                     if u.result_id is not None and uop != "OpImageSampleImplicitLod":
                         queue.append((u.result_id, depth + 1))
                 elif uop == "OpExtInst" and len(u.operands) >= 4:
                     gname = str(u.operands[3].value)
-                    if gname in _SPV_GLSL_OPS:
+                    if depth <= 3 and gname in _SPV_GLSL_OPS:
                         sig.sig_ops.add(_SPV_GLSL_OPS[gname])
                     if gname in ("Fma", "50"):
                         if depth <= 1 and len(u.operands) >= 6 and cur in (u.operands[4].value, u.operands[5].value):
@@ -457,9 +461,10 @@ def extract_spirv_io_signatures(
                                     sig.sig_ubo_offs.add(_uo)
                                     if _uo not in spv_ubo_depth or depth < spv_ubo_depth[_uo]:
                                         spv_ubo_depth[_uo] = depth
-                                cbits = ext_const_bits.get(ov)
-                                if cbits is not None:
-                                    sig.sig_consts.add(("mul", cbits))
+                                if depth <= 3:
+                                    cbits = ext_const_bits.get(ov)
+                                    if cbits is not None:
+                                        sig.sig_consts.add(("mul", cbits))
                     if u.result_id is not None:
                         queue.append((u.result_id, depth + 1))
                 elif u.result_id is not None and uop in (
@@ -542,6 +547,8 @@ def _collect_lir_io_sigs(
 ) -> list[LirIOSig]:
     nmap = fn.node_map()
     pos_map: dict[int, int] = {}
+    pos_bb: dict[int, int] = {}
+    pos_nd: dict[int, LIRNode] = {}
     users: dict[int, list[tuple[int, LIRNode]]] = {}
     stack_loads: dict[int, list[LIRNode]] = {}
     pos = 0
@@ -550,6 +557,8 @@ def _collect_lir_io_sigs(
             if nd.st == 2:
                 continue
             pos_map[nd.uid] = pos
+            pos_bb[pos] = bb.bb_id
+            pos_nd[pos] = nd
             for a in nd.args:
                 users.setdefault(a, []).append((pos, nd))
             if nd.op == "LD_BUF" and nd.args:
@@ -591,7 +600,36 @@ def _collect_lir_io_sigs(
     for idx, sym in enumerate(syms):
         s_users = users.get(sym.uid, [])
         uops = {u.op for _, u in s_users}
-        first_pos = min((p for p, _ in s_users), default=pos_map.get(sym.uid, 10**9))
+        if not is_output:
+            _alu_positions = [
+                p3
+                for _, ld in s_users
+                for p2, e in users.get(ld.uid, [])
+                for p3 in (
+                    [p2]
+                    if e.op not in ("EXTRACT_0", "EXTRACT", "SHUFFLE")
+                    else [p4 for p4, _ in users.get(e.uid, [])]
+                )
+            ]
+            if _alu_positions:
+                _alu_sorted = sorted(set(_alu_positions))
+                _nd0 = pos_nd.get(_alu_sorted[0])
+                if (
+                    len(_alu_sorted) >= 3
+                    and _nd0 is not None
+                    and _nd0.op == "op_5"
+                    and len(_nd0.args) == 2
+                    and _nd0.args[0] == _nd0.args[1]
+                    and pos_bb.get(_alu_sorted[0]) != pos_bb.get(_alu_sorted[1])
+                    and pos_bb.get(_alu_sorted[1]) == pos_bb.get(_alu_sorted[2])
+                ):
+                    first_pos = _alu_sorted[1]
+                else:
+                    first_pos = _alu_sorted[0]
+            else:
+                first_pos = min((p for p, _ in s_users), default=pos_map.get(sym.uid, 10**9))
+        else:
+            first_pos = min((p for p, _ in s_users), default=pos_map.get(sym.uid, 10**9))
         is_builtin_idx = "op_226" in uops
         is_front_facing = bool(s_users) and all(u.op == "op_233" and u.ty == "b32" for _, u in s_users)
         is_position = "op_236" in uops
@@ -609,6 +647,7 @@ def _collect_lir_io_sigs(
             is_array=is_array,
             is_f16=is_f16,
             first_use_pos=first_pos,
+            first_use_bb=pos_bb.get(first_pos, -1),
         )
 
         if not is_output:
@@ -684,8 +723,10 @@ def _collect_lir_io_sigs(
                     elif uop == "op_123":
                         lsig.sig_ops.add("sqrt")
                         queue.append((u.uid, depth + 1))
-                    elif uop == "op_192":
+                    elif uop in ("op_189", "op_190", "op_191", "op_192"):
                         lsig.sig_ops.add("tex")
+                        if u.args and u.args[0] < lsig.min_tex_sym_uid:
+                            lsig.min_tex_sym_uid = u.args[0]
                     elif uop == "op_144":
                         lsig.sig_ops.add("clamp")
                         queue.append((u.uid, depth + 1))
@@ -713,6 +754,20 @@ def _collect_lir_io_sigs(
             if lir_ubo_depth:
                 _min_d = min(lir_ubo_depth.values())
                 lsig.direct_ubo_offs = {o for o, d in lir_ubo_depth.items() if d == _min_d}
+            if lsig.min_tex_sym_uid == 10**9:
+                _tq = [(u.uid, 0) for _, u in s_users]
+                _ts = set()
+                while _tq:
+                    _tc, _td = _tq.pop(0)
+                    if _tc in _ts or _td > 9:
+                        continue
+                    _ts.add(_tc)
+                    for _, _tu in users.get(_tc, []):
+                        if _tu.op in ("op_189", "op_190", "op_191", "op_192") and _tu.args:
+                            if _tu.args[0] < lsig.min_tex_sym_uid:
+                                lsig.min_tex_sym_uid = _tu.args[0]
+                        elif _td < 9:
+                            _tq.append((_tu.uid, _td + 1))
 
         else:
             seen_b: set[int] = set()
@@ -888,6 +943,17 @@ def _greedy_bipartite_match(
                 s1, s2 = matched_lir[l1.sym.uid], matched_lir[l2.sym.uid]
                 both_tex = ("tex" in s1.sig_ops) and ("tex" in s2.sig_ops)
                 if both_tex:
+                    l_tex_ord = (l1.min_tex_sym_uid, l1.sym.uid) < (l2.min_tex_sym_uid, l2.sym.uid)
+                    s_tex_ord = s1.decl_idx < s2.decl_idx
+                    inverted = (l_tex_ord != s_tex_ord)
+                elif (
+                    not is_output
+                    and l1.sym.ty == "p1.ptr32"
+                    and l2.sym.ty == "p1.ptr32"
+                    and l1.first_use_bb != -1
+                    and l1.first_use_bb == l2.first_use_bb
+                    and abs(l1.first_use_pos - l2.first_use_pos) <= 10
+                ):
                     inverted = s1.decl_idx > s2.decl_idx
                 else:
                     l_ord = (l1.first_use_pos, l1.sym.uid) < (l2.first_use_pos, l2.sym.uid)

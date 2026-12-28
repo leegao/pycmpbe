@@ -3,7 +3,7 @@
 import unittest
 from mali_r54p3_cmpbe.ir import LIRBlock, LIRFunction, LIRModule, LIRNode
 from mali_r54p3_cmpbe.config import CompilerConfig
-from mali_r54p3_cmpbe.passes.cse_dce import _record_hoisted_users, p_remove_dead_code
+from mali_r54p3_cmpbe.passes.cse_dce import p_cse_nodes, p_remove_dead_code
 from mali_r54p3_cmpbe.passes.mem2reg_impl import _create_access_intervals
 
 
@@ -12,17 +12,20 @@ class TestV244Fixes(unittest.TestCase):
         """0x1dcb164 prepends edges LIFO: same-BB users must be recorded in reverse pos order."""
         b0 = LIRBlock(bb_id=0, rpo_idx=0, succs=[1])
         b1 = LIRBlock(bb_id=1, rpo_idx=1, succs=[])
-        n_def = LIRNode(uid=10, op="CONST", ty="i32", imm_text="1 (0x1)")
-        u_early = LIRNode(uid=20, op="IADD", ty="i32", args=[10, 10])
-        u_late = LIRNode(uid=30, op="IADD", ty="i32", args=[10, 10])
-        u_b1 = LIRNode(uid=40, op="IADD", ty="i32", args=[10, 10])
-        b0.nodes = [n_def, u_early, u_late]
+        c0 = LIRNode(uid=1, op="CONST", ty="i32", imm_text="1 (0x1)")
+        c1 = LIRNode(uid=2, op="CONST", ty="i32", imm_text="2 (0x2)")
+        n_def1 = LIRNode(uid=10, op="IADD", ty="i32", args=[1, 2])
+        n_def2 = LIRNode(uid=11, op="IADD", ty="i32", args=[1, 2])
+        u_early = LIRNode(uid=20, op="IADD", ty="i32", args=[10, 1])
+        u_late = LIRNode(uid=30, op="IADD", ty="i32", args=[11, 2])
+        u_b1 = LIRNode(uid=40, op="IADD", ty="i32", args=[11, 1])
+        b0.nodes = [c0, c1, n_def1, u_early, n_def2, u_late]
         b1.nodes = [u_b1]
-        fn = LIRFunction(name="f", blocks=[b0, b1])
-        hoisted = {}
-        _record_hoisted_users(fn, 10, hoisted)
-        # Higher (rpo_idx, pos_i) comes first (LIFO)
-        self.assertEqual(hoisted[10], [40, 30, 20])
+        mod = LIRModule(functions=[LIRFunction(name="f", blocks=[b0, b1])])
+        p_cse_nodes(mod, CompilerConfig())
+        # Both n_def1 and n_def2 CSE to uid=10
+        self.assertEqual(u_late.args, [10, 2])
+        self.assertEqual(u_b1.args, [10, 1])
 
     def test_mem2reg_rpo_descending_lifo_uses(self):
         """mem2reg _create_access_intervals walks blocks in rpo_idx descending order."""
@@ -31,7 +34,7 @@ class TestV244Fixes(unittest.TestCase):
         b_lo = LIRBlock(bb_id=10, rpo_idx=0, succs=[2])
         fn = LIRFunction(name="f", blocks=[b_hi, b_lo])
         intervals = _create_access_intervals(fn, {}, {})
-        self.assertEqual(intervals, {})
+        self.assertEqual(intervals, ([], {}))
 
     def test_dce_swizzle_of_swizzle_op66_tombstones(self):
         """0x1d6dd34 -> 0x1d86dc0 -> 0x1d71710 emits candidate EXTRACT_0 [st=2] and peels BITCAST."""

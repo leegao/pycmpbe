@@ -1002,7 +1002,7 @@ def mark_all_liveness(fn: LIRFunction, live: dict[int, int]) -> list[LIRNode]:
             is_pure_for_liveness = (
                 (n.op in DCE_PURE_OPS and n.op != "LD_BUF_BASE")
                 or n.op in ("PHI", "op_66")
-                or (n_vlen >= 2 and (n.op in _DCE_LANEWISE_OPS or n.op in _DCE_LANEWISE_LT5_OPS))
+                or (n.op in _DCE_LANEWISE_OPS or n.op in _DCE_LANEWISE_LT5_OPS)
             )
             if not is_pure_for_liveness or is_branch_cond:
                 process_node(n, live, worklist, uid_to_node)
@@ -1532,7 +1532,7 @@ def p_remove_dead_code(mod: LIRModule, cfg: CompilerConfig) -> bool:
                 is_pure_for_liveness = (
                     (nd.op in DCE_PURE_OPS and nd.op != "LD_BUF_BASE")
                     or nd.op in ("PHI", "op_66")
-                    or (n_vlen >= 2 and (nd.op in _DCE_LANEWISE_OPS or nd.op in _DCE_LANEWISE_LT5_OPS))
+                    or (nd.op in _DCE_LANEWISE_OPS or nd.op in _DCE_LANEWISE_LT5_OPS)
                 )
                 is_branch_cond = (len(b.succs) == 2 and (nd.uid == bcond_uid if bcond_uid is not None else idx == len(b.nodes) - 1))
                 if not is_pure_for_liveness or is_branch_cond:

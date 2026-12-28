@@ -567,6 +567,170 @@ def _fold_shortcircuit_branches(fn: LIRFunction, cached_src: dict[int, Optional[
     return changed
 
 
+
+_LT_LE_PREDS = frozenset({
+    "OpFOrdLessThan", "OpFOrdLessThanEqual", "OpFUnordLessThan", "OpFUnordLessThanEqual",
+    "OpSLessThan", "OpSLessThanEqual", "OpULessThan", "OpULessThanEqual",
+})
+_GT_GE_PREDS = frozenset({
+    "OpFOrdGreaterThan", "OpFOrdGreaterThanEqual", "OpFUnordGreaterThan", "OpFUnordGreaterThanEqual",
+    "OpSGreaterThan", "OpSGreaterThanEqual", "OpUGreaterThan", "OpUGreaterThanEqual",
+})
+
+
+def _const_scalar_val(nd: LIRNode) -> Optional[float]:
+    if nd.op != "CONST" or not nd.imm_text or nd.ty.startswith("v"):
+        return None
+    try:
+        return float(nd.imm_text.split()[0])
+    except ValueError:
+        return None
+
+
+def _cmp_pred_tag(nd: LIRNode) -> Optional[str]:
+    for t in nd.tags:
+        if t.startswith("cse_pred:"):
+            return t[9:]
+    return None
+
+
+def _try_rotate_range_branches(fn: LIRFunction, idom: dict[int, Optional[int]], cached_src: dict[int, Optional[LIRNode]]) -> bool:
+    """Nested monotonic range-branch rotation (conditional_select 0x1d38ee0..0x1d39dd0).
+
+    When head branches on `x < c1` (or `<=, >, >=`) to `(inner, outer_arm)` and `inner`
+    (single pred `head`, pure nodes, combined size <= _MAX_NODES_IN_BB) branches on the
+    same `x` and same predicate against `c2` to `(inner_s0, inner_s1)` with monotonic
+    thresholds (e.g. `c1 < c2` for `x < c` on the false branch `succs[0]`), hoist
+    `inner`'s nodes into `head`, combine `c_head OR NOT(c_inner)` (op_126 + op_127),
+    redirect `head -> [inner_s1, inner]`, `inner -> [inner_s0, outer_arm]` using `c_head`,
+    and if `inner_s0` and `outer_arm` share a common join block with PHIs, create a new
+    pre-merge block at `fn.blocks[0]` splitting those two incoming PHI edges.
+    """
+    changed = False
+    preds_map = fn.preds_map()
+    nmap = fn.node_map()
+    for head in list(fn.blocks):
+        if len(head.succs) != 2:
+            continue
+        c_head = _branch_source(head, fn, idom, cached_src)
+        if c_head is None or c_head.op not in ("FCMP", "ICMP") or len(c_head.args) != 2:
+            continue
+        p_head = _cmp_pred_tag(c_head)
+        if p_head not in _LT_LE_PREDS and p_head not in _GT_GE_PREDS:
+            continue
+        rhs_h_rec = nmap.get(c_head.args[1])
+        if rhs_h_rec is None:
+            continue
+        val_h = _const_scalar_val(rhs_h_rec[1])
+        if val_h is None:
+            continue
+
+        for branch_idx in (0, 1):
+            inner_id = head.succs[branch_idx]
+            outer_id = head.succs[1 - branch_idx]
+            inner = fn.block_by_id(inner_id)
+            outer = fn.block_by_id(outer_id)
+            if inner is None or outer is None or inner.bb_id == head.bb_id or outer.bb_id == head.bb_id:
+                continue
+            if len(inner.succs) != 2 or preds_map.get(inner.bb_id, []) != [head.bb_id]:
+                continue
+            if len(head.nodes) + len(inner.nodes) > _MAX_NODES_IN_BB:
+                continue
+            if any(n.op in _FORBIDDEN_IFCONV_OPS or n.op == "PHI" for n in inner.nodes if n.st != 2):
+                continue
+            c_inner = _branch_source(inner, fn, idom, cached_src)
+            if c_inner is None or c_inner.op != c_head.op or len(c_inner.args) != 2:
+                continue
+            if c_inner.args[0] != c_head.args[0] or _cmp_pred_tag(c_inner) != p_head:
+                continue
+            rhs_i_rec = nmap.get(c_inner.args[1])
+            if rhs_i_rec is None:
+                continue
+            val_i = _const_scalar_val(rhs_i_rec[1])
+            if val_i is None or val_h == val_i:
+                continue
+            # 0x1d39118..0x1d39148: (val_h > val_i) == ((head.succs[0] != inner) ^ is_lt_le)
+            # Wait: in 658a81eb84a8, head.succs[0]==inner (branch_idx==0), p_head=OpFOrdLessThan,
+            # val_h=50 < val_i=500 -> val_h > val_i is False. So is_gt_ge == (branch_idx==1) when val_h < val_i.
+            is_gt = val_h > val_i
+            is_lt_pred = p_head in _LT_LE_PREDS
+            expected = (branch_idx == 1) ^ (not is_lt_pred)
+            if is_gt != expected:
+                continue
+
+            # Only handle the verified branch_idx == 0 (else-if on false branch) case
+            if branch_idx != 0:
+                continue
+            inner_s0 = fn.block_by_id(inner.succs[0])
+            inner_s1 = fn.block_by_id(inner.succs[1])
+            if inner_s0 is None or inner_s1 is None:
+                continue
+
+            # Move all nodes from inner to head
+            for nd in list(inner.nodes):
+                _move_node_to_bb(nd, inner, head)
+            # Build NOT(c_inner) and OR(c_head, NOT(c_inner)) in head
+            not_ci = LIRNode(uid=fn.alloc_uid(), op="op_126", ty=c_inner.ty, args=[c_inner.uid])
+            comb = LIRNode(uid=fn.alloc_uid(), op="op_127", ty=c_head.ty, args=[c_head.uid, not_ci.uid])
+            head.nodes.append(not_ci)
+            head.nodes.append(comb)
+            head.cond_uid = comb.uid
+            cached_src[head.bb_id] = comb
+
+            # Rewire head -> [inner_s1, inner], inner -> [inner_s0, outer]
+            head.succs = [inner_s1.bb_id, inner.bb_id]
+            inner.succs = [inner_s0.bb_id, outer.bb_id]
+            inner.cond_uid = c_head.uid
+            cached_src[inner.bb_id] = c_head
+
+            # If inner_s0 and outer share a common single successor join with PHIs, create pre-merge block
+            if (
+                len(inner_s0.succs) == 1
+                and len(outer.succs) == 1
+                and inner_s0.succs[0] == outer.succs[0]
+            ):
+                join = fn.block_by_id(inner_s0.succs[0])
+                if join is not None:
+                    new_bb_id = max(fn.next_bb_id, max((b.bb_id for b in fn.blocks), default=0) + 1)
+                    fn.next_bb_id = new_bb_id + 1
+                    new_bb = LIRBlock(bb_id=new_bb_id, succs=[join.bb_id])
+                    fn.blocks.insert(0, new_bb)
+                    inner_s0.succs = [new_bb.bb_id]
+                    outer.succs = [new_bb.bb_id]
+                    # Split PHIs in join
+                    join_phis = [n for n in join.nodes if n.op == "PHI" and n.st != 2]
+                    for phi in join_phis:
+                        if phi.phi_preds is not None and inner_s0.bb_id in phi.phi_preds and outer.bb_id in phi.phi_preds:
+                            idx_s0 = phi.phi_preds.index(inner_s0.bb_id)
+                            idx_ou = phi.phi_preds.index(outer.bb_id)
+                            v_s0 = phi.args[idx_s0]
+                            v_ou = phi.args[idx_ou]
+                            new_phi = LIRNode(
+                                uid=fn.alloc_uid(),
+                                op="PHI",
+                                ty=phi.ty,
+                                args=[v_s0, v_ou],
+                                phi_preds=[inner_s0.bb_id, outer.bb_id],
+                            )
+                            new_bb.nodes.insert(0, new_phi)
+                            # Update join's PHI: remove inner_s0 & outer, append new_bb
+                            rem_args = []
+                            rem_preds = []
+                            for a, p in zip(phi.args, phi.phi_preds):
+                                if p not in (inner_s0.bb_id, outer.bb_id):
+                                    rem_args.append(a)
+                                    rem_preds.append(p)
+                            rem_args.append(new_phi.uid)
+                            rem_preds.append(new_bb.bb_id)
+                            phi.args = rem_args
+                            phi.phi_preds = rem_preds
+            changed = True
+            preds_map = fn.preds_map()
+            nmap = fn.node_map()
+            break
+    return changed
+
+
 def run_conditional_select(mod: LIRModule, cfg: CompilerConfig) -> bool:
     """Upstream-structured conditional_select pass (0x1d38e30)."""
     changed = False
@@ -683,6 +847,10 @@ def run_conditional_select(mod: LIRModule, cfg: CompilerConfig) -> bool:
                         for cb, ic_node in zip(chain, group):
                             cached_src[cb.bb_id] = ic_node
                             visited_starts.add(cb.bb_id)
+
+        if _try_rotate_range_branches(fn, idom, cached_src):
+            changed = True
+            idom = _compute_idom(fn)
 
         # Pre-seed remaining 2-succ blocks
         for _b in fn.blocks:
@@ -847,6 +1015,7 @@ def run_conditional_select(mod: LIRModule, cfg: CompilerConfig) -> bool:
                     p.phi_preds.reverse()
                 join.nodes.insert(0, p)
             uc_after_mux = fn.use_counts()
+            all_arg_refs = {a for b in fn.blocks for x in b.nodes for a in x.args}
             other_cond_uids = {
                 ob.cond_uid
                 for ob in fn.blocks
@@ -857,6 +1026,7 @@ def run_conditional_select(mod: LIRModule, cfg: CompilerConfig) -> bool:
                     nd.uid == head.cond_uid
                     and nd.op in ("op_33", "op_36")
                     and uc_after_mux.get(nd.uid, 0) == 0
+                    and nd.uid not in all_arg_refs
                     and nd.uid not in other_cond_uids
                 ):
                     head.nodes = [x for x in head.nodes if x.uid != nd.uid]

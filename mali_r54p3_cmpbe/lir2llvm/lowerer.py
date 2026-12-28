@@ -357,6 +357,7 @@ def annotate_lir_from_spirv(mod: LIRModule, spv_mod: object) -> None:
     _spv_mem_off: dict[tuple[int, int], int] = {}
     _spv_mat_stride: dict[tuple[int, int], int] = {}
     _spv_arr_stride: dict[int, int] = {}
+    _spv_arr_len: dict[int, int] = {}
     _spv_ds_b: dict[int, tuple[int, int]] = {}
     _spv_block_types: set[int] = set()
     _spv_bufblock_types: set[int] = set()
@@ -379,6 +380,10 @@ def annotate_lir_from_spirv(mod: LIRModule, spv_mod: object) -> None:
             _spv_mats[_rid] = (_ins.operands[1].value, _ins.operands[2].value)
         elif _op in ("OpTypeArray", "OpTypeRuntimeArray") and _rid is not None and len(_ins.operands) >= 2:
             _spv_arrays[_rid] = _ins.operands[1].value
+            if _op == "OpTypeArray" and len(_ins.operands) >= 3:
+                _alen = _spv_consts.get(_ins.operands[2].value)
+                if _alen is not None and _alen > 0:
+                    _spv_arr_len[_rid] = _alen
         elif _op == "OpTypeStruct" and _rid is not None:
             _spv_structs[_rid] = [_o.value for _o in _ins.operands[1:]]
         elif _op == "OpTypePointer" and _rid is not None and len(_ins.operands) >= 3:
@@ -409,6 +414,7 @@ def annotate_lir_from_spirv(mod: LIRModule, spv_mod: object) -> None:
             _spv_ds_b[_tid] = (_ds or 0, _b)
 
     _ubo_ptr_state: dict[int, tuple[int, Optional[int], int]] = {}
+    _ubo_ptr_dyn_arrs: dict[int, list[tuple[int, int]]] = {}
     _ubo_load_offsets: dict[int, int] = {}
     ubo_vars = []
     for _ins in insns:
@@ -428,6 +434,7 @@ def annotate_lir_from_spirv(mod: LIRModule, spv_mod: object) -> None:
             _base = _ins.operands[2].value
             if _base in _ubo_ptr_state:
                 _vid, _ty, _off = _ubo_ptr_state[_base]
+                _dyn_arrs = list(_ubo_ptr_dyn_arrs.get(_base, ()))
                 _ms = 16
                 for _idx_op in _ins.operands[3:]:
                     _cval = _spv_consts.get(_idx_op.value)
@@ -443,6 +450,8 @@ def annotate_lir_from_spirv(mod: LIRModule, spv_mod: object) -> None:
                         _stride = _spv_arr_stride.get(_ty, 16)
                         if _cval is not None:
                             _off += _cval * _stride
+                        else:
+                            _dyn_arrs.append((_stride, min(_spv_arr_len.get(_ty, 8), 64)))
                         _ty = _spv_arrays[_ty]
                     elif _ty in _spv_mats:
                         if _cval is not None:
@@ -456,6 +465,8 @@ def annotate_lir_from_spirv(mod: LIRModule, spv_mod: object) -> None:
                     else:
                         break
                 _ubo_ptr_state[_ins.result_id] = (_vid, _ty, _off)
+                if _dyn_arrs:
+                    _ubo_ptr_dyn_arrs[_ins.result_id] = _dyn_arrs
         elif _op == "OpLoad" and len(_ins.operands) >= 3:
             _p = _ins.operands[2].value
             if _p in _ubo_ptr_state:
@@ -464,8 +475,17 @@ def annotate_lir_from_spirv(mod: LIRModule, spv_mod: object) -> None:
                     _ubo_load_offsets[_ins.result_id] = _off
                 _ds_b, _offs, _cnt = spv_ubo_info[_vid]
                 _sz = _spv_tsizes.get(_ty, 4) if _ty is not None else 4
-                for _k in range(0, _sz, 4):
-                    _offs.add(_off + _k)
+                _darrs = _ubo_ptr_dyn_arrs.get(_p)
+                if _darrs:
+                    _base_offs = [_off]
+                    for _st, _ln in _darrs[:2]:
+                        _base_offs = [_bo + _i * _st for _bo in _base_offs for _i in range(_ln)]
+                    for _bo in _base_offs:
+                        for _k in range(0, _sz, 4):
+                            _offs.add(_bo + _k)
+                else:
+                    for _k in range(0, _sz, 4):
+                        _offs.add(_off + _k)
                 spv_ubo_info[_vid] = (_ds_b, _offs, _cnt + 1)
 
     if mod.functions and spv_ubo_info:
@@ -1854,13 +1874,33 @@ class Lir2LlvmLowerer:
                     _ov = len(_loffs & _soffs)
                     _pairs52.append(((_ov, -abs(_lcnt - _scnt), -abs(len(_loffs) - len(_soffs))), _uid52, _vid))
             _pairs52.sort(key=lambda x: x[0], reverse=True)
-            _matched52: dict[int, tuple[int, int]] = {}
+            _matched52_vid: dict[int, int] = {}
             _used_v52: set[int] = set()
             for _sc, _uid52, _vid in _pairs52:
-                if _uid52 in _matched52 or _vid in _used_v52:
+                if _uid52 in _matched52_vid or _vid in _used_v52:
                     continue
-                _matched52[_uid52] = _spv_ubo[_vid][0]
+                _matched52_vid[_uid52] = _vid
                 _used_v52.add(_vid)
+            # Uncross uid vs (descriptor_set, binding) inversions when swapping preserves or improves total score
+            _sc52_map = {(_u, _v): _sc for _sc, _u, _v in _pairs52}
+            _m_uids52 = sorted(_matched52_vid.keys())
+            _chg52 = True
+            while _chg52:
+                _chg52 = False
+                for _i in range(len(_m_uids52)):
+                    for _j in range(_i + 1, len(_m_uids52)):
+                        _u1, _u2 = _m_uids52[_i], _m_uids52[_j]
+                        _v1, _v2 = _matched52_vid[_u1], _matched52_vid[_u2]
+                        if _spv_ubo[_v1][0] > _spv_ubo[_v2][0]:
+                            _c1, _c2 = _sc52_map.get((_u1, _v1)), _sc52_map.get((_u2, _v2))
+                            _s1, _s2 = _sc52_map.get((_u1, _v2)), _sc52_map.get((_u2, _v1))
+                            if _c1 and _c2 and _s1 and _s2:
+                                _cur_t = (_c1[0] + _c2[0], _c1[1] + _c2[1], _c1[2] + _c2[2])
+                                _swp_t = (_s1[0] + _s2[0], _s1[1] + _s2[1], _s1[2] + _s2[2])
+                                if _swp_t >= _cur_t:
+                                    _matched52_vid[_u1], _matched52_vid[_u2] = _v2, _v1
+                                    _chg52 = True
+            _matched52: dict[int, tuple[int, int]] = {_u: _spv_ubo[_v][0] for _u, _v in _matched52_vid.items()}
             # Second pass for cloned/split op_52 nodes sharing an already-matched UBO
             for _sc, _uid52, _vid in _pairs52:
                 if _uid52 not in _matched52:
@@ -3237,7 +3277,7 @@ class Lir2LlvmLowerer:
                     is_int = (op == "op_193")
                     cty = "i32" if is_int else "float"
                     # Recover scalar coords (u, v) from op_66(EXTRACT_0(u), EXTRACT_0(v)) or extractelement
-                    u_v = v_v = w_v = face_v = arr_v = dref_i32 = None
+                    u_v = v_v = w_v = face_v = arr_v = dref_i32 = None; _deferred_w = None
                     if coord_n.op == "EXTRACT_0" and coord_n.args:
                         inner = self.nmap[coord_n.args[0]][1]
                         if inner.op == "op_66" and len(inner.args) == 2:
@@ -3276,7 +3316,11 @@ class Lir2LlvmLowerer:
                             elif inner.ty == "v2f32" and ty == "f32" and op in ("op_191", "op_192") and len(n.args) >= 6:
                                 dref_i32 = self._alloc(); lines.append(f"  {dref_i32} = bitcast float {self._get_val(n.args[5])} to i32")
                             elif inner.ty == "v3f32" and (op == "op_189" or (op in ("op_191", "op_192") and _simg_v3_kind.get(n.args[0], "2DArray") == "2DArray")):
-                                w_v = self._alloc(); lines.append(f"  {w_v} = extractelement {ilty} {iv}, i32 2")
+                                _g_chk = self.nmap[n.args[3]][1] if (op == "op_192" and len(n.args) >= 4 and n.args[3] in self.nmap) else None
+                                if _g_chk is not None and _g_chk.ty == "i64":
+                                    _deferred_w = (ilty, iv)
+                                else:
+                                    w_v = self._alloc(); lines.append(f"  {w_v} = extractelement {ilty} {iv}, i32 2")
                             elif inner.ty == "v3f32" and op in ("op_191", "op_192"):
                                 _af = self._alloc(); lines.append(f"  {_af} = extractelement {ilty} {iv}, i32 2")
                                 arr_v = self._alloc(); lines.append(f"  {arr_v} = bitcast float {_af} to i32")
@@ -3330,9 +3374,15 @@ class Lir2LlvmLowerer:
                             g1 = self._alloc(); lines.append(f"  {g1} = extractelement <2 x float> {gv}, i32 1")
                             gi0 = self._alloc(); lines.append(f"  {gi0} = bitcast float {g0} to i32")
                             gi1 = self._alloc(); lines.append(f"  {gi1} = bitcast float {g1} to i32")
-                            r = self._alloc()
-                            self.val_map[n.uid] = r
-                            lines.append(f"  {r} = call <4 x float> (float, float, i64, i32, i32, ...) @{iname}(float {u_v}, float {v_v}, i64 70807808, i32 5, i32 {samp}, i32 {gi0}, i32 {gi1})")
+                            if _deferred_w is not None:
+                                w_v = self._alloc(); lines.append(f"  {w_v} = extractelement {_deferred_w[0]} {_deferred_w[1]}, i32 2")
+                                r = self._alloc()
+                                self.val_map[n.uid] = r
+                                lines.append(f"  {r} = call <4 x float> (float, float, i64, i32, i32, ...) @{iname}(float {u_v}, float {v_v}, i64 70938880, i32 5, i32 {samp}, i32 {gi0}, i32 {gi1}, float {w_v})")
+                            else:
+                                r = self._alloc()
+                                self.val_map[n.uid] = r
+                                lines.append(f"  {r} = call <4 x float> (float, float, i64, i32, i32, ...) @{iname}(float {u_v}, float {v_v}, i64 70807808, i32 5, i32 {samp}, i32 {gi0}, i32 {gi1})")
                         elif self.mod.metadata.get("has_image_gather") and face_v is None and (grad_n is None or (grad_n.op == "CONST" and grad_n.imm_text == "0 (0x0)")):
                             lines.append(f"  {r} = call <4 x float> (float, float, i64, i32, i32, ...) @{iname}(float {u_v}, float {v_v}, i64 71852288, i32 5, i32 {samp}, float 0.000000e+00)")
                         elif grad_n is not None and grad_n.ty == "f32" and (grad_n.op != "CONST" or grad_n.imm_text != "0 (0x0)"):
@@ -3345,6 +3395,8 @@ class Lir2LlvmLowerer:
                                 lines.append(f"  {r} = call <4 x float> (float, float, i64, i32, i32, ...) @{iname}(float {u_v}, float {v_v}, i64 71463168, i32 5, i32 {samp}, float {self._get_val(grad_n.uid)}, float {w_v}, i32 {face_v})")
                             elif face_v is not None:
                                 lines.append(f"  {r} = call <4 x float> (float, float, i64, i32, i32, ...) @{iname}(float {u_v}, float {v_v}, i64 71332096, i32 5, i32 {samp}, float {self._get_val(grad_n.uid)}, i32 {face_v})")
+                            elif w_v is not None:
+                                lines.append(f"  {r} = call <4 x float> (float, float, i64, i32, i32, ...) @{iname}(float {u_v}, float {v_v}, i64 71987456, i32 5, i32 {samp}, float {self._get_val(grad_n.uid)}, float {w_v})")
                             else:
                                 lines.append(f"  {r} = call <4 x float> (float, float, i64, i32, i32, ...) @{iname}(float {u_v}, float {v_v}, i64 71856384, i32 5, i32 {samp}, float {self._get_val(grad_n.uid)})")
                         else:
@@ -3591,6 +3643,35 @@ class Lir2LlvmLowerer:
                         r = self._alloc()
                         self.val_map[n.uid] = r
                         lines.append(f"  {r} = bitcast <2 x float> {t2} to i64")
+                    elif (dx_n is not None and dy_n is not None and dx_n.op == "op_66" and dy_n.op == "op_66"
+                            and len(dx_n.args) == 2 and len(dy_n.args) == 2):
+                        def _unpack_v2_scalar(cn):
+                            out = []
+                            for a in cn.args:
+                                ar = self.nmap.get(a)
+                                if ar and ar[1].op == "EXTRACT_0" and len(ar[1].args) == 1:
+                                    out.append(self._get_val(ar[1].args[0]))
+                                else:
+                                    out.append(None)
+                            return out
+                        dxs = _unpack_v2_scalar(dx_n)
+                        dys = _unpack_v2_scalar(dy_n)
+                        if all(x is not None for x in dxs) and all(y is not None for y in dys):
+                            b2 = self._alloc(); lines.append(f"  {b2} = bitcast float {dys[0]} to i32")
+                            b3 = self._alloc(); lines.append(f"  {b3} = bitcast float {dys[1]} to i32")
+                            t2 = self._alloc()
+                            iname = "llvm.bifrost.texture.v2f32.f32"
+                            self._decl(iname, f"declare <2 x float> @{iname}(float, float, i64 immarg, i32, i32, ...) #1")
+                            samp = simg_idx_map.get(n.args[0], 0 if self.cfg.stage == "fragment" else 2)
+                            lines.append(f"  {t2} = call <2 x float> (float, float, i64, i32, i32, ...) @{iname}(float {dxs[0]}, float {dxs[1]}, i64 73941248, i32 5, i32 {samp}, i32 {b2}, i32 {b3})")
+                            r = self._alloc()
+                            self.val_map[n.uid] = r
+                            lines.append(f"  {r} = bitcast <2 x float> {t2} to i64")
+                        else:
+                            r = self._alloc()
+                            self.val_map[n.uid] = r
+                            grad_u = n.args[2] if len(n.args) >= 3 else n.args[0]
+                            lines.append(f"  {r} = bitcast <2 x float> {self._get_val(grad_u)} to i64")
                     else:
                         r = self._alloc()
                         self.val_map[n.uid] = r

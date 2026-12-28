@@ -476,7 +476,7 @@ def cdep_tracker_add(
                 _walk_preds(prev)
 
     for sn in extra_deps:
-        if sn.uid not in covered or sn.uid in extra_deps:
+        if True:
             if node.uid not in sn.cdep_uses:
                 sn.cdep_uses.append(node.uid)
             if sn.uid not in node.cdep_srcs:

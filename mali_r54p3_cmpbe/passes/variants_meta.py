@@ -493,9 +493,145 @@ def p_noperspective_interpolation(mod: LIRModule, cfg: CompilerConfig) -> bool:
     return changed
 
 
+_VECTORIZER_32BIT_WIDEN_OPS = frozenset({"op_32", "op_33", "op_47", "op_50"})
+
+
 def p_vectorizer(mod: LIRModule, cfg: CompilerConfig) -> bool:
-    """Late LIR vectorization pass (vectorizer 0x1d8c780)."""
-    return False
+    """Late LIR vectorization pass (vectorizer 0x1d8c780).
+
+    Mirrors 0x1d8cbf0..0x1d8daa8: for 32-bit element outputs (elem_type == 0x200),
+    vectorizes `op_66.v2T(EXTRACT_0(a), EXTRACT_0(b))` seeds when both `a` and `b`
+    are identical same-BB scalar widening ops in `{op_32, op_33, op_47, op_50}`
+    (bitmask `0x0004_8003_0000_0000` at 0x1d8ce64..0x1d8ce74) consuming 16-bit inputs.
+    Also applies `simplify_swizzle_node` (0x1d8d854 -> 0x1d86dc0) when a packed
+    operand is `op_44.i16(EXTRACT_0.i32(vec4))`.
+    """
+    changed = False
+    for fn in mod.functions:
+        nmap = fn.node_map()
+        for b in fn.blocks:
+            for comb in list(b.nodes):
+                if comb.st == 2 or comb.op != "op_66" or len(comb.args) != 2:
+                    continue
+                if not comb.ty.startswith("v2") or not comb.ty.endswith("32"):
+                    continue
+                elem_ty = comb.ty[2:]
+                ex0_rec = nmap.get(comb.args[0])
+                ex1_rec = nmap.get(comb.args[1])
+                if ex0_rec is None or ex1_rec is None:
+                    continue
+                ex0, ex1 = ex0_rec[1], ex1_rec[1]
+                if ex0.op != "EXTRACT_0" or ex1.op != "EXTRACT_0" or len(ex0.args) != 1 or len(ex1.args) != 1:
+                    continue
+                s0_rec = nmap.get(ex0.args[0])
+                s1_rec = nmap.get(ex1.args[0])
+                if s0_rec is None or s1_rec is None:
+                    continue
+                s0_bb, s0 = s0_rec
+                s1_bb, s1 = s1_rec
+                if s0_bb.bb_id != s1_bb.bb_id or s0.uid == s1.uid:
+                    continue
+                if s0.op != s1.op or s0.op not in _VECTORIZER_32BIT_WIDEN_OPS:
+                    continue
+                if s0.ty != elem_ty or s1.ty != elem_ty or len(s0.args) != 1 or len(s1.args) != 1:
+                    continue
+                in0_rec = nmap.get(s0.args[0])
+                in1_rec = nmap.get(s1.args[0])
+                if in0_rec is None or in1_rec is None:
+                    continue
+                in0, in1 = in0_rec[1], in1_rec[1]
+                if in0.ty != in1.ty or not in0.ty.endswith("16") or in0.ty.startswith("v"):
+                    continue
+                in_vec_ty = f"v2{in0.ty}"
+
+                # Build packed 16-bit inputs in s0_bb right before s0
+                def _prepare_lane(inp: LIRNode, lane_idx: int) -> tuple[list[LIRNode], LIRNode]:
+                    created: list[LIRNode] = []
+                    # Mirror simplify_swizzle_node (0x1d8d854): op_44.i16(EXTRACT_0.i32(v4i32))
+                    # -> op_44.v4i16(v4i32) + EXTRACT_0.v2i16(op_44.v4i16)
+                    if inp.op == "op_44" and len(inp.args) == 1:
+                        src_rec = nmap.get(inp.args[0])
+                        if src_rec is not None and src_rec[1].op == "EXTRACT_0" and len(src_rec[1].args) == 1:
+                            vec_rec = nmap.get(src_rec[1].args[0])
+                            if vec_rec is not None and vec_rec[1].ty.startswith("v") and vec_rec[1].ty[1].isdigit():
+                                vlen = int(vec_rec[1].ty[1])
+                                vec_op = LIRNode(
+                                    uid=fn.alloc_uid(),
+                                    op=inp.op,
+                                    ty=f"v{vlen}{inp.ty}",
+                                    args=[vec_rec[1].uid],
+                                )
+                                ext_v2 = LIRNode(
+                                    uid=fn.alloc_uid(),
+                                    op="EXTRACT_0",
+                                    ty=in_vec_ty,
+                                    args=[vec_op.uid],
+                                )
+                                created.extend([vec_op, ext_v2])
+                                return created, ext_v2
+                    ext_v2 = LIRNode(
+                        uid=fn.alloc_uid(),
+                        op="EXTRACT_0",
+                        ty=in_vec_ty,
+                        args=[inp.uid],
+                    )
+                    created.append(ext_v2)
+                    return created, ext_v2
+
+                # Check if in1 simplifies through EXTRACT_0(vec) and hoist it before in0 (mirrors 0x1d8d854 order)
+                pre_nodes: list[LIRNode] = []
+                in1_extra, in1_v2 = _prepare_lane(in1, 1)
+                in0_extra, in0_v2 = _prepare_lane(in0, 0)
+                hoist_in1_before_in0 = len(in1_extra) == 2 and in0 in s0_bb.nodes
+
+                if hoist_in1_before_in0:
+                    in0_pos = s0_bb.nodes.index(in0)
+                    s0_bb.nodes[in0_pos:in0_pos] = in1_extra
+                    # Remove original scalar in1 if it has no other users
+                    uc = fn.use_counts()
+                    if uc.get(in1.uid, 0) <= 1 and in1 in s0_bb.nodes:
+                        s0_bb.nodes.remove(in1)
+                    in0_pos = s0_bb.nodes.index(in0)
+                    s0_bb.nodes[in0_pos + 1:in0_pos + 1] = in0_extra
+                    ins_after = in0_pos + 1 + len(in0_extra)
+                else:
+                    ins_after = s0_bb.nodes.index(s0)
+                    pre_nodes = in0_extra + in1_extra
+                    s0_bb.nodes[ins_after:ins_after] = pre_nodes
+                    ins_after += len(pre_nodes)
+
+                pack16 = LIRNode(uid=fn.alloc_uid(), op="op_66", ty=in_vec_ty, args=[in0_v2.uid, in1_v2.uid])
+                vec_op = LIRNode(uid=fn.alloc_uid(), op=s0.op, ty=comb.ty, args=[pack16.uid])
+                s0_bb.nodes[ins_after:ins_after] = [pack16, vec_op]
+
+                # Replace comb with vec_op and remove comb + its dead EXTRACT_0 args
+                fn.replace_all_uses(comb.uid, vec_op.uid)
+                if comb in b.nodes:
+                    b.nodes.remove(comb)
+                uc = fn.use_counts()
+                for ex in (ex0, ex1):
+                    if uc.get(ex.uid, 0) == 0 and ex in b.nodes:
+                        b.nodes.remove(ex)
+
+                # Replace remaining scalar users of s0 and s1 with EXTRACT_0.elem_ty(vec_op)
+                for lane_idx, sc in ((0, s0), (1, s1)):
+                    sc_pos = s0_bb.nodes.index(sc) if sc in s0_bb.nodes else len(s0_bb.nodes)
+                    sc_ext = LIRNode(
+                        uid=fn.alloc_uid(),
+                        op="EXTRACT_0",
+                        ty=elem_ty,
+                        args=[vec_op.uid],
+                        tags={f"lane:{lane_idx}"},
+                    )
+                    fn.replace_all_uses(sc.uid, sc_ext.uid)
+                    if sc in s0_bb.nodes:
+                        s0_bb.nodes[sc_pos] = sc_ext
+                    else:
+                        s0_bb.nodes.insert(sc_pos, sc_ext)
+
+                nmap = fn.node_map()
+                changed = True
+    return changed
 
 
 def p_texture_index_masking(mod: LIRModule, cfg: CompilerConfig) -> bool:
