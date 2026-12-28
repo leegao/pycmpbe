@@ -206,16 +206,24 @@ def _try_speculatively_execute_bb(
             # Mali SpeculativelyExecuteBB (0x2a64ed0..0x2a64ee8) rejects FCmpInst conditions
             # (ValueID 0x51 = FCmp). FoldTwoEntryPHINode (2-pred EndBB) does not have this
             # guard and uses PHINodeFoldingThreshold = 2 total instructions (bitcast counts).
-            if (cond_is_fcmp and (not is_two_pred or len(body) > 2)) or (cond_is_not_fcmp and not is_two_pred):
+            if (cond_is_fcmp and (not is_two_pred or len(body) > 2)) or (
+                cond_is_not_fcmp and not is_two_pred and non_free > 0
+            ):
                 continue
             if is_two_pred:
+                cheap_ops = all(
+                    any(k in ins for k in (" = fcmp ", " = icmp ", " = or ", " = and ", " = xor ", " = select ", " = bitcast ", "@llvm.bifrost.ld.uniform."))
+                    for ins in body
+                )
+                has_free_fabs_and_ldu = any("@llvm.fabs." in ins for ins in body) and any("@llvm.bifrost.ld.uniform." in ins for ins in body)
+                if len(body) == 3 and non_free >= 2 and not cheap_ops and not has_free_fabs_and_ldu:
+                    continue
                 if len(body) > 3:
-                    # Allow up to 6 cheap uniform-compare/logic/select ops (no transcendentals/ALU)
-                    cheap_ops = all(
-                        any(k in ins for k in (" = fcmp ", " = icmp ", " = or ", " = and ", " = xor ", " = select ", " = bitcast ", "@llvm.bifrost.ld.uniform."))
-                        for ins in body
-                    )
-                    if not (len(body) <= 6 and cheap_ops):
+                    # Allow up to 6 cheap uniform-compare/logic/select ops for a 1-PHI merge,
+                    # or up to 4 cheap ops for multi-PHI merges (matching FoldTwoEntryPHINode budget).
+                    n_end_phis = sum(1 for ins in blocks[by_lbl[end_lbl]][1] if "= phi " in ins)
+                    max_cheap = 6 if n_end_phis <= 1 else 4
+                    if not (len(body) <= max_cheap and cheap_ops):
                         continue
             else:
                 if len(body) > 2:
@@ -245,7 +253,6 @@ def _try_speculatively_execute_bb(
                         "@llvm.minimum.",
                         "@llvm.bifrost.log2.fast.",
                         "@llvm.bifrost.exp2.fast.",
-                        "@llvm.bifrost.recip.fast.",
                         "@llvm.bifrost.rsqrt.fast.",
                         "@llvm.sqrt.",
                         "@llvm.maxnum.",
@@ -264,6 +271,43 @@ def _try_speculatively_execute_bb(
                     break
             if not safe:
                 continue
+
+            # Mali SpeculativelyExecuteBB (0x2a64ed0 lines 588-706):
+            # When >2 predecessors (not FoldTwoEntryPHINode), at most 1 speculated instruction
+            # is allowed (`if (1 < uVar7) return false`), AND any pure instruction in HeadBB
+            # whose ONLY uses are inside ThenBB is counted as an additional speculated
+            # instruction (since it could otherwise be sunk into ThenBB).
+            if not is_two_pred and body:
+                head_defs: set[str] = set()
+                for hins in h_insns[:-1]:
+                    mhd = _DEF_RE.match(hins)
+                    if mhd and "call " not in hins and "store " not in hins and "load " not in hins:
+                        head_defs.add(mhd.group(1))
+                spec_count = len(body)
+                used_head_ops: set[str] = set()
+                for ins in body:
+                    rhs = ins.split("=", 1)[1] if "=" in ins else ins
+                    for reg in re.findall(r"%\d+", rhs):
+                        if reg in head_defs:
+                            used_head_ops.add(reg)
+                for reg in used_head_ops:
+                    rpat_u = re.compile(rf"{re.escape(reg)}\b")
+                    used_outside_side = False
+                    for bi, (_, bins) in enumerate(blocks):
+                        if bi == s_idx:
+                            continue
+                        for ins in bins:
+                            if ins.startswith(f"{reg} = "):
+                                continue
+                            if rpat_u.search(ins):
+                                used_outside_side = True
+                                break
+                        if used_outside_side:
+                            break
+                    if not used_outside_side:
+                        spec_count += 1
+                if spec_count > 1:
+                    continue
 
             # Ensure any def in side_lbl is only used in side_lbl or in end_lbl's PHIs
             e_idx = by_lbl[end_lbl]
@@ -314,7 +358,12 @@ def _try_speculatively_execute_bb(
                 else:
                     sel_reg = f"%{next_id[0]}"
                     next_id[0] += 1
-                    select_insns.append(f"{sel_reg} = select i1 {cond}, {pty} {tv}, {pty} {fv}")
+                    if pty == "i1" and fv == "false":
+                        select_insns.append(f"{sel_reg} = and i1 {cond}, {tv}")
+                    elif pty == "i1" and tv == "true":
+                        select_insns.append(f"{sel_reg} = or i1 {cond}, {fv}")
+                    else:
+                        select_insns.append(f"{sel_reg} = select i1 {cond}, {pty} {tv}, {pty} {fv}")
                     new_val = sel_reg
                 new_pairs = [(v, pl) for v, pl in pairs if pl not in (side_lbl, h_lbl)]
                 new_pairs.append((new_val, h_lbl))
@@ -590,27 +639,49 @@ def _try_fold_branch_to_common_dest(
             comb_insns: list[str] = list(body)
             new_cond = f"%{next_id[0]}"
             next_id[0] += 1
+            # LLVM FoldBranchToCommonDest uses bitwise `and`/`or` (CreateAnd/CreateOr) when
+            # the hoisted condition is guaranteed non-poison (no nsw/nuw/exact/nnan/ninf),
+            # falling back to `select` (CreateLogicalAnd/CreateLogicalOr) otherwise.
+            b_cond_def = next((ins for ins in body if ins.startswith(f"{b_cond} = ")), "")
+            _poison_flags = (" nsw ", " nuw ", " exact ", " nnan ", " ninf ", " fast ")
+            b_cond_non_poison = bool(
+                b_cond_def
+                and (" = fcmp " in b_cond_def or " = icmp " in b_cond_def)
+                and not any(fl in b_cond_def for fl in _poison_flags)
+            )
             if bb_is_true and other_on_true:
                 # p_cond && b_cond -> other_lbl, else common_lbl
-                comb_insns.append(f"{new_cond} = select i1 {p_cond}, i1 {b_cond}, i1 false")
+                if b_cond_non_poison:
+                    comb_insns.append(f"{new_cond} = and i1 {p_cond}, {b_cond}")
+                else:
+                    comb_insns.append(f"{new_cond} = select i1 {p_cond}, i1 {b_cond}, i1 false")
                 new_term = f"br i1 {new_cond}, label %{other_lbl}, label %{common_lbl}"
             elif bb_is_true and not other_on_true:
                 # p_cond && !b_cond -> other_lbl (i.e. !p_cond || b_cond -> common_lbl)
                 inv_c = f"%{next_id[0]}"
                 next_id[0] += 1
                 comb_insns.append(f"{inv_c} = xor i1 {b_cond}, true")
-                comb_insns.append(f"{new_cond} = select i1 {p_cond}, i1 {inv_c}, i1 false")
+                if b_cond_non_poison:
+                    comb_insns.append(f"{new_cond} = and i1 {p_cond}, {inv_c}")
+                else:
+                    comb_insns.append(f"{new_cond} = select i1 {p_cond}, i1 {inv_c}, i1 false")
                 new_term = f"br i1 {new_cond}, label %{other_lbl}, label %{common_lbl}"
             elif not bb_is_true and not other_on_true:
                 # p_cond || b_cond -> common_lbl, else other_lbl
-                comb_insns.append(f"{new_cond} = select i1 {p_cond}, i1 true, i1 {b_cond}")
+                if b_cond_non_poison:
+                    comb_insns.append(f"{new_cond} = or i1 {p_cond}, {b_cond}")
+                else:
+                    comb_insns.append(f"{new_cond} = select i1 {p_cond}, i1 true, i1 {b_cond}")
                 new_term = f"br i1 {new_cond}, label %{common_lbl}, label %{other_lbl}"
             else:
                 # !p_cond && b_cond -> other_lbl (i.e. p_cond || !b_cond -> common_lbl)
                 inv_c = f"%{next_id[0]}"
                 next_id[0] += 1
                 comb_insns.append(f"{inv_c} = xor i1 {b_cond}, true")
-                comb_insns.append(f"{new_cond} = select i1 {p_cond}, i1 true, i1 {inv_c}")
+                if b_cond_non_poison:
+                    comb_insns.append(f"{new_cond} = or i1 {p_cond}, {inv_c}")
+                else:
+                    comb_insns.append(f"{new_cond} = select i1 {p_cond}, i1 true, i1 {inv_c}")
                 new_term = f"br i1 {new_cond}, label %{common_lbl}, label %{other_lbl}"
 
             blocks[p_idx] = (p_lbl, p_insns[:-1] + comb_insns + [new_term])

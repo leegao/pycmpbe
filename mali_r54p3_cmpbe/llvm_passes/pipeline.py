@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import os
+import re
 from dataclasses import dataclass
 from typing import Callable, Optional
 
@@ -490,10 +491,52 @@ def _run_early_cse_dispatch(ir_text: str) -> tuple[str, bool]:
     return run_gvn_pass(ir_text, block_scan_limit=None)
 
 
+_CONST_BIFROST_ISNAN_RE = re.compile(
+    r"^(\s*%\d+\s*=\s*)(?:tail\s+)?call\s+(?:<\d+\s+x\s+i1>|i1)\s+"
+    r"@llvm\.bifrost\.isnan\.[^(]+\("
+    r"((?:<\d+\s+x\s+(?:half|float|double)>|half|float|double))\s+"
+    r"([^%\n)]+)\)\s*$",
+    re.MULTILINE,
+)
+
+
+def _rewrite_const_bifrost_isnan(ir_text: str) -> tuple[str, bool]:
+    """Rewrite constant-operand @llvm.bifrost.isnan calls to `fcmp uno <ty> <c>, <c>`.
+
+    Mali's patched LLVM 15 ConstantFoldCall folds @llvm.bifrost.isnan on
+    constant FP operands during GVNPass, whereas stock LLVM 15 (libpyllvm15.so)
+    treats the custom Mali intrinsic as opaque. Replacing constant-operand
+    calls in-place with `fcmp uno <ty> <c>, <c>` preserves sequential `%N`
+    numbering for parseAssemblyString and lets LLVM 15 GVNPass fold and
+    simplify dependent `or`/`and`/`select`/`br` instructions identically.
+    """
+    if "@llvm.bifrost.isnan." not in ir_text:
+        return ir_text, False
+    changed = False
+
+    def _repl(m: re.Match) -> str:
+        nonlocal changed
+        lhs, ty, const_val = m.group(1), m.group(2), m.group(3).strip()
+        changed = True
+        return f"{lhs}fcmp uno {ty} {const_val}, {const_val}"
+
+    out = _CONST_BIFROST_ISNAN_RE.sub(_repl, ir_text)
+    return out, changed
+
+
 def _run_gvn_dispatch(ir_text: str, *, run_pre: bool = True) -> tuple[str, bool]:
     """Run GVNPass via LLVM 15 NewPM (GVNOptions().setPRE(false)), with Python fallback."""
     if _use_pyllvm_newpm():
-        return run_newpm_pass_llvm15(ir_text, PYLLVM_NEWPM_GVN)
+        cur, pre_ch = _rewrite_const_bifrost_isnan(ir_text)
+        out, ch = run_newpm_pass_llvm15(cur, PYLLVM_NEWPM_GVN)
+        changed = pre_ch or ch
+        for _ in range(3):
+            cur2, post_ch = _rewrite_const_bifrost_isnan(out)
+            if not post_ch:
+                break
+            out, ch2 = run_newpm_pass_llvm15(cur2, PYLLVM_NEWPM_GVN)
+            changed = changed or post_ch or ch2
+        return out, changed
     return run_gvn_pass(ir_text, run_pre=run_pre)
 
 

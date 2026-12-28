@@ -711,6 +711,111 @@ def run_valhall_static_instr_count_llvm15(
     )
 
 
+_NEWPM_BLK_HDR_RE = re.compile(r"^(\d+):(\s*;\s*preds\s*=\s*)(.+)$")
+_NEWPM_UNCOND_BR_RE = re.compile(r"^\s*br\s+label\s+%(\d+)\s*$")
+
+
+def _parse_llvm_blocks_for_preds(ir_text: str):
+    lines = ir_text.splitlines()
+    blks = []
+    cur = None
+    for idx, line in enumerate(lines):
+        m = _NEWPM_BLK_HDR_RE.match(line)
+        if m:
+            if cur is not None:
+                blks.append(cur)
+            cur = [
+                idx,
+                m.group(1),
+                m.group(2),
+                [p.strip().lstrip("%") for p in m.group(3).split(",")],
+                [],
+            ]
+        elif cur is not None:
+            s = line.strip()
+            if s == "}":
+                blks.append(cur)
+                cur = None
+            elif s:
+                cur[4].append(s)
+    if cur is not None:
+        blks.append(cur)
+    return lines, blks
+
+
+def _trivial_uncond_br_dest(blk) -> str | None:
+    if len(blk[3]) == 1 and len(blk[4]) == 1:
+        mb = _NEWPM_UNCOND_BR_RE.match(blk[4][0])
+        if mb:
+            return mb.group(1)
+    return None
+
+
+def _preserve_newpm_preds_order(before_ir: str, after_ir: str) -> str:
+    """Restore LLVM BasicBlock predecessor comment order after parseAssemblyString.
+
+    `parseAssemblyString` in libpyllvm15.so rebuilds each BasicBlock's use-list
+    by prepending branch operands in textual order, which reverses `; preds =`
+    comments relative to Mali's in-memory Module. When the CFG is preserved
+    (or only critical edges were split by GVN), map each original block's
+    predecessor order forward, prepending any newly created split-edge block
+    (matching LLVM's SplitCriticalEdge `addUse` prepend semantics).
+    """
+    _, b_blks = _parse_llvm_blocks_for_preds(before_ir)
+    a_lines, a_blks = _parse_llvm_blocks_for_preds(after_ir)
+    if not b_blks or not a_blks:
+        return after_ir
+
+    split_edge_map: dict[tuple[str, str], str] = {}
+    orig_a_blks = []
+    bi = 0
+    ai = 0
+    while ai < len(a_blks) and bi < len(b_blks):
+        rem_a = len(a_blks) - ai
+        rem_b = len(b_blks) - bi
+        dest_a = _trivial_uncond_br_dest(a_blks[ai])
+        dest_b = _trivial_uncond_br_dest(b_blks[bi])
+        if rem_a > rem_b and dest_a is not None and dest_b is None:
+            split_edge_map[(a_blks[ai][3][0], dest_a)] = a_blks[ai][1]
+            ai += 1
+            continue
+        orig_a_blks.append(a_blks[ai])
+        ai += 1
+        bi += 1
+    while ai < len(a_blks):
+        dest_a = _trivial_uncond_br_dest(a_blks[ai])
+        if dest_a is not None:
+            split_edge_map[(a_blks[ai][3][0], dest_a)] = a_blks[ai][1]
+        else:
+            orig_a_blks.append(a_blks[ai])
+        ai += 1
+
+    if len(b_blks) != len(orig_a_blks):
+        return after_ir
+
+    old_to_new = {"0": "0"}
+    for (_, bl, _, _, _), (_, al, _, _, _) in zip(b_blks, orig_a_blks):
+        old_to_new[bl] = al
+
+    changed = False
+    for (_, _, _, b_preds, _), (a_idx, a_lbl, sep, a_preds, _) in zip(b_blks, orig_a_blks):
+        prepended = []
+        rest = []
+        for p in b_preds:
+            np = old_to_new.get(p, p)
+            if (np, a_lbl) in split_edge_map:
+                prepended.append(split_edge_map[(np, a_lbl)])
+            else:
+                rest.append(np)
+        mapped = prepended + rest
+        if len(mapped) == len(a_preds) and sorted(mapped) == sorted(a_preds) and mapped != a_preds:
+            a_lines[a_idx] = f"{a_lbl}:{sep}" + ", ".join(f"%{p}" for p in mapped)
+            changed = True
+    if not changed:
+        return after_ir
+    return "\n".join(a_lines) + ("\n" if after_ir.endswith("\n") else "")
+
+
 def run_newpm_pass_llvm15(ir_text: str, pass_id: int) -> tuple[str, bool]:
     """Run an LLVM 15.0.6 NewPM IR pass via libpyllvm15.so (`newpm_runner.cpp`).
 
@@ -736,4 +841,5 @@ def run_newpm_pass_llvm15(ir_text: str, pass_id: int) -> tuple[str, bool]:
     finally:
         if out_ptr.value:
             lib.pyllvm_free_string(out_ptr)
+    out_str = _preserve_newpm_preds_order(ir_text, out_str)
     return out_str, bool(changed.value)

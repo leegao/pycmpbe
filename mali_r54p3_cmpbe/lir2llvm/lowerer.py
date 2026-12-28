@@ -1329,6 +1329,7 @@ class Lir2LlvmLowerer:
         self._p4_sym_indices: dict[int, int] = {}
         self._scalar_vec_ext_counts: dict[str, int] = {}
         self._v4f32_ext_lanes: dict[int, list[str]] = {}
+        self._op66_2arg_mask: dict[int, list[int]] = {}
         self._v2_extract_sources: dict[int, tuple[str, str]] = {}
 
     def _fmf_sp(self) -> str:
@@ -1760,7 +1761,7 @@ class Lir2LlvmLowerer:
             else:
                 for _b in ordered_bbs:
                     for _n in _b.nodes:
-                        if _n.st != 2 and _n.op == "op_191" and len(_n.args) >= 3:
+                        if _n.st != 2 and _n.op in ("op_191", "op_192") and len(_n.args) >= 3:
                             _cn = self.nmap.get(_n.args[2])
                             _inn = self.nmap.get(_cn[1].args[0]) if (_cn and _cn[1].op == "EXTRACT_0" and _cn[1].args) else _cn
                             if _inn and _inn[1].ty == "v3f32":
@@ -2374,7 +2375,7 @@ class Lir2LlvmLowerer:
                                 mask = "<i32 0, i32 1, i32 0, i32 0>" if used_by_tex else "<i32 0, i32 1, i32 undef, i32 undef>"
                         elif d_lanes == 4 and s_lanes == 3:
                             used_by_tex = any(x.st != 2 and x.op in ("op_189", "op_191", "op_192", "op_193") and n.uid in x.args for x in b.nodes)
-                            _tex_users_191 = [x for x in b.nodes if x.st != 2 and x.op == "op_191" and n.uid in x.args]
+                            _tex_users_191 = [x for x in b.nodes if x.st != 2 and x.op in ("op_191", "op_192") and n.uid in x.args]
                             _is_3d_191 = any(_simg_v3_kind.get(x.args[0], "2DArray") == "3D" for x in _tex_users_191)
                             if used_by_tex:
                                 if src_n.op == "op_183":
@@ -2383,6 +2384,8 @@ class Lir2LlvmLowerer:
                                     mask = "<i32 0, i32 1, i32 2, i32 0>"
                                 else:
                                     mask = "<i32 0, i32 1, i32 2, i32 2>"
+                            elif src_n.op == "op_183":
+                                mask = "<i32 0, i32 1, i32 0, i32 undef>"
                             else:
                                 mask = "<i32 0, i32 1, i32 2, i32 undef>"
                         elif d_lanes == 2 and s_lanes == 2 and src_n.ty == "v2i16":
@@ -2404,14 +2407,20 @@ class Lir2LlvmLowerer:
                             mask = "<" + ", ".join(f"i32 {j}" for j in range(d_lanes)) + ">"
                         lines.append(f"  {r} = shufflevector {s_ty} {self._get_val(n.args[0])}, {s_ty} undef, <{d_lanes} x i32> {mask}")
                     elif src_n.op == "op_66" and len(src_n.args) >= 2 and not ty.startswith("v"):
-                        # Forward scalar EXTRACT_0 through op_66 (vector combine) when lane source is scalar/const
+                        # Forward scalar EXTRACT_0 through op_66 (vector combine) when lane source is scalar/const or base vector
                         lane = next((int(t[5:]) for t in n.tags if t.startswith("lane:") and t[5:].isdigit()), None)
                         if lane is None and n.swizzle and len(n.swizzle) >= 1 and n.swizzle[0] >= 0:
                             lane = n.swizzle[0]
                         if lane is None:
                             lane = 0
-                        if lane < len(src_n.args):
+                        _m2 = self._op66_2arg_mask.get(src_n.uid) if len(src_n.args) == 2 else None
+                        _la_u = None
+                        if _m2 is not None and lane < len(_m2):
+                            _la_u = src_n.args[_m2[lane]]
+                        elif lane < len(src_n.args):
                             _la_u = src_n.args[lane]
+                        _ext_src_uid = n.args[0]
+                        if _la_u is not None:
                             _la_r = self.nmap.get(_la_u)
                             if _la_r and _la_r[1].op == "EXTRACT_0" and _la_r[1].args:
                                 _inner_r = self.nmap.get(_la_r[1].args[0])
@@ -2421,10 +2430,12 @@ class Lir2LlvmLowerer:
                             elif _la_r and _la_r[1].op == "CONST":
                                 self.val_map[n.uid] = lir_const_lane_to_llvm(_la_r[1], lane)
                                 continue
+                            elif _m2 is not None and _la_r and _la_r[1].ty == src_n.ty and _la_r[1].op != "EXTRACT_0":
+                                _ext_src_uid = _la_u
                         r = self._alloc()
                         self.val_map[n.uid] = r
                         s_ty = lir_ty_to_llvm(src_n.ty)
-                        lines.append(f"  {r} = extractelement {s_ty} {self._get_val(n.args[0])}, i32 {lane}")
+                        lines.append(f"  {r} = extractelement {s_ty} {self._get_val(_ext_src_uid)}, i32 {lane}")
                     elif src_n.op == "CONST":
                         lane = n.swizzle[0] if (n.swizzle and len(n.swizzle) >= 1 and n.swizzle[0] >= 0) else 0
                         self.val_map[n.uid] = lir_const_lane_to_llvm(src_n, lane)
@@ -2501,7 +2512,13 @@ class Lir2LlvmLowerer:
                         # Determine lane source from arg1/arg0 swizzle or arg0's source width
                         a0n = self.nmap.get(n.args[0])
                         a1n = self.nmap.get(n.args[1])
-                        if n.combine_mask and len(n.combine_mask) == nlanes and all(c in (0, 1) for c in n.combine_mask):
+                        _a0_is_183 = (
+                            a0n is not None and a0n[1].op == "EXTRACT_0" and a0n[1].args
+                            and a0n[1].args[0] in self.nmap and self.nmap[a0n[1].args[0]][1].op == "op_183"
+                        )
+                        if _a0_is_183 and nlanes == 4:
+                            mask_e = ["i32 0", "i32 1", "i32 2", "i32 7"]
+                        elif n.combine_mask and len(n.combine_mask) == nlanes and all(c in (0, 1) for c in n.combine_mask):
                             mask_e = [f"i32 {nlanes + j}" if n.combine_mask[j] == 1 else f"i32 {j}" for j in range(nlanes)]
                         elif (a1n and a1n[1].op == "EXTRACT_0" and a1n[1].swizzle
                                 and len(a1n[1].swizzle) == nlanes and any(s < 0 for s in a1n[1].swizzle)):
@@ -2521,7 +2538,7 @@ class Lir2LlvmLowerer:
                             if a0n and a0n[1].op == "EXTRACT_0" and a0n[1].args:
                                 sn = self.nmap.get(a0n[1].args[0])
                                 if sn and sn[1].ty.startswith("v"):
-                                    w0 = int(sn[1].ty[1])
+                                    w0 = 3 if sn[1].op == "op_183" else int(sn[1].ty[1])
                             elif a0n and a0n[1].op == "op_66":
                                 def _filled_op66(nd: LIRNode, depth: int = 0) -> int:
                                     if depth > 4 or not nd.args:
@@ -2535,6 +2552,7 @@ class Lir2LlvmLowerer:
                                     return min(nlanes, base_w + max(0, len(nd.args) - 1))
                                 w0 = min(nlanes - 1, _filled_op66(a0n[1]))
                             mask_e = [f"i32 {j}" if j < w0 else f"i32 {nlanes + j}" for j in range(nlanes)]
+                        self._op66_2arg_mask[n.uid] = [0 if m == f"i32 {j}" else 1 for j, m in enumerate(mask_e)]
                         lines.append(f"  {r} = shufflevector {lty} {self._get_val(n.args[0])}, {lty} {self._get_val(n.args[1])}, <{nlanes} x i32> <{', '.join(mask_e)}>")
                     else:
                         # 3 or 4 args: chain binary shufflevectors
@@ -3255,11 +3273,23 @@ class Lir2LlvmLowerer:
                                 w_v = self._alloc(); lines.append(f"  {w_v} = extractelement {ilty} {iv}, i32 2")
                             elif inner.ty == "v2f32" and ty == "f32" and op in ("op_191", "op_192") and len(n.args) >= 6:
                                 dref_i32 = self._alloc(); lines.append(f"  {dref_i32} = bitcast float {self._get_val(n.args[5])} to i32")
-                            elif inner.ty == "v3f32" and (op in ("op_189", "op_192") or (op == "op_191" and _simg_v3_kind.get(n.args[0], "2DArray") == "2DArray")):
+                            elif inner.ty == "v3f32" and (op == "op_189" or (op in ("op_191", "op_192") and _simg_v3_kind.get(n.args[0], "2DArray") == "2DArray")):
                                 w_v = self._alloc(); lines.append(f"  {w_v} = extractelement {ilty} {iv}, i32 2")
-                            elif inner.ty == "v3f32" and op == "op_191":
+                            elif inner.ty == "v3f32" and op in ("op_191", "op_192"):
                                 _af = self._alloc(); lines.append(f"  {_af} = extractelement {ilty} {iv}, i32 2")
                                 arr_v = self._alloc(); lines.append(f"  {arr_v} = bitcast float {_af} to i32")
+                    elif coord_n.op == "op_66" and len(coord_n.args) == 2:
+                        _a0r = self.nmap.get(coord_n.args[0])
+                        if _a0r and _a0r[1].op == "EXTRACT_0" and _a0r[1].args:
+                            _c183 = self.nmap.get(_a0r[1].args[0])
+                            if _c183 and _c183[1].op == "op_183":
+                                iv = self._get_val(_c183[1].uid)
+                                lv = self._get_val(coord_n.args[1])
+                                u_v = self._alloc(); lines.append(f"  {u_v} = extractelement <3 x float> {iv}, i32 0")
+                                v_v = self._alloc(); lines.append(f"  {v_v} = extractelement <3 x float> {iv}, i32 1")
+                                w_v = self._alloc(); lines.append(f"  {w_v} = extractelement <4 x float> {lv}, i32 3")
+                                f_f = self._alloc(); lines.append(f"  {f_f} = extractelement <3 x float> {iv}, i32 2")
+                                face_v = self._alloc(); lines.append(f"  {face_v} = bitcast float {f_f} to i32")
                     if u_v is None:
                         if coord_n.op == "CONST":
                             u_v = lir_const_lane_to_llvm(coord_n, 0)
@@ -3309,6 +3339,8 @@ class Lir2LlvmLowerer:
                                 _ext0 = self._alloc()
                                 self.val_map[n.uid] = _ext0
                                 lines.append(f"  {_ext0} = extractelement <4 x float> {r}, i32 0")
+                            elif face_v is not None and w_v is not None:
+                                lines.append(f"  {r} = call <4 x float> (float, float, i64, i32, i32, ...) @{iname}(float {u_v}, float {v_v}, i64 71463168, i32 5, i32 {samp}, float {self._get_val(grad_n.uid)}, float {w_v}, i32 {face_v})")
                             elif face_v is not None:
                                 lines.append(f"  {r} = call <4 x float> (float, float, i64, i32, i32, ...) @{iname}(float {u_v}, float {v_v}, i64 71332096, i32 5, i32 {samp}, float {self._get_val(grad_n.uid)}, i32 {face_v})")
                             else:
@@ -3319,6 +3351,8 @@ class Lir2LlvmLowerer:
                                 _ext0 = self._alloc()
                                 self.val_map[n.uid] = _ext0
                                 lines.append(f"  {_ext0} = extractelement <4 x float> {r}, i32 0")
+                            elif arr_v is not None:
+                                lines.append(f"  {r} = call <4 x float> (float, float, i64, i32, i32, ...) @{iname}(float {u_v}, float {v_v}, i64 74215680, i32 5, i32 {samp}, i32 {arr_v})")
                             elif w_v is not None:
                                 lines.append(f"  {r} = call <4 x float> (float, float, i64, i32, i32, ...) @{iname}(float {u_v}, float {v_v}, i64 74084608, i32 5, i32 {samp}, float {w_v})")
                             else:
