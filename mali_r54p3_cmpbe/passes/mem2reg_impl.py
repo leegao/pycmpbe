@@ -370,7 +370,7 @@ def _create_access_intervals(
     # Mirror upstream _essl_graph_api_new_edge LIFO prepend within each block
     # and fn+0x68 FIFO alloca creation order (pre-split_blocks bb_id asc, entry tls2alloca last).
     lifo_uses: dict[int, list[tuple[LIRBlock, LIRNode, int]]] = {}
-    for b in fn.blocks:
+    for b in sorted(fn.blocks, key=lambda blk: blk.rpo_idx, reverse=True):
         for n in reversed(b.nodes):
             for idx, arg_u in enumerate(n.args):
                 lifo_uses.setdefault(arg_u, []).append((b, n, idx))

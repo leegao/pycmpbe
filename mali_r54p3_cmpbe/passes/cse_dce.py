@@ -345,15 +345,18 @@ def _cse_function(fn: LIRFunction) -> bool:
     hoisted_sym_users: dict[int, list[LIRNode]] = {}
 
     def _record_hoisted_users(orig_uid: int, hoisted_uid: int) -> None:
-        # Mirror 0x1d60c50..0x1d60cb8: walk node->users (creation/UID ascending order)
-        # and insert into the uintdict list immediately after the head element.
+        # Mirror 0x1d60c50..0x1d60cb8 + 0x1dcb164: node->users is a LIFO list
+        # (newest edge prepended at head), so walking it visits users in reverse
+        # creation order — (bb.rpo_idx, node_idx) descending — and inserts each
+        # into the uintdict list immediately after the head element.
         lst = hoisted_sym_users.setdefault(hoisted_uid, [])
-        cands = [
-            cand for blk in fn.blocks for cand in blk.nodes
-            if cand.st != 2 and orig_uid in cand.args
-        ]
-        cands.sort(key=lambda c: c.uid)
-        for cand in cands:
+        cands: list[tuple[int, int, LIRNode]] = []
+        for blk in fn.blocks:
+            for pos_i, cand in enumerate(blk.nodes):
+                if cand.st != 2 and orig_uid in cand.args:
+                    cands.append((blk.rpo_idx, pos_i, cand))
+        cands.sort(key=lambda item: (item[0], item[1]), reverse=True)
+        for _, _, cand in cands:
             _insert_after_head(lst, cand)
     for n in phase1_nodes:
         if n.op in ("LD_GLOBAL_ID", "op_248", "op_249", "op_250"):
@@ -1160,6 +1163,48 @@ def _dce_simplify_swizzle(
             ]
             if inner.ty == swz_node.ty and composed == list(range(inner_len)):
                 swz_node.st = 2
+                # 0x1d6dd34: optimize_swizzle tail-calls simplify_node(0x1d86dc0) on the
+                # returned inner node. When inner is op_66 (0x42 -> 0x1d71710
+                # transform_vector_combine), aggregate_child_and_swizzle (0x1d7d500)
+                # speculatively materializes per-entry EXTRACT_0 (and peels BITCAST)
+                # at the BB tail, then marks unused candidate EXTRACT_0s [st=2] when
+                # the combine is already minimal (leaving any peeled BITCAST behind).
+                if inner.op == "op_66" and len(inner.args) >= 2:
+                    inner_bb = uid_to_bb.get(inner.uid, bb)
+                    arg_nodes = [uid_to_node.get(a) for a in inner.args]
+                    if all(
+                        an is not None and an.op == "EXTRACT_0" and len(an.args) == 1
+                        for an in arg_nodes
+                    ):
+                        for an in arg_nodes:
+                            assert an is not None
+                            csrc = uid_to_node.get(an.args[0])
+                            if csrc is None:
+                                continue
+                            if csrc.op == "BITCAST" and len(csrc.args) == 1 and _elem_ty_and_len(csrc.ty)[1] == 1:
+                                dup_bc = LIRNode(
+                                    uid=fn.alloc_uid(),
+                                    op="BITCAST",
+                                    ty=csrc.ty,
+                                    args=list(csrc.args),
+                                )
+                                inner_bb.nodes.append(dup_bc)
+                                uid_to_bb[dup_bc.uid] = inner_bb
+                                uid_to_node[dup_bc.uid] = dup_bc
+                                cand_src_uid = dup_bc.uid
+                            else:
+                                cand_src_uid = csrc.uid
+                            cand_ex = LIRNode(
+                                uid=fn.alloc_uid(),
+                                op="EXTRACT_0",
+                                ty=inner.ty,
+                                args=[cand_src_uid],
+                                swizzle=list(an.swizzle) if an.swizzle is not None else None,
+                                st=2,
+                            )
+                            inner_bb.nodes.append(cand_ex)
+                            uid_to_bb[cand_ex.uid] = inner_bb
+                            uid_to_node[cand_ex.uid] = cand_ex
                 return inner
             new_swz = LIRNode(
                 uid=fn.alloc_uid(),
@@ -1461,9 +1506,36 @@ def p_remove_dead_code(mod: LIRModule, cfg: CompilerConfig) -> bool:
         if len(rpo_blocks) < len(fn.blocks):
             seen_bids = {blk.bb_id for blk in rpo_blocks}
             rpo_blocks.extend(blk for blk in fn.blocks if blk.bb_id not in seen_bids)
+        uc_narrow = fn.use_counts()
         for b in rpo_blocks:
-            for nd in list(b.nodes):
-                if nd.st != 2 and nd.uid not in initial_dead:
+            # 0x1d82da0..0x1d82ddc: process_node(branch_cond) first
+            bcond_uid = b.cond_uid if (len(b.succs) == 2 and b.cond_uid is not None) else None
+            if len(b.succs) == 2 and bcond_uid is None:
+                for nd in reversed(b.nodes):
+                    if nd.st != 2 and nd.op != "CONST" and nd.ty in ("b8", "b16", "b32", "i1") and uc_narrow.get(nd.uid, 0) == 0:
+                        bcond_uid = nd.uid
+                        break
+                if bcond_uid is None:
+                    for nd in reversed(b.nodes):
+                        if nd.st != 2 and nd.op != "CONST" and nd.ty in ("b8", "b16", "b32", "i1"):
+                            bcond_uid = nd.uid
+                            break
+            if bcond_uid is not None:
+                bcond_nd = uid_to_node.get(bcond_uid)
+                if bcond_nd is not None and bcond_nd.st != 2 and bcond_nd.uid not in initial_dead:
+                    narrow_node(bcond_nd)
+            # 0x1d82e64..0x1d82e94: only invoke process_node on side-effecting roots (bit 0)
+            for idx, nd in enumerate(list(b.nodes)):
+                if nd.st == 2 or nd.uid in initial_dead:
+                    continue
+                _, n_vlen = _elem_ty_and_len(nd.ty)
+                is_pure_for_liveness = (
+                    (nd.op in DCE_PURE_OPS and nd.op != "LD_BUF_BASE")
+                    or nd.op in ("PHI", "op_66")
+                    or (n_vlen >= 2 and (nd.op in _DCE_LANEWISE_OPS or nd.op in _DCE_LANEWISE_LT5_OPS))
+                )
+                is_branch_cond = (len(b.succs) == 2 and (nd.uid == bcond_uid if bcond_uid is not None else idx == len(b.nodes) - 1))
+                if not is_pure_for_liveness or is_branch_cond:
                     narrow_node(nd)
 
         if initial_dead:
