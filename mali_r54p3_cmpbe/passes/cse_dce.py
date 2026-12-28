@@ -484,6 +484,9 @@ def _cse_function(fn: LIRFunction) -> bool:
         if n1.op == "EXTRACT_0" and n1.swizzle is not None and n2.swizzle is not None:
             if n1.swizzle != n2.swizzle:
                 return False
+        elif n1.op == "op_66" and n1.combine_mask is not None and n2.combine_mask is not None:
+            if n1.combine_mask != n2.combine_mask:
+                return False
         elif n1.op in _OPAQUE_PAYLOAD_OPS:
             p1 = {t for t in n1.tags if t.startswith(("pred:", "cse_pred:", "deriv:", "swizzle:", "builtin:", "lane:"))}
             p2 = {t for t in n2.tags if t.startswith(("pred:", "cse_pred:", "deriv:", "swizzle:", "builtin:", "lane:"))}

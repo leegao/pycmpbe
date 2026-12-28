@@ -521,6 +521,37 @@ def annotate_lir_from_spirv(mod: LIRModule, spv_mod: object) -> None:
         mod.metadata["has_image_gather"] = True
     # Record 3D/Cube vs 2DArray image variable use counts and UniformConstant bindings
     _id_to_ins = {ins.result_id: ins for ins in insns if ins.result_id is not None}
+    # Record byte sizes of Private/Function-scoped OpTypeArray variables for alloca sizing
+    def _spv_type_bytes(tid: int, _depth: int = 0) -> Optional[int]:
+        if _depth > 8 or tid not in _id_to_ins:
+            return None
+        tins = _id_to_ins[tid]
+        if tins.opcode in (21, 22):  # OpTypeInt / OpTypeFloat
+            return max(1, int(tins.operands[1].value) // 8)
+        if tins.opcode == 23:  # OpTypeVector
+            eb = _spv_type_bytes(tins.operands[1].value, _depth + 1)
+            return eb * int(tins.operands[2].value) if eb else None
+        if tins.opcode == 24:  # OpTypeMatrix
+            cb = _spv_type_bytes(tins.operands[1].value, _depth + 1)
+            return cb * int(tins.operands[2].value) if cb else None
+        if tins.opcode == 28:  # OpTypeArray
+            eb = _spv_type_bytes(tins.operands[1].value, _depth + 1)
+            lc = _id_to_ins.get(tins.operands[2].value)
+            if eb and lc is not None and lc.opcode == 43 and len(lc.operands) >= 3:
+                return eb * int(lc.operands[2].value)
+        return None
+    _priv_arr_sizes: list[int] = []
+    for _vins in insns:
+        if _vins.opcode == 59 and len(_vins.operands) >= 3 and _vins.operands[2].value in ("Private", "Function"):
+            _pt = _id_to_ins.get(_vins.operands[0].value)
+            if _pt is not None and _pt.opcode == 32 and len(_pt.operands) >= 3:
+                _pe = _id_to_ins.get(_pt.operands[2].value)
+                if _pe is not None and _pe.opcode == 28:
+                    _bsz = _spv_type_bytes(_pe.result_id)
+                    if _bsz is not None and _bsz > 0:
+                        _priv_arr_sizes.append(_bsz)
+    if _priv_arr_sizes:
+        mod.metadata["private_array_bytes"] = _priv_arr_sizes
     _img_var_kind: dict[int, str] = {}
     _img_var_binding: dict[int, int] = {}
     _img_binding_kind: dict[int, str] = {}
@@ -639,11 +670,17 @@ def annotate_lir_from_spirv(mod: LIRModule, spv_mod: object) -> None:
                     if 2 <= len(_m) <= 3:
                         _mm = [_GATHER_QUAD_SWIZ[x] if (_is_g and 0 <= x < 4) else x for x in _m]
                         _swiz_queues.setdefault((_kind, len(_mm)), []).append(_mm)
+            elif len(_tex_exts[_tid]) == 1:
+                _x = _tex_exts[_tid][0]
+                _xm = _GATHER_QUAD_SWIZ[_x] if (_is_g and 0 <= _x < 4) else _x
+                _swiz_queues.setdefault((_kind, 1), []).append([_xm])
         if _swiz_queues and mod.functions:
             _q_idx: dict[tuple[str, int], int] = {}
             for _fn in mod.functions:
                 _fn_nmap = _fn.node_map()
-                for _bb in _fn.blocks:
+                # Walk blocks in reverse-postorder (entry -> exit) to match SPIR-V program order
+                _rpo_bbs = list(reversed(_fn.blocks)) if len(_fn.blocks) > 1 else list(_fn.blocks)
+                for _bb in _rpo_bbs:
                     for _nd in _bb.nodes:
                         if _nd.st == 2 or _nd.op != "EXTRACT_0" or not _nd.args or _nd.swizzle is not None:
                             continue
@@ -893,7 +930,7 @@ def annotate_lir_from_spirv(mod: LIRModule, spv_mod: object) -> None:
             }
             for b in sorted(fn.blocks, key=lambda blk: blk.bb_id):
                 for n in b.nodes:
-                    if n.op == "ICMP" and len(n.args) == 2:
+                    if n.op == "ICMP" and len(n.args) == 2 and n.ty != "b8":
                         rhs_rec = nmap.get(n.args[1])
                         rhs_val = None
                         if rhs_rec is not None and rhs_rec[1].op == "CONST" and rhs_rec[1].imm_text:
@@ -1466,6 +1503,21 @@ class Lir2LlvmLowerer:
                     for _en in _live_bn[_start_i:]:
                         _epilogue_no_fmf_uids.add(_en.uid)
         _int_conv_feed_uids: set[int] = set()
+        _fmod_floor_uids: set[int] = set()
+        _fmod_fneg_uids: set[int] = set()
+        for _b in self.fn.blocks:
+            for _n in _b.nodes:
+                if _n.st != 2 and _n.op == "FADD" and len(_n.args) == 2:
+                    for _au in _n.args:
+                        _neg = self.nmap.get(_au)
+                        if _neg and _neg[1].op == "op_8" and "no_fmf" in _neg[1].tags and len(_neg[1].args) == 1:
+                            _mul = self.nmap.get(_neg[1].args[0])
+                            if _mul and _mul[1].op == "op_5" and len(_mul[1].args) == 2:
+                                for _mu in _mul[1].args:
+                                    _fl = self.nmap.get(_mu)
+                                    if _fl and _fl[1].op == "op_158":
+                                        _fmod_floor_uids.add(_fl[1].uid)
+                                        _fmod_fneg_uids.add(_neg[1].uid)
         _frag_no_fmf_uids: set[int] = set()
         for _b in self.fn.blocks:
             for _n in _b.nodes:
@@ -1563,6 +1615,15 @@ class Lir2LlvmLowerer:
                     elif _un.op in ("LD_MEM", "ST_MEM", "LD_BUF", "ST_BUF"):
                         elem_sz = 16 if _un.ty.startswith("v4") else (8 if _un.ty.startswith("v2") else 4)
                         max_end = max(max_end, elem_sz)
+            _has_dyn_idx = any(
+                _un.st != 2 and _un.op == "IADD" and alloca_uid in _un.args
+                and self._eval_const_i32(_un.args[1] if _un.args[0] == alloca_uid else _un.args[0]) is None
+                for _bb in ordered_bbs for _un in _bb.nodes
+            )
+            if _has_dyn_idx:
+                _parr = self.mod.metadata.get("private_array_bytes") or []
+                if _parr:
+                    max_end = max(max_end, max(_parr))
             if max_end <= 64:
                 return 64
             return ((max_end + 15) // 16) * 16
@@ -2045,7 +2106,7 @@ class Lir2LlvmLowerer:
                 elif op == "op_8":  # FNEG
                     r = self._alloc()
                     self.val_map[n.uid] = r
-                    _fneg_fmf = "" if "no_fmf" in n.tags else self._fmf_sp()
+                    _fneg_fmf = self._fmf_arith_sp() if n.uid in _fmod_fneg_uids else ("" if "no_fmf" in n.tags else self._fmf_sp())
                     lines.append(f"  {r} = fneg{_fneg_fmf} {lty} {self._get_val(n.args[0])}")
                 elif op == "op_144":  # FCLAMP -> maxnum + minnum
                     m_ty = lir_ty_mangled(ty)
@@ -2491,12 +2552,19 @@ class Lir2LlvmLowerer:
                             _filled_set = set(range(min(nlanes, len(a0n[1].args))))
                         elif a0n and a0n[1].op == "CONST":
                             _other_taken: set[int] = set()
+                            _other_unknown = 0
                             for _ou in n.args[1:]:
                                 _on = self.nmap.get(_ou)
                                 if _on and _on[1].op == "EXTRACT_0" and _on[1].swizzle and len(_on[1].swizzle) == nlanes:
                                     _other_taken |= {j for j in range(nlanes) if _on[1].swizzle[j] >= 0}
+                                else:
+                                    _other_unknown += 1
                             if _other_taken:
-                                _filled_set = set(range(nlanes)) - _other_taken
+                                _avail0 = sorted(set(range(nlanes)) - _other_taken)
+                                if _other_unknown > 0 and len(_avail0) > _other_unknown:
+                                    _filled_set = set(_avail0[:len(_avail0) - _other_unknown])
+                                else:
+                                    _filled_set = set(_avail0)
                             else:
                                 filled = max(filled, nlanes - (len(n.args) - 1))
                                 _filled_set = set(range(filled))
@@ -2791,7 +2859,7 @@ class Lir2LlvmLowerer:
                     elif op == "op_158":
                         iname = f"llvm.floor.{m_ty}"
                         self._decl(iname, f"declare {lty} @{iname}({lty}) #1")
-                        m_fmf = self._fmf_arith_sp() if iname.startswith("llvm.bifrost.") else self._fmf_sp()
+                        m_fmf = "" if (n.uid in _fmod_floor_uids or n.uid in _frag_no_fmf_uids) else (self._fmf_arith_sp() if iname.startswith("llvm.bifrost.") else self._fmf_sp())
                         lines.append(f"  {r} = call{m_fmf} {lty} @{iname}({lty} {self._get_val(n.args[0])})")
                     elif op == "op_162":
                         iname = f"llvm.bifrost.ldexp.{m_ty}.i32"
@@ -3052,7 +3120,7 @@ class Lir2LlvmLowerer:
                         lines.append(f"  {r} = fmul{_fmf61} <2 x float> {self._get_val(n.args[1])}, <float 3.906250e-03, float 3.906250e-03>")
                 elif op == "op_85":  # LD_VAR_SYS (frag_coord.z / 1/w)
                     sys_fmf = "" if self.mod.metadata.get("has_no_contraction") else self._fmf_sp()
-                    if "builtin:frag_w" in n.tags and self._op85_count == 0 and self.mod.metadata.get("has_no_contraction"):
+                    if "builtin:frag_w" in n.tags and self.mod.metadata.get("has_no_contraction"):
                         r = self._alloc()
                         self.val_map[n.uid] = r
                         self._op85_count += 1
@@ -3546,8 +3614,31 @@ class Lir2LlvmLowerer:
             lines[hdr_idx] = f"{lbl}:{' ' * max(1, 49 - len(lbl))}; preds = {p_str}"
 
         # Backpatch PHI nodes (resolving forward-defined SSA registers & block labels)
+        # Compute canonical predecessor order per block from sibling exact PHIs so
+        # equal-value incoming edges align with sibling PHIs in the same block.
+        _canon_phi_preds: dict[int, tuple[int, ...]] = {}
+        _phi_order_counts: dict[int, dict[tuple[int, ...], int]] = {}
+        for _pi, _pbid, _r, _lty, _ps, _hex in phi_patches:
+            if _hex:
+                _ord = tuple(pb for _, pb in _ps if pb in bb_labels)
+                if len(_ord) >= 3:
+                    _d = _phi_order_counts.setdefault(_pbid, {})
+                    _d[_ord] = _d.get(_ord, 0) + 1
+        for _pbid, _cnts in _phi_order_counts.items():
+            if len(_cnts) > 1:
+                _canon_phi_preds[_pbid] = max(_cnts.items(), key=lambda kv: kv[1])[0]
+
         for phi_idx, phi_bid, r, lty, pairs, has_exact in phi_patches:
             pairs = [(u, pbid) for u, pbid in pairs if pbid in bb_labels]
+            if has_exact and phi_bid in _canon_phi_preds:
+                _c_ord = _canon_phi_preds[phi_bid]
+                if len(pairs) == len(_c_ord) and set(pb for _, pb in pairs) == set(_c_ord):
+                    _by_pb = {pb: u for u, pb in pairs}
+                    # Only reorder if all mismatched positions carry the same incoming value
+                    _cur_pbs = [pb for _, pb in pairs]
+                    _diff_vals = {self._get_val(_by_pb[pb]) for pb, cpb in zip(_cur_pbs, _c_ord) if pb != cpb}
+                    if len(_diff_vals) == 1:
+                        pairs = [(_by_pb[cpb], cpb) for cpb in _c_ord]
             if not has_exact and len(pairs) == 2 and ((self.cfg.stage == "compute" and int(bb_labels[pairs[1][1]]) > int(bb_labels[pairs[0][1]]) and int(bb_labels[pairs[1][1]]) > int(r[1:])) or phi_bid in doms.get(pairs[1][1], set())):
                 pairs = [pairs[1], pairs[0]]
             entries = [f"[ {self._get_val(u)}, %{bb_labels[pbid]} ]" for u, pbid in pairs]
