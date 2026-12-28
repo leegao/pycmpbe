@@ -4910,7 +4910,7 @@ def run_valhall_small_constant_propagation(mir_text: str, *, bundled: bool = Tru
                     mi.uses[0] = MachineOperand(kind="imm", imm=0, text="0")
                     changed = True
                 continue
-            if mi.opcode in ("CSEL_f32", "CSEL_u32", "CSEL_s32", "CSEL_HXXHH_f32", "CSEL_HXXHH_u32", "CSEL_HXXHH_s32") and len(mi.uses) == 9:
+            if mi.opcode in ("CSEL_f32", "CSEL_u32", "CSEL_s32", "CSEL_v2u16", "CSEL_HXXHH_f32", "CSEL_HXXHH_u32", "CSEL_HXXHH_s32") and len(mi.uses) == 9:
                 if mi.opcode == "CSEL_f32":
                     # CSEL_f32 has no fp16 widening (.h0/.h1) or .neg source modifiers,
                     # so only direct 32-bit FAU table entries (0x3032fe0) can be folded.

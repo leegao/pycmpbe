@@ -616,7 +616,7 @@ def _fold_dom_branch_selects(work: list[str], *, skip_binop_bc_arms: bool = Fals
         _pick = 1 if _chosen == _tv else 2  # 1 = true arm, 2 = false arm
         _bi, _li, _op, _fmf, _ty, _oa, _ob = _binop_dom[_chosen]
         def _pick_inner(_opv: str) -> str:
-            if _opv in sels:
+            if _opv in sels and len(user_insts.get(_opv, ())) == 1:
                 _, _ic, _itv, _ifv = sels[_opv]
                 if _ic == _c_reg:
                     return _itv if _pick == 1 else _ifv

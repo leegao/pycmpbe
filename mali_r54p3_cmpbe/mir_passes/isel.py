@@ -3658,12 +3658,14 @@ class ValhallDAGToDAGISel:
                         fc_or_pair = (c1_i, c2_ll)
                 elif c1_fc and c2_i and (
                     c2_i.opcode == "or"
+                    or (c2_i.opcode == "icmp" and self.use_counts.get(c1_ll, 0) == 1)
                     or (c2_i.opcode == "xor" and c2_i.raw_rhs.endswith(", true"))
                     or (c2_i.opcode == "fcmp" and c2_ll in self.val_vreg and _can_fold_fcmp_or(c2_i, "__chk__"))
                 ):
                     fc_or_pair = (c1_i, c2_ll)
                 elif c2_fc and c1_i and (
                     c1_i.opcode == "or"
+                    or (c1_i.opcode == "icmp" and self.use_counts.get(c2_ll, 0) == 1)
                     or (c1_i.opcode == "xor" and c1_i.raw_rhs.endswith(", true"))
                     or (c1_i.opcode == "fcmp" and c1_ll in self.val_vreg and _can_fold_fcmp_or(c1_i, "__chk__"))
                 ):
@@ -4762,18 +4764,27 @@ class ValhallDAGToDAGISel:
             # where both %a and %b are cross-BB live), LLVM InstrEmitter binds the producer's def
             # to the later CopyToReg (%b) and emits %a = COPY %b at BB exit.
             inst_cur = self.fn.inst_by_lhs.get(ll_name)
+            def_mi_bc = (
+                next(
+                    (mi for mi in reversed(mbb.instrs) if mi.defs and mi.defs[0].vreg == v_res),
+                    None,
+                )
+                if (inst_cur is not None and inst_cur.opcode == "bitcast")
+                else None
+            )
             if (
-                inst_cur is not None
-                and inst_cur.opcode == "bitcast"
-                and mbb.instrs
-                and mbb.instrs[-1].defs
-                and mbb.instrs[-1].defs[0].vreg == v_res
-                and mbb.instrs[-1].opcode != "COPY"
+                def_mi_bc is not None
+                and def_mi_bc.opcode not in ("COPY", "PHI", "REG_SEQUENCE", "PSEUDO_ATEST_XHX")
+                and (def_mi_bc.defs[0].reg_class or self.mf.vreg_classes[exp_v]) == self.mf.vreg_classes[exp_v]
             ):
-                actual_rc = mbb.instrs[-1].defs[0].reg_class or self.mf.vreg_classes[exp_v]
+                actual_rc = def_mi_bc.defs[0].reg_class or self.mf.vreg_classes[exp_v]
                 self.mf.vreg_classes[exp_v] = actual_rc
-                mbb.instrs[-1].defs[0].vreg = exp_v
-                mbb.instrs[-1].defs[0].reg_class = actual_rc
+                def_mi_bc.defs[0].vreg = exp_v
+                def_mi_bc.defs[0].reg_class = actual_rc
+                for mi in mbb.instrs:
+                    for uo in mi.uses:
+                        if uo.kind == "vreg" and uo.vreg == v_res:
+                            uo.vreg = exp_v
                 for k_ll, k_v in list(self.val_vreg.items()):
                     if k_v == v_res:
                         self.val_vreg[k_ll] = exp_v

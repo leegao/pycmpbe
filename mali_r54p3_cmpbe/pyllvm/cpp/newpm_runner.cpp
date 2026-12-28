@@ -1195,9 +1195,15 @@ static bool fold_bool_select_and_demorgan(llvm::Function &F) {
             a_is_lhs = false;
           }
           if (A && B) {
+            bool both_not = match(L, m_Not(m_Value())) &&
+                            match(R, m_Not(m_Value()));
             llvm::Value *InvB = do_freely_invert(B);
             llvm::Value *NewL = a_is_lhs ? A : InvB;
             llvm::Value *NewR = a_is_lhs ? InvB : A;
+            if (both_not && llvm::isa<llvm::ICmpInst>(NewL) &&
+                llvm::isa<llvm::FCmpInst>(NewR)) {
+              std::swap(NewL, NewR);
+            }
             llvm::IRBuilder<> Builder(&I);
             llvm::Value *NewV =
                 (BO->getOpcode() == llvm::Instruction::Or)
@@ -1233,12 +1239,20 @@ static bool fold_bool_select_and_demorgan(llvm::Function &F) {
             B = L;
           }
           if (A && B) {
+            bool both_not = match(L, m_Not(m_Value())) &&
+                            match(R, m_Not(m_Value()));
             llvm::Value *InvB = do_freely_invert(B);
+            llvm::Value *NewL = A;
+            llvm::Value *NewR = InvB;
+            if (both_not && llvm::isa<llvm::ICmpInst>(NewL) &&
+                llvm::isa<llvm::FCmpInst>(NewR)) {
+              std::swap(NewL, NewR);
+            }
             llvm::IRBuilder<> Builder(BO);
             llvm::Value *NewV =
                 (BO->getOpcode() == llvm::Instruction::Or)
-                    ? Builder.CreateAnd(A, InvB)
-                    : Builder.CreateOr(A, InvB);
+                    ? Builder.CreateAnd(NewL, NewR)
+                    : Builder.CreateOr(NewL, NewR);
             BO->replaceAllUsesWith(NewV);
             if (is_sel_cond) {
               UseSel->swapValues();
@@ -1306,6 +1320,7 @@ static bool fold_select_value_equiv_binop(llvm::Function &F) {
          * is the same arm (true or false) of a SelectInst on Cond in BB. */
         int common_arm = -1;
         bool all_ok = true;
+        auto *TermBr = llvm::dyn_cast<llvm::BranchInst>(BB.getTerminator());
         auto check_sel_use = [&](const llvm::Use &U) -> bool {
           auto *Outer = llvm::dyn_cast<llvm::SelectInst>(U.getUser());
           if (!Outer || Outer->getParent() != &BB || Outer->getCondition() != Cond)
@@ -1314,6 +1329,26 @@ static bool fold_select_value_equiv_binop(llvm::Function &F) {
           if (U.getOperandNo() == 1) arm = 0;
           else if (U.getOperandNo() == 2) arm = 1;
           else return false;
+          /* If BB ends with `br i1 Cond, T, F` and Outer is used exclusively in
+           * the single-predecessor successor for `arm`, dominating-branch select
+           * elimination replaces Outer with BO before foldSelectValueEquivalence
+           * would fire, so BO must keep its original Inner operand (d0625ed6). */
+          if (TermBr && TermBr->isConditional() && TermBr->getCondition() == Cond &&
+              TermBr->getSuccessor(0) != TermBr->getSuccessor(1) && !Outer->use_empty()) {
+            llvm::BasicBlock *Succ = TermBr->getSuccessor(arm);
+            if (Succ->getSinglePredecessor() == &BB) {
+              bool all_in_succ = true;
+              for (const llvm::User *OU : Outer->users()) {
+                auto *OI = llvm::dyn_cast<llvm::Instruction>(OU);
+                if (!OI || OI->getParent() != Succ || llvm::isa<llvm::PHINode>(OI)) {
+                  all_in_succ = false;
+                  break;
+                }
+              }
+              if (all_in_succ)
+                return false;
+            }
+          }
           if (common_arm == -1) common_arm = arm;
           else if (common_arm != arm) return false;
           return true;
@@ -1632,7 +1667,8 @@ static bool fold_fptrunc_fpext_into_select(llvm::Function &F,
       /* Require >=1 constant arm for FPExt/FPTrunc (matching LLVM 15
        * InstCombinerImpl::foldOpIntoSelect for CastInst). Skip FPExt when a
        * non-constant arm is itself a SelectInst (chained half selects). */
-      if (is_ext && ((!CT && !CF) || llvm::isa<llvm::SelectInst>(TV) ||
+      if (is_ext && ((!CT && !CF) || (CT && CF && !CI->hasOneUse()) ||
+                     llvm::isa<llvm::SelectInst>(TV) ||
                      llvm::isa<llvm::SelectInst>(FV)))
         continue;
       if (is_trunc && !CT && !CF)
