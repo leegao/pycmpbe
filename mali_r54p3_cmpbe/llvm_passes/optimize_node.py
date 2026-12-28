@@ -28,6 +28,7 @@ def run_mali_optimize_node(ir_text: str) -> tuple[str, bool]:
     fneg_of: dict[str, str] = {}
     ins_of: dict[str, tuple[str, str]] = {}
     conv_f16_i16: dict[str, tuple[str, str]] = {}
+    ext_i16_to_i32: dict[str, tuple[str, str]] = {}
     replacements: dict[str, str] = {}
 
     def resolve(tok: str) -> str:
@@ -118,6 +119,26 @@ def run_mali_optimize_node(ir_text: str) -> tuple[str, bool]:
             new_lines.append(f"  {dst} = {conv_op} i16 {src_i16} to float")
             changed = True
             continue
+
+        m_ext16 = re.match(r"^(zext|sext)\s+i16\s+([^\s]+)\s+to\s+i32$", rhs)
+        if m_ext16:
+            ext_i16_to_i32[dst] = (m_ext16.group(1), m_ext16.group(2).strip())
+
+        m_i32_to_f32 = re.match(
+            r"^call\s+float\s+@llvm\.bifrost\.(ui|si)tofp\.te\.f32\.i32\(i32\s+(%\d+)\)$",
+            rhs,
+        )
+        if m_i32_to_f32 and m_i32_to_f32.group(2) in ext_i16_to_i32:
+            sign_kind = m_i32_to_f32.group(1)
+            ext_kind, src_i16 = ext_i16_to_i32[m_i32_to_f32.group(2)]
+            if ext_kind == "zext":
+                new_lines.append(f"  {dst} = uitofp i16 {src_i16} to float")
+                changed = True
+                continue
+            elif ext_kind == "sext" and sign_kind == "si":
+                new_lines.append(f"  {dst} = sitofp i16 {src_i16} to float")
+                changed = True
+                continue
 
         new_lines.append(f"  {dst} = {rhs}")
 

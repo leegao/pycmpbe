@@ -697,12 +697,28 @@ class ValhallDAGToDAGISel:
                     if not ms:
                         return False
                     return ms.group(1).strip().startswith("%") and ms.group(2).strip().startswith("%")
+                def _is_neutral_const_fp(c_str: str) -> bool:
+                    if c_str.startswith("%") or c_str.startswith("__u32_fp__:"):
+                        return False
+                    cur_bb = self.fn.blocks[self.cur_bb_idx]
+                    neg_u = (_float_to_u32(c_str) ^ 0x80000000) & 0xFFFFFFFF
+                    neg_i32 = neg_u - 0x100000000 if neg_u >= 0x80000000 else neg_u
+                    if ('fp', neg_u) in self.imm32_vreg or ('fp', neg_i32) in self.imm32_vreg or neg_u in self.imm32_vreg or neg_i32 in self.imm32_vreg:
+                        return True
+                    neg_s = c_str[1:] if c_str.startswith("-") else ("-" + c_str)
+                    if any(neg_s in bi.raw_rhs for bi in cur_bb.insts):
+                        return True
+                    if any(bi.opcode == "fsub" and bi.raw_rhs.rstrip().endswith(", " + c_str) for bi in cur_bb.insts):
+                        return True
+                    return sum(bi.raw_rhs.count(c_str) for bi in cur_bb.insts) <= 1
                 return (
                     (
                         self._can_cheaply_negate_f32(x0, depth + 1)
                         or self._can_cheaply_negate_f32(x1, depth + 1)
                         or _is_neutral_fsub(x0)
                         or _is_neutral_fsub(x1)
+                        or _is_neutral_const_fp(x0)
+                        or _is_neutral_const_fp(x1)
                     )
                     and self._can_cheaply_negate_f32(x2, depth + 1)
                 )
@@ -1966,36 +1982,6 @@ class ValhallDAGToDAGISel:
                                         [_vreg_op(v_fma, "gpregs"), _imm_op(0), _imm_op(0)],
                                     )
                                     return v_out
-                        # DAGCombiner::visitFMA: fma(x, C, fneg(c)) -> fneg(fma(x, -C, c))
-                        # (and symmetric fma(C, x, fneg(c)) -> fneg(fma(-C, x, c)))
-                        for const_cand, other_cand, const_is_a0 in ((a1, a0, False), (a0, a1, True)):
-                            if (
-                                not const_cand.startswith("%")
-                                and not const_cand.startswith("__u32_fp__:")
-                                and other_cand.startswith("%")
-                            ):
-                                c_u32 = (_float_to_u32(const_cand) & 0xFFFFFFFF) ^ 0x80000000
-                                c_bits = c_u32 - 0x100000000 if c_u32 >= 0x80000000 else c_u32
-                                v_other = self._lower_val(mbb, other_cand)
-                                v_c = self._lower_val(mbb, c_inner)
-                                v_negc = self._emit_mov_imm32(mbb, c_bits, is_fp=True)
-                                v_fma = self.mf.new_vreg("gpregs")
-                                op0, op1 = (v_negc, v_other) if const_is_a0 else (v_other, v_negc)
-                                self._emit(
-                                    mbb,
-                                    "FMA_f32",
-                                    [_vreg_op(v_fma, "gpregs", is_def=True)],
-                                    [_vreg_op(op0, "gpregs"), _imm_op(0), _vreg_op(op1, "gpregs"), _imm_op(0), _vreg_op(v_c, "gpregs"), _imm_op(0), _imm_op(0)],
-                                    flags=_mir_flags(inst.flags),
-                                )
-                                v_out = self.mf.new_vreg("gpregs")
-                                self._emit(
-                                    mbb,
-                                    "FNEG_f32",
-                                    [_vreg_op(v_out, "gpregs", is_def=True)],
-                                    [_vreg_op(v_fma, "gpregs"), _imm_op(0), _imm_op(0)],
-                                )
-                                return v_out
                 # DAGCombiner::visitFMA double-negation: fma(A, B, C) -> fma(-A, -B, C)
                 # when A = single-use fma(x, neg_const, const) and B = single-use fmul(y, fneg(z))
                 a0_i = self.fn.inst_by_lhs.get(a0) if (a0.startswith("%") and self.val_bb.get(a0, self.cur_bb_idx) == self.cur_bb_idx) else None

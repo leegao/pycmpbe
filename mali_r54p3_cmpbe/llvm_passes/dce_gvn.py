@@ -1761,8 +1761,12 @@ def run_mali_pre(ir_text: str) -> tuple[str, bool]:
                             nc_val, nc_pred = nonconst_preds[0]
                             if nc_val.startswith("%") and nc_pred in by_lbl_pre:
                                 # Only hoist when nc_pred is not dominated by bl_p (avoid hoisting into a block we dominate)
-                                # and critical-edge split is safe (not an unreachable/self-edge to phi_bb).
-                                if bl_p not in dom_pre.get(nc_pred, set()):
+                                # and nc_pred -> phi_bb is not a loop backedge (phi_bb dominates nc_pred), since
+                                # bl_p != phi_bb is not guaranteed to post-dominate phi_bb across the loop header.
+                                if (
+                                    bl_p not in dom_pre.get(nc_pred, set())
+                                    and phi_bb not in dom_pre.get(nc_pred, set())
+                                ):
                                     pre_cands.append(("add_const", bl_p, r_p, add_pfx, ity_p, imm_s, phi_op, phi_bb, nc_pred, pairs_p, "", ""))
                                     continue
             mf_p = fadd_nsz_re.match(rhs_p)

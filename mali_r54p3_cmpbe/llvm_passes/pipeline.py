@@ -10,8 +10,11 @@ from mali_r54p3_cmpbe.llvm_passes.dce_gvn import run_dce_pass, run_adce_pass, ru
 from mali_r54p3_cmpbe.pyllvm.ffi import (
     PYLLVM_NEWPM_ADCE,
     PYLLVM_NEWPM_DCE,
+    PYLLVM_NEWPM_DSE,
     PYLLVM_NEWPM_EARLY_CSE,
     PYLLVM_NEWPM_GVN,
+    PYLLVM_NEWPM_INDVAR_SIMPLIFY,
+    PYLLVM_NEWPM_SROA,
 )
 from mali_r54p3_cmpbe.pyllvm.passes import run_newpm_pass_llvm15
 from mali_r54p3_cmpbe.llvm_passes.index_alloc import run_mali_index_allocation
@@ -491,6 +494,20 @@ def _run_early_cse_dispatch(ir_text: str) -> tuple[str, bool]:
     return run_gvn_pass(ir_text, block_scan_limit=None)
 
 
+def _run_dse_dispatch(ir_text: str) -> tuple[str, bool]:
+    """Run DSEPass via LLVM 15 NewPM (libpyllvm15.so), with Python fallback."""
+    if _use_pyllvm_newpm():
+        return run_newpm_pass_llvm15(ir_text, PYLLVM_NEWPM_DSE)
+    return run_eliminate_dead_stores(ir_text)
+
+
+def _run_sroa_dispatch(ir_text: str) -> tuple[str, bool]:
+    """Run SROAPass via LLVM 15 NewPM (libpyllvm15.so), with no-op fallback."""
+    if _use_pyllvm_newpm():
+        return run_newpm_pass_llvm15(ir_text, PYLLVM_NEWPM_SROA)
+    return ir_text, False
+
+
 _CONST_BIFROST_ISNAN_RE = re.compile(
     r"^(\s*%\d+\s*=\s*)(?:tail\s+)?call\s+(?:<\d+\s+x\s+i1>|i1)\s+"
     r"@llvm\.bifrost\.isnan\.[^(]+\("
@@ -576,13 +593,13 @@ NEWPM_PASS_REGISTRY: dict[str, NewPMPassFn] = {
     "MaliPilotShader": run_mali_pilot_shader,
     "MaliIDVSVariants": _noop_pass,
     "MaliDeadVectorElementRemoval": _noop_pass,
-    "SROAPass": _noop_pass,
+    "SROAPass": _run_sroa_dispatch,
     "MaliIndexAllocation": run_mali_index_allocation,
     "mali-sink-eos-intrinsics": _run_mali_sink_eos_intrinsics,
     "mali-expand-lib-calls": _noop_pass,
     "MaliFindBestBlock": run_mali_find_best_block,
     "MaliFindBestBlockFragment": _run_mali_find_best_block_fragment,
-    "DSEPass": run_eliminate_dead_stores,
+    "DSEPass": _run_dse_dispatch,
     "MaliUniformAllocation": run_mali_uniform_allocation,
     "MaliLoadStoreVectorizer": run_mali_load_store_vectorizer,
     "MaliIncreaseAlignment": run_mali_increase_alignment,
@@ -666,7 +683,10 @@ def run_newpm_pipeline(
         elif pname == "MaliTexGatherOptimize" and not has_inv_contract:
             cur_ir, changed = run_mali_invariant_contract(cur_ir)
         elif pname == "IndVarSimplifyPass" and has_licm:
-            cur_ir, changed = run_loop_unroll_and_indvars(cur_ir, mode="indvars", loop_index=occ - 1)
+            if _use_pyllvm_newpm() and seq.count("IndVarSimplifyPass") == 1:
+                cur_ir, changed = run_newpm_pass_llvm15(cur_ir, PYLLVM_NEWPM_INDVAR_SIMPLIFY)
+            else:
+                cur_ir, changed = run_loop_unroll_and_indvars(cur_ir, mode="indvars", loop_index=occ - 1)
         elif pname == "LICMPass":
             cur_ir, changed = run_loop_unroll_and_indvars(cur_ir, mode="licm", loop_index=occ - 1)
         elif pname == "LoopUnrollPass" and not has_indvars:

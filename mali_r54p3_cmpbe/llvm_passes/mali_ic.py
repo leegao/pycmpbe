@@ -3046,10 +3046,17 @@ def _run_mali_ic_once(ir_text: str, allow_bc_commute: bool = True, after_pilot: 
                         # Upstream InstCombine visitSelectInst (foldSelectOpOp) runs before visitBitCast
                         # when both arms are single-use bitcasts from the same type, placing the new
                         # select at the select's position (s_li_g) rather than the trailing bitcast's.
+                        _same_cond_nested_bc = (
+                            (r1 in sel_defs and sel_defs[r1][0] == scond)
+                            or (r2 in sel_defs and sel_defs[r2][0] == scond)
+                        )
                         both_single_use_bc = (
                             sv1 in bc_defs
                             and sv2 in bc_defs
-                            and (_uses_g.get(sv1, 0) == 1 or _uses_g.get(sv2, 0) == 1)
+                            and (
+                                (_uses_g.get(sv1, 0) == 1 and _uses_g.get(sv2, 0) == 1)
+                                or (_same_cond_nested_bc and (_uses_g.get(sv1, 0) == 1 or _uses_g.get(sv2, 0) == 1))
+                            )
                         )
                         if (
                             is_first_iter
@@ -7566,6 +7573,7 @@ def _run_mali_ic_once(ir_text: str, allow_bc_commute: bool = True, after_pilot: 
     _xor_not_h: dict[str, str] = {}
     _xor_not_li_h: dict[str, int] = {}
     _or_i1_h2: dict[str, tuple[str, str]] = {}
+    _freely_inv_h2: set[str] = set()
     _icmp_ne_h: dict[str, tuple[int, str, str, str]] = {}
     _and_const_h: dict[str, tuple[str, str, int]] = {}
     _bit_test_h: dict[str, tuple[str, str, int, int]] = {}  # reg -> (x, ty, mask, expected_val)
@@ -7573,12 +7581,16 @@ def _run_mali_ic_once(ir_text: str, allow_bc_commute: bool = True, after_pilot: 
     _extra_h2: dict[int, list[str]] = {}
     for idx_xn, lxn in enumerate(new_work):
         sxn = lxn.strip()
+        _mfi_h2 = re.match(r"^(%[a-zA-Z0-9_.]+)\s*=\s*(?:fcmp|icmp)\s+", sxn)
+        if _mfi_h2:
+            _freely_inv_h2.add(_mfi_h2.group(1))
         _mor_h2 = re.match(r"^(%[a-zA-Z0-9_.]+)\s*=\s*or\s+i1\s+(%[a-zA-Z0-9_.]+),\s*(%[a-zA-Z0-9_.]+)$", sxn)
         if _mor_h2:
             _or_i1_h2[_mor_h2.group(1)] = (_mor_h2.group(2), _mor_h2.group(3))
             continue
         mxn = re.match(r"^(%[a-zA-Z0-9_.]+)\s*=\s*xor\s+i1\s+(%[a-zA-Z0-9_.]+),\s*true$", sxn)
         if mxn:
+            _freely_inv_h2.add(mxn.group(1))
             _xor_not_h[mxn.group(1)] = mxn.group(2)
             _xor_not_li_h[mxn.group(1)] = idx_xn
             if mxn.group(2) in _bit_test_h:
@@ -7623,6 +7635,8 @@ def _run_mali_ic_once(ir_text: str, allow_bc_commute: bool = True, after_pilot: 
             _xsrc_br = _xor_not_h[_xreg_br]
             if (
                 _xsrc_br in _or_i1_h2
+                and _or_i1_h2[_xsrc_br][0] in _freely_inv_h2
+                and _or_i1_h2[_xsrc_br][1] in _freely_inv_h2
                 and _uses_h2.get(_xsrc_br, 0) > 1
                 and _uses_h2.get(_xreg_br, 0) == 1
                 and _xreg_br in _xor_not_li_h
