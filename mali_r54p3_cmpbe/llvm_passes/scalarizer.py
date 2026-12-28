@@ -612,6 +612,14 @@ def run_mali_scalarizer(ir_text: str) -> tuple[str, bool]:
                     out_lines.append(f"  {t} = {op} {src_ety} {sl[k]} to {dst_ety}")
                     rl.append(t)
                 vec_lanes[dst] = rl
+                if op == "fptrunc" and svt == (4, "float") and dvt == (4, "half") and dst not in needs_repack:
+                    # MaliScalarizer splits <4 x half> fptrunc outputs into two Valhall 32-bit
+                    # packed <2 x half> sub-vectors (lanes 0..1 and lanes 2..3).
+                    for base_k in (0, 2):
+                        p0 = alloc_tmp()
+                        p1 = alloc_tmp()
+                        out_lines.append(f"  {p0} = insertelement <2 x half> undef, half {rl[base_k]}, i32 0")
+                        out_lines.append(f"  {p1} = insertelement <2 x half> {p0}, half {rl[base_k + 1]}, i32 1")
                 if dst in needs_repack:
                     emit_repack(dst, rl, nlanes, dst_ety)
                 changed = True

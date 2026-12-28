@@ -1687,8 +1687,11 @@ def run_mali_pre(ir_text: str) -> tuple[str, bool]:
     fadd_nsz_re = re.compile(r"^(fadd\s+(?:[a-z]+\s+)*)(float|half)\s+(%\d+),\s*(%\d+|[-+]?\d+\.\d+e[+-]\d+|0x[0-9A-Fa-f]+)$")
     add_i32_const_re = re.compile(r"^(add\s+(?:(?:nsw|nuw)\s+)*)(i32)\s+(%\d+),\s*(-?\d+)$")
     fneg_re_pre = re.compile(r"^(fneg\s+(?:[a-z]+\s+)*)(float|half)\s+(%\d+)$")
-    # Also track single-use fneg(phi) -> fadd(fneg, const) chains
+    xor_not_re_pre = re.compile(r"^xor\s+i1\s+(%\d+),\s*true$")
+    select_pre_re = re.compile(r"^select\s+i1\s+(%\d+),\s*(float|half|i32)\s+([^,]+),\s*(?:float|half|i32)\s+(.+)$")
+    # Also track single-use fneg(phi) -> fadd(fneg, const) chains and single-use xor(dom_cond, true)
     fneg_of_phi: dict[str, tuple[str, str, str, str]] = {}
+    xor_not_single: dict[str, tuple[str, str]] = {}
     reg_uses_pre: dict[str, int] = {}
     for _, _, insns_p in blocks:
         for ins_p in insns_p:
@@ -1706,6 +1709,45 @@ def run_mali_pre(ir_text: str) -> tuple[str, bool]:
             mneg = fneg_re_pre.match(rhs_p)
             if mneg and mneg.group(3) in phi_defs_pre and reg_uses_pre.get(r_p, 0) == 1:
                 fneg_of_phi[r_p] = (bl_p, mneg.group(1), mneg.group(2), mneg.group(3))
+                continue
+            mxor = xor_not_re_pre.match(rhs_p)
+            if mxor and reg_uses_pre.get(r_p, 0) == 1:
+                xor_not_single[r_p] = (bl_p, mxor.group(1))
+                continue
+            msel = select_pre_re.match(rhs_p)
+            if msel:
+                s_cond, s_ty, s_tv, s_fv = msel.group(1), msel.group(2), msel.group(3).strip(), msel.group(4).strip()
+                # Check select i1 %cond, C, %phi or select i1 %cond, %phi, C where %phi has C on all-but-one pred
+                for phi_is_false, const_op, phi_op in ((True, s_tv, s_fv), (False, s_fv, s_tv)):
+                    if phi_op not in phi_defs_pre or const_op.startswith("%"):
+                        continue
+                    phi_bb, pty_p, pairs_p = phi_defs_pre[phi_op]
+                    if pty_p != s_ty or len(pairs_p) < 2 or phi_bb not in dom_pre.get(bl_p, set()):
+                        continue
+                    # Determine whether s_cond dominates phi_bb directly or via single-use xor(dom_cond, true) in bl_p
+                    hoist_xor_reg = ""
+                    hoist_xor_src = ""
+                    cond_bb = def_block_pre.get(s_cond)
+                    if cond_bb is not None and cond_bb in dom_pre.get(phi_bb, set()) and cond_bb != phi_bb:
+                        pass
+                    elif s_cond in xor_not_single and xor_not_single[s_cond][0] == bl_p:
+                        src_c = xor_not_single[s_cond][1]
+                        src_bb = def_block_pre.get(src_c)
+                        if src_bb is not None and src_bb in dom_pre.get(phi_bb, set()) and src_bb != phi_bb:
+                            hoist_xor_reg = s_cond
+                            hoist_xor_src = src_c
+                        else:
+                            continue
+                    else:
+                        continue
+                    same_preds = [(v, pl) for v, pl in pairs_p if v == const_op]
+                    other_preds = [(v, pl) for v, pl in pairs_p if v != const_op]
+                    if len(other_preds) == 1 and len(same_preds) >= 1:
+                        nz_val, nz_pred = other_preds[0]
+                        if nz_val.startswith("%") and succ_counts_pre.get(nz_pred, 2) == 1 and nz_pred in by_lbl_pre:
+                            sel_tag = "select_c_phi" if phi_is_false else "select_phi_c"
+                            pre_cands.append((sel_tag, bl_p, r_p, s_cond, s_ty, const_op, phi_op, phi_bb, nz_pred, pairs_p, hoist_xor_reg, hoist_xor_src))
+                            break
                 continue
             m_add = add_i32_const_re.match(rhs_p)
             if m_add:
@@ -1742,24 +1784,28 @@ def run_mali_pre(ir_text: str) -> tuple[str, bool]:
                             if nz_val.startswith('%') and succ_counts_pre.get(nz_pred, 2) == 1 and nz_pred in by_lbl_pre:
                                 pre_cands.append(("fneg_fadd", bl_p, r_p, op_pfx, fty_p, rhs_op, phi_op, phi_bb, nz_pred, pairs_p, lhs_p, neg_pfx))
                                 continue
-            # Case B: fadd nsz %inv, %phi where %phi has 0.0 on all-but-one pred and %inv dominates PhiBB
+            # Case B: fadd nsz %inv, %phi (or fadd nsz %phi, C) where %phi has 0.0 on all-but-one pred
+            # and %inv (or constant C) dominates PhiBB.
             for inv_op, phi_op in ((lhs_p, rhs_op), (rhs_op, lhs_p)):
-                if phi_op not in phi_defs_pre or not inv_op.startswith("%"):
+                if phi_op not in phi_defs_pre:
                     continue
+                is_const_inv = not inv_op.startswith("%")
                 phi_bb, pty_p, pairs_p = phi_defs_pre[phi_op]
                 if pty_p != fty_p or len(pairs_p) < 2:
                     continue
                 if phi_bb not in dom_pre.get(bl_p, set()):
                     continue
-                inv_bb = def_block_pre.get(inv_op)
-                if inv_bb is None or inv_bb not in dom_pre.get(phi_bb, set()) or inv_bb == phi_bb:
-                    continue
+                if not is_const_inv:
+                    inv_bb = def_block_pre.get(inv_op)
+                    if inv_bb is None or inv_bb not in dom_pre.get(phi_bb, set()) or inv_bb == phi_bb:
+                        continue
                 zero_preds = [(v, pl) for v, pl in pairs_p if v in ("0.000000e+00", "-0.000000e+00", "0xH0000", "0xH8000")]
                 nonzero_preds = [(v, pl) for v, pl in pairs_p if v not in ("0.000000e+00", "-0.000000e+00", "0xH0000", "0xH8000")]
                 if len(nonzero_preds) == 1 and len(zero_preds) >= 1:
                     nz_val, nz_pred = nonzero_preds[0]
                     if nz_val.startswith('%') and succ_counts_pre.get(nz_pred, 2) == 1 and nz_pred in by_lbl_pre:
-                        pre_cands.append(("fadd", bl_p, r_p, op_pfx, fty_p, inv_op, phi_op, phi_bb, nz_pred, pairs_p, "", ""))
+                        kind_b = "fadd_const" if is_const_inv else "fadd"
+                        pre_cands.append((kind_b, bl_p, r_p, op_pfx, fty_p, inv_op, phi_op, phi_bb, nz_pred, pairs_p, "", ""))
                         break
 
     if pre_cands:
@@ -1817,7 +1863,25 @@ def run_mali_pre(ir_text: str) -> tuple[str, bool]:
                 new_neg_ins = f"{new_neg_reg} = {neg_pfx}{fty_p} {nz_val}"
                 new_op_ins = f"{new_op_reg} = {op_pfx}{fty_p} {new_neg_reg}, {inv_op}"
                 blocks[p_idx] = (pl_lbl, pl_hdr, pl_insns[:-1] + [new_neg_ins, new_op_ins, pl_insns[-1]])
-            elif kind_p == "add_const":
+            elif kind_p in ("select_c_phi", "select_phi_c"):
+                use_cond = op_pfx
+                new_pl_insns = list(pl_insns)
+                if neg_reg and neg_pfx:
+                    new_xor_reg = f"%{pre_next_id}"
+                    pre_next_id += 1
+                    new_xor_ins = f"{new_xor_reg} = xor i1 {neg_pfx}, true"
+                    # Insert hoisted single-use xor at first non-PHI position of target_pred
+                    first_non_phi = next((ii for ii, x in enumerate(new_pl_insns) if " = phi " not in x), len(new_pl_insns) - 1)
+                    new_pl_insns.insert(first_non_phi, new_xor_ins)
+                    use_cond = new_xor_reg
+                new_op_reg = f"%{pre_next_id}"
+                pre_next_id += 1
+                if kind_p == "select_c_phi":
+                    new_op_ins = f"{new_op_reg} = select i1 {use_cond}, {fty_p} {inv_op}, {fty_p} {nz_val}"
+                else:
+                    new_op_ins = f"{new_op_reg} = select i1 {use_cond}, {fty_p} {nz_val}, {fty_p} {inv_op}"
+                blocks[p_idx] = (pl_lbl, pl_hdr, new_pl_insns[:-1] + [new_op_ins, new_pl_insns[-1]])
+            elif kind_p in ("add_const", "fadd_const"):
                 new_op_reg = f"%{pre_next_id}"
                 pre_next_id += 1
                 new_op_ins = f"{new_op_reg} = {op_pfx}{fty_p} {nz_val}, {inv_op}"

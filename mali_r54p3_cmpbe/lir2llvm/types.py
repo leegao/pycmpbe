@@ -74,6 +74,17 @@ def lir_const_to_llvm(node: LIRNode) -> str:
         m = re.search(r"\(0x([0-9a-fA-F]+)\)", node.imm_text or "")
         h = int(m.group(1), 16) & 0xFFFF if m else 0
         return f"0xH{h:04X}"
+    if ty.startswith("v") and ty.endswith("f16") and ty[1:-3].isdigit():
+        nlanes = int(ty[1:-3])
+        if node.const_lanes and len(node.const_lanes) == nlanes:
+            if all((b & 0xFFFF) == 0 for b in node.const_lanes):
+                return "zeroinitializer"
+            return "<" + ", ".join(f"half 0xH{b & 0xFFFF:04X}" for b in node.const_lanes) + ">"
+        iv = parse_const_int(node.imm_text) or 0
+        if iv == 0:
+            return "zeroinitializer"
+        lanes = [(iv >> (16 * k)) & 0xFFFF for k in range(nlanes)]
+        return "<" + ", ".join(f"half 0xH{h:04X}" for h in lanes) + ">"
     if ty.startswith("v") and ty.endswith("f32"):
         nlanes = int(ty[1:-3])
         if node.const_lanes and len(node.const_lanes) == nlanes:
@@ -124,6 +135,11 @@ def lir_const_lane_to_llvm(node: LIRNode, lane: int) -> str:
             return format_llvm_float(fv)
         v = parse_f32_const(node.imm_text)
         return format_llvm_float(v if v is not None else 0.0)
+    if ty.endswith("f16") and ty[1:-3].isdigit():
+        if node.const_lanes and lane < len(node.const_lanes):
+            return f"0xH{node.const_lanes[lane] & 0xFFFF:04X}"
+        iv = parse_const_int(node.imm_text) or 0
+        return f"0xH{(iv >> (16 * lane)) & 0xFFFF:04X}"
     if ty.endswith("i32") and ty[1:-3].isdigit():
         if node.const_lanes and lane < len(node.const_lanes):
             b = node.const_lanes[lane] & 0xFFFFFFFF

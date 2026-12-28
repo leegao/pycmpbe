@@ -413,8 +413,19 @@ static std::string build_parseable_module(const std::string &func_ir_nnan,
         callee.rfind("@llvm.bifrost.isnan.", 0) == 0 ||
         callee.rfind("@llvm.bifrost.recip.fast.", 0) == 0 ||
         callee.rfind("@llvm.bifrost.rsqrt.fast.", 0) == 0 ||
+        callee.rfind("@llvm.bifrost.sqrt.fast.", 0) == 0 ||
         callee.rfind("@llvm.bifrost.log2.fast.", 0) == 0 ||
         callee.rfind("@llvm.bifrost.exp2.fast.", 0) == 0 ||
+        callee.rfind("@llvm.bifrost.sin.", 0) == 0 ||
+        callee.rfind("@llvm.bifrost.cos.", 0) == 0 ||
+        callee.rfind("@llvm.bifrost.tan.", 0) == 0 ||
+        callee.rfind("@llvm.bifrost.asin.", 0) == 0 ||
+        callee.rfind("@llvm.bifrost.acos.", 0) == 0 ||
+        callee.rfind("@llvm.bifrost.atan", 0) == 0 ||
+        callee.rfind("@llvm.bifrost.ldexp.", 0) == 0 ||
+        callee.rfind("@llvm.bifrost.fclamp.", 0) == 0 ||
+        callee.rfind("@llvm.bifrost.fsat.", 0) == 0 ||
+        callee.rfind("@llvm.bifrost.provably.uniform.", 0) == 0 ||
         callee.rfind("@llvm.bifrost.sitofp.", 0) == 0 ||
         callee.rfind("@llvm.bifrost.uitofp.", 0) == 0 ||
         callee.rfind("@llvm.bifrost.fptosi.", 0) == 0 ||
@@ -440,7 +451,21 @@ static std::string build_parseable_module(const std::string &func_ir_nnan,
                callee.rfind("@llvm.smax.", 0) == 0 ||
                callee.rfind("@llvm.umin.", 0) == 0 ||
                callee.rfind("@llvm.umax.", 0) == 0 ||
-               callee.rfind("@llvm.abs.", 0) == 0) {
+               callee.rfind("@llvm.abs.", 0) == 0 ||
+               callee.rfind("@llvm.floor.", 0) == 0 ||
+               callee.rfind("@llvm.ceil.", 0) == 0 ||
+               callee.rfind("@llvm.trunc.", 0) == 0 ||
+               callee.rfind("@llvm.rint.", 0) == 0 ||
+               callee.rfind("@llvm.roundeven.", 0) == 0 ||
+               callee.rfind("@llvm.sqrt.", 0) == 0 ||
+               callee.rfind("@llvm.sin.", 0) == 0 ||
+               callee.rfind("@llvm.cos.", 0) == 0 ||
+               callee.rfind("@llvm.exp2.", 0) == 0 ||
+               callee.rfind("@llvm.log2.", 0) == 0 ||
+               callee.rfind("@llvm.pow.", 0) == 0 ||
+               callee.rfind("@llvm.copysign.", 0) == 0 ||
+               callee.rfind("@llvm.minimum.", 0) == 0 ||
+               callee.rfind("@llvm.maximum.", 0) == 0) {
       attr = "#1"; /* nounwind readnone willreturn */
     }
     decls[callee] = "declare " + ret_ty + " " + callee + "(" + arg_tys + ") " + attr;
@@ -513,7 +538,11 @@ static std::string build_parseable_module(const std::string &func_ir_nnan,
           }
           std::string gty = trim_str(func_ir_nnan.substr(ty_start, ty_end - ty_start));
           if (!gty.empty()) {
-            globals[gname] = gname + " = external " + as_str + "global " + gty;
+            if (as_str == "addrspace(3) ") {
+              globals[gname] = gname + " = internal " + as_str + "global " + gty + " undef";
+            } else {
+              globals[gname] = gname + " = external " + as_str + "global " + gty;
+            }
           }
         }
       }

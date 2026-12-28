@@ -510,6 +510,17 @@ def _cse_function(fn: LIRFunction) -> bool:
                 return False
         if n1.imm_text != n2.imm_text:
             return False
+        if n1.op == "CONST" and (n1.const_lanes is not None or n2.const_lanes is not None):
+            # Mirror sym.node_cse_equal (0x1d9eaa0): compare full vector CONST payload across all lanes,
+            # not just lane 0 (imm_text). When only one side has explicit const_lanes, a non-splat
+            # vector cannot match a lane-0-only splat/scalar representation.
+            if n1.const_lanes is not None and n2.const_lanes is not None:
+                if n1.const_lanes != n2.const_lanes:
+                    return False
+            else:
+                lanes = n1.const_lanes if n1.const_lanes is not None else n2.const_lanes
+                if lanes and any(v != lanes[0] for v in lanes[1:]):
+                    return False
         if len(n1.args) != len(n2.args):
             return False
         if len(n1.args) == 0:

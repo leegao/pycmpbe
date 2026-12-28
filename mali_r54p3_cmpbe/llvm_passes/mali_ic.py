@@ -1830,7 +1830,7 @@ def _run_mali_ic_once(ir_text: str, allow_bc_commute: bool = True, after_pilot: 
                 _br_users0: list[tuple[int, str]] = []
                 _all_ok0 = True
                 for _ui0, _ul0 in enumerate(work):
-                    if _ui0 == _xi0 or not _ul0.strip():
+                    if _ui0 == _xi0 or not _ul0 or not _ul0.strip():
                         continue
                     _us0 = _ul0.strip()
                     _ueq0 = _us0.find(" = ")

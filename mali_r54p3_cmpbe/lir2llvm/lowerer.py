@@ -3159,10 +3159,12 @@ class Lir2LlvmLowerer:
                         }
                         if self.mod.metadata.get("op85_z_only"):
                             mode_imm = 2
+                        elif self.mod.metadata.get("op85_w_only") or "builtin:frag_w" in n.tags:
+                            mode_imm = 65538
                         elif _rcp_op85_uids:
                             mode_imm = 65538 if n.uid in _rcp_op85_uids else 2
                         else:
-                            mode_imm = 65538 if (self._op85_count > 0 or self.mod.metadata.get("op85_w_only")) else 2
+                            mode_imm = 65538 if self._op85_count > 0 else 2
                         self._op85_count += 1
                         self._decl("llvm.bifrost.ld.var.sys.f32", "declare float @llvm.bifrost.ld.var.sys.f32(i64 immarg, i32) #1")
                         lines.append(f"  {r} = call{sys_fmf} float @llvm.bifrost.ld.var.sys.f32(i64 {mode_imm}, i32 {cid})")

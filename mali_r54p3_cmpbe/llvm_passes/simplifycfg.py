@@ -263,6 +263,10 @@ def _try_speculatively_execute_bb(
                         "@llvm.trunc.",
                         "@llvm.rint.",
                         "@llvm.roundeven.",
+                        "@llvm.bifrost.sitofp.",
+                        "@llvm.bifrost.uitofp.",
+                        "@llvm.bifrost.fptosi.",
+                        "@llvm.bifrost.fptoui.",
                     )
                 ):
                     side_defs.add(md.group(1))
@@ -643,7 +647,7 @@ def _try_fold_branch_to_common_dest(
             # the hoisted condition is guaranteed non-poison (no nsw/nuw/exact/nnan/ninf),
             # falling back to `select` (CreateLogicalAnd/CreateLogicalOr) otherwise.
             b_cond_def = next((ins for ins in body if ins.startswith(f"{b_cond} = ")), "")
-            _poison_flags = (" nsw ", " nuw ", " exact ", " nnan ", " ninf ", " fast ")
+            _poison_flags = (" nsw ", " nuw ", " exact ", " nnan ", " ninf ", " fast ", " malinnan ")
             b_cond_non_poison = bool(
                 b_cond_def
                 and (" = fcmp " in b_cond_def or " = icmp " in b_cond_def)
