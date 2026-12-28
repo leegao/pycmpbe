@@ -15,6 +15,7 @@ from mali_r54p3_cmpbe.pyllvm.ffi import (
     PYLLVM_NEWPM_GVN,
     PYLLVM_NEWPM_INDVAR_SIMPLIFY,
     PYLLVM_NEWPM_SROA,
+    PYLLVM_NEWPM_SIMPLIFY_CFG,
 )
 from mali_r54p3_cmpbe.pyllvm.passes import run_newpm_pass_llvm15
 from mali_r54p3_cmpbe.llvm_passes.index_alloc import run_mali_index_allocation
@@ -487,6 +488,13 @@ def _run_adce_dispatch(ir_text: str) -> tuple[str, bool]:
     return run_adce_pass(ir_text)
 
 
+def _run_mali_simplifycfg_dispatch(ir_text: str) -> tuple[str, bool]:
+    """Run mali-simplifycfg via LLVM 15 NewPM (libpyllvm15.so) with MaliTTIImpl, with Python fallback."""
+    if _use_pyllvm_newpm():
+        return run_newpm_pass_llvm15(ir_text, PYLLVM_NEWPM_SIMPLIFY_CFG)
+    return run_mali_simplifycfg(ir_text)
+
+
 def _run_early_cse_dispatch(ir_text: str) -> tuple[str, bool]:
     """Run EarlyCSEPass via LLVM 15 NewPM (libpyllvm15.so), with Python fallback."""
     if _use_pyllvm_newpm():
@@ -567,7 +575,7 @@ def _run_mali_find_best_block_fragment(ir_text: str) -> tuple[str, bool]:
 NEWPM_PASS_REGISTRY: dict[str, NewPMPassFn] = {
     "MaliExpandLibCallsEarly": _noop_pass,
     "MaliMemDeps": _noop_pass,
-    "mali-simplifycfg": run_mali_simplifycfg,
+    "mali-simplifycfg": _run_mali_simplifycfg_dispatch,
     "mali-latesimplifycfg": run_mali_simplifycfg,
     "MaliScalarizer": run_mali_scalarizer,
     "DCEPass": _run_dce_dispatch,

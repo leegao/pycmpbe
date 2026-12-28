@@ -886,19 +886,13 @@ def _greedy_bipartite_match(
             for j in range(i + 1, len(matched_list)):
                 l1, l2 = matched_list[i], matched_list[j]
                 s1, s2 = matched_lir[l1.sym.uid], matched_lir[l2.sym.uid]
-                # libGLES_mali.so allocates fragment-input (p1.ptr32) SYMBOL UIDs in
-                # SPIR-V declaration order (decl_idx); LIR passes can scramble first_use_pos
-                # without changing relative sym.uid order, so uncross by decl_idx directly.
-                if not is_output and l1.sym.ty in ("p1.ptr32", "ptr32") and l2.sym.ty == l1.sym.ty:
+                both_tex = ("tex" in s1.sig_ops) and ("tex" in s2.sig_ops)
+                if both_tex:
                     inverted = s1.decl_idx > s2.decl_idx
                 else:
-                    both_tex = ("tex" in s1.sig_ops) and ("tex" in s2.sig_ops)
-                    if both_tex:
-                        inverted = s1.decl_idx > s2.decl_idx
-                    else:
-                        l_ord = (l1.first_use_pos, l1.sym.uid) < (l2.first_use_pos, l2.sym.uid)
-                        s_ord = (s1.first_use_pos, s1.decl_idx) < (s2.first_use_pos, s2.decl_idx)
-                        inverted = (l_ord != s_ord)
+                    l_ord = (l1.first_use_pos, l1.sym.uid) < (l2.first_use_pos, l2.sym.uid)
+                    s_ord = (s1.first_use_pos, s1.decl_idx) < (s2.first_use_pos, s2.decl_idx)
+                    inverted = (l_ord != s_ord)
                 if inverted:
                     cur_sc = _score_pair(l1, s1, is_output=is_output) + _score_pair(l2, s2, is_output=is_output)
                     swp_sc = _score_pair(l1, s2, is_output=is_output) + _score_pair(l2, s1, is_output=is_output)

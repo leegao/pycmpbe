@@ -345,13 +345,16 @@ def _cse_function(fn: LIRFunction) -> bool:
     hoisted_sym_users: dict[int, list[LIRNode]] = {}
 
     def _record_hoisted_users(orig_uid: int, hoisted_uid: int) -> None:
-        # Mirror 0x1d60c50..0x1d60cb8: walk node->users (reverse creation order)
+        # Mirror 0x1d60c50..0x1d60cb8: walk node->users (creation/UID ascending order)
         # and insert into the uintdict list immediately after the head element.
         lst = hoisted_sym_users.setdefault(hoisted_uid, [])
-        for blk in reversed(fn.blocks):
-            for cand in reversed(blk.nodes):
-                if cand.st != 2 and orig_uid in cand.args:
-                    _insert_after_head(lst, cand)
+        cands = [
+            cand for blk in fn.blocks for cand in blk.nodes
+            if cand.st != 2 and orig_uid in cand.args
+        ]
+        cands.sort(key=lambda c: c.uid)
+        for cand in cands:
+            _insert_after_head(lst, cand)
     for n in phase1_nodes:
         if n.op in ("LD_GLOBAL_ID", "op_248", "op_249", "op_250"):
             prev = hoisted_builtins.get(n.op)

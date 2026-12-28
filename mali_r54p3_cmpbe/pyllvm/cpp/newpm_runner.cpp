@@ -2856,6 +2856,78 @@ static bool run_mali_ic_pre(llvm::Function &F) {
   return changed;
 }
 
+/* Restore each BasicBlock's LLVM UseList order to match the input IR's
+ * `; preds = %A, %B, ...` order BEFORE running any NewPM pass.
+ * parseAssemblyString prepends branch uses in textual order, which reverses
+ * predecessors(BB) relative to Mali's in-memory Module. Sorting each BB's
+ * use-list up front ensures predecessors(BB) iterates in exact Oracle order
+ * throughout SimplifyCFG / JumpThreading / GVN even when blocks are removed
+ * or rewired. */
+static void restore_bb_use_lists_from_orig_preds(llvm::Function &F,
+                                                 const std::string &orig_fn) {
+  std::vector<std::pair<std::string, std::vector<std::string>>> blks;
+  std::istringstream iss(orig_fn);
+  std::string line;
+  blks.push_back({"%0", {}});
+  while (std::getline(iss, line)) {
+    if (!line.empty() && std::isdigit(static_cast<unsigned char>(line[0]))) {
+      size_t col = line.find(':');
+      if (col != std::string::npos) {
+        std::string lbl = "%" + line.substr(0, col);
+        std::vector<std::string> preds;
+        size_t pp = line.find("; preds = ");
+        if (pp != std::string::npos) {
+          std::string rest = line.substr(pp + 10);
+          size_t st = 0;
+          while (st < rest.size()) {
+            size_t cm = rest.find(", ", st);
+            if (cm == std::string::npos) {
+              preds.push_back(rest.substr(st));
+              break;
+            }
+            preds.push_back(rest.substr(st, cm - st));
+            st = cm + 2;
+          }
+        }
+        blks.push_back({lbl, std::move(preds)});
+      }
+    }
+  }
+  std::vector<llvm::BasicBlock *> f_bbs;
+  for (auto &BB : F)
+    f_bbs.push_back(&BB);
+  if (f_bbs.size() != blks.size())
+    return;
+
+  std::unordered_map<std::string, const llvm::BasicBlock *> lbl_to_bb;
+  for (size_t i = 0; i < blks.size(); ++i)
+    lbl_to_bb[blks[i].first] = f_bbs[i];
+
+  for (size_t i = 1; i < blks.size(); ++i) {
+    if (blks[i].second.size() < 2)
+      continue;
+    std::unordered_map<const llvm::BasicBlock *, size_t> pred_rank;
+    for (size_t k = 0; k < blks[i].second.size(); ++k) {
+      auto it = lbl_to_bb.find(blks[i].second[k]);
+      if (it != lbl_to_bb.end())
+        pred_rank.emplace(it->second, k);
+    }
+    if (pred_rank.size() < 2)
+      continue;
+    auto get_rank = [&](const llvm::Use &U) -> size_t {
+      if (const auto *I = llvm::dyn_cast<llvm::Instruction>(U.getUser())) {
+        auto it = pred_rank.find(I->getParent());
+        if (it != pred_rank.end())
+          return it->second;
+      }
+      return pred_rank.size();
+    };
+    f_bbs[i]->sortUseList([&](const llvm::Use &L, const llvm::Use &R) {
+      return get_rank(L) < get_rank(R);
+    });
+  }
+}
+
 /* Preserve the input IR's exact `; preds =` order per basic block index when
  * the block count is unchanged (LLVM's Value use-list reverses/reorders preds). */
 static std::string restore_input_preds_order(const std::string &orig_fn,
@@ -3263,23 +3335,38 @@ public:
     if (const auto *CB = llvm::dyn_cast<llvm::CallBase>(U)) {
       if (const llvm::Function *Callee = CB->getCalledFunction()) {
         llvm::StringRef Name = Callee->getName();
+        if (Name.startswith("llvm.fma.") || Name.startswith("llvm.fabs.") ||
+            Name.startswith("llvm.minnum.") || Name.startswith("llvm.maxnum.")) {
+          return llvm::TargetTransformInfo::TCC_Basic;
+        }
         if (Name.startswith("llvm.bifrost.")) {
           if (Name.startswith("llvm.bifrost.ld.uniform.") ||
-              Name == "llvm.bifrost.default.uniform.buffer" ||
-              Name.startswith("llvm.bifrost.get.") ||
-              Name.startswith("llvm.bifrost.fclamp.") ||
-              Name.startswith("llvm.bifrost.fsat.") ||
+              Name == "llvm.bifrost.default.uniform.buffer") {
+            return llvm::TargetTransformInfo::TCC_Free;
+          }
+          if (Name.startswith("llvm.bifrost.log2.fast.") ||
+              Name.startswith("llvm.bifrost.exp2.fast.") ||
               Name.startswith("llvm.bifrost.recip.fast.") ||
               Name.startswith("llvm.bifrost.rsqrt.fast.") ||
-              Name.startswith("llvm.bifrost.sqrt.fast.") ||
-              Name.startswith("llvm.bifrost.log2.fast.") ||
-              Name.startswith("llvm.bifrost.exp2.fast.") ||
+              Name.startswith("llvm.bifrost.sqrt.fast.")) {
+            return llvm::TargetTransformInfo::TCC_Basic;
+          }
+          if (Name.startswith("llvm.bifrost.log2.") ||
+              Name.startswith("llvm.bifrost.exp2.") ||
+              Name.startswith("llvm.bifrost.recip.") ||
+              Name.startswith("llvm.bifrost.rsqrt.") ||
+              Name.startswith("llvm.bifrost.sqrt.") ||
               Name.startswith("llvm.bifrost.sin.") ||
               Name.startswith("llvm.bifrost.cos.") ||
               Name.startswith("llvm.bifrost.tan.") ||
               Name.startswith("llvm.bifrost.asin.") ||
               Name.startswith("llvm.bifrost.acos.") ||
-              Name.startswith("llvm.bifrost.atan") ||
+              Name.startswith("llvm.bifrost.atan")) {
+            return llvm::TargetTransformInfo::TCC_Expensive;
+          }
+          if (Name.startswith("llvm.bifrost.get.") ||
+              Name.startswith("llvm.bifrost.fclamp.") ||
+              Name.startswith("llvm.bifrost.fsat.") ||
               Name.startswith("llvm.bifrost.ldexp.") ||
               Name.startswith("llvm.bifrost.isnan.") ||
               Name.startswith("llvm.bifrost.fptosi.") ||
@@ -3410,7 +3497,10 @@ extern "C" int pyllvm_run_newpm_pass(const char *ir_text,
         FPM.addPass(llvm::GVNPass(llvm::GVNOptions().setPRE(false)));
         break;
       case PYLLVM_NEWPM_SIMPLIFY_CFG:
-        FPM.addPass(llvm::SimplifyCFGPass());
+        FPM.addPass(llvm::SimplifyCFGPass(
+            llvm::SimplifyCFGOptions()
+                .bonusInstThreshold(1)
+                .hoistCommonInsts(true)));
         break;
       case PYLLVM_NEWPM_INST_COMBINE:
         FPM.addPass(llvm::InstCombinePass());
@@ -3440,7 +3530,54 @@ extern "C" int pyllvm_run_newpm_pass(const char *ir_text,
     for (auto &F : *M) {
       if (F.isDeclaration())
         continue;
+      restore_bb_use_lists_from_orig_preds(F, orig_fn);
+      unsigned malinnan_md_id = 0;
+      llvm::SmallPtrSet<llvm::Instruction *, 32> saved_fcmp_ptrs;
+      std::vector<std::tuple<unsigned, llvm::Value *, llvm::Value *>> saved_fcmp_keys;
+      if (pass_id == PYLLVM_NEWPM_SIMPLIFY_CFG) {
+        malinnan_md_id = ctx.getMDKindID("pyllvm.malinnan");
+        llvm::MDNode *tag = llvm::MDNode::get(ctx, {});
+        for (auto &BB : F) {
+          for (auto &I : BB) {
+            if (auto *FC = llvm::dyn_cast<llvm::FCmpInst>(&I)) {
+              if (FC->hasNoNaNs()) {
+                FC->setMetadata(malinnan_md_id, tag);
+                saved_fcmp_ptrs.insert(FC);
+                saved_fcmp_keys.emplace_back(
+                    static_cast<unsigned>(FC->getPredicate()),
+                    FC->getOperand(0), FC->getOperand(1));
+                FC->setHasNoNaNs(false);
+              }
+            }
+          }
+        }
+      }
       auto PA = FPM.run(F, FAM);
+      if (malinnan_md_id != 0) {
+        for (auto &BB : F) {
+          for (auto &I : BB) {
+            if (auto *FC = llvm::dyn_cast<llvm::FCmpInst>(&I)) {
+              bool restore = (FC->getMetadata(malinnan_md_id) != nullptr) ||
+                             saved_fcmp_ptrs.count(FC);
+              if (!restore) {
+                auto key = std::make_tuple(
+                    static_cast<unsigned>(FC->getPredicate()),
+                    FC->getOperand(0), FC->getOperand(1));
+                for (const auto &sk : saved_fcmp_keys) {
+                  if (sk == key) {
+                    restore = true;
+                    break;
+                  }
+                }
+              }
+              if (restore) {
+                FC->setHasNoNaNs(true);
+                FC->setMetadata(malinnan_md_id, nullptr);
+              }
+            }
+          }
+        }
+      }
       if (!PA.areAllPreserved())
         changed = true;
     }
