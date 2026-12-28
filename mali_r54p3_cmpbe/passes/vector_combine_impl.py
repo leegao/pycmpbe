@@ -211,6 +211,24 @@ def seed_vector_payloads(fn: LIRFunction) -> None:
                             if c0.swizzle is None:
                                 c0.swizzle = [0, 1, 0, 0]
                             n.combine_mask = [0, 0, 1, 1]
+            if n.combine_mask is None and len(n.args) == 2:
+                r0, r1 = nmap.get(n.args[0]), nmap.get(n.args[1])
+                if r0 and r1:
+                    c0, c1 = r0[1], r1[1]
+                    if (
+                        c0.op == "EXTRACT_0" and c0.swizzle is not None
+                        and len(c0.swizzle) == n_lanes
+                        and any(x >= 0 for x in c0.swizzle) and any(x < 0 for x in c0.swizzle)
+                        and c1.ty == n.ty
+                    ):
+                        n.combine_mask = [0 if x >= 0 else 1 for x in c0.swizzle]
+                    elif (
+                        c1.op == "EXTRACT_0" and c1.swizzle is not None
+                        and len(c1.swizzle) == n_lanes
+                        and any(x >= 0 for x in c1.swizzle) and any(x < 0 for x in c1.swizzle)
+                        and c0.ty == n.ty
+                    ):
+                        n.combine_mask = [1 if x >= 0 else 0 for x in c1.swizzle]
 
 
 def cmpbep_get_concrete_node_at_index(
@@ -477,10 +495,31 @@ def transform_vector_combine_upstream(
     const_entry_indices: list[int] = []
     undef_node: Optional[LIRNode] = None
 
+    # Track narrowing conversion (0x1d9e084 + 0x1d7d534) peeled through EXTRACT_0 per entry
+    entry_convs: dict[int, LIRNode] = {}
+    _NARROW_CONV_OPS = frozenset({"op_40", "TRUNC", "op_43"})
     for lane in range(n_lanes):
         cnode, clane, exact = cmpbep_get_concrete_node_at_index(n, lane, nmap)
         if not exact:
             return False
+        peeled_conv: Optional[LIRNode] = None
+        if (
+            cnode is not None
+            and cnode.op in _NARROW_CONV_OPS
+            and len(cnode.args) == 1
+        ):
+            inner_rec = nmap.get(cnode.args[0])
+            if inner_rec is not None and inner_rec[1].op == "EXTRACT_0" and inner_rec[1].swizzle is not None:
+                in_swz = inner_rec[1].swizzle
+                if 0 <= clane < len(in_swz) and in_swz[clane] >= 0 and inner_rec[1].args:
+                    root_rec = nmap.get(inner_rec[1].args[0])
+                    if root_rec is not None:
+                        c_ty = _parse_ty(cnode.ty)
+                        r_ty = _parse_ty(root_rec[1].ty)
+                        if c_ty and r_ty and c_ty[2] < r_ty[2]:
+                            peeled_conv = cnode
+                            cnode = root_rec[1]
+                            clane = in_swz[clane]
         if cnode is None:
             # Find or create a single UNDEF entry
             found = next((idx for idx, e in enumerate(entries) if e[0] is None), None)
@@ -490,10 +529,17 @@ def transform_vector_combine_upstream(
             new_mask[lane] = found
             entries[found][1][lane] = 0
             continue
+        def _same_conv(idx: int, pc: Optional[LIRNode]) -> bool:
+            ec = entry_convs.get(idx)
+            if ec is None and pc is None:
+                return True
+            if ec is None or pc is None:
+                return False
+            return ec.op == pc.op and _parse_ty(ec.ty)[1:] == _parse_ty(pc.ty)[1:]
         found = next(
             (
                 idx for idx, e in enumerate(entries)
-                if e[0] is not None and (
+                if e[0] is not None and _same_conv(idx, peeled_conv) and (
                     e[0].uid == cnode.uid
                     or (e[0].op == "BITCAST" and cnode.op == "BITCAST" and e[0].ty == cnode.ty and e[0].args == cnode.args)
                 )
@@ -503,6 +549,8 @@ def transform_vector_combine_upstream(
         if found is None:
             found = len(entries)
             entries.append([cnode, [-1] * n_lanes])
+            if peeled_conv is not None:
+                entry_convs[found] = peeled_conv
             if cnode.op == "CONST":
                 const_entry_indices.append(found)
         new_mask[lane] = found
@@ -602,7 +650,8 @@ def transform_vector_combine_upstream(
 
     # Skip rebuilding if `n` already has exact 1:1 canonical children (avoids infinite re-emission)
     already_canonical = (
-        len(entries) == len(old_args)
+        not entry_convs
+        and len(entries) == len(old_args)
         and new_mask == old_mask
         and all(
             (e[0] is not None and e[0].uid in nmap)
@@ -681,7 +730,25 @@ def transform_vector_combine_upstream(
         # bitmask 0x3ffc000000000 = op_38..op_49, notably op_48 SITOFP / op_49 UITOFP)
         # and aggregate_child_and_swizzle rebuilds them immediately before EXTRACT_0.
         emit_src = cnode
-        if (
+        peeled_c = entry_convs.get(eidx)
+        if peeled_c is not None:
+            # Mirror aggregate_child_and_swizzle (0x1d7d548..0x1d7d5ec):
+            # narrowing conv(EXTRACT_0(root_src)) -> conv.<vSrcLen><conv_elem>(root_src) + EXTRACT_0.<n.ty>
+            r_ty = _parse_ty(cnode.ty)
+            c_ty = _parse_ty(peeled_c.ty)
+            if r_ty and c_ty:
+                vec_conv_ty = f"{c_ty[1]}{c_ty[2]}" if r_ty[0] == 1 else f"v{r_ty[0]}{c_ty[1]}{c_ty[2]}"
+                vec_conv = LIRNode(
+                    uid=fn.alloc_uid(),
+                    op=peeled_c.op,
+                    ty=vec_conv_ty,
+                    args=[cnode.uid],
+                    tags=set(peeled_c.tags),
+                )
+                created_nodes.append(vec_conv)
+                emit_src = vec_conv
+                old_args.append(peeled_c.uid)
+        elif (
             cnode.op in ("BITCAST", "op_38", "op_39", "op_40", "op_48", "op_49")
             and len(cnode.args) == 1
             and not cnode.ty.startswith("v")

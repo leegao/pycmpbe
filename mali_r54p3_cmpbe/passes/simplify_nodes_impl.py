@@ -1388,6 +1388,66 @@ def transform_fcmp(fn: LIRFunction, b: LIRBlock, n: LIRNode, nmap: dict, cfg: Co
             _remove_if_dead(fn, [old_uid])
             _sink_before_first_use(b, [n], n.uid)
             return True
+    # Narrow FCMP.b32(op_32(x:f16), op_32(y:f16) | exact_f16_const) -> op_33.b32(FCMP.b16(x, y)) (0x1d7b190..0x1d7b2b4)
+    if n.ty == "b32" and (lhs.op == "op_32" or rhs.op == "op_32"):
+        ext_nd = lhs if lhs.op == "op_32" else rhs
+        other_nd = rhs if lhs.op == "op_32" else lhs
+        if len(ext_nd.args) == 1:
+            ext_in_r = nmap.get(ext_nd.args[0])
+            if ext_in_r is not None and ext_in_r[1].ty == "f16":
+                narrow_rhs_uid = None
+                new_const_f16 = None
+                if other_nd.op == "op_32" and len(other_nd.args) == 1:
+                    o_in_r = nmap.get(other_nd.args[0])
+                    if o_in_r is not None and o_in_r[1].ty == "f16":
+                        narrow_rhs_uid = other_nd.args[0]
+                elif other_nd.op == "CONST" and other_nd.ty == "f32" and other_nd.imm_text and "," not in other_nd.imm_text:
+                    fv = parse_f32_const(other_nd.imm_text)
+                    if fv is not None and not math.isnan(fv):
+                        try:
+                            raw_h = struct.pack("<e", fv)
+                            rt = struct.unpack("<e", raw_h)[0]
+                        except OverflowError:
+                            raw_h = None
+                            rt = None
+                        if raw_h is not None and rt == fv:
+                            h_bits = struct.unpack("<H", raw_h)[0]
+                            new_const_f16 = LIRNode(
+                                uid=fn.alloc_uid(),
+                                op="CONST",
+                                ty="f16",
+                                imm_text=f"{h_bits} ({hex(h_bits)})",
+                                const_lanes=[h_bits],
+                            )
+                            narrow_rhs_uid = new_const_f16.uid
+                if narrow_rhs_uid is not None:
+                    new_args = [ext_nd.args[0], narrow_rhs_uid] if lhs.op == "op_32" else [narrow_rhs_uid, ext_nd.args[0]]
+                    new_fcmp = LIRNode(
+                        uid=fn.alloc_uid(),
+                        op="FCMP",
+                        ty="b16",
+                        args=new_args,
+                        tags=set(n.tags),
+                    )
+                    new_ext = LIRNode(
+                        uid=fn.alloc_uid(),
+                        op="op_33",
+                        ty="b32",
+                        args=[new_fcmp.uid],
+                    )
+                    created = ([new_const_f16] if new_const_f16 is not None else []) + [new_fcmp, new_ext]
+                    old_lhs_uid, old_rhs_uid = lhs.uid, rhs.uid
+                    first_use = next(
+                        (idx for idx, x in enumerate(b.nodes) if x.st != 2 and x.op != "PHI" and n.uid in x.args),
+                        None,
+                    )
+                    ins = first_use if first_use is not None else len(b.nodes)
+                    for k, nd_c in enumerate(created):
+                        b.nodes.insert(ins + k, nd_c)
+                    fn.replace_all_uses(n.uid, new_ext.uid)
+                    fn.remove_node(n.uid)
+                    _remove_if_dead(fn, [old_lhs_uid, old_rhs_uid])
+                    return True
     if not cfg.enable_unsafe_math_optimizations:
         return False
     if rhs.op != "CONST" or rhs.ty != "f32" or lhs.op != "FADD" or lhs.ty != "f32" or len(lhs.args) != 2:
@@ -2063,6 +2123,47 @@ def transform_mux(fn: LIRFunction, n: LIRNode, nmap: dict) -> bool:
                     fn.remove_node(n.uid)
                     _remove_if_dead(fn, [old_fneg_uid, old_inner_uid])
                     return True
+    # transform_mux (0x1d79158..0x1d79454): op_166(ADD(f, delta), f, cond) -> ADD(f, op_166(delta, 0, cond))
+    if t_rec and f_rec and t_rec[1].op in ("IADD", "FADD") and len(t_rec[1].args) == 2:
+        add_nd = t_rec[1]
+        if add_nd.args[0] == n.args[1]:
+            a0_r = nmap.get(add_nd.args[0])
+            a1_r = nmap.get(add_nd.args[1])
+            if a0_r is not None and a1_r is not None and a0_r[1].ty == a1_r[1].ty and not n.ty.startswith("v"):
+                b_cur = nmap[n.uid][0]
+                zero_c = LIRNode(
+                    uid=fn.alloc_uid(),
+                    op="CONST",
+                    ty=n.ty,
+                    args=[],
+                    imm_text="0 (0x0)",
+                )
+                new_sel = LIRNode(
+                    uid=fn.alloc_uid(),
+                    op="op_166",
+                    ty=n.ty,
+                    args=[add_nd.args[1], zero_c.uid, n.args[2]],
+                    tags=set(n.tags),
+                )
+                new_add = LIRNode(
+                    uid=fn.alloc_uid(),
+                    op=add_nd.op,
+                    ty=n.ty,
+                    args=[add_nd.args[0], new_sel.uid],
+                    tags=set(n.tags),
+                )
+                old_add_uid = add_nd.uid
+                first_use = next(
+                    (idx for idx, x in enumerate(b_cur.nodes) if x.st != 2 and x.op != "PHI" and n.uid in x.args),
+                    None,
+                )
+                ins = first_use if first_use is not None else len(b_cur.nodes)
+                for k, nd_new in enumerate((zero_c, new_sel, new_add)):
+                    b_cur.nodes.insert(ins + k, nd_new)
+                fn.replace_all_uses(n.uid, new_add.uid)
+                fn.remove_node(n.uid)
+                _remove_if_dead(fn, [old_add_uid])
+                return True
     ci = nmap.get(n.args[2])
     if ci is not None:
         cn = ci[1]
@@ -2145,6 +2246,8 @@ def transform_mux(fn: LIRFunction, n: LIRNode, nmap: dict) -> bool:
                         old_ca, old_cb = cn.args[0], cn.args[1]
                         n.op = new_op
                         n.args = [n.args[0], n.args[1]]
+                        if new_op in ("op_145", "op_147"):
+                            n.tags.add("synth_fminmax")
                         _remove_if_dead(fn, [old_cond, old_ca, old_cb])
                         return True
     return False
@@ -2737,6 +2840,8 @@ def p_simplify_nodes_upstream(mod: LIRModule, cfg: CompilerConfig) -> bool:
                             lhs_u = _lower_push_arg(e0)
                             n.op = "op_66"
                             n.args = [lhs_u, rhs_u]
+                            if vc.combine_mask is not None:
+                                n.combine_mask = list(vc.combine_mask)
                             for offset, node in enumerate(inserted):
                                 b.nodes.insert(idx + offset, node)
                             _remove_if_dead(fn, dead)

@@ -186,8 +186,19 @@ def _transform_selector(fn: LIRFunction, head: LIRBlock, cond: LIRNode, phi_ty: 
     if c_bits != p_bits:
         op = "op_33" if c_bits < p_bits else "op_36"
         new_ty = f"v{c_vlen}b{p_bits}" if c_vlen > 1 else f"b{p_bits}"
-        sel = LIRNode(uid=fn.alloc_uid(), op=op, ty=new_ty, args=[sel.uid])
-        head.nodes.append(sel)
+        sel_new = LIRNode(uid=fn.alloc_uid(), op=op, ty=new_ty, args=[sel.uid])
+        head.nodes.append(sel_new)
+        # Mirror cmpbe_simplify_node inside cmpbe_transform_selector (0x1da9410):
+        # op_36(op_33(x)) -> x when x.ty == new_ty, tombstoning the redundant op_36.
+        if op == "op_36" and sel.op == "op_33" and len(sel.args) == 1:
+            inner_rec = fn.node_map().get(sel.args[0])
+            if inner_rec is not None and inner_rec[1].ty == new_ty:
+                sel_new.st = 2
+                sel = inner_rec[1]
+            else:
+                sel = sel_new
+        else:
+            sel = sel_new
     if p_vlen != c_vlen:
         vec_ty = f"v{p_vlen}b{p_bits}" if p_vlen > 1 else f"b{p_bits}"
         sel = LIRNode(
@@ -467,17 +478,37 @@ def _fold_shortcircuit_branches(fn: LIRFunction, cached_src: dict[int, Optional[
         if len(pred.nodes) + len(bb.nodes) + len(other_bb.nodes) + len(target_bb.nodes) > _MAX_NODES_IN_BB:
             continue
 
-        # Verify PHIs in `other_bb` have identical incoming values from `pred` and `bb` (0x1d392a0..0x1d39374)
+        # Verify PHIs in `other_bb` have identical (or bit-equal CONST) incoming values from `pred` and `bb` (0x1d392a0..0x1d39374)
         other_preds = preds_map.get(other_id, [])
         if pred.bb_id not in other_preds or bb.bb_id not in other_preds:
             continue
         p_idx = other_preds.index(pred.bb_id)
         b_idx = other_preds.index(bb.bb_id)
+        nmap_sc = fn.node_map()
         phi_ok = True
         for pn in other_bb.nodes:
             if pn.op != "PHI":
                 continue
-            if p_idx >= len(pn.args) or b_idx >= len(pn.args) or pn.args[p_idx] != pn.args[b_idx]:
+            if pn.phi_preds is not None and len(pn.phi_preds) == len(pn.args) and pred.bb_id in pn.phi_preds and bb.bb_id in pn.phi_preds:
+                pi = pn.phi_preds.index(pred.bb_id)
+                bi = pn.phi_preds.index(bb.bb_id)
+            else:
+                pi, bi = p_idx, b_idx
+            if pi >= len(pn.args) or bi >= len(pn.args):
+                phi_ok = False
+                break
+            # 0x1d39300..0x1d39368: libGLES_mali.so requires BOTH incoming PHI
+            # values (from pred and bb) to be CONST (0x36) with identical lane bits;
+            # identical non-CONST SSA values are rejected (b.ne 0x1d38f30).
+            rp = nmap_sc.get(pn.args[pi])
+            rb = nmap_sc.get(pn.args[bi])
+            if not (
+                rp is not None and rb is not None
+                and rp[1].op == "CONST" and rb[1].op == "CONST"
+                and rp[1].ty == rb[1].ty
+                and rp[1].imm_text == rb[1].imm_text
+                and rp[1].const_lanes == rb[1].const_lanes
+            ):
                 phi_ok = False
                 break
         if not phi_ok:
@@ -512,12 +543,19 @@ def _fold_shortcircuit_branches(fn: LIRFunction, cached_src: dict[int, Optional[
         cached_src[pred.bb_id] = comb
 
         # Fix PHIs in `other_bb` (drop edge from `bb`) and `target_bb` (replace `bb` -> `pred`)
+        dropped_uids: list[int] = []
         for pn in other_bb.nodes:
             if pn.op == "PHI" and b_idx < len(pn.args):
                 pop_i = pn.phi_preds.index(bb.bb_id) if (pn.phi_preds is not None and len(pn.phi_preds) == len(pn.args) and bb.bb_id in pn.phi_preds) else b_idx
-                pn.args.pop(pop_i)
+                dropped_uids.append(pn.args.pop(pop_i))
                 if pn.phi_preds is not None and pop_i < len(pn.phi_preds):
                     pn.phi_preds.pop(pop_i)
+        if dropped_uids:
+            uc_after = fn.use_counts()
+            nmap_after = fn.node_map()
+            for du in dropped_uids:
+                if uc_after.get(du, 0) == 0 and du in nmap_after and nmap_after[du][1].op == "CONST":
+                    nmap_after[du][1].st = 2
         for pn in target_bb.nodes:
             if pn.op == "PHI" and pn.phi_preds is not None:
                 pn.phi_preds = [pred.bb_id if pb == bb.bb_id else pb for pb in pn.phi_preds]

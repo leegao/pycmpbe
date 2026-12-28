@@ -10,11 +10,11 @@ from mali_r54p3_cmpbe.passes.cfg_legalize import (
     cdep_tracker_add,
     do_nodes_depend_on_each_other,
 )
-from mali_r54p3_cmpbe.registry import PASS_REGISTRY
-
-p_conditional_select = PASS_REGISTRY['conditional_select']
-p_simplify_nodes = PASS_REGISTRY['simplify_nodes']
-p_optimize_precision = PASS_REGISTRY['optimize_precision']
+from mali_r54p3_cmpbe.passes import (
+    p_conditional_select,
+    p_optimize_precision,
+    p_simplify_nodes,
+)
 
 
 def _make_mod(fn: LIRFunction) -> LIRModule:

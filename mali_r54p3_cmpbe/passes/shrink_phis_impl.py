@@ -391,8 +391,9 @@ def _get_truncated_node(
                 folded_old_consts.append(cur_n)
                 return c16.uid
 
-    # Push FPTRUNC/ITRUNC into MUX (op_166) when both data arms satisfy is_free_to_truncate (0x1d7d0c0)
-    if cur_n.op == "op_166" and len(cur_n.args) == 3:
+    # Push FPTRUNC (op_40) into MUX (op_166) when both data arms satisfy is_free_to_truncate (0x1d7d0c0).
+    # Integer TRUNC (op 0x2b) does NOT push into op_166 in cmpbe_optimize_node.
+    if out_base == "f" and cur_n.op == "op_166" and len(cur_n.args) == 3:
         def _is_free_to_trunc(uid: int) -> bool:
             r = nmap.get(uid)
             seen: set[int] = set()

@@ -345,11 +345,13 @@ def _cse_function(fn: LIRFunction) -> bool:
     hoisted_sym_users: dict[int, list[LIRNode]] = {}
 
     def _record_hoisted_users(orig_uid: int, hoisted_uid: int) -> None:
+        # Mirror 0x1d60c50..0x1d60cb8: walk node->users (reverse creation order)
+        # and insert into the uintdict list immediately after the head element.
         lst = hoisted_sym_users.setdefault(hoisted_uid, [])
-        for blk in fn.blocks:
-            for cand in blk.nodes:
+        for blk in reversed(fn.blocks):
+            for cand in reversed(blk.nodes):
                 if cand.st != 2 and orig_uid in cand.args:
-                    lst.insert(0, cand)
+                    _insert_after_head(lst, cand)
     for n in phase1_nodes:
         if n.op in ("LD_GLOBAL_ID", "op_248", "op_249", "op_250"):
             prev = hoisted_builtins.get(n.op)
@@ -487,7 +489,9 @@ def _cse_function(fn: LIRFunction) -> bool:
             p2 = {t for t in n2.tags if t.startswith(("pred:", "cse_pred:", "deriv:", "swizzle:", "builtin:", "lane:"))}
             if not p1 or not p2 or p1 != p2:
                 return False
-        if n1.op in ("PHI", "UNDEF"):
+        # Mirror sym.node_cse_equal (0x1d9ecc4): PHI (0x3b) returns false,
+        # whereas UNDEF (0x37) falls through to default (zero payload, 0 args -> true).
+        if n1.op == "PHI":
             return False
         if n1.op == "SYMBOL":
             return sym_identity.get(u1, u1) == sym_identity.get(u2, u2)
