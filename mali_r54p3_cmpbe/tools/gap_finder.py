@@ -16,7 +16,7 @@ from __future__ import annotations
 import argparse
 from collections import Counter, defaultdict
 from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, fields
 import glob
 import hashlib
 import json
@@ -26,32 +26,54 @@ import time
 from typing import Optional
 
 from mali_r54p3_cmpbe.cli import (
-    ALL_MIR_PASSES,
     DEFAULT_DDK,
     DEFAULT_LIBCPP,
     DEFAULT_ORACLE,
     IMPLEMENTED_LIR_PASSES,
     IMPLEMENTED_NEWPM_PASSES,
-    OracleMIRDump,
     OracleNewPMDump,
     OraclePassDump,
     OracleRunResult,
     compile_spirv_to_lir_and_llvm,
     mask_oracle_const_padding,
     normalize_llvm_body,
-    normalize_mir_body,
     STAGE_ALIAS,
     run_newpm_pipeline,
     run_oracle,
     strip_stop_occurrence,
 )
-from mali_r54p3_cmpbe.mir_passes.pipeline import run_mir_pipeline
+try:
+    from mali_r54p3_cmpbe.cli import ALL_MIR_PASSES
+except ImportError:
+    ALL_MIR_PASSES = frozenset()
+try:
+    from mali_r54p3_cmpbe.cli import OracleMIRDump
+except ImportError:
+    @dataclass
+    class OracleMIRDump:
+        pass_name: str
+        occurrence: int
+        changed: bool
+        body: str
+try:
+    from mali_r54p3_cmpbe.cli import normalize_mir_body
+except ImportError:
+    def normalize_mir_body(text: str) -> list[str]:
+        return [ln for ln in (text or "").splitlines() if ln.strip()]
+try:
+    from mali_r54p3_cmpbe.mir_passes.pipeline import run_mir_pipeline
+except ImportError:
+    run_mir_pipeline = None
 from mali_r54p3_cmpbe.spirv import parse_spirv_file
 from mali_r54p3_cmpbe.verify.trace_shape import (
     DEFAULT_TRACING_ORACLE,
-    _is_tracer_folded_bleed,
     run_tracing_oracle,
 )
+try:
+    from mali_r54p3_cmpbe.verify.trace_shape import _is_tracer_folded_bleed
+except ImportError:
+    def _is_tracer_folded_bleed(*args, **kwargs) -> bool:
+        return False
 
 MIR_END_ALIASES = frozenset({"mir-end", "ValhallFinalize", "valhall-mir-end", "all"})
 _SSA_NUM_RE = re.compile(r"%\d+")
@@ -141,15 +163,17 @@ class OracleDumpCache:
                         if md.pass_name == stop_base:
                             break
                     mir_list = sliced
-                return OracleRunResult(
+                ores_kwargs = dict(
                     returncode=int(data.get("returncode", 0)),
                     stdout="",
                     stderr="",
                     pass_dumps=[OraclePassDump(**{"pass_num": 0, "num_bbs": 0, "num_nodes": 0, **d}) for d in data.get("pass_dumps", [])],
                     llvm_ir=data.get("llvm_ir"),
                     newpm_dumps=[OracleNewPMDump(pass_name=d["pass_name"], occurrence=d["occurrence"], body=d["body"]) for d in data.get("newpm_dumps", [])],
-                    mir_dumps=mir_list,
                 )
+                if any(f.name == "mir_dumps" for f in fields(OracleRunResult)):
+                    ores_kwargs["mir_dumps"] = mir_list
+                return OracleRunResult(**ores_kwargs)
         res = run_oracle(
             spirv_path,
             stage=stage,
@@ -165,7 +189,7 @@ class OracleDumpCache:
             "pass_dumps": [asdict(d) for d in res.pass_dumps],
             "llvm_ir": res.llvm_ir,
             "newpm_dumps": [asdict(d) for d in res.newpm_dumps],
-            "mir_dumps": [asdict(d) for d in res.mir_dumps],
+            "mir_dumps": [asdict(d) for d in getattr(res, "mir_dumps", [])],
         }
         tmp_path = f"{path}.{os.getpid()}.tmp"
         with open(tmp_path, "w", encoding="utf-8") as f:
@@ -269,7 +293,15 @@ def triage_shader_lir(
                 libcpp_so=libcpp_so,
             )
         if start_from == "mir":
-            if not ores.newpm_dumps or not ores.mir_dumps:
+            if run_mir_pipeline is None:
+                return TriageResult(
+                    shader=shader,
+                    path=spirv_path,
+                    stage=stage,
+                    error="run_mir_pipeline unavailable at this commit",
+                    elapsed_sec=round(time.time() - t0, 2),
+                )
+            if not ores.newpm_dumps or not getattr(ores, "mir_dumps", None):
                 return TriageResult(
                     shader=shader,
                     path=spirv_path,
@@ -400,11 +432,77 @@ def triage_shader_lir(
         last_llvm_ir = py_res.llvm_ir
         if want_newpm and py_res.llvm_ir is not None and ores.newpm_dumps:
             newpm_seq = [d.pass_name for d in ores.newpm_dumps]
-            _, py_newpm_snaps = run_newpm_pipeline(
-                py_res.llvm_ir,
-                pass_sequence=newpm_seq,
-                stop_at=None if want_mir else stop_at,
-            )
+            try:
+                _, py_newpm_snaps = run_newpm_pipeline(
+                    py_res.llvm_ir,
+                    pass_sequence=newpm_seq,
+                    stop_at=None if want_mir else stop_at,
+                )
+            except Exception as exc:
+                # Find the first NewPM pass that crashes (or diverges before crashing)
+                # via binary search over pass_sequence prefixes (works across all commits).
+                lo, hi = 0, len(newpm_seq)
+                last_good_snaps = []
+                last_exc: Exception = exc
+                while lo + 1 < hi:
+                    mid = (lo + hi) // 2
+                    try:
+                        _, mid_snaps = run_newpm_pipeline(
+                            py_res.llvm_ir,
+                            pass_sequence=newpm_seq[:mid],
+                            stop_at=None,
+                        )
+                    except Exception as mid_exc:
+                        hi = mid
+                        last_exc = mid_exc
+                    else:
+                        # Check if an earlier pass already diverged before the crash.
+                        for snap, od_npm in zip(mid_snaps, ores.newpm_dumps[:mid]):
+                            py_np = "\n".join(normalize_llvm_body(snap.ir_text))
+                            or_np = "\n".join(normalize_llvm_body(od_npm.body))
+                            if py_np != or_np:
+                                return TriageResult(
+                                    shader=shader,
+                                    path=spirv_path,
+                                    stage=stage,
+                                    exact=False,
+                                    first_pass=od_npm.pass_name,
+                                    first_occ=od_npm.occurrence,
+                                    diff_signature=classify_diff_signature(py_np, or_np),
+                                    py_lines=len(py_np.splitlines()),
+                                    oracle_lines=len(or_np.splitlines()),
+                                    elapsed_sec=round(time.time() - t0, 2),
+                                )
+                        last_good_snaps = mid_snaps
+                        lo = mid
+                for snap, od_npm in zip(last_good_snaps, ores.newpm_dumps[:lo]):
+                    py_np = "\n".join(normalize_llvm_body(snap.ir_text))
+                    or_np = "\n".join(normalize_llvm_body(od_npm.body))
+                    if py_np != or_np:
+                        return TriageResult(
+                            shader=shader,
+                            path=spirv_path,
+                            stage=stage,
+                            exact=False,
+                            first_pass=od_npm.pass_name,
+                            first_occ=od_npm.occurrence,
+                            diff_signature=classify_diff_signature(py_np, or_np),
+                            py_lines=len(py_np.splitlines()),
+                            oracle_lines=len(or_np.splitlines()),
+                            elapsed_sec=round(time.time() - t0, 2),
+                        )
+                crash_od = ores.newpm_dumps[lo]
+                sig = f"crash({type(last_exc).__name__}: {str(last_exc).splitlines()[0][:80]})"
+                return TriageResult(
+                    shader=shader,
+                    path=spirv_path,
+                    stage=stage,
+                    exact=False,
+                    first_pass=crash_od.pass_name,
+                    first_occ=crash_od.occurrence,
+                    diff_signature=sig,
+                    elapsed_sec=round(time.time() - t0, 2),
+                )
             if py_newpm_snaps:
                 last_llvm_ir = py_newpm_snaps[-1].ir_text
             for snap, od_npm in zip(py_newpm_snaps, ores.newpm_dumps):
@@ -423,7 +521,7 @@ def triage_shader_lir(
                         oracle_lines=len(or_np.splitlines()),
                         elapsed_sec=round(time.time() - t0, 2),
                     )
-        if want_mir and last_llvm_ir is not None and ores.mir_dumps:
+        if want_mir and run_mir_pipeline is not None and last_llvm_ir is not None and getattr(ores, "mir_dumps", None):
             mir_seq = [d.pass_name for d in ores.mir_dumps]
             _, py_mir_snaps = run_mir_pipeline(
                 last_llvm_ir,
