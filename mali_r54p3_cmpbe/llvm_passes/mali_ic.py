@@ -3821,15 +3821,34 @@ def _run_mali_ic_once(ir_text: str, allow_bc_commute: bool = True, after_pilot: 
         if "nsz" not in _ffmf2 or _fphi2 not in _phi_f_2d2 or _uses_2d2.get(_fphi2, 0) != 1:
             continue
         _pli2, _ppairs2 = _phi_f_2d2[_fphi2]
-        # Must be in the same block as the PHI
-        if _pli2 >= _i2d2 or any(re.match(r"^\d+:", new_work[_k].strip()) for _k in range(_pli2 + 1, _i2d2)):
-            continue
-        _has_zero2 = False
+        # PHI must appear before the FMul (FMul with constant RHS is safe to hoist across blocks)
+        _has_const2 = False
+        _const_folded2: dict[int, str] = {}
         _need_op2: list[tuple[int, str, str]] = []
         _ok_2d2 = True
+        _ic_rhs2 = _f32_const_to_i32_str(_fconst2)
         for _ai2, (_av2, _ab2) in enumerate(_ppairs2):
-            if _av2 in ("0.000000e+00", "-0.000000e+00", "undef", "poison"):
-                _has_zero2 = True
+            if _av2 in ("undef", "poison"):
+                _has_const2 = True
+                _const_folded2[_ai2] = _av2
+            elif _av2 in ("0.000000e+00", "-0.000000e+00"):
+                _has_const2 = True
+                _const_folded2[_ai2] = "0.000000e+00"
+            elif not _av2.startswith("%") and _ic_rhs2 is not None:
+                _ic_lhs2 = _f32_const_to_i32_str(_av2)
+                if _ic_lhs2 is not None:
+                    _fa2 = _struct.unpack("<f", _struct.pack("<i", int(_ic_lhs2)))[0]
+                    _fb2 = _struct.unpack("<f", _struct.pack("<i", int(_ic_rhs2)))[0]
+                    _pr2 = _struct.unpack("<f", _struct.pack("<f", _fa2 * _fb2))[0]
+                    if _pr2 == _pr2:
+                        _pi2 = _struct.unpack("<i", _struct.pack("<f", _pr2))[0]
+                        _fs2 = _i32_const_to_f32_str(str(_pi2))
+                        if _fs2 is not None:
+                            _has_const2 = True
+                            _const_folded2[_ai2] = _fs2
+                            continue
+                _ok_2d2 = False
+                break
             else:
                 _br2 = _blk_ranges_2d2.get(_ab2)
                 if _br2 is None:
@@ -3842,7 +3861,7 @@ def _run_mali_ic_once(ir_text: str, allow_bc_commute: bool = True, after_pilot: 
                     _ok_2d2 = False
                     break
                 _need_op2.append((_ai2, _av2, _ab2))
-        if not (_ok_2d2 and _has_zero2 and len(_need_op2) == 1):
+        if not (_ok_2d2 and _has_const2 and len(_need_op2) == 1):
             continue
         _arm_m2: dict[int, str] = {}
         for _ai2, _av2, _ab2 in _need_op2:
@@ -3855,7 +3874,7 @@ def _run_mali_ic_once(ir_text: str, allow_bc_commute: bool = True, after_pilot: 
             new_work[_ti2] = "\n".join(_tl2[:-1] + [f"  {_nfm} = fmul{_ffmf2} float {_av2}, {_fconst2}", _tl2[-1]])
             _arm_m2[_ai2] = _nfm
         _narms2 = [
-            f"[ {_arm_m2[_ai2] if _ai2 in _arm_m2 else ('0.000000e+00' if _av2 in ('0.000000e+00', '-0.000000e+00') else _av2)}, %{_ab2} ]"
+            f"[ {_arm_m2[_ai2] if _ai2 in _arm_m2 else _const_folded2[_ai2]}, %{_ab2} ]"
             for _ai2, (_av2, _ab2) in enumerate(_ppairs2)
         ]
         new_work[_pli2] = f"  {_fphi2} = phi float " + ", ".join(_narms2)
@@ -7393,7 +7412,7 @@ def _run_mali_ic_once(ir_text: str, allow_bc_commute: bool = True, after_pilot: 
                     elif _sfv in _fneg_h1f and _fneg_h1f[_sfv][2] == _stv:
                         _neg_idx, _neg_fmf, _neg_src = _fneg_h1f[_sfv]
                         _neg_reg = _sfv
-                    if _neg_fmf is not None:
+                    if _neg_fmf is not None and "contract" in _neg_fmf:
                         _sel_fmf = " ".join(tok for tok in _neg_fmf.split() if tok != "nsz")
                         _sel_fmf_s = f" {_sel_fmf}" if _sel_fmf else ""
                         new_work[_sidx] = ""
@@ -7657,7 +7676,9 @@ def _run_mali_ic_once(ir_text: str, allow_bc_commute: bool = True, after_pilot: 
         if msxn:
             sdst, sc, st1, sv1, st2, sv2 = msxn.groups()
             if sc in _xor_not_h:
-                new_work[idx_xn] = f"  {sdst} = select i1 {_xor_not_h[sc]}, {st2} {sv2.strip()}, {st1} {sv1.strip()}"
+                _mfmf_sxn = re.match(r"^%[a-zA-Z0-9_.]+\s*=\s*select((?:\s+(?:nsz|contract|malinnan|nnan|ninf|arcp|afn|reassoc|fast))*)\s+i1\s+", sxn)
+                _sfmf_sxn = _mfmf_sxn.group(1) if _mfmf_sxn else ""
+                new_work[idx_xn] = f"  {sdst} = select{_sfmf_sxn} i1 {_xor_not_h[sc]}, {st2} {sv2.strip()}, {st1} {sv1.strip()}"
                 changed = True
                 continue
             if sc in _icmp_ne_h and _uses_h2.get(sc, 0) >= 1:
@@ -7726,6 +7747,11 @@ def _run_mali_ic_once(ir_text: str, allow_bc_commute: bool = True, after_pilot: 
                 _sd_h2, _sc_h2, _sa_h2, _sb_h2 = _ms_h2.groups()
                 _ff_h2, _fl_h2, _fr_h2 = _fc_olt_h2[_sc_h2]
                 if _sa_h2 == _fr_h2 and _sb_h2 == _fl_h2:
+                    # Only split when the max select feeds a downstream fcmp
+                    # (matches MaliIC worklist canonicalization on cascaded fmax/fmin).
+                    _sd_pat_h2 = re.compile(rf"(?<![A-Za-z0-9_.]){re.escape(_sd_h2)}(?![A-Za-z0-9_.])")
+                    if not any("= fcmp" in _ul_h2 and _sd_pat_h2.search(_ul_h2) for _ul_h2 in new_work[_is_h2 + 1:]):
+                        continue
                     _nc_h2 = f"%_fmaxh2_{_is_h2}"
                     new_work[_is_h2] = (
                         f"  {_nc_h2} = fcmp{_ff_h2} ogt float {_fl_h2}, {_fr_h2}\n"
