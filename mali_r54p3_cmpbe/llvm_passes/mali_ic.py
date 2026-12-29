@@ -7676,9 +7676,52 @@ def _run_mali_ic_once(ir_text: str, allow_bc_commute: bool = True, after_pilot: 
         if msxn:
             sdst, sc, st1, sv1, st2, sv2 = msxn.groups()
             if sc in _xor_not_h:
+                _xsrc_s = _xor_not_h[sc]
+                _rem_uses_sc = _uses_h2.get(sc, 0)
+                _uses_h2[sc] = max(0, _rem_uses_sc - 1)
+                _did_oge = False
+                if _rem_uses_sc == 1 and st1 == "float" and st2 == "float":
+                    _sv1_s, _sv2_s = sv1.strip(), sv2.strip()
+                    for _lf_o in new_work:
+                        _mf_o = re.match(
+                            rf"^{re.escape(_xsrc_s)}\s*=\s*fcmp((?:\s+(?:nsz|contract|malinnan|nnan|ninf|arcp|afn|reassoc|fast))+)\s+olt\s+float\s+(%[a-zA-Z0-9_.]+),\s*(%[a-zA-Z0-9_.]+)$",
+                            _lf_o.strip(),
+                        )
+                        if _mf_o and "nsz" in _mf_o.group(1) and ("malinnan" in _mf_o.group(1) or "nnan" in _mf_o.group(1)):
+                            _ff_o, _fl_o, _fr_o = _mf_o.groups()
+                            if _sv1_s == _fr_o and _sv2_s == _fl_o:
+                                _aliases_o = {sdst}
+                                _first_is_minnum = False
+                                for _ul_o in new_work[idx_xn + 1:]:
+                                    if "=" not in _ul_o:
+                                        continue
+                                    _lhs_o, _rhs_o = _ul_o.split("=", 1)
+                                    _lhs_o = _lhs_o.strip()
+                                    if not any(re.search(rf"(?<![A-Za-z0-9_.]){re.escape(_a_o)}(?![A-Za-z0-9_.])", _rhs_o) for _a_o in _aliases_o):
+                                        continue
+                                    if "@llvm.minnum." in _rhs_o:
+                                        _first_is_minnum = True
+                                        break
+                                    if any(_op_o in _rhs_o for _op_o in ("fsub ", "fneg ", "fadd ")):
+                                        break
+                                    if "select " in _rhs_o or "bitcast " in _rhs_o:
+                                        _aliases_o.add(_lhs_o)
+                                _xsrc_pat_o = re.compile(rf"(?<![A-Za-z0-9_.]){re.escape(_xsrc_s)}(?![A-Za-z0-9_.])")
+                                _has_and_o = any("= and i1 " in _ul_o and _xsrc_pat_o.search(_ul_o) for _ul_o in new_work)
+                                if _first_is_minnum and _has_and_o:
+                                    _oge_r = f"%_fminoge_{idx_xn}"
+                                    new_work[idx_xn] = (
+                                        f"  {_oge_r} = fcmp{_ff_o} oge float {_fl_o}, {_fr_o}\n"
+                                        f"  {sdst} = select{_ff_o} i1 {_oge_r}, float {_sv1_s}, float {_sv2_s}"
+                                    )
+                                    _did_oge = True
+                                    changed = True
+                            break
+                if _did_oge:
+                    continue
                 _mfmf_sxn = re.match(r"^%[a-zA-Z0-9_.]+\s*=\s*select((?:\s+(?:nsz|contract|malinnan|nnan|ninf|arcp|afn|reassoc|fast))*)\s+i1\s+", sxn)
                 _sfmf_sxn = _mfmf_sxn.group(1) if _mfmf_sxn else ""
-                new_work[idx_xn] = f"  {sdst} = select{_sfmf_sxn} i1 {_xor_not_h[sc]}, {st2} {sv2.strip()}, {st1} {sv1.strip()}"
+                new_work[idx_xn] = f"  {sdst} = select{_sfmf_sxn} i1 {_xsrc_s}, {st2} {sv2.strip()}, {st1} {sv1.strip()}"
                 changed = True
                 continue
             if sc in _icmp_ne_h and _uses_h2.get(sc, 0) >= 1:
@@ -7720,6 +7763,8 @@ def _run_mali_ic_once(ir_text: str, allow_bc_commute: bool = True, after_pilot: 
                         new_work = _replace_ssa(new_work, _xd, sc)
                     changed = True
                     continue
+    if any("\n" in _ln_h2 for _ln_h2 in new_work):
+        new_work = [sub for ln in new_work for sub in ln.split("\n") if sub]
     # InstCombinerImpl::visitSelectInst (canonicalizeSPF / SPF_FMAXNUM):
     # Canonicalize non-canonical `select i1 %c, float %b, float %a` where
     # `%c = fcmp <fmf> olt float %a, %b` (nsz + malinnan/nnan, multi-use) ->
@@ -8058,7 +8103,7 @@ def _run_mali_ic_once(ir_text: str, allow_bc_commute: bool = True, after_pilot: 
         _sd_soo, _sfmf_soo, _sc_soo, _st1_soo, _sv1_soo, _st2_soo, _sv2_soo = _ms_soo.groups()
         if _st1_soo != _st2_soo or _sv1_soo not in _bop_soo or _sv2_soo not in _bop_soo:
             continue
-        if _uses_soo.get(_sv1_soo, 0) > 1 and _uses_soo.get(_sv2_soo, 0) > 1:
+        if _uses_soo.get(_sv1_soo, 0) > 1 or _uses_soo.get(_sv2_soo, 0) > 1:
             continue
         _op1, _fmf1, _ty1, _a1, _b1 = _bop_soo[_sv1_soo]
         _op2, _fmf2, _ty2, _a2, _b2 = _bop_soo[_sv2_soo]
