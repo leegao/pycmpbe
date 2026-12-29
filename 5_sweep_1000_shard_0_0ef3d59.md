@@ -12,7 +12,7 @@ Traceback (most recent call last):
     from mali_r54p3_cmpbe.cli import (
 ModuleNotFoundError: No module named 'mali_r54p3_cmpbe.cli'
 
-real	0m0.376s
-user	0m0.103s
-sys	0m0.028s
+real	0m0.203s
+user	0m0.101s
+sys	0m0.015s
 ```

@@ -1,6 +1,6 @@
 # Early-Exit Divergence Triage (`sweep-1000`, stop-at `all`)
 
-**Total:** 100 | **Runnable:** 100 | **Early-Exit Exact (`all`):** 43/100 (43.0%) | **Diffs:** 57 | **Errors:** 0 | **Elapsed:** 300.25s
+**Total:** 100 | **Runnable:** 100 | **Early-Exit Exact (`all`):** 43/100 (43.0%) | **Diffs:** 57 | **Errors:** 0 | **Elapsed:** 188.57s
 **Final-Stage Exact (`all`):** 44/100 (44.0%) | **Benign Pre-Final Shifts:** 1 | **Final-Stage Diffs:** 6
 
 ## First-Divergence Clusters
