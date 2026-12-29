@@ -519,7 +519,7 @@ def _run_sroa_dispatch(ir_text: str) -> tuple[str, bool]:
 
 def _run_jump_threading_dispatch(ir_text: str) -> tuple[str, bool]:
     """Run JumpThreadingPass via LLVM 15 NewPM (libpyllvm15.so), with Python fallback."""
-    if _use_pyllvm_newpm() and os.environ.get("PYCMPBE_USE_PYLLVM_JT", "0") == "1":
+    if _use_pyllvm_newpm() and os.environ.get("PYCMPBE_USE_PYLLVM_JT", "1") != "0":
         return run_newpm_pass_llvm15(ir_text, PYLLVM_NEWPM_JUMP_THREADING)
     return run_jump_threading(ir_text)
 

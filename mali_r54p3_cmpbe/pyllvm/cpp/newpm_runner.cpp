@@ -216,7 +216,7 @@ extern "C" int pyllvm_run_newpm_pass(const char *ir_text,
         FPM.addPass(llvm::SROAPass());
         break;
       case PYLLVM_NEWPM_JUMP_THREADING:
-        FPM.addPass(llvm::JumpThreadingPass());
+        FPM.addPass(llvm::JumpThreadingPass(/*T=*/1));  // libGLES_mali.so @ 0x1c7c2dc sets BBDupThreshold = 1
         break;
       case PYLLVM_NEWPM_INDVAR_SIMPLIFY:
         FPM.addPass(llvm::createFunctionToLoopPassAdaptor(llvm::IndVarSimplifyPass(/*WidenIndVars=*/false)));

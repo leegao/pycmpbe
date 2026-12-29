@@ -1870,6 +1870,20 @@ bool run_mali_ic_pre(llvm::Function &F) {
       if (llvm::isa<llvm::BitCastInst>(LSel->getTrueValue()) &&
           llvm::isa<llvm::BitCastInst>(LSel->getFalseValue()))
         continue;
+      /* If BO (directly or via a single-use bitcast) feeds an arm of a SelectInst
+       * sharing LSel's condition, foldSelectValueEquivalence will replace LBC
+       * with LSel's underlying arm value (complexity >= 3) before/during
+       * canonicalization, so LBC will NOT remain a complexity-2 BitCastInst. */
+      if (BO->hasOneUse()) {
+        llvm::User *U = *BO->user_begin();
+        if (auto *UBC = llvm::dyn_cast<llvm::BitCastInst>(U)) {
+          U = UBC->hasOneUse() ? *UBC->user_begin() : nullptr;
+        }
+        if (auto *OuterSel = llvm::dyn_cast_or_null<llvm::SelectInst>(U)) {
+          if (OuterSel->getCondition() == LSel->getCondition())
+            continue;
+        }
+      }
       llvm::Value *Op1 = BO->getOperand(1);
       if (auto *RBC = llvm::dyn_cast<llvm::BitCastInst>(Op1)) {
         auto *RSel = llvm::dyn_cast<llvm::SelectInst>(RBC->getOperand(0));

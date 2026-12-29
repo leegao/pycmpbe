@@ -131,7 +131,11 @@ public:
           return llvm::TargetTransformInfo::TCC_Expensive;
         if (isFreeBifrostIntrinsic(Name))
           return llvm::TargetTransformInfo::TCC_Free;
-        if (Name.startswith("llvm.fma.") || Name.startswith("llvm.fabs.") ||
+        if (Name.startswith("llvm.fabs.")) {
+          /* Valhall folds fabs into a free operand modifier (abs bit). */
+          return llvm::TargetTransformInfo::TCC_Free;
+        }
+        if (Name.startswith("llvm.fma.") ||
             Name.startswith("llvm.minnum.") || Name.startswith("llvm.maxnum.")) {
           return llvm::TargetTransformInfo::TCC_Basic;
         }

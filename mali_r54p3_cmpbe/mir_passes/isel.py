@@ -4406,6 +4406,12 @@ class ValhallDAGToDAGISel:
                 )
                 return v_out
 
+        if op == "freeze":
+            # LLVM `freeze <ty> <val>` is a no-op at Valhall ISel time (returns the same vreg).
+            mfr = re.match(r"^freeze\s+.+?\s+([^\s]+)$", inst.raw_rhs)
+            if mfr:
+                return self._lower_val(mbb, mfr.group(1).strip())
+
         raise NotImplementedError(f"ValhallDAGToDAGISel: unhandled LLVM instruction: {inst.raw_line}")
 
     def _should_schedule_store_val_first(self, val_ll: str) -> bool:

@@ -1861,6 +1861,19 @@ void ValhallInstrInfo::copyPhysReg(MachineBasicBlock &MBB,
   const TargetRegisterClass *SrcRC = TRI->getMinimalRegClassForPhysReg(SrcReg);
   const TargetRegisterClass *DstRC = TRI->getMinimalRegClassForPhysReg(DestReg);
   if (!SrcRC || !DstRC) {
+    // 64-bit special registers (e.g. $workgrouplocalpointer, $threadlocalpointer,
+    // $pc, $blenddescriptor*, $sample, $atestdatum) have no GP TargetRegisterClass
+    // but expose SubReg_subreg_0 (w0) and SubReg_subreg_0+1 (w1). Split copies
+    // involving them into two 32-bit MOV_i32s so MOV_i32 never defines a gp64reg.
+    MCRegister sDst0 = TRI->getSubReg(DestReg, SubReg_subreg_0);
+    MCRegister sDst1 = TRI->getSubReg(DestReg, SubReg_subreg_0 + 1);
+    MCRegister sSrc0 = TRI->getSubReg(SrcReg, SubReg_subreg_0);
+    MCRegister sSrc1 = TRI->getSubReg(SrcReg, SubReg_subreg_0 + 1);
+    if (sDst0 && sDst1 && sSrc0 && sSrc1) {
+      emitCopy(mov_i32_op_, sDst1, sSrc1);
+      emitCopy(mov_i32_op_, sDst0, sSrc0);
+      return;
+    }
     emitCopy(mov_i32_op_, DestReg, SrcReg);
     return;
   }
