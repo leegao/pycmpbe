@@ -932,8 +932,14 @@ def _greedy_bipartite_match(
     # Uncross order inversions when swapping preserves or improves total _score_pair.
     # For fragment inputs (p2.ptr32), libGLES_mali.so allocates SYMBOL UIDs in SPIR-V
     # declaration order (decl_idx), so tie-break by (sym.uid vs decl_idx).
+    def _orig_sym_uid(sym: LIRNode) -> int:
+        for _t in sym.tags:
+            if _t.startswith("orig_sym_uid:"):
+                return int(_t.split(":", 1)[1])
+        return sym.uid
+
     matched_list = [ls for ls in lir_sigs if ls.sym.uid in matched_lir]
-    matched_list.sort(key=lambda ls: ls.sym.uid)
+    matched_list.sort(key=lambda ls: _orig_sym_uid(ls.sym))
     changed = True
     while changed:
         changed = False
@@ -941,11 +947,25 @@ def _greedy_bipartite_match(
             for j in range(i + 1, len(matched_list)):
                 l1, l2 = matched_list[i], matched_list[j]
                 s1, s2 = matched_lir[l1.sym.uid], matched_lir[l2.sym.uid]
+                u1, u2 = _orig_sym_uid(l1.sym), _orig_sym_uid(l2.sym)
                 both_tex = ("tex" in s1.sig_ops) and ("tex" in s2.sig_ops)
                 if both_tex:
-                    l_tex_ord = (l1.min_tex_sym_uid, l1.sym.uid) < (l2.min_tex_sym_uid, l2.sym.uid)
+                    l_tex_ord = (l1.min_tex_sym_uid, u1) < (l2.min_tex_sym_uid, u2)
                     s_tex_ord = s1.decl_idx < s2.decl_idx
                     inverted = (l_tex_ord != s_tex_ord)
+                elif (
+                    not is_output
+                    and l1.sym.ty in ("p1.ptr32", "ptr32")
+                    and l2.sym.ty == l1.sym.ty
+                    and (
+                        any(_t.startswith("orig_sym_uid:") for _t in l1.sym.tags)
+                        or any(_t.startswith("orig_sym_uid:") for _t in l2.sym.tags)
+                    )
+                ):
+                    # libGLES_mali.so allocates input SYMBOL UIDs in SPIR-V decl_idx order.
+                    # Preserving orig_sym_uid across cse_nodes SYMBOL hoisting recovers the
+                    # exact spv_to_lir declaration order.
+                    inverted = s1.decl_idx > s2.decl_idx
                 elif (
                     not is_output
                     and l1.sym.ty == "p1.ptr32"
@@ -956,7 +976,7 @@ def _greedy_bipartite_match(
                 ):
                     inverted = s1.decl_idx > s2.decl_idx
                 else:
-                    l_ord = (l1.first_use_pos, l1.sym.uid) < (l2.first_use_pos, l2.sym.uid)
+                    l_ord = (l1.first_use_pos, u1) < (l2.first_use_pos, u2)
                     s_ord = (s1.first_use_pos, s1.decl_idx) < (s2.first_use_pos, s2.decl_idx)
                     inverted = (l_ord != s_ord)
                 if inverted:

@@ -2119,7 +2119,7 @@ class Lir2LlvmLowerer:
                                 _an = _ar[1]
                                 if _an.op == "op_85" and "builtin:frag_w" in _an.tags:
                                     _has_no_fmf_mul_op = True
-                                elif _an.op == "op_166" and len(_an.args) >= 2:
+                                elif _an.op == "op_166" and len(_an.args) >= 2 and self.cfg.stage == "fragment":
                                     _s0 = self.nmap.get(_an.args[0])
                                     _s1 = self.nmap.get(_an.args[1])
                                     if (_s0 and _s0[1].op == "CONST" and (_s0[1].imm_text or "").startswith("-1 ")
@@ -2219,7 +2219,10 @@ class Lir2LlvmLowerer:
                     rhs_n = self.nmap.get(n.args[1])
                     rhs_const = (rhs_n is not None and rhs_n[1].op == "CONST")
                     _cse_itag = next((t[9:] for t in n.tags if t.startswith("cse_pred:")), None)
-                    if _cse_itag in _SPV_ICMP_PRED:
+                    if self.nmap[n.args[0]][1].op == "op_99" and rhs_const and parse_const_int(rhs_n[1].imm_text) == 0:
+                        pred = "ne"
+                        self._icmp_idx += 1
+                    elif _cse_itag in _SPV_ICMP_PRED:
                         pred = _SPV_ICMP_PRED[_cse_itag]
                         self._icmp_idx += 1
                     elif (n.ty == "b8" and rhs_const
@@ -2426,6 +2429,8 @@ class Lir2LlvmLowerer:
                                     mask = "<i32 0, i32 1, i32 2, i32 2>"
                             elif src_n.op == "op_183":
                                 mask = "<i32 0, i32 1, i32 0, i32 undef>"
+                            elif n.swizzle and len(n.swizzle) == 4:
+                                mask = "<" + ", ".join(f"i32 {x}" if x >= 0 else "i32 undef" for x in n.swizzle) + ">"
                             else:
                                 mask = "<i32 0, i32 1, i32 2, i32 undef>"
                         elif d_lanes == 2 and s_lanes == 2 and src_n.ty == "v2i16":
@@ -3070,6 +3075,11 @@ class Lir2LlvmLowerer:
                     self._decl("llvm.bifrost.cf.provably.uniform",
                                "declare i1 @llvm.bifrost.cf.provably.uniform() #2")
                     lines.append(f"  {r} = call i1 @llvm.bifrost.cf.provably.uniform()")
+                elif op == "op_35":  # ZEXT
+                    r = self._alloc()
+                    self.val_map[n.uid] = r
+                    src_ty = lir_ty_to_llvm(self.nmap[n.args[0]][1].ty)
+                    lines.append(f"  {r} = zext {src_ty} {self._get_val(n.args[0])} to {lty}")
                 elif op == "op_99":  # WMASK
                     r = self._alloc()
                     self.val_map[n.uid] = r

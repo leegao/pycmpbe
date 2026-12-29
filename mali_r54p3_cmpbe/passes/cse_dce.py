@@ -382,7 +382,9 @@ def _cse_function(fn: LIRFunction) -> bool:
             skey = ("LD_VAR", sym_identity[sym_node.uid], mode_node.imm_text)
             hoisted = hoisted_sym_loads.get(skey)
             if hoisted is None:
-                new_sym = LIRNode(uid=fn.alloc_uid(), op="SYMBOL", ty=sym_node.ty)
+                _orig_id = sym_identity[sym_node.uid]
+                _sym_tags = {t for t in sym_node.tags if not t.startswith("orig_sym_uid:")} | {f"orig_sym_uid:{_orig_id}"}
+                new_sym = LIRNode(uid=fn.alloc_uid(), op="SYMBOL", ty=sym_node.ty, tags=_sym_tags)
                 entry_bb.nodes.append(new_sym)
                 uid_to_bb[new_sym.uid] = entry_bb
                 uid_to_node[new_sym.uid] = new_sym
@@ -432,7 +434,9 @@ def _cse_function(fn: LIRFunction) -> bool:
             skey = ("op_214", sym_identity[sym_node.uid], None)
             hoisted = hoisted_sym_loads.get(skey)
             if hoisted is None:
-                new_sym = LIRNode(uid=fn.alloc_uid(), op="SYMBOL", ty=sym_node.ty)
+                _orig_id = sym_identity[sym_node.uid]
+                _sym_tags = {t for t in sym_node.tags if not t.startswith("orig_sym_uid:")} | {f"orig_sym_uid:{_orig_id}"}
+                new_sym = LIRNode(uid=fn.alloc_uid(), op="SYMBOL", ty=sym_node.ty, tags=_sym_tags)
                 entry_bb.nodes.append(new_sym)
                 uid_to_bb[new_sym.uid] = entry_bb
                 uid_to_node[new_sym.uid] = new_sym
