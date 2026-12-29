@@ -122,10 +122,7 @@ jobs:
               for idx, full_sha in enumerate(all_shas):
                   short_sha = full_sha[:7]
                   # all_shas is newest-first from HEAD (first-parent + merges), so compute exact count
-                  commit_number = subprocess.check_output(
-                      ["git", "rev-list", "--count", full_sha],
-                      text=True,
-                  ).strip()
+                  commit_number = f"{int(subprocess.check_output(['git', 'rev-list', '--count', full_sha], text=True).strip()):07d}"
                   report_file = f"{commit_number}_sweep_1000_shard_{shard}_{short_sha}.md"
                   exists = report_file in existing_files
                   if exists and not force:
@@ -163,10 +160,7 @@ jobs:
                       ["git", "rev-parse", "--short=7", full_sha],
                       text=True,
                   ).strip()
-                  commit_number = subprocess.check_output(
-                      ["git", "rev-list", "--count", full_sha],
-                      text=True,
-                  ).strip()
+                  commit_number = f"{int(subprocess.check_output(['git', 'rev-list', '--count', full_sha], text=True).strip()):07d}"
                   report_file = f"{commit_number}_sweep_1000_shard_{shard}_{short_sha}.md"
 
                   exists = report_file in existing_files

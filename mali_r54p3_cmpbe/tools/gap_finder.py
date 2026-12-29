@@ -646,9 +646,15 @@ def triage_corpus(
 def build_canonical_pass_order() -> dict[tuple[str, int], tuple[int, str]]:
     """Build canonical `(pass_name, occ) -> (order_idx, stage)` mapping from repo pipelines."""
     from mali_r54p3_cmpbe.config import CompilerConfig
-    from mali_r54p3_cmpbe.llvm_passes.pipeline import DEFAULT_NEWPM_PASS_ORDER
-    from mali_r54p3_cmpbe.mir_passes.pipeline import DEFAULT_VALHALL_MIR_PASS_ORDER
     from mali_r54p3_cmpbe.schedules import SPIRV_EARLY_TABLE, SPIRV_LATE_TABLE
+    try:
+        from mali_r54p3_cmpbe.llvm_passes.pipeline import DEFAULT_NEWPM_PASS_ORDER
+    except ImportError:
+        DEFAULT_NEWPM_PASS_ORDER = ()
+    try:
+        from mali_r54p3_cmpbe.mir_passes.pipeline import DEFAULT_VALHALL_MIR_PASS_ORDER
+    except ImportError:
+        DEFAULT_VALHALL_MIR_PASS_ORDER = ()
 
     order: dict[tuple[str, int], tuple[int, str]] = {}
     idx = 0
@@ -667,7 +673,33 @@ def build_canonical_pass_order() -> dict[tuple[str, int], tuple[int, str]]:
             order[(pname, occ)] = (idx, stage_name)
     idx += 1
     order[("DummyModulePass", 1)] = (idx, "LLVM-bridge")
-    for pname in DEFAULT_NEWPM_PASS_ORDER:
+    newpm_order = list(DEFAULT_NEWPM_PASS_ORDER)
+    # Ensure historical/variant NewPM pass names get canonical stage & ordering
+    # even when running against older commits whose DEFAULT_NEWPM_PASS_ORDER omits them.
+    _newpm_backfill = (
+        ("MaliInvariantContract", "before", ("MaliRemoveFastMathFlags", "MaliTexGatherOptimize")),
+        ("MaliOptimizeDiscard", "after", ("SeparateConstOffsetFromGEPPass", "MaliIC")),
+        ("MaliFindBestBlock", "before", ("DSEPass", "MaliUniformAllocation")),
+        ("MaliFindBestBlockFragment", "after", ("MaliFindBestBlock",)),
+        ("MaliIncreaseAlignment", "after", ("MaliLoadStoreVectorizer", "MaliUniformAllocation")),
+        ("MaliPerFragment", "after", ("JumpThreadingPass", "MaliIncreaseAlignment")),
+        ("ValhallPromotePrecision", "after", ("MaliPerFragment",)),
+        ("MaliAlphaInfo", "after", ("ValhallSIMDConv", "ValhallPromotePrecision")),
+        ("SinkingPass", "after", ("SLPVectorizerPass", "MaliAlphaInfo")),
+    )
+    for pname, rel, anchors in _newpm_backfill:
+        if pname in newpm_order:
+            continue
+        insert_at = None
+        for anchor in anchors:
+            if anchor in newpm_order:
+                insert_at = newpm_order.index(anchor) + (1 if rel == "after" else 0)
+                break
+        if insert_at is None:
+            newpm_order.append(pname)
+        else:
+            newpm_order.insert(insert_at, pname)
+    for pname in newpm_order:
         occ = occ_map.get(pname, 0) + 1
         occ_map[pname] = occ
         idx += 1
