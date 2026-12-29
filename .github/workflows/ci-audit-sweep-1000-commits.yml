@@ -1,0 +1,462 @@
+name: PyCMPBE Sweep-1000 Historical Commit Audit
+
+on:
+  workflow_dispatch:
+    inputs:
+      commits:
+        description: "Space- or comma-separated list of up to 20 commits (leave empty to auto-pick the latest 20 commits without a results file)"
+        required: false
+        default: ""
+        type: string
+      shard:
+        description: "Sweep-1000 shard index to run (0..9)"
+        required: false
+        default: "0"
+        type: string
+      results_branch:
+        description: "Branch to store resulting markdown reports (created if missing)"
+        required: false
+        default: "sweep-1000-history"
+        type: string
+      force:
+        description: "Force re-run and overwrite existing report files on results_branch"
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: write
+
+jobs:
+  prepare:
+    name: Resolve commits & skip existing reports
+    runs-on: ubuntu-24.04
+    outputs:
+      matrix: ${{ steps.plan.outputs.matrix }}
+      has_commits: ${{ steps.plan.outputs.has_commits }}
+      shard: ${{ steps.plan.outputs.shard }}
+      results_branch: ${{ steps.plan.outputs.results_branch }}
+      force: ${{ steps.plan.outputs.force }}
+    steps:
+      - name: Checkout repository (full history)
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Build commit matrix and check existing reports
+        id: plan
+        env:
+          INPUT_COMMITS: ${{ inputs.commits }}
+          INPUT_SHARD: ${{ inputs.shard }}
+          INPUT_RESULTS_BRANCH: ${{ inputs.results_branch }}
+          INPUT_FORCE: ${{ inputs.force }}
+        run: |
+          python3 - <<'PY'
+          import json
+          import os
+          import re
+          import subprocess
+          import sys
+
+          raw_commits = os.environ.get("INPUT_COMMITS", "")
+          raw_shard = os.environ.get("INPUT_SHARD", "0").strip()
+          results_branch = os.environ.get("INPUT_RESULTS_BRANCH", "sweep-1000-history").strip() or "sweep-1000-history"
+          force = os.environ.get("INPUT_FORCE", "false").strip().lower() in ("1", "true", "yes")
+
+          if not re.fullmatch(r"[0-9]", raw_shard):
+              print(f"::error::Invalid shard '{raw_shard}' (expected integer 0..9)")
+              sys.exit(1)
+          shard = int(raw_shard)
+
+          # Validate branch ref name
+          chk_branch = subprocess.run(
+              ["git", "check-ref-format", "--branch", results_branch],
+              capture_output=True,
+              text=True,
+          )
+          if chk_branch.returncode != 0:
+              print(f"::error::Invalid results_branch '{results_branch}': {chk_branch.stderr.strip()}")
+              sys.exit(1)
+
+          tokens = [t for t in re.split(r"[\s,]+", raw_commits.strip()) if t]
+          # Deduplicate while preserving input order
+          refs = list(dict.fromkeys(tokens))
+          auto_pick = len(refs) == 0
+          if len(refs) > 20:
+              print(f"::error::Too many commits ({len(refs)}); maximum is 20 per run.")
+              sys.exit(1)
+
+          # Check which report files already exist on results_branch
+          existing_files = set()
+          ls_remote = subprocess.run(
+              ["git", "ls-remote", "--exit-code", "--heads", "origin", results_branch],
+              capture_output=True,
+              text=True,
+          )
+          if ls_remote.returncode == 0:
+              subprocess.run(
+                  ["git", "fetch", "--depth=1", "origin", results_branch],
+                  check=True,
+              )
+              ls_tree = subprocess.run(
+                  ["git", "ls-tree", "--name-only", "FETCH_HEAD"],
+                  capture_output=True,
+                  text=True,
+                  check=True,
+              )
+              existing_files = {line.strip() for line in ls_tree.stdout.splitlines() if line.strip()}
+              print(f"Found {len(existing_files)} existing file(s) on branch '{results_branch}'.")
+          else:
+              print(f"Branch '{results_branch}' does not exist yet; it will be created on publish.")
+
+          matrix_entries = []
+          skipped_entries = []
+          seen_shas = set()
+
+          if auto_pick:
+              all_shas = subprocess.check_output(
+                  ["git", "rev-list", "HEAD"],
+                  text=True,
+              ).splitlines()
+              total_commits = len(all_shas)
+              for idx, full_sha in enumerate(all_shas):
+                  short_sha = full_sha[:7]
+                  # all_shas is newest-first from HEAD (first-parent + merges), so compute exact count
+                  commit_number = subprocess.check_output(
+                      ["git", "rev-list", "--count", full_sha],
+                      text=True,
+                  ).strip()
+                  report_file = f"{commit_number}_sweep_1000_shard_{shard}_{short_sha}.md"
+                  exists = report_file in existing_files
+                  if exists and not force:
+                      continue
+                  matrix_entries.append({
+                      "ref": short_sha,
+                      "full_sha": full_sha,
+                      "commit": short_sha,
+                      "commit_number": commit_number,
+                      "report_file": report_file,
+                      "overwrites": exists,
+                  })
+                  if len(matrix_entries) >= 20:
+                      break
+              print(
+                  f"Auto-picked {len(matrix_entries)} commit(s) from {total_commits} total "
+                  f"on HEAD (force={force})."
+              )
+          else:
+              for ref in refs:
+                  rev = subprocess.run(
+                      ["git", "rev-parse", "--verify", f"{ref}^{{commit}}"],
+                      capture_output=True,
+                      text=True,
+                  )
+                  if rev.returncode != 0:
+                      print(f"::error::Could not resolve commit ref '{ref}': {rev.stderr.strip()}")
+                      sys.exit(1)
+                  full_sha = rev.stdout.strip()
+                  if full_sha in seen_shas:
+                      continue
+                  seen_shas.add(full_sha)
+
+                  short_sha = subprocess.check_output(
+                      ["git", "rev-parse", "--short=7", full_sha],
+                      text=True,
+                  ).strip()
+                  commit_number = subprocess.check_output(
+                      ["git", "rev-list", "--count", full_sha],
+                      text=True,
+                  ).strip()
+                  report_file = f"{commit_number}_sweep_1000_shard_{shard}_{short_sha}.md"
+
+                  exists = report_file in existing_files
+                  if exists and not force:
+                      print(f"SKIP {ref} -> {report_file} (already exists on {results_branch})")
+                      skipped_entries.append((ref, short_sha, commit_number, report_file))
+                      continue
+
+                  matrix_entries.append({
+                      "ref": ref,
+                      "full_sha": full_sha,
+                      "commit": short_sha,
+                      "commit_number": commit_number,
+                      "report_file": report_file,
+                      "overwrites": exists,
+                  })
+
+          gh_out = os.environ["GITHUB_OUTPUT"]
+          with open(gh_out, "a", encoding="utf-8") as f:
+              f.write(f"matrix={json.dumps(matrix_entries)}\n")
+              f.write(f"has_commits={'true' if matrix_entries else 'false'}\n")
+              f.write(f"shard={shard}\n")
+              f.write(f"results_branch={results_branch}\n")
+              f.write(f"force={'true' if force else 'false'}\n")
+
+          summary = os.environ.get("GITHUB_STEP_SUMMARY")
+          if summary:
+              mode = "auto-pick (latest missing)" if auto_pick else "explicit"
+              lines = [
+                  "## Sweep-1000 Historical Commit Plan",
+                  "",
+                  f"**Mode:** `{mode}` | **Shard:** `{shard}` | **Force:** `{force}` | "
+                  f"**Results Branch:** `{results_branch}` | "
+                  f"**Scheduled:** {len(matrix_entries)} | **Skipped (existing):** {len(skipped_entries)}",
+                  "",
+                  "| Status | Ref | # | Commit | Report File |",
+                  "| :--- | :--- | ---: | :--- | :--- |",
+              ]
+              for e in matrix_entries:
+                  status = "OVERWRITE" if e.get("overwrites") else "RUN"
+                  lines.append(f"| {status} | `{e['ref']}` | {e['commit_number']} | `{e['commit']}` | `{e['report_file']}` |")
+              for ref, short_sha, commit_number, report_file in skipped_entries:
+                  lines.append(f"| SKIP | `{ref}` | {commit_number} | `{short_sha}` | `{report_file}` |")
+              with open(summary, "a", encoding="utf-8") as f:
+                  f.write("\n".join(lines) + "\n")
+          PY
+
+  audit:
+    name: "#${{ matrix.commit_number }} ${{ matrix.commit }} (shard ${{ needs.prepare.outputs.shard }})"
+    needs: prepare
+    if: needs.prepare.outputs.has_commits == 'true'
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        include: ${{ fromJson(needs.prepare.outputs.matrix) }}
+    steps:
+      - name: Checkout HEAD repository (full history)
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Bail out early if report already exists on results branch
+        id: exists
+        env:
+          RESULTS_BRANCH: ${{ needs.prepare.outputs.results_branch }}
+          REPORT_FILE: ${{ matrix.report_file }}
+          FORCE: ${{ needs.prepare.outputs.force }}
+        run: |
+          if [ "${FORCE}" = "true" ]; then
+            echo "Force mode enabled; running even if ${REPORT_FILE} already exists."
+            echo "skip=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          if git ls-remote --exit-code --heads origin "${RESULTS_BRANCH}" >/dev/null 2>&1; then
+            git fetch --depth=1 origin "${RESULTS_BRANCH}"
+            if git cat-file -e "FETCH_HEAD:${REPORT_FILE}" 2>/dev/null; then
+              echo "Report ${REPORT_FILE} already exists on ${RESULTS_BRANCH}; bailing out early."
+              echo "skip=true" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+          fi
+          echo "skip=false" >> "$GITHUB_OUTPUT"
+
+      - name: Overlay target commit CMakeLists.txt and mali_r54p3_cmpbe (keep HEAD tools)
+        id: overlay
+        if: steps.exists.outputs.skip != 'true'
+        env:
+          TARGET_SHA: ${{ matrix.full_sha }}
+        run: |
+          set -euo pipefail
+          # Keep HEAD's mali_r54p3_cmpbe/tools (including gap_finder.py)
+          rm -rf _head_tools
+          cp -a mali_r54p3_cmpbe/tools _head_tools
+
+          # Extract only mali_r54p3_cmpbe from the target commit
+          rm -rf mali_r54p3_cmpbe
+          if git cat-file -e "${TARGET_SHA}:mali_r54p3_cmpbe" 2>/dev/null; then
+            git archive "${TARGET_SHA}" -- mali_r54p3_cmpbe | tar -xf -
+          else
+            echo "::error::Commit ${TARGET_SHA} does not contain mali_r54p3_cmpbe/"
+            exit 1
+          fi
+
+          # Restore HEAD's tools directory (minus target commit's tools)
+          rm -rf mali_r54p3_cmpbe/tools
+          mv _head_tools mali_r54p3_cmpbe/tools
+
+          # Extract target commit's CMakeLists.txt if present; otherwise skip cmake
+          if git cat-file -e "${TARGET_SHA}:CMakeLists.txt" 2>/dev/null; then
+            git show "${TARGET_SHA}:CMakeLists.txt" > CMakeLists.txt
+            echo "has_cmake=true" >> "$GITHUB_OUTPUT"
+            echo "Found CMakeLists.txt at ${TARGET_SHA}; will build libpyllvm15.so."
+          else
+            rm -f CMakeLists.txt
+            echo "has_cmake=false" >> "$GITHUB_OUTPUT"
+            echo "No CMakeLists.txt at ${TARGET_SHA}; skipping CMake build."
+          fi
+
+      - name: Set up Python
+        if: steps.exists.outputs.skip != 'true'
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Download and extract prebuilt oracle
+        if: steps.exists.outputs.skip != 'true'
+        run: |
+          mkdir -p predownloaded oracle_cache shaders
+          curl -fsSL -o predownloaded/pycmpbe-prebuilts-r54p3-bookworm.tar.xz \
+            "https://github.com/leegao/mali_ddk_compilers-x86-64/releases/download/release-v0.68-pycmpbe-prebuilts/pycmpbe-prebuilts-r54p3-bookworm.tar.xz"
+          tar -xf predownloaded/pycmpbe-prebuilts-r54p3-bookworm.tar.xz -C .
+          chmod +x third_party/prebuilts/r54p3/ddk_google_r54p3_compiler \
+                   third_party/prebuilts/r54p3/ddk_google_r54p3_compiler_tracing
+
+      - name: Download and extract sweep-1000 shaders
+        if: steps.exists.outputs.skip != 'true'
+        run: |
+          curl -fsSL -o predownloaded/shaders-sweep-1000.tar.xz \
+            "https://github.com/leegao/pycmpbe/releases/download/ddk-r54p3-compiler-x86-64/shaders-sweep-1000.tar.xz"
+          tar -xf predownloaded/shaders-sweep-1000.tar.xz -C shaders
+          COUNT=$(find shaders/sweep-1000 -maxdepth 1 -name '*.spv' | wc -l)
+          echo "Extracted ${COUNT} shaders into shaders/sweep-1000"
+
+      - name: Restore oracle cache
+        if: steps.exists.outputs.skip != 'true'
+        uses: actions/cache@v4
+        with:
+          path: oracle_cache
+          key: pycmpbe-oracle-cache-sweep1000-s${{ needs.prepare.outputs.shard }}-${{ hashFiles('third_party/prebuilts/ddk/libGLES_mali.so', 'shaders/sweep-1000/*.spv') }}
+          restore-keys: |
+            pycmpbe-oracle-cache-sweep1000-s${{ needs.prepare.outputs.shard }}-
+
+      - name: Install test dependencies
+        if: steps.exists.outputs.skip != 'true'
+        run: pip install pyelftools capstone
+
+      - name: Install LLVM 15 and CMake
+        if: steps.exists.outputs.skip != 'true' && steps.overlay.outputs.has_cmake == 'true'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends llvm-15 llvm-15-dev cmake build-essential
+
+      - name: Build libpyllvm15.so
+        if: steps.exists.outputs.skip != 'true' && steps.overlay.outputs.has_cmake == 'true'
+        run: |
+          cmake -B build -DLLVM15_DIR=/usr/lib/llvm-15
+          cmake --build build -j"$(nproc)"
+          ls -la build/libpyllvm15.so
+
+      - name: Run sweep-1000 gap_finder shard
+        if: steps.exists.outputs.skip != 'true'
+        env:
+          SHARD: ${{ needs.prepare.outputs.shard }}
+          COMMIT_NUMBER: ${{ matrix.commit_number }}
+          COMMIT: ${{ matrix.commit }}
+          FULL_SHA: ${{ matrix.full_sha }}
+          REPORT_FILE: ${{ matrix.report_file }}
+          HAS_CMAKE: ${{ steps.overlay.outputs.has_cmake }}
+        run: |
+          set +e
+          OFFSET=$(( SHARD * 100 ))
+          JSON_OUT="${COMMIT_NUMBER}_sweep_1000_shard_${SHARD}_${COMMIT}.json"
+          LOG="${COMMIT_NUMBER}_sweep_1000_shard_${SHARD}_${COMMIT}.log"
+          { time python3 -m mali_r54p3_cmpbe.tools.gap_finder \
+              --corpus sweep-1000 \
+              --offset "$OFFSET" \
+              --limit 100 \
+              --stop-at all \
+              --cache-dir oracle_cache \
+              --json-out "$JSON_OUT" \
+              --out "$REPORT_FILE" ; } 2> "$LOG"
+          RC=$?
+          if [ ! -f "$REPORT_FILE" ]; then
+            {
+              echo "# Sweep-1000 Shard ${SHARD} — Commit #${COMMIT_NUMBER} (\`${COMMIT}\`)"
+              echo ""
+              echo "**Full SHA:** \`${FULL_SHA}\` | **CMake:** \`${HAS_CMAKE}\` | **Exit Code:** \`${RC}\`"
+              echo ""
+              echo "No markdown report was produced by \`gap_finder.py\`. Log output:"
+              echo ""
+              echo '```text'
+              cat "$LOG"
+              echo '```'
+            } > "$REPORT_FILE"
+          fi
+          {
+            echo "## Sweep-1000 Shard ${SHARD} — Commit #${COMMIT_NUMBER} (\`${COMMIT}\`, cmake=${HAS_CMAKE}, exit=${RC})"
+            echo '```text'
+            cat "$LOG"
+            echo '```'
+            cat "$REPORT_FILE"
+          } >> "$GITHUB_STEP_SUMMARY"
+          exit 0
+
+      - name: Upload commit report artifact
+        if: always() && steps.exists.outputs.skip != 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: sweep-1000-commit-${{ matrix.commit_number }}-${{ matrix.commit }}-s${{ needs.prepare.outputs.shard }}
+          path: |
+            ${{ matrix.report_file }}
+            ${{ matrix.commit_number }}_sweep_1000_shard_${{ needs.prepare.outputs.shard }}_${{ matrix.commit }}.json
+            ${{ matrix.commit_number }}_sweep_1000_shard_${{ needs.prepare.outputs.shard }}_${{ matrix.commit }}.log
+          if-no-files-found: ignore
+
+  publish:
+    name: Publish reports to ${{ needs.prepare.outputs.results_branch }}
+    needs: [prepare, audit]
+    if: always() && needs.prepare.outputs.has_commits == 'true'
+    concurrency:
+      group: sweep-1000-results-${{ needs.prepare.outputs.results_branch }}
+      cancel-in-progress: false
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - name: Download commit report artifacts
+        uses: actions/download-artifact@v4
+        with:
+          pattern: sweep-1000-commit-*
+          merge-multiple: true
+          path: reports_in
+
+      - name: Commit and push reports to results branch
+        env:
+          RESULTS_BRANCH: ${{ needs.prepare.outputs.results_branch }}
+          SHARD: ${{ needs.prepare.outputs.shard }}
+          FORCE: ${{ needs.prepare.outputs.force }}
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          if [ ! -d reports_in ]; then
+            echo "No reports directory downloaded; nothing to publish."
+            exit 0
+          fi
+
+          mkdir -p work_branch
+          cd work_branch
+          git init
+          git remote add origin "https://x-access-token:${GH_TOKEN}@github.com/${REPO}.git"
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+          if git ls-remote --exit-code --heads origin "${RESULTS_BRANCH}" >/dev/null 2>&1; then
+            git fetch --depth=1 origin "${RESULTS_BRANCH}"
+            git checkout -b "${RESULTS_BRANCH}" FETCH_HEAD
+          else
+            git checkout --orphan "${RESULTS_BRANCH}"
+          fi
+
+          ADDED=0
+          for f in ../reports_in/*_sweep_1000_shard_${SHARD}_*.md; do
+            [ -f "$f" ] || continue
+            base="$(basename "$f")"
+            if [ -f "$base" ] && [ "${FORCE}" != "true" ]; then
+              echo "Skipping existing ${base}"
+              continue
+            fi
+            cp "$f" "$base"
+            git add "$base"
+            ADDED=$((ADDED + 1))
+          done
+
+          if [ "$ADDED" -eq 0 ] || git diff --cached --quiet; then
+            echo "No new or updated reports to commit to ${RESULTS_BRANCH}."
+            exit 0
+          fi
+
+          git commit -m "Update ${ADDED} sweep-1000 shard ${SHARD} report(s)"
+          git push origin "HEAD:refs/heads/${RESULTS_BRANCH}"
+          echo "Pushed ${ADDED} report(s) to branch ${RESULTS_BRANCH}."
