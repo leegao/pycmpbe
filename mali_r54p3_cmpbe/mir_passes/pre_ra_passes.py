@@ -3973,6 +3973,10 @@ def run_valhall_propagate_input_modifiers(mir_text: str) -> tuple[str, bool]:
                         mi.opcode = "IADD_XHX_u32"
                         mi.uses[0] = u16_defs[mi.uses[0].vreg].clone()
                         changed = True
+                    elif mi.uses[2].kind == "vreg" and mi.uses[2].vreg in u16_defs:
+                        mi.opcode = "IADD_XXH_u32"
+                        mi.uses[2] = u16_defs[mi.uses[2].vreg].clone()
+                        changed = True
         if changed:
             # Erase only the folded U16_TO_U32_XH defs (full DMIE runs later in MaliPreRegAlloc)
             post_uses = _vreg_use_counts(mf)
@@ -4033,9 +4037,10 @@ def run_valhall_propagate_input_modifiers(mir_text: str) -> tuple[str, bool]:
 
     # Fold FNEG_f32 %x into FP ALU/compare users (mod_id 231 = neg), then FABS_f32 (mod_id 7 = abs)
     _FP_MOD_CONSUMERS = frozenset({
-        "FADD_f32", "FMUL_f32", "FMA_f32", "FMAX_f32", "FMIN_f32",
+        "FADD_f32", "FMUL_f32", "FMUL_RSCALE_f32", "FMA_f32", "FMAX_f32", "FMIN_f32",
         "FCMP_f32", "FCMP_AND_f32", "FCMP_OR_f32",
         "FMUL_RSCALE_f32", "FADD_IMM_f32",
+        "FRCP_f32", "DISCARD_f32",
     })
     fneg_defs: dict[int, MachineOperand] = {}
     for bb in mf.blocks:
@@ -4054,7 +4059,7 @@ def run_valhall_propagate_input_modifiers(mir_text: str) -> tuple[str, bool]:
             for mi in bb.instrs:
                 if mi.opcode not in _FP_MOD_CONSUMERS:
                     continue
-                max_pair = 6 if mi.opcode == "FMA_f32" else (2 if mi.opcode == "FADD_IMM_f32" else 4)
+                max_pair = 6 if mi.opcode == "FMA_f32" else (2 if mi.opcode in ("FADD_IMM_f32", "FRCP_f32") else 4)
                 for ui in range(0, min(max_pair, len(mi.uses) - 1), 2):
                     u = mi.uses[ui]
                     mod = mi.uses[ui + 1]
@@ -4081,7 +4086,7 @@ def run_valhall_propagate_input_modifiers(mir_text: str) -> tuple[str, bool]:
                 ]
 
     # Fold FABS_f32 %src, 0, 0 into float ALU/compare/log/frexp input modifiers (mod_id 7 = abs)
-    _FABS_CONSUMERS = _FP_MOD_CONSUMERS | frozenset({"FLOGD_f32", "FADD_LSCALE_f32", "FRCP_f32"})
+    _FABS_CONSUMERS = _FP_MOD_CONSUMERS | frozenset({"FLOGD_f32", "FADD_LSCALE_f32", "FRCP_f32", "FRSQ_f32"})
     _FABS_SIGN_INVARIANT = frozenset({"FREXPE_f32"})
     fabs_defs: dict[int, MachineOperand] = {}
     for bb in mf.blocks:
@@ -4112,7 +4117,7 @@ def run_valhall_propagate_input_modifiers(mir_text: str) -> tuple[str, bool]:
                         if idx == 0 and len(mi.uses) >= 2:
                             foldable_uses[u.vreg] = foldable_uses.get(u.vreg, 0) + 1
                     elif mi.opcode in _FABS_CONSUMERS:
-                        max_pair = 6 if mi.opcode == "FMA_f32" else (2 if mi.opcode in ("FLOGD_f32", "FADD_IMM_f32", "FRCP_f32") else 4)
+                        max_pair = 6 if mi.opcode == "FMA_f32" else (2 if mi.opcode in ("FLOGD_f32", "FADD_IMM_f32", "FRCP_f32", "FRSQ_f32") else 4)
                         if idx < min(max_pair, len(mi.uses) - 1) and idx % 2 == 0 and mi.uses[idx + 1].kind in ("imm", "raw"):
                             try:
                                 _unpack_mod_wrapper(mi.uses[idx + 1].text)
@@ -4133,7 +4138,7 @@ def run_valhall_propagate_input_modifiers(mir_text: str) -> tuple[str, bool]:
                         continue
                     if mi.opcode not in _FABS_CONSUMERS:
                         continue
-                    max_pair = 6 if mi.opcode == "FMA_f32" else (2 if mi.opcode in ("FLOGD_f32", "FADD_IMM_f32", "FRCP_f32") else 4)
+                    max_pair = 6 if mi.opcode == "FMA_f32" else (2 if mi.opcode in ("FLOGD_f32", "FADD_IMM_f32", "FRCP_f32", "FRSQ_f32") else 4)
                     for idx in range(0, min(max_pair, len(mi.uses) - 1), 2):
                         u = mi.uses[idx]
                         mod = mi.uses[idx + 1]
@@ -4492,7 +4497,7 @@ _SMALL_CONST_FOLDABLE_OPS = frozenset({
     "IADD_u32", "IADD_s32", "ISUB_u32", "ISUB_s32", "IMUL_u32", "IMUL_s32", "IMUL_XHX_u32",
     "AND_i32", "OR_i32", "XOR_i32", "AND_i64",
     "LSHIFT_AND_i32", "LSHIFT_OR_i32", "RSHIFT_AND_i32", "RSHIFT_OR_i32",
-    "FADD_f32", "FMUL_f32", "FMA_f32", "FMAX_f32", "FMIN_f32",
+    "FADD_f32", "FMUL_f32", "FMUL_RSCALE_f32", "FMA_f32", "FMAX_f32", "FMIN_f32",
     "FADD_LSCALE_f32", "LSHIFT_i32", "LSHIFT_XHX_i32", "RSHIFT_i32", "ARSHIFT_i32",
     "FCMP_f32", "FCMP_AND_f32", "FCMP_OR_f32",
     "ICMP_s32", "ICMP_u32", "ICMP_AND_s32", "ICMP_AND_u32", "ICMP_OR_s32", "ICMP_OR_u32", "ICMP_OR_HHHH_v2u16", "ICMP_AND_HHHH_v2u16",
@@ -4885,6 +4890,14 @@ def run_valhall_small_constant_propagation(mir_text: str, *, bundled: bool = Tru
                 hi = const32[mi.uses[2].vreg] & 0xFFFFFFFF
                 const64[mi.defs[0].vreg] = lo | (hi << 32)
 
+    unfoldable_uses: set[int] = set()
+    for bb in mf.blocks:
+        for mi in bb.instrs:
+            if mi.opcode in ("STORE_i32", "STORE_i64", "STORE_i128", "STORE_i16", "STORE_i8", "ST_CVT_CO_i32", "ST_CVT_CO_i16", "ST_CVT_CO_f32", "REG_SEQUENCE", "PHI"):
+                for u in mi.uses:
+                    if u.kind == "vreg" and u.vreg in const32:
+                        unfoldable_uses.add(u.vreg)
+
     for bb in mf.blocks:
         for mi in bb.instrs:
             if mi.opcode not in _SMALL_CONST_FOLDABLE_OPS:
@@ -4947,7 +4960,7 @@ def run_valhall_small_constant_propagation(mir_text: str, *, bundled: bool = Tru
                                 fold_val = neg_val
                                 op_mods.remove(231)
                                 cleared_neg = True
-                        if fold_val in _VALHALL_SMALL_CONST_32:
+                        if fold_val in _VALHALL_SMALL_CONST_32 or (cval == 0xC0490FDB and not cleared_neg):
                             mi.uses[idx] = MachineOperand(kind="imm", imm=fold_val, text=str(fold_val))
                             if cleared_neg:
                                 m_imm, m_txt = _pack_mod_wrapper(op_mods)
@@ -4990,7 +5003,7 @@ def run_valhall_small_constant_propagation(mir_text: str, *, bundled: bool = Tru
                             or (mi.uses[2].kind == "vreg" and mi.uses[2].vreg == v)
                         ):
                             continue
-                        if cval in _csel_consts and (cval == 0 or used_fau_const is None or used_fau_const == cval):
+                        if cval in _csel_consts and (cval == 0 or used_fau_const is None or used_fau_const == cval) and not (mi.opcode in ("CSEL_u32", "CSEL_s32") and 1 <= cval <= 32 and v in unfoldable_uses):
                             mi.uses[idx] = MachineOperand(kind="imm", imm=cval, text=str(cval))
                             replaced_vregs_in_csel[v] = replaced_vregs_in_csel.get(v, 0) + 1
                             if cval != 0:
@@ -5013,7 +5026,7 @@ def run_valhall_small_constant_propagation(mir_text: str, *, bundled: bool = Tru
                         changed = True
                 if mi.uses[2].kind == "vreg" and mi.uses[2].vreg in const32:
                     cval = const32[mi.uses[2].vreg]
-                    if cval in _VALHALL_SMALL_CONST_32:
+                    if cval in _VALHALL_SMALL_CONST_32 or (mi.opcode in ("FMAX_f32", "FMIN_f32", "FADD_f32", "FMUL_f32", "FMA_f32") and cval in (0xC0490FDB, 0xC2480000)):
                         if mi.opcode in ("XOR_i32", "AND_i32", "OR_i32") and mi.uses[0].kind == "vreg":
                             if cval == 0xC0000000:
                                 continue

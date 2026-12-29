@@ -4414,6 +4414,10 @@ class ValhallDAGToDAGISel:
                     splat = h16 | (h16 << 16)
                     if splat >= 0x80000000:
                         splat -= 0x100000000
+                    ckey = ("f16_splat", splat)
+                    if ckey in self.imm32_vreg:
+                        v = self.imm32_vreg[ckey]
+                        return v, self.mf.vreg_classes.get(v, "gp16loregs")
                     v = self.mf.new_vreg("gp16loregs")
                     self._emit(
                         mbb,
@@ -4421,6 +4425,7 @@ class ValhallDAGToDAGISel:
                         [_vreg_op(v, "gp16loregs", is_def=True)],
                         [_imm_op(splat), _imm_op(0), _imm_op(0)],
                     )
+                    self.imm32_vreg[ckey] = v
                     return v, "gp16loregs"
 
                 tv, t_rc = _lower_half_sel_op(msel_h.group(2))
