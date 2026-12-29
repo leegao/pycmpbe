@@ -2222,6 +2222,22 @@ class ValhallDAGToDAGISel:
                 self._emit(mbb, "PSEUDO_FRECIP_FAST_f32", [_vreg_op(v_out, "gpregs", is_def=True)], [_vreg_op(sv, "gpregs"), _imm_op(0), _imm_op(0)], flags=_mir_flags(inst.flags))
                 return v_out
 
+            if intr in ("llvm.bifrost.delta.x.coarse.f32", "llvm.bifrost.delta.y.coarse.f32"):
+                _, a0 = _strip_type_prefix(inst.args_str)
+                sv = self._lower_val(mbb, a0)
+                hi_lane = 1 if intr.endswith(".x.coarse.f32") else 2
+                v_hi_lane = self._emit_mov_imm32(mbb, hi_lane)
+                v_hi = self.mf.new_vreg("gpregs")
+                self._emit(mbb, "CLPER_NO_SE", [_vreg_op(v_hi, "gpregs", is_def=True)], [_vreg_op(sv, "gpregs"), _imm_op(0), _vreg_op(v_hi_lane, "gpregs"), _imm_op(0), _imm_op(330753)])
+                v_lo_lane = self._emit_mov_imm32(mbb, 0)
+                v_lo = self.mf.new_vreg("gpregs")
+                self._emit(mbb, "CLPER_NO_SE", [_vreg_op(v_lo, "gpregs", is_def=True)], [_vreg_op(sv, "gpregs"), _imm_op(0), _vreg_op(v_lo_lane, "gpregs"), _imm_op(0), _imm_op(330753)])
+                v_neg = self.mf.new_vreg("gpregs")
+                self._emit(mbb, "FNEG_f32", [_vreg_op(v_neg, "gpregs", is_def=True)], [_vreg_op(v_lo, "gpregs"), _imm_op(0), _imm_op(0)])
+                v_out = self.mf.new_vreg("gpregs")
+                self._emit(mbb, "FADD_f32", [_vreg_op(v_out, "gpregs", is_def=True)], [_vreg_op(v_hi, "gpregs"), _imm_op(0), _vreg_op(v_neg, "gpregs"), _imm_op(0), _imm_op(0)])
+                return v_out
+
             _UNARY_FP_INTRS = {
                 "llvm.bifrost.rsqrt.fast.f32": ("PSEUDO_FRSQRT_FAST_f32", 0),
                 "llvm.bifrost.sqrt.fast.f32": ("PSEUDO_FSQRT_FAST_f32", 0),
@@ -2833,6 +2849,14 @@ class ValhallDAGToDAGISel:
             if m:
                 # Valhall ICMP/FCMP already produces 0xFFFFFFFF/-1 for true, 0 for false
                 return self._lower_val(mbb, m.group(1))
+            m16 = re.match(r"^sext\s+i1\s+(%\d+)\s+to\s+i16$", inst.raw_rhs)
+            if m16:
+                # Valhall i1 in gpregs is already 0xFFFFFFFF/0; take low 16 bits (.halfreg_0)
+                src_ll = m16.group(1)
+                sv = self._lower_val(mbb, src_ll)
+                if self.mf.vreg_classes.get(sv) in ("gp16regs", "gp16loregs", "gp16hiregs"):
+                    return sv
+                return self._emit_halfreg0_copy(mbb, src_ll)
 
         if op == "trunc":
             m_tr = re.match(r"^trunc\s+i32\s+(%\d+)\s+to\s+i16$", inst.raw_rhs)
@@ -3458,7 +3482,19 @@ class ValhallDAGToDAGISel:
                     fc_pair = (c1_i, c2_ll)
                 elif c2_fc:
                     fc_pair = (c2_i, c1_ll)
-                if fc_pair is not None:
+                def _will_produce_gp16(ll_n: str) -> bool:
+                    if ll_n in self.val_vreg:
+                        return self.mf.vreg_classes.get(self.val_vreg[ll_n]) in ("gp16regs", "gp16loregs")
+                    if _is_xbb_gp16(ll_n):
+                        return True
+                    ni = self.fn.inst_by_lhs.get(ll_n)
+                    if ni and ni.opcode == "and" and self.val_bb.get(ll_n, self.cur_bb_idx) == self.cur_bb_idx:
+                        m_sub = re.match(r"^and\s+i1\s+(%\d+),\s+(%\d+)$", ni.raw_rhs)
+                        if m_sub and (_is_xbb_gp16(m_sub.group(1)) != _is_xbb_gp16(m_sub.group(2))):
+                            return True
+                    return False
+
+                if fc_pair is not None and not _will_produce_gp16(fc_pair[1]):
                     fc_i, other_ll = fc_pair
                     mf1 = re.match(r"^fcmp\s+(?:(?:" + "|".join(_LL_FLAGS) + r")\s+)*(\w+)\s+float\s+([^,]+),\s+(.+)$", fc_i.raw_rhs)
                     if mf1:
@@ -3491,7 +3527,7 @@ class ValhallDAGToDAGISel:
                     ic_pair = (c1_i, c2_ll)
                 elif c2_i and c2_i.opcode == "icmp" and c2_ll not in self.val_vreg and self.use_counts.get(c2_ll, 0) == 1:
                     ic_pair = (c2_i, c1_ll)
-                if ic_pair is not None:
+                if ic_pair is not None and not _will_produce_gp16(ic_pair[1]):
                     ic_i, other_ll = ic_pair
                     mi1 = re.match(r"^icmp\s+(\w+)\s+i32\s+([^,]+),\s+(.+)$", ic_i.raw_rhs)
                     if mi1:
@@ -4194,6 +4230,24 @@ class ValhallDAGToDAGISel:
                 bop, a_s, b_s = m_b1.group(1), m_b1.group(2).strip(), m_b1.group(3).strip()
                 av = self._lower_val(mbb, a_s)
                 bv = self._lower_val(mbb, b_s)
+                def _widen16_to_32(v: int) -> int:
+                    rc = self.mf.vreg_classes.get(v, "gpregs")
+                    if rc in ("gp16regs", "gp16loregs"):
+                        w = self.mf.new_vreg("gpregs")
+                        imp1 = self.mf.new_vreg("gp16regs")
+                        imp2 = self.mf.new_vreg("gp16regs")
+                        self._emit(mbb, "IMPLICIT_DEF", [_vreg_op(imp1, "gp16regs", is_def=True)], [])
+                        self._emit(mbb, "IMPLICIT_DEF", [_vreg_op(imp2, "gp16regs", is_def=True)], [])
+                        self._emit(
+                            mbb,
+                            "REG_SEQUENCE",
+                            [_vreg_op(w, "gpregs", is_def=True)],
+                            [_vreg_op(v, rc), _subreg_op("halfreg_0"), _vreg_op(imp1, "gp16regs"), _subreg_op("halfreg_1")],
+                        )
+                        return w
+                    return v
+                av = _widen16_to_32(av)
+                bv = _widen16_to_32(bv)
                 mop_b = {"or": "OR_i32", "and": "AND_i32", "xor": "XOR_i32"}[bop]
                 v_out = self.mf.new_vreg("gpregs")
                 self._emit(

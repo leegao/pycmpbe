@@ -74,14 +74,13 @@ _TYPES_32BIT = {"i32", "float", "<4 x i8>", "<2 x i16>", "<2 x half>"}
 
 def _replace_ssa(lines: list[str], old_reg: str, new_val: str) -> list[str]:
     pat = re.compile(rf"(?<![a-zA-Z0-9_.]){re.escape(old_reg)}(?![a-zA-Z0-9_.])")
-    out: list[str] = []
-    for l in lines:
+    for idx, l in enumerate(lines):
         if "=" in l:
             lhs, rhs = l.split("=", 1)
-            out.append(f"{lhs}={pat.sub(new_val, rhs)}")
+            lines[idx] = f"{lhs}={pat.sub(new_val, rhs)}"
         else:
-            out.append(pat.sub(new_val, l))
-    return out
+            lines[idx] = pat.sub(new_val, l)
+    return lines
 
 
 def _count_uses(lines: list[str]) -> dict[str, int]:
@@ -263,8 +262,8 @@ def _simplify_bool_identities(work: list[str]) -> tuple[list[str], bool]:
     for _ in range(8):
         step = False
         xor_not: dict[str, str] = {}
-        for idx, ln in enumerate(cur):
-            s = ln.strip()
+        for idx in range(len(cur)):
+            s = cur[idx].strip()
             if not s:
                 continue
             mx = re.match(r"^(%[a-zA-Z0-9_.]+)\s*=\s*xor\s+i1\s+([^,]+),\s*(.+)$", s)

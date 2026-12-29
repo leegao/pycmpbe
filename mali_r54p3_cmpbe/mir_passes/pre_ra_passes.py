@@ -3982,6 +3982,55 @@ def run_valhall_propagate_input_modifiers(mir_text: str) -> tuple[str, bool]:
                     if not (mi.opcode == "U16_TO_U32_XH" and mi.defs and mi.defs[0].vreg in u16_defs and post_uses.get(mi.defs[0].vreg, 0) == 0)
                 ]
 
+    # Fold REG_SEQUENCE(%lo:gp16loregs/gp16regs, halfreg_0, IMPLICIT_DEF, halfreg_1) into AND_i32 -> AND_XHX_i32
+    imp_def_vregs: set[int] = set()
+    for bb in mf.blocks:
+        for mi in bb.instrs:
+            if mi.opcode == "IMPLICIT_DEF" and len(mi.defs) == 1 and mi.defs[0].vreg is not None:
+                imp_def_vregs.add(mi.defs[0].vreg)
+    regseq_lo_defs: dict[int, MachineOperand] = {}
+    for bb in mf.blocks:
+        for mi in bb.instrs:
+            if (
+                mi.opcode == "REG_SEQUENCE"
+                and len(mi.defs) == 1 and mi.defs[0].vreg is not None
+                and len(mi.uses) == 4
+                and mi.uses[0].kind == "vreg"
+                and mi.uses[1].text == "%subreg.halfreg_0"
+                and mi.uses[2].kind == "vreg" and mi.uses[2].vreg in imp_def_vregs
+                and mi.uses[3].text == "%subreg.halfreg_1"
+            ):
+                regseq_lo_defs[mi.defs[0].vreg] = mi.uses[0].clone()
+    if regseq_lo_defs:
+        folded_rs: set[int] = set()
+        for bb in mf.blocks:
+            for mi in bb.instrs:
+                if mi.opcode == "AND_i32" and len(mi.uses) >= 4:
+                    if mi.uses[0].kind == "vreg" and mi.uses[0].vreg in regseq_lo_defs:
+                        v0 = mi.uses[0].vreg
+                        mi.opcode = "AND_XHX_i32"
+                        mi.uses[0] = regseq_lo_defs[v0].clone()
+                        folded_rs.add(v0)
+                        changed = True
+                    elif mi.uses[2].kind == "vreg" and mi.uses[2].vreg in regseq_lo_defs:
+                        v2 = mi.uses[2].vreg
+                        mi.opcode = "AND_XHX_i32"
+                        old_u0, old_m0 = mi.uses[0], mi.uses[1]
+                        old_m2 = mi.uses[3]
+                        mi.uses[0] = regseq_lo_defs[v2].clone()
+                        mi.uses[1] = old_m2
+                        mi.uses[2] = old_u0
+                        mi.uses[3] = old_m0
+                        folded_rs.add(v2)
+                        changed = True
+        if folded_rs:
+            post_rs_uses = _vreg_use_counts(mf)
+            for bb in mf.blocks:
+                bb.instrs = [
+                    mi for mi in bb.instrs
+                    if not (mi.opcode == "REG_SEQUENCE" and mi.defs and mi.defs[0].vreg in folded_rs and post_rs_uses.get(mi.defs[0].vreg, 0) == 0)
+                ]
+
     # Fold FNEG_f32 %x into FP ALU/compare users (mod_id 231 = neg), then FABS_f32 (mod_id 7 = abs)
     _FP_MOD_CONSUMERS = frozenset({
         "FADD_f32", "FMUL_f32", "FMA_f32", "FMAX_f32", "FMIN_f32",
@@ -4450,7 +4499,7 @@ _SMALL_CONST_FOLDABLE_OPS = frozenset({
     "DISCARD_f32", "ATEST_XXHX",
     "LEA_ATTR", "LEA_ATTR_IMM", "CSEL_f32", "CSEL_u32", "CSEL_s32", "CSEL_v2u16", "CSEL_HXXHH_u32", "CSEL_HXXHH_s32", "CSEL_HXXHH_f32",
     "LD_PKA_i8", "LD_PKA_i16", "LD_PKA_i32", "LD_PKA_i64", "LD_PKA_i96", "LD_PKA_i128",
-    "IADD_XHX_u32", "ICMP_HHH_v4u8",
+    "IADD_XHX_u32", "ICMP_HHH_v4u8", "CLPER_NO_SE",
 })
 
 
@@ -5073,6 +5122,15 @@ def run_valhall_global_const_prop(mir_text: str) -> tuple[str, bool]:
                     msg_score[u.vreg] = msg_score.get(u.vreg, 0) + mw
                     seen_m.add(u.vreg)
 
+    # Track which imm vregs have at least one unfoldable use (Pass 2) vs fully foldable (Pass 1).
+    unfoldable_imm_vregs: set[int] = set()
+    for bb in mf.blocks:
+        for mi in bb.instrs:
+            if mi.opcode in ("REG_SEQUENCE", "PHI") or mi.opcode.startswith(("ST_", "STORE_", "BLEND_", "ATEST_")):
+                for u in mi.uses:
+                    if u.kind == "vreg" and u.vreg in imm_defs:
+                        unfoldable_imm_vregs.add(u.vreg)
+
     # Track CSEL/FMUL_RSCALE instructions restricted to promoting 1 uniform operand.
     csel_single_fau_vregs: dict[int, int] = {}  # id(mi) -> the single allowed vreg to promote
     blocked_fau_vregs: set[int] = set()
@@ -5095,6 +5153,7 @@ def run_valhall_global_const_prop(mir_text: str) -> tuple[str, bool]:
                 chosen = min(
                     c_in_mi,
                     key=lambda v: (
+                        1 if v in unfoldable_imm_vregs else 0,
                         -msg_score.get(v, 0),
                         1 if v in blocked_fau_vregs else 0,
                         imm_def_pos.get(v, 1 << 30),

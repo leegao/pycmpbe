@@ -6069,7 +6069,11 @@ def run_valhall_finalize(mir_text: str, *, bundled: bool = True) -> tuple[str, b
                     nmidx = _trailing_flags_idx(next_mi)
                     if nmidx is not None and next_mi.uses[nmidx].imm is not None and 71 in unpack_valhall_mods(next_mi.uses[nmidx].imm):
                         _append_mods(mi, [MOD_FLOW_SKIP])
-                if next_mi is not None and next_mi.opcode.startswith("BLEND_FRAG_TERM_"):
+                if (
+                    next_mi is not None
+                    and next_mi.opcode.startswith("BLEND_FRAG_TERM_")
+                    and (slot0_pending or slot1_pending or any(_is_async_op(m.opcode) or m.opcode == "ATEST" for m in bb.instrs[:idx]))
+                ):
                     _append_mods(mi, [MOD_WAIT_ALL])
                 elif slot1_pending and next_mi is not None and (slot1_pending & next_uses):
                     _append_mods(mi, [MOD_WAIT01])

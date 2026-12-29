@@ -1555,7 +1555,18 @@ static bool runValhallFinalize(MachineFunction &MF, AAResults *AA) {
         if (!Op.startswith("BLEND_FRAG_TERM_")) inFlight |= 0x8u;
       }
       if (ForceWaitAll.count(&MI)) {
-        setWaitMod(MI, MOD_WAIT_ALL);
+        bool allPredsBlendOrCall = !MBB.pred_empty();
+        for (const MachineBasicBlock *Pred : MBB.predecessors()) {
+          if (Pred->empty()) { allPredsBlendOrCall = false; break; }
+          StringRef BOp = TII.getOpcodeName(Pred->back().getOpcode());
+          if (!(isBlendOp(BOp) || BOp.startswith("ATEST") || BOp == "CALL_NOSTACK" || BOp == "CALL_NOSTACK_NORET_BLEND")) {
+            allPredsBlendOrCall = false;
+            break;
+          }
+        }
+        if ((inFlight & 0x8u) || !allPredsBlendOrCall) {
+          setWaitMod(MI, MOD_WAIT_ALL);
+        }
         inFlight = 0;
       } else if (ForceWaitDiscard.count(&MI)) {
         setWaitMod(MI, MOD_WAIT_DISCARD);

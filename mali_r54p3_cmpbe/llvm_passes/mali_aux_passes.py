@@ -3220,7 +3220,6 @@ def run_mali_hoist_atest(ir_text: str) -> tuple[str, bool]:
                     moved = b_insns.pop(li)
                     b_insns.insert(insert_pos, moved)
                     changed = True
-                break
             if target_lbl is not None:
                 moved = b_insns.pop(li)
                 t_idx = by_lbl[target_lbl]
@@ -3300,82 +3299,79 @@ def run_mali_hoist_atest(ir_text: str) -> tuple[str, bool]:
                 else:
                     blocks[t_idx] = (t_lbl, t_hdr, t_insns[:-1] + [moved, t_insns[-1]])
                 changed = True
-                # Mirror FindBestBlock::run (0x244f734) -> sinkArith(DstBB=target_lbl, SrcBB=idom(target_lbl)) (0x244c4f0):
-                # Find immediate dominator SrcBB of target_lbl; collect blocks between SrcBB and target_lbl
-                # via addBlocksBetween (0x244bae0); walk SrcBB backwards and sink pure instructions whose
-                # users are all outside BetweenBBs and not PHI nodes in target_lbl.
-                t_strict_doms = dom.get(target_lbl, set()) - {target_lbl}
-                if t_strict_doms:
-                    src_lbl = max(t_strict_doms, key=lambda d: len(dom.get(d, set())))
-                    # Only sink when target_lbl has predecessors beyond src_lbl (so BetweenBBs is non-trivial)
-                    # or in general for any strict idom when atest hoisted across >= 2 blocks (0x244f688: cmp w8, #3)
-                    # Note: 0x244f688 checks Blocks.size() >= 3 (OrigBB, DstBB, SrcBB all distinct).
-                    if src_lbl != target_lbl and src_lbl != b_lbl:
-                        between_bbs: set[str] = {src_lbl}
-                        wl_b = [pr for pr in preds.get(target_lbl, []) if pr != src_lbl]
-                        while wl_b:
-                            cur_b = wl_b.pop()
-                            if cur_b in between_bbs or cur_b == target_lbl:
-                                continue
-                            between_bbs.add(cur_b)
-                            for pr in preds.get(cur_b, []):
-                                if pr not in between_bbs:
-                                    wl_b.append(pr)
-                        s_idx = by_lbl[src_lbl]
-                        # Track current block of each user dynamically as instructions move from src_lbl -> target_lbl
-                        # Build initial instruction-to-block index for non-src blocks and src_lbl
-                        def _is_sink_arith_pure(instr: str) -> bool:
-                            md_p = _DEF_RE.match(instr)
-                            if not md_p:
+            # Mirror FindBestBlock::run (0x244f704..0x244f734) -> sinkArith(DstBB, SrcBB=idom(DstBB)) (0x244c4f0):
+            # Runs both when atest hoisted into target_lbl AND when Blocks.size() == 2 (DstBB == b_lbl).
+            sink_dst_lbl = target_lbl if target_lbl is not None else b_lbl
+            sink_t_idx = by_lbl[sink_dst_lbl]
+            t_strict_doms = dom.get(sink_dst_lbl, set()) - {sink_dst_lbl}
+            if t_strict_doms:
+                src_lbl = max(t_strict_doms, key=lambda d: len(dom.get(d, set())))
+                if src_lbl != sink_dst_lbl:
+                    between_bbs: set[str] = {src_lbl}
+                    wl_b = [pr for pr in preds.get(sink_dst_lbl, []) if pr != src_lbl]
+                    while wl_b:
+                        cur_b = wl_b.pop()
+                        if cur_b in between_bbs or cur_b == sink_dst_lbl:
+                            continue
+                        between_bbs.add(cur_b)
+                        for pr in preds.get(cur_b, []):
+                            if pr not in between_bbs:
+                                wl_b.append(pr)
+                    s_idx = by_lbl[src_lbl]
+                    def _is_sink_arith_pure(instr: str) -> bool:
+                        md_p = _DEF_RE.match(instr)
+                        if not md_p:
+                            return False
+                        rhs_p = md_p.group(2)
+                        if rhs_p.startswith(("phi ", "alloca ", "load ", "store ", "br ", "ret ", "switch ", "unreachable")):
+                            return False
+                        if rhs_p.startswith("call "):
+                            if any(k in rhs_p for k in (
+                                "@llvm.bifrost.st.", "@llvm.bifrost.blend", "@llvm.bifrost.atest",
+                                "@llvm.bifrost.discard", "@llvm.bifrost.ld.attr",
+                                "@llvm.bifrost.get.sample.position.array",
+                            )):
                                 return False
-                            rhs_p = md_p.group(2)
-                            if rhs_p.startswith(("phi ", "alloca ", "load ", "store ", "br ", "ret ", "switch ", "unreachable")):
-                                return False
-                            if rhs_p.startswith("call "):
-                                if any(k in rhs_p for k in (
-                                    "@llvm.bifrost.st.", "@llvm.bifrost.blend", "@llvm.bifrost.atest",
-                                    "@llvm.bifrost.discard", "@llvm.bifrost.tex", "@llvm.bifrost.ld.attr",
-                                    "@llvm.bifrost.ld.var", "@llvm.bifrost.get.sample.position.array",
-                                    "@llvm.bifrost.get.buffer.of", "@llvm.bifrost.get.attribute.index",
-                                )):
-                                    return False
-                            return True
+                        return True
 
-                        while True:
-                            s_lbl, s_hdr, s_insns = blocks[s_idx]
-                            t_lbl2, t_hdr2, t_insns2 = blocks[t_idx]
-                            # Map reg -> list of (blk_lbl, is_phi)
-                            u_map: dict[str, list[tuple[str, bool]]] = {}
-                            for bl_k, _, bins_k in blocks:
-                                for ins_k in bins_k:
-                                    md_k = _DEF_RE.match(ins_k)
-                                    rhs_k = md_k.group(2) if md_k else ins_k
-                                    is_p = rhs_k.startswith("phi ")
-                                    for tok_k in _REG_USE_RE.findall(rhs_k):
-                                        u_map.setdefault(tok_k, []).append((bl_k, is_p))
-                            sunk_one = False
-                            for si in range(len(s_insns) - 2, -1, -1):
-                                cand_ins = s_insns[si]
-                                if not _is_sink_arith_pure(cand_ins):
-                                    continue
-                                cand_reg = _DEF_RE.match(cand_ins).group(1)
-                                c_uses = u_map.get(cand_reg, ())
-                                if any(
-                                    (ub in between_bbs) or (ub == target_lbl and is_p)
-                                    for ub, is_p in c_uses
-                                ):
-                                    continue
-                                # Move cand_ins before target_lbl's FirstInsertionPt (right after PHIs)
-                                blocks[s_idx] = (s_lbl, s_hdr, s_insns[:si] + s_insns[si + 1 :])
-                                pe = 0
-                                while pe < len(t_insns2) and " = phi " in t_insns2[pe]:
-                                    pe += 1
-                                blocks[t_idx] = (t_lbl2, t_hdr2, t_insns2[:pe] + [cand_ins] + t_insns2[pe:])
-                                sunk_one = True
-                                break
-                            if not sunk_one:
-                                break
-                break
+                    while True:
+                        s_lbl, s_hdr, s_insns = blocks[s_idx]
+                        t_lbl2, t_hdr2, t_insns2 = blocks[sink_t_idx]
+                        u_map: dict[str, list[tuple[str, bool]]] = {}
+                        for bl_k, _, bins_k in blocks:
+                            for ins_k in bins_k:
+                                md_k = _DEF_RE.match(ins_k)
+                                rhs_k = md_k.group(2) if md_k else ins_k
+                                is_p = rhs_k.startswith("phi ")
+                                for tok_k in _REG_USE_RE.findall(rhs_k):
+                                    u_map.setdefault(tok_k, []).append((bl_k, is_p))
+                        sunk_one = False
+                        for si in range(len(s_insns) - 2, -1, -1):
+                            cand_ins = s_insns[si]
+                            if not _is_sink_arith_pure(cand_ins):
+                                continue
+                            cand_reg = _DEF_RE.match(cand_ins).group(1)
+                            c_uses = u_map.get(cand_reg, ())
+                            if not c_uses:
+                                continue
+                            if any(
+                                (ub in between_bbs)
+                                or (ub == sink_dst_lbl and is_p)
+                                or (sink_dst_lbl not in dom.get(ub, set()))
+                                for ub, is_p in c_uses
+                            ):
+                                continue
+                            blocks[s_idx] = (s_lbl, s_hdr, s_insns[:si] + s_insns[si + 1 :])
+                            pe = 0
+                            while pe < len(t_insns2) and " = phi " in t_insns2[pe]:
+                                pe += 1
+                            blocks[sink_t_idx] = (t_lbl2, t_hdr2, t_insns2[:pe] + [cand_ins] + t_insns2[pe:])
+                            sunk_one = True
+                            changed = True
+                            break
+                        if not sunk_one:
+                            break
+            break
         if changed:
             break
 
