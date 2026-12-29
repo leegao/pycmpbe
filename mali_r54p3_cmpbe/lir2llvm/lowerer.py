@@ -2119,7 +2119,7 @@ class Lir2LlvmLowerer:
                                 _an = _ar[1]
                                 if _an.op == "op_85" and "builtin:frag_w" in _an.tags:
                                     _has_no_fmf_mul_op = True
-                                elif _an.op == "op_166" and len(_an.args) >= 2:
+                                elif _an.op == "op_166" and len(_an.args) >= 2 and "no_fmf" in _an.tags:
                                     _s0 = self.nmap.get(_an.args[0])
                                     _s1 = self.nmap.get(_an.args[1])
                                     if (_s0 and _s0[1].op == "CONST" and (_s0[1].imm_text or "").startswith("-1 ")

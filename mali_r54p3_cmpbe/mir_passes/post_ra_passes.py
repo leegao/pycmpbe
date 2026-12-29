@@ -5508,6 +5508,7 @@ def run_valhall_finalize(mir_text: str, *, bundled: bool = True) -> tuple[str, b
                             mi.uses[1].text = str(nv)
                 elif mi.opcode == "SWZ_HH_v2i16" and mi.defs and mi.defs[0].text.startswith("$h"):
                     hd = int(mi.defs[0].text[2:])
+                    dst_lane = hd & 1
                     mi.opcode = "SWZ_v2i16"
                     mi.defs[0].text = f"$r{hd // 2}"
                     mi.defs[0].is_renamable = False
@@ -5515,7 +5516,38 @@ def run_valhall_finalize(mir_text: str, *, bundled: bool = True) -> tuple[str, b
                         hu = int(mi.uses[0].text[2:])
                         mi.uses[0].text = f"$r{hu // 2}"
                         mi.uses[0].is_renamable = False
-                        _append_mods(mi, [MOD_HALF_H1 if (hu & 1) else MOD_HALF_H0])
+                        if (hu & 1) != dst_lane and len(mi.uses) >= 2 and mi.uses[1].kind == "imm":
+                            cur = unpack_valhall_mods(mi.uses[1].imm)
+                            if 130 not in cur:
+                                cur.append(130)  # H10/swap halves to match dst lane
+                                nv = pack_valhall_mods(cur)
+                                mi.uses[1].imm = nv
+                                mi.uses[1].text = str(nv)
+                    _append_mods(mi, [MOD_HALF_H1 if dst_lane else MOD_HALF_H0])
+                elif mi.opcode == "F32_TO_F16_HX" and mi.defs and mi.defs[0].text.startswith("$h") and len(mi.uses) >= 3:
+                    hd = int(mi.defs[0].text[2:])
+                    mi.opcode = "V2F32_TO_V2F16"
+                    mi.defs[0].text = f"$r{hd // 2}"
+                    mi.defs[0].is_renamable = False
+                    src0 = mi.uses[0]
+                    src0.is_renamable = False
+                    src0_dup = src0.clone()
+                    src0_mod_dup = mi.uses[1].clone()
+                    mi.uses = [src0, mi.uses[1], src0_dup, src0_mod_dup, *mi.uses[2:]]
+                    _append_mods(mi, [MOD_HALF_H1 if (hd & 1) else MOD_HALF_H0])
+                elif mi.opcode in ("FMUL_XXH_f32", "FADD_XXH_f32", "FMIN_XXH_f32", "FMAX_XXH_f32") and len(mi.uses) >= 5 and mi.uses[2].text.startswith("$h"):
+                    hu = int(mi.uses[2].text[2:])
+                    mi.opcode = mi.opcode.replace("_XXH_", "_", 1)
+                    mi.uses[2].text = f"$r{hu // 2}"
+                    mi.uses[2].is_renamable = False
+                    if mi.uses[3].kind == "imm":
+                        hmod = MOD_HALF_H1 if (hu & 1) else MOD_HALF_H0
+                        cur = unpack_valhall_mods(mi.uses[3].imm)
+                        if hmod not in cur:
+                            cur.append(hmod)
+                            nv = pack_valhall_mods(cur)
+                            mi.uses[3].imm = nv
+                            mi.uses[3].text = str(nv)
                 elif mi.opcode in ("AND_HHH_v4i8", "ICMP_HHH_v4u8", "ICMP_HHH_v4s8", "ICMP_HHH_v4i8") and mi.defs and mi.defs[0].text.startswith("$h"):
                     hd = int(mi.defs[0].text[2:])
                     mi.opcode = mi.opcode.replace("_HHH_", "_", 1)
@@ -5810,10 +5842,18 @@ def run_valhall_finalize(mir_text: str, *, bundled: bool = True) -> tuple[str, b
         def _reg_h_range(reg: str) -> set[int]:
             if not reg.startswith("$") or len(reg) < 3:
                 return set()
-            pfx = reg[1]
-            if not reg[2:].isdigit():
+            body = reg[1:]
+            # Multi-letter prefixes first ($sep, $hp)
+            if body.startswith("sep") and body[3:].isdigit():
+                idx = int(body[3:])
+                return set(range(4 * idx, 4 * idx + 14))
+            if body.startswith("hp") and body[2:].isdigit():
+                idx = int(body[2:])
+                return set(range(4 * idx, 4 * idx + 3))
+            pfx = body[0]
+            if not body[1:].isdigit():
                 return set()
-            idx = int(reg[2:])
+            idx = int(body[1:])
             if pfx == "h":
                 return {idx}
             if pfx == "r":
@@ -5824,7 +5864,11 @@ def run_valhall_finalize(mir_text: str, *, bundled: bool = True) -> tuple[str, b
                 return set(range(4 * idx, 4 * idx + 6))
             if pfx == "q":
                 return set(range(4 * idx, 4 * idx + 8))
+            if pfx == "t":
+                return set(range(4 * idx, 4 * idx + 10))
             if pfx == "s":
+                return set(range(4 * idx, 4 * idx + 12))
+            if pfx == "o":
                 return set(range(4 * idx, 4 * idx + 16))
             return set()
 

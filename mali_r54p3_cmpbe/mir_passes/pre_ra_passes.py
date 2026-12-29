@@ -50,7 +50,9 @@ def _vreg_use_counts(mf: MachineFunction) -> dict[int, int]:
     return counts
 
 
-def _dead_machine_instruction_elim(mf: MachineFunction) -> bool:
+def _dead_machine_instruction_elim(
+    mf: MachineFunction, *, keep_vregs: set[int] | frozenset[int] = frozenset()
+) -> bool:
     """Iteratively remove pure SSA instructions whose defined vregs have 0 uses."""
     changed = False
     while True:
@@ -63,7 +65,13 @@ def _dead_machine_instruction_elim(mf: MachineFunction) -> bool:
                     mi.defs
                     and mi.opcode not in _SIDE_EFFECT_OPCODES
                     and not mi.mem_operands
-                    and all(d.kind == "vreg" and d.vreg is not None and uses.get(d.vreg, 0) == 0 for d in mi.defs)
+                    and all(
+                        d.kind == "vreg"
+                        and d.vreg is not None
+                        and d.vreg not in keep_vregs
+                        and uses.get(d.vreg, 0) == 0
+                        for d in mi.defs
+                    )
                     and not (mi.opcode == "COPY" and mi.uses and mi.uses[0].kind == "physreg")
                 ):
                     step_changed = True
@@ -4458,10 +4466,39 @@ def run_valhall_peephole_optimizer(mir_text: str) -> tuple[str, bool]:
 # Valhall FAU inline small constants (32-bit and 64-bit) encodable directly in instruction slots
 # Derived from Valhall 31-entry FAU small-constant hardware table (`0x3032fe0` in libGLES_mali.so)
 # via zero-extended byte/half lanes (.b0-.b3, .h0-.h1) and 32-bit float constants.
+# Exact 31-entry Valhall 32-bit FAU small-constant table dumped from libGLES_mali.so @ 0x3032fe0.
+_VALHALL_FAU_TABLE_32 = (
+    0x00000000, 0x01000000, 0x03020100, 0x07060504, 0x0B0A0908, 0x0F0E0D0C,
+    0x13121110, 0x17161514, 0x1B1A1918, 0x1F1E1D1C, 0x2E660000, 0x34000000,
+    0x38000000, 0x3C000000, 0x3DCCCCCD, 0x3EA2F983, 0x3F317218, 0x3F800000,
+    0x40000000, 0x40490FDB, 0x42480000, 0x44000000, 0x477FFF00, 0x48000000,
+    0x5C005BF8, 0x70605030, 0x7FFFFFFF, 0x80002000, 0xC0B0A090, 0xFAFCFDFE,
+    0xFFFFFFFF,
+)
+# Direct 32-bit FAU float table entries (and their .neg negations) for instructions without
+# fp16 widening (.h0/.h1) source modifiers (e.g. FMUL_RSCALE_f32).
+_VALHALL_DIRECT_FAU_F32 = frozenset({
+    c for v in (
+        0x00000000, 0x2E660000, 0x34000000, 0x38000000, 0x3C000000,
+        0x3DCCCCCD, 0x3EA2F983, 0x3F317218, 0x3F800000, 0x40000000,
+        0x40490FDB, 0x42480000, 0x44000000, 0x477FFF00, 0x48000000,
+    ) for c in (v, (v ^ 0x80000000) & 0xFFFFFFFF)
+})
+# Zero-extended v2u8 -> v2u16 byte pairs ((b_hi << 16) | b_lo) extractable from a single
+# 32-bit FAU constant (e.g. 0x00800000 from 0x3F800000 bytes (0x00, 0x80)) via AND_v2i16.
+_VALHALL_SMALL_CONST_V2I16_BYTEPAIRS = frozenset({
+    (((v >> (8 * hi)) & 0xFF) << 16) | ((v >> (8 * lo)) & 0xFF)
+    for v in _VALHALL_FAU_TABLE_32
+    for lo in range(4)
+    for hi in range(4)
+})
+_VALHALL_FAU_UNSIGNED_BYTES = frozenset({
+    (v >> sh) & 0xFF for v in _VALHALL_FAU_TABLE_32 for sh in (0, 8, 16, 24)
+})
+
 _VALHALL_SMALL_CONST_32 = frozenset({
-    *range(0, 33),
-    48, 52, 56, 60, 64, 68, 72, 80, 96, 112, 128,
-    144, 160, 176, 192, 248, 250, 252, 253, 254, 255, 256,
+    *_VALHALL_FAU_UNSIGNED_BYTES,
+    256,
     16448, 32768, 65535,
     0x3F800000,  # 1.0f
     0x40000000,  # 2.0f
@@ -4943,6 +4980,15 @@ def run_valhall_small_constant_propagation(mir_text: str, *, bundled: bool = Tru
                         mi.uses[0] = MachineOperand(kind="imm", imm=cval, text=str(cval))
                         changed = True
                 continue
+            if mi.opcode == "FMUL_RSCALE_f32" and len(mi.uses) >= 4:
+                # FMUL_RSCALE_f32 has .neg but no fp16 widening (.h0/.h1) source modifiers,
+                # so only direct 32-bit FAU float table entries (and their negations) fold.
+                if mi.uses[2].kind == "vreg" and mi.uses[2].vreg in const32:
+                    cval = const32[mi.uses[2].vreg]
+                    if cval in _VALHALL_DIRECT_FAU_F32:
+                        mi.uses[2] = MachineOperand(kind="imm", imm=cval, text=str(cval))
+                        changed = True
+                continue
             if mi.opcode == "FMA_f32" and len(mi.uses) == 7:
                 for idx in (2, 4):
                     if mi.uses[idx].kind == "vreg" and mi.uses[idx].vreg in const32:
@@ -5010,7 +5056,7 @@ def run_valhall_small_constant_propagation(mir_text: str, *, bundled: bool = Tru
                                 used_fau_const = cval
                             changed = True
                 for v, cnt in replaced_vregs_in_csel.items():
-                    if cnt >= 2:
+                    if cnt >= 2 and const32.get(v) == 0:
                         keep_alive_consts.add(v)
                 continue
             if len(mi.uses) >= 4:
@@ -5036,6 +5082,16 @@ def run_valhall_small_constant_propagation(mir_text: str, *, bundled: bool = Tru
                         else:
                             mi.uses[2] = MachineOperand(kind="imm", imm=cval, text=str(cval))
                         changed = True
+                    elif (
+                        mi.opcode == "AND_i32"
+                        and mi.uses[0].kind == "vreg"
+                        and cval in _VALHALL_SMALL_CONST_V2I16_BYTEPAIRS
+                    ):
+                        reg_op = mi.uses[0].clone()
+                        mi.opcode = "AND_v2i16"
+                        mi.uses[0] = MachineOperand(kind="imm", imm=cval, text=str(cval))
+                        mi.uses[2] = reg_op
+                        changed = True
                     elif mi.opcode == "IADD_u32" and cval in _VALHALL_SMALL_CONST_S32_SIGNED:
                         mi.opcode = "IADD_s32"
                         mi.uses[2] = MachineOperand(kind="imm", imm=cval, text=str(cval))
@@ -5057,26 +5113,7 @@ def run_valhall_small_constant_propagation(mir_text: str, *, bundled: bool = Tru
                         changed = True
 
     if changed:
-        if keep_alive_consts:
-            # Preserve dead MOV_IMM_i32 whose vreg was replaced multiple times in a single CSEL
-            # (matching processConstInst's allUsesReplaced tracking in ValhallSmallConstantPropagation).
-            saved: list[tuple[int, int, MachineInstr]] = []
-            for bi, bb in enumerate(mf.blocks):
-                for ii, mi in enumerate(bb.instrs):
-                    if mi.opcode == "MOV_IMM_i32" and mi.defs and mi.defs[0].vreg in keep_alive_consts:
-                        saved.append((bi, ii, mi))
-            _dead_machine_instruction_elim(mf)
-            present = {
-                mi.defs[0].vreg
-                for bb in mf.blocks
-                for mi in bb.instrs
-                if mi.defs and mi.defs[0].vreg is not None
-            }
-            for bi, ii, mi in saved:
-                if mi.defs[0].vreg not in present:
-                    mf.blocks[bi].instrs.insert(min(ii, len(mf.blocks[bi].instrs)), mi)
-        else:
-            _dead_machine_instruction_elim(mf)
+        _dead_machine_instruction_elim(mf, keep_vregs=keep_alive_consts)
     return format_mir(mf), changed
 
 
