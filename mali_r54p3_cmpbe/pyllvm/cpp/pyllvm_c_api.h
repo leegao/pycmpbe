@@ -351,6 +351,7 @@ typedef enum PyLLVMNewPMPass {
   PYLLVM_NEWPM_ROUNDTRIP       = 0,  /* lossless IR parse + print */
   PYLLVM_NEWPM_MALI_IC         = 1,  /* Mali::MaliIC native C++ engine */
   PYLLVM_NEWPM_MALI_IC_PRE     = 13, /* Mali::MaliIC pre-pass complexity canonicalizer */
+  PYLLVM_NEWPM_MALI_IC_POST_PILOT = 14, /* Mali::MaliIC native C++ engine (after MaliPilotShader) */
   PYLLVM_NEWPM_DCE             = 2,  /* llvm::DCEPass */
   PYLLVM_NEWPM_ADCE            = 3,  /* llvm::ADCEPass */
   PYLLVM_NEWPM_EARLY_CSE       = 4,  /* llvm::EarlyCSEPass */

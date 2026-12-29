@@ -15,6 +15,7 @@ from mali_r54p3_cmpbe.pyllvm.ffi import (
     PYLLVM_NEWPM_GVN,
     PYLLVM_NEWPM_INDVAR_SIMPLIFY,
     PYLLVM_NEWPM_SROA,
+    PYLLVM_NEWPM_JUMP_THREADING,
     PYLLVM_NEWPM_SIMPLIFY_CFG,
 )
 from mali_r54p3_cmpbe.pyllvm.passes import run_newpm_pass_llvm15
@@ -516,6 +517,13 @@ def _run_sroa_dispatch(ir_text: str) -> tuple[str, bool]:
     return ir_text, False
 
 
+def _run_jump_threading_dispatch(ir_text: str) -> tuple[str, bool]:
+    """Run JumpThreadingPass via LLVM 15 NewPM (libpyllvm15.so), with Python fallback."""
+    if _use_pyllvm_newpm() and os.environ.get("PYCMPBE_USE_PYLLVM_JT", "0") == "1":
+        return run_newpm_pass_llvm15(ir_text, PYLLVM_NEWPM_JUMP_THREADING)
+    return run_jump_threading(ir_text)
+
+
 _CONST_BIFROST_ISNAN_RE = re.compile(
     r"^(\s*%\d+\s*=\s*)(?:tail\s+)?call\s+(?:<\d+\s+x\s+i1>|i1)\s+"
     r"@llvm\.bifrost\.isnan\.[^(]+\("
@@ -611,7 +619,7 @@ NEWPM_PASS_REGISTRY: dict[str, NewPMPassFn] = {
     "MaliUniformAllocation": run_mali_uniform_allocation,
     "MaliLoadStoreVectorizer": run_mali_load_store_vectorizer,
     "MaliIncreaseAlignment": run_mali_increase_alignment,
-    "JumpThreadingPass": run_jump_threading,
+    "JumpThreadingPass": _run_jump_threading_dispatch,
     "MaliOptimizeBarrier": run_mali_optimize_barrier,
     "ValhallSIMDConv": run_valhall_simd_conv,
     "MaliSplitSelects": _noop_pass,

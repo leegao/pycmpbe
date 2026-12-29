@@ -1774,10 +1774,16 @@ def run_mali_ic(ir_text: str, *, after_pilot: bool = False) -> tuple[str, bool]:
     if shrunk:
         any_changed = True
     try:
-        from mali_r54p3_cmpbe.pyllvm.ffi import PYLLVM_NEWPM_MALI_IC
+        from mali_r54p3_cmpbe.pyllvm.ffi import (
+            PYLLVM_NEWPM_MALI_IC,
+            PYLLVM_NEWPM_MALI_IC_POST_PILOT,
+        )
         from mali_r54p3_cmpbe.pyllvm.passes import run_newpm_pass_llvm15
 
-        native_out, native_changed = run_newpm_pass_llvm15(cur, PYLLVM_NEWPM_MALI_IC)
+        native_pass_id = (
+            PYLLVM_NEWPM_MALI_IC_POST_PILOT if after_pilot else PYLLVM_NEWPM_MALI_IC
+        )
+        native_out, native_changed = run_newpm_pass_llvm15(cur, native_pass_id)
         if native_changed:
             cur = native_out
             any_changed = True
