@@ -3825,8 +3825,72 @@ llvm::AnalysisKey MaliAddrSpaceAA::Key;
  *   have TCC_Free (0), matching 0x242c570..0x242c5c0. */
 class MaliTTIImpl : public llvm::TargetTransformInfoImplCRTPBase<MaliTTIImpl> {
   using BaseT = llvm::TargetTransformInfoImplCRTPBase<MaliTTIImpl>;
+  static bool isExpensiveBifrostIntrinsic(llvm::StringRef Name) {
+    /* Exact 68-entry 0x0242b5e0 table from MaliTTIImpl::getIntrinsicInstrCost
+     * (0x0242b4d0) in libGLES_mali.so: returns 4 * numElems -> TCC_Expensive (4). */
+    static const char *const kExpensive[] = {
+        "llvm.bifrost.acos", "llvm.bifrost.acosh", "llvm.bifrost.asin",
+        "llvm.bifrost.asinh", "llvm.bifrost.atan", "llvm.bifrost.atan2",
+        "llvm.bifrost.atanh", "llvm.bifrost.atest", "llvm.bifrost.blend",
+        "llvm.bifrost.cbrt", "llvm.bifrost.cos.", "llvm.bifrost.cosh",
+        "llvm.bifrost.cospi", "llvm.bifrost.cubemap", "llvm.bifrost.discard",
+        "llvm.bifrost.divide", "llvm.bifrost.dual.", "llvm.bifrost.exp",
+        "llvm.bifrost.fast.length", "llvm.bifrost.fast.normalize",
+        "llvm.bifrost.half.", "llvm.bifrost.length", "llvm.bifrost.log",
+        "llvm.bifrost.normalize", "llvm.bifrost.powr", "llvm.bifrost.recip",
+        "llvm.bifrost.rsqrt", "llvm.bifrost.sin.", "llvm.bifrost.sinh",
+        "llvm.bifrost.sinpi", "llvm.bifrost.sqrt", "llvm.bifrost.tanh",
+        "llvm.bifrost.texture", "llvm.bifrost.ublend",
+        "llvm.bifrost.yuv.fast.transform", "llvm.pow."};
+    for (const char *P : kExpensive) {
+      if (Name.startswith(P))
+        return true;
+    }
+    return false;
+  }
+  static bool isFreeBifrostIntrinsic(llvm::StringRef Name) {
+    /* Exact 21-entry free list from MaliTTIImpl::getUserCost (0x0242c210):
+     * 0x9e5..0x9f4 (fptosi/fptoui), 0xa41 (ld.uniform), 0xa42 (ld.uniform.fau),
+     * 0xa7d (read.fau), 0x9c7 (default.uniform.buffer),
+     * 0xa17 (get.uniform.buffer.offset). */
+    return Name.startswith("llvm.bifrost.ld.uniform.") ||
+           Name.startswith("llvm.bifrost.read.fau") ||
+           Name == "llvm.bifrost.default.uniform.buffer" ||
+           Name.startswith("llvm.bifrost.get.uniform.buffer.offset") ||
+           Name.startswith("llvm.bifrost.fptosi.") ||
+           Name.startswith("llvm.bifrost.fptoui.");
+  }
 public:
   explicit MaliTTIImpl(const llvm::DataLayout &DL) : BaseT(DL) {}
+  llvm::InstructionCost getArithmeticInstrCost(
+      unsigned Opcode, llvm::Type *Ty,
+      llvm::TargetTransformInfo::TargetCostKind CostKind,
+      llvm::TargetTransformInfo::OperandValueKind Opd1Info =
+          llvm::TargetTransformInfo::OK_AnyValue,
+      llvm::TargetTransformInfo::OperandValueKind Opd2Info =
+          llvm::TargetTransformInfo::OK_AnyValue,
+      llvm::TargetTransformInfo::OperandValueProperties Opd1PropInfo =
+          llvm::TargetTransformInfo::OP_None,
+      llvm::TargetTransformInfo::OperandValueProperties Opd2PropInfo =
+          llvm::TargetTransformInfo::OP_None,
+      llvm::ArrayRef<const llvm::Value *> Args = llvm::None,
+      const llvm::Instruction *CxtI = nullptr) const {
+    /* MaliTTIImpl::getArithmeticInstrCost (0x0242b2f0):
+     * FP scalar/vector arithmetic has base cost 2 (vs 1 for integer),
+     * multiplied by vector element count and doubled for 64-bit scalars. */
+    if (Ty) {
+      llvm::Type *ScalarTy = Ty->getScalarType();
+      unsigned BaseCost = ScalarTy->isFloatingPointTy() ? 2u : 1u;
+      if (ScalarTy->getScalarSizeInBits() == 64)
+        BaseCost *= 2u;
+      if (auto *FVTy = llvm::dyn_cast<llvm::FixedVectorType>(Ty))
+        BaseCost *= FVTy->getNumElements();
+      return BaseCost;
+    }
+    return BaseT::getArithmeticInstrCost(Opcode, Ty, CostKind, Opd1Info,
+                                         Opd2Info, Opd1PropInfo, Opd2PropInfo,
+                                         Args, CxtI);
+  }
   llvm::InstructionCost getUserCost(
       const llvm::User *U,
       llvm::ArrayRef<const llvm::Value *> Operands,
@@ -3834,49 +3898,27 @@ public:
     if (const auto *CB = llvm::dyn_cast<llvm::CallBase>(U)) {
       if (const llvm::Function *Callee = CB->getCalledFunction()) {
         llvm::StringRef Name = Callee->getName();
+        if (isExpensiveBifrostIntrinsic(Name))
+          return llvm::TargetTransformInfo::TCC_Expensive;
+        if (isFreeBifrostIntrinsic(Name))
+          return llvm::TargetTransformInfo::TCC_Free;
         if (Name.startswith("llvm.fma.") || Name.startswith("llvm.fabs.") ||
             Name.startswith("llvm.minnum.") || Name.startswith("llvm.maxnum.")) {
           return llvm::TargetTransformInfo::TCC_Basic;
         }
         if (Name.startswith("llvm.bifrost.")) {
-          if (Name.startswith("llvm.bifrost.ld.uniform.") ||
-              Name == "llvm.bifrost.default.uniform.buffer") {
-            return llvm::TargetTransformInfo::TCC_Free;
-          }
-          if (Name.startswith("llvm.bifrost.recip.fast.")) {
-            return 2;
-          }
-          if (Name.startswith("llvm.bifrost.log2.fast.") ||
-              Name.startswith("llvm.bifrost.exp2.fast.") ||
-              Name.startswith("llvm.bifrost.rsqrt.fast.") ||
-              Name.startswith("llvm.bifrost.sqrt.fast.")) {
-            return llvm::TargetTransformInfo::TCC_Basic;
-          }
-          if (Name.startswith("llvm.bifrost.log2.") ||
-              Name.startswith("llvm.bifrost.exp2.") ||
-              Name.startswith("llvm.bifrost.recip.") ||
-              Name.startswith("llvm.bifrost.rsqrt.") ||
-              Name.startswith("llvm.bifrost.sqrt.") ||
-              Name.startswith("llvm.bifrost.sin.") ||
-              Name.startswith("llvm.bifrost.cos.") ||
-              Name.startswith("llvm.bifrost.tan.") ||
-              Name.startswith("llvm.bifrost.asin.") ||
-              Name.startswith("llvm.bifrost.acos.") ||
-              Name.startswith("llvm.bifrost.atan")) {
-            return llvm::TargetTransformInfo::TCC_Expensive;
-          }
-          if (Name.startswith("llvm.bifrost.get.") ||
-              Name.startswith("llvm.bifrost.fclamp.") ||
-              Name.startswith("llvm.bifrost.fsat.") ||
-              Name.startswith("llvm.bifrost.ldexp.") ||
-              Name.startswith("llvm.bifrost.isnan.") ||
-              Name.startswith("llvm.bifrost.fptosi.") ||
-              Name.startswith("llvm.bifrost.fptoui.") ||
-              Name.startswith("llvm.bifrost.sitofp.") ||
-              Name.startswith("llvm.bifrost.uitofp.")) {
-            return llvm::TargetTransformInfo::TCC_Basic;
-          }
+          return llvm::TargetTransformInfo::TCC_Basic;
         }
+      }
+    }
+    /* MaliTTIImpl::getArithmeticInstrCost (0x0242b2f0): FP arithmetic ops
+     * (fadd, fsub, fmul, fdiv, frem, fneg) cost 2 per element under TCK_SizeAndLatency. */
+    if (const auto *I = llvm::dyn_cast<llvm::Instruction>(U)) {
+      unsigned Opc = I->getOpcode();
+      if (Opc == llvm::Instruction::FAdd || Opc == llvm::Instruction::FSub ||
+          Opc == llvm::Instruction::FMul || Opc == llvm::Instruction::FDiv ||
+          Opc == llvm::Instruction::FRem || Opc == llvm::Instruction::FNeg) {
+        return getArithmeticInstrCost(Opc, I->getType(), CostKind);
       }
     }
     /* BasicTTIImplBase<MaliTTIImpl>::getCastInstrCost (0x01f6aef0):
@@ -3888,15 +3930,19 @@ public:
         return llvm::TargetTransformInfo::TCC_Basic;
       }
     }
+    /* MaliTTIImpl::getUserCost (0x0242c570..0x0242c5c0): ExtractElement /
+     * InsertElement paired with PHI, InsertElement, or ExtractElement is TCC_Free. */
     if (llvm::isa<llvm::ExtractElementInst>(U)) {
       if (!Operands.empty() &&
           (llvm::isa<llvm::InsertElementInst>(Operands[0]) ||
+           llvm::isa<llvm::PHINode>(Operands[0]) ||
            llvm::isa<llvm::SelectInst>(Operands[0])))
         return llvm::TargetTransformInfo::TCC_Free;
     }
     if (llvm::isa<llvm::InsertElementInst>(U)) {
       if (Operands.size() >= 2 &&
           (llvm::isa<llvm::ExtractElementInst>(Operands[1]) ||
+           llvm::isa<llvm::PHINode>(Operands[1]) ||
            llvm::isa<llvm::SelectInst>(Operands[1])))
         return llvm::TargetTransformInfo::TCC_Free;
     }
@@ -3913,13 +3959,9 @@ extern "C" int pyllvm_run_newpm_pass(const char *ir_text,
                                      char **out_ir_text,
                                      uint32_t *out_changed,
                                      char **err_out) {
-  /* Match libGLES_mali.so (LLVM 13/14) FoldTwoEntryPHINode budget (= 2).
-   * Upstream LLVM 15 raised -two-entry-phi-node-folding-threshold to 4. */
-  static std::once_flag cl_init_flag;
-  std::call_once(cl_init_flag, []() {
-    const char *argv[] = {"pyllvm", "-two-entry-phi-node-folding-threshold=2"};
-    llvm::cl::ParseCommandLineOptions(2, argv);
-  });
+  /* libGLES_mali.so (_GLOBAL__sub_I_SimplifyCFG.cpp @ 0x02a6c340) uses
+   * -phi-node-folding-threshold=2 and -two-entry-phi-node-folding-threshold=4
+   * (matching LLVM 15 defaults); FP op cost=2 in MaliTTIImpl handles the rest. */
 
   if (!ir_text || !out_ir_text) {
     set_err(err_out, "pyllvm_run_newpm_pass: null ir_text or out_ir_text");

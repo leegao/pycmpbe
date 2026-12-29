@@ -834,7 +834,8 @@ def _score_pair(lsig: LirIOSig, ssig: SpvIOSig, *, is_output: bool) -> int:
         score -= 200
 
     score += 300 * len(lsig.direct_ubo_offs & ssig.direct_ubo_offs)
-    score += 100 * len(lsig.sig_ubo_offs & ssig.sig_ubo_offs)
+    _ubo_ov = len(lsig.sig_ubo_offs & ssig.sig_ubo_offs)
+    score += 100 * min(_ubo_ov, 4) + 10 * max(0, _ubo_ov - 4)
     score += 50 * len(lsig.sig_consts & ssig.sig_consts)
     for _op in (lsig.sig_ops & ssig.sig_ops):
         score += 100 if _op == "clamp" else 500

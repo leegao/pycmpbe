@@ -1276,7 +1276,9 @@ def p_remove_dead_code(mod: LIRModule, cfg: CompilerConfig) -> bool:
             if node.uid in processed or node.uid in in_progress or node.st == 2:
                 return
             in_progress.add(node.uid)
-            for arg_uid in list(node.args):
+            # _essl_graph_api_new_edge prepends edges to node->in_edges (+0x20),
+            # so process_node_1 (0x1d84280) visits incoming arguments in LIFO (reverse) order.
+            for arg_uid in reversed(list(node.args)):
                 src = uid_to_node.get(arg_uid)
                 if src is not None and src.uid not in processed and src.uid not in in_progress:
                     narrow_node(src)

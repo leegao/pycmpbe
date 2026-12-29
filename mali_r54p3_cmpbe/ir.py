@@ -230,7 +230,7 @@ PURE_OPS = {
     "CONST", "SYMBOL", "BITCAST", "ZEXT", "SEXT", "TRUNC", "EXTRACT",
     "IADD", "ISUB", "IMUL", "FADD", "FSUB", "op_4", "op_5", "op_9",
     "AND", "OR", "XOR", "SHL", "LD_BUF_BASE", "LD_GLOBAL_ID",
-    "op_49", "op_61", "op_82", "op_83", "op_85",
+    "op_49", "op_61", "op_82", "op_83", "op_85", "op_126",
 }
 SIDE_EFFECT_OPS = {"ST_BUF", "ST_TILE", "BLEND", "DISCARD", "ATEST", "CALL", "op_53", "ATOMIC", "BARRIER"}
 DCE_PURE_OPS = PURE_OPS | {"LD_BUF", "EXTRACT_0"}

@@ -2119,7 +2119,7 @@ class Lir2LlvmLowerer:
                                 _an = _ar[1]
                                 if _an.op == "op_85" and "builtin:frag_w" in _an.tags:
                                     _has_no_fmf_mul_op = True
-                                elif _an.op == "op_166" and len(_an.args) >= 2 and self.cfg.stage == "fragment":
+                                elif _an.op == "op_166" and len(_an.args) >= 2:
                                     _s0 = self.nmap.get(_an.args[0])
                                     _s1 = self.nmap.get(_an.args[1])
                                     if (_s0 and _s0[1].op == "CONST" and (_s0[1].imm_text or "").startswith("-1 ")
@@ -2439,13 +2439,20 @@ class Lir2LlvmLowerer:
                             if n.swizzle and len(n.swizzle) == 2 and all(s == -1 or 0 <= s < 4 for s in n.swizzle):
                                 mask = "<" + ", ".join(f"i32 {s}" if s >= 0 else "i32 undef" for s in n.swizzle) + ">"
                             else:
-                                prev_same = sum(
-                                    1 for prev in b.nodes
-                                    if prev is not n and prev.uid in self.val_map
-                                    and prev.op == "EXTRACT_0" and prev.ty == ty
-                                    and prev.args and prev.args[0] == n.args[0]
+                                _is_op66_lane1 = any(
+                                    cand.st != 2 and cand.op == "op_66" and len(cand.args) == 2 and cand.args[1] == n.uid
+                                    for cand in b.nodes
                                 )
-                                mask = "<i32 2, i32 3>" if prev_same >= 1 else "<i32 0, i32 1>"
+                                if _is_op66_lane1:
+                                    mask = "<i32 undef, i32 0>"
+                                else:
+                                    prev_same = sum(
+                                        1 for prev in b.nodes
+                                        if prev is not n and prev.uid in self.val_map
+                                        and prev.op == "EXTRACT_0" and prev.ty == ty
+                                        and prev.args and prev.args[0] == n.args[0]
+                                    )
+                                    mask = "<i32 2, i32 3>" if prev_same >= 1 else "<i32 0, i32 1>"
                         elif n.swizzle and len(n.swizzle) == d_lanes:
                             mask = "<" + ", ".join(f"i32 {s}" if s >= 0 else "i32 undef" for s in n.swizzle) + ">"
                         else:
@@ -2750,7 +2757,14 @@ class Lir2LlvmLowerer:
                     src_i = self.nmap.get(n.args[0])
                     s_lir_ty = src_i[1].ty if src_i else "i32"
                     sty = lir_ty_to_llvm(s_lir_ty)
-                    sh = 16 if s_lir_ty in ("i32", "f32") else (8 if s_lir_ty in ("i16", "f16") else 32)
+                    _s_base = s_lir_ty[2:] if s_lir_ty.startswith("v") else s_lir_ty
+                    _sh_amt = 16 if _s_base in ("i32", "f32") else (8 if _s_base in ("i16", "f16") else 32)
+                    if s_lir_ty.startswith("v"):
+                        _nv = int(s_lir_ty[1])
+                        _el = lir_ty_to_llvm(_s_base)
+                        sh = "<" + ", ".join(f"{_el} {_sh_amt}" for _ in range(_nv)) + ">"
+                    else:
+                        sh = str(_sh_amt)
                     r1 = self._alloc()
                     r2 = self._alloc()
                     self.val_map[n.uid] = r2
@@ -3232,24 +3246,33 @@ class Lir2LlvmLowerer:
                     self._decl("llvm.bifrost.subgroup.broadcast.any.i32", "declare i32 @llvm.bifrost.subgroup.broadcast.any.i32(i32) #2")
                     lines.append(f"  {r} = call i32 @llvm.bifrost.subgroup.broadcast.any.i32(i32 {self._get_val(n.args[0])})")
                 elif op == "op_232":  # IMAGE_LOAD -> bitcast + ld.uattr.tex
-                    bc = self._alloc()
-                    lines.append(f"  {bc} = bitcast i32 {self._get_val(n.args[1])} to <2 x i16>")
+                    c_val = self._get_val(n.args[1])
+                    if c_val == "0":
+                        bc = "zeroinitializer"
+                    else:
+                        bc = self._alloc()
+                        lines.append(f"  {bc} = bitcast i32 {c_val} to <2 x i16>")
                     r = self._alloc()
                     self.val_map[n.uid] = r
-                    desc_v = self._get_val(n.args[0])
-                    if desc_v.isdigit():
-                        desc_v = "3"
+                    desc_v = str(self._p3_const_map[n.args[0]]) if n.args[0] in self._p3_const_map else self._get_val(n.args[0])
                     self._decl("llvm.bifrost.ld.uattr.tex.v4i32", "declare <4 x i32> @llvm.bifrost.ld.uattr.tex.v4i32(<2 x i16>, <2 x i16>, i32, i32) #1")
                     lines.append(f"  {r} = call <4 x i32> @llvm.bifrost.ld.uattr.tex.v4i32(<2 x i16> {bc}, <2 x i16> zeroinitializer, i32 {desc_v}, i32 4)")
-                elif op == "op_238":  # IMAGE_STORE -> bitcast + lea.attr.tex.u32 + st.ucvt
-                    bc = self._alloc()
-                    lines.append(f"  {bc} = bitcast i32 {self._get_val(n.args[1])} to <2 x i16>")
-                    desc_v = self._get_val(n.args[0])
-                    if desc_v.isdigit():
-                        desc_v = "3"
+                elif op in ("op_238", "op_219"):  # IMAGE_STORE (u32 / f32) -> bitcast + lea.attr.tex + st.(u)cvt
+                    is_f32_store = (op == "op_219")
+                    c_val = self._get_val(n.args[1])
+                    if c_val == "0":
+                        bc = "zeroinitializer"
+                    else:
+                        bc = self._alloc()
+                        lines.append(f"  {bc} = bitcast i32 {c_val} to <2 x i16>")
+                    desc_v = str(self._p3_const_map[n.args[0]]) if n.args[0] in self._p3_const_map else self._get_val(n.args[0])
                     lea = self._alloc()
-                    self._decl("llvm.bifrost.lea.attr.tex.u32", "declare <3 x i32> @llvm.bifrost.lea.attr.tex.u32(<2 x i16>, <2 x i16>, i32, i32) #1")
-                    lines.append(f"  {lea} = call <3 x i32> @llvm.bifrost.lea.attr.tex.u32(<2 x i16> {bc}, <2 x i16> zeroinitializer, i32 {desc_v}, i32 4)")
+                    if is_f32_store:
+                        self._decl("llvm.bifrost.lea.attr.tex.f32", "declare <3 x i32> @llvm.bifrost.lea.attr.tex.f32(<2 x i16>, <2 x i16>, i32, i32) #1")
+                        lines.append(f"  {lea} = call <3 x i32> @llvm.bifrost.lea.attr.tex.f32(<2 x i16> {bc}, <2 x i16> zeroinitializer, i32 {desc_v}, i32 4)")
+                    else:
+                        self._decl("llvm.bifrost.lea.attr.tex.u32", "declare <3 x i32> @llvm.bifrost.lea.attr.tex.u32(<2 x i16>, <2 x i16>, i32, i32) #1")
+                        lines.append(f"  {lea} = call <3 x i32> @llvm.bifrost.lea.attr.tex.u32(<2 x i16> {bc}, <2 x i16> zeroinitializer, i32 {desc_v}, i32 4)")
                     e0 = self._alloc()
                     lines.append(f"  {e0} = extractelement <3 x i32> {lea}, i64 0")
                     e1 = self._alloc()
@@ -3261,11 +3284,16 @@ class Lir2LlvmLowerer:
                     p64 = self._alloc()
                     lines.append(f"  {p64} = bitcast <2 x i32> {i1} to i64")
                     ptr = self._alloc()
-                    lines.append(f"  {ptr} = inttoptr i64 {p64} to <4 x i32> addrspace(106)*")
+                    vec_ty = "<4 x float>" if is_f32_store else "<4 x i32>"
+                    lines.append(f"  {ptr} = inttoptr i64 {p64} to {vec_ty} addrspace(106)*")
                     e2 = self._alloc()
                     lines.append(f"  {e2} = extractelement <3 x i32> {lea}, i64 2")
-                    self._decl("llvm.bifrost.st.ucvt.v4i32.p106v4i32", "declare void @llvm.bifrost.st.ucvt.v4i32.p106v4i32(<4 x i32>, <4 x i32> addrspace(106)*, i32) #3")
-                    lines.append(f"  call void @llvm.bifrost.st.ucvt.v4i32.p106v4i32(<4 x i32> {self._get_val(n.args[2])}, <4 x i32> addrspace(106)* {ptr}, i32 {e2})")
+                    if is_f32_store:
+                        self._decl("llvm.bifrost.st.cvt.v4f32.p106v4f32", "declare void @llvm.bifrost.st.cvt.v4f32.p106v4f32(<4 x float>, <4 x float> addrspace(106)*, i32) #3")
+                        lines.append(f"  call void @llvm.bifrost.st.cvt.v4f32.p106v4f32(<4 x float> {self._get_val(n.args[2])}, <4 x float> addrspace(106)* {ptr}, i32 {e2})")
+                    else:
+                        self._decl("llvm.bifrost.st.ucvt.v4i32.p106v4i32", "declare void @llvm.bifrost.st.ucvt.v4i32.p106v4i32(<4 x i32>, <4 x i32> addrspace(106)*, i32) #3")
+                        lines.append(f"  call void @llvm.bifrost.st.ucvt.v4i32.p106v4i32(<4 x i32> {self._get_val(n.args[2])}, <4 x i32> addrspace(106)* {ptr}, i32 {e2})")
                 elif op == "op_183":  # CUBEMAP
                     src_n = self.nmap[n.args[0]][1]
                     base_u = src_n.args[0] if (src_n.op == "EXTRACT_0" and src_n.args) else n.args[0]
@@ -3420,7 +3448,28 @@ class Lir2LlvmLowerer:
                             elif w_v is not None:
                                 lines.append(f"  {r} = call <4 x float> (float, float, i64, i32, i32, ...) @{iname}(float {u_v}, float {v_v}, i64 74084608, i32 5, i32 {samp}, float {w_v})")
                             else:
-                                lines.append(f"  {r} = call <4 x float> (float, float, i64, i32, i32, ...) @{iname}(float {u_v}, float {v_v}, i64 73953536, i32 5, i32 {samp})")
+                                _g_off = None
+                                if len(n.args) >= 5 and n.args[4] in self.nmap:
+                                    _off_n = self.nmap[n.args[4]][1]
+                                    if _off_n.op == "CONST":
+                                        if _off_n.const_lanes and len(_off_n.const_lanes) >= 2:
+                                            _ox, _oy = _off_n.const_lanes[0] & 0xFF, _off_n.const_lanes[1] & 0xFF
+                                            if _ox or _oy:
+                                                _g_off = _ox | (_oy << 8)
+                                        elif _off_n.imm_text:
+                                            _tok = _off_n.imm_text.split()[0]
+                                            try:
+                                                _raw_off = int(_tok, 0)
+                                                _ox = _raw_off & 0xFF
+                                                _oy = (_raw_off >> 16) & 0xFF
+                                                if _ox or _oy:
+                                                    _g_off = _ox | (_oy << 8)
+                                            except ValueError:
+                                                pass
+                                if _g_off is not None:
+                                    lines.append(f"  {r} = call <4 x float> (float, float, i64, i32, i32, ...) @{iname}(float {u_v}, float {v_v}, i64 73986304, i32 5, i32 {samp}, i32 {_g_off})")
+                                else:
+                                    lines.append(f"  {r} = call <4 x float> (float, float, i64, i32, i32, ...) @{iname}(float {u_v}, float {v_v}, i64 73953536, i32 5, i32 {samp})")
                     elif face_v is not None:
                         iname = "llvm.bifrost.texture.conv.v4f32.f32"
                         self._decl(iname, f"declare <4 x float> @{iname}(float, float, i64 immarg, i32, i32, ...) #1")
