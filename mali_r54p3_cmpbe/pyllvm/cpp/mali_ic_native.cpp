@@ -1028,9 +1028,38 @@ static bool fold_select_bitcast_op_op(llvm::Function &F) {
  * when the select is single-use in the same BB and at least one arm is a
  * ConstantFP (e.g., `fptrunc float (select C, -1.0, %x) to half` ->
  * `select C, half -1.0, half (fptrunc %x)`). */
+/* Detect fragment shaders from Bifrost intrinsics, matching DDK
+ * MaliInstCombiner::commonCastTransforms (0x22b1ef0 -> [vtable+0x148] 0x226ee60:
+ * `stage != 2` allows FPExt FoldOpIntoSelect unconditionally on non-fragment
+ * shaders, whereas fragment shaders fall through to [vtable+0x130] 0x226ee00). */
+static bool is_fragment_shader_fn(const llvm::Function &F) {
+  for (const auto &BB : F) {
+    for (const auto &I : BB) {
+      if (const auto *CB = llvm::dyn_cast<llvm::CallBase>(&I)) {
+        if (const auto *Callee = CB->getCalledFunction()) {
+          llvm::StringRef N = Callee->getName();
+          if (N.startswith("llvm.bifrost.ld.var.") ||
+              N.startswith("llvm.bifrost.get.sample.") ||
+              N.startswith("llvm.bifrost.get.cumulative.coverage") ||
+              N.startswith("llvm.bifrost.blend.") ||
+              N.startswith("llvm.bifrost.st.tile.") ||
+              N.startswith("llvm.bifrost.discard") ||
+              N.startswith("llvm.bifrost.get.pixel.") ||
+              N.startswith("llvm.bifrost.get.frag.") ||
+              N.startswith("llvm.bifrost.ddx.") ||
+              N.startswith("llvm.bifrost.ddy."))
+            return true;
+        }
+      }
+    }
+  }
+  return false;
+}
+
 static bool fold_fptrunc_fpext_into_select(llvm::Function &F,
                                            bool do_trunc = true,
                                            bool do_ext = true) {
+  const bool is_frag = do_ext ? is_fragment_shader_fn(F) : false;
   bool changed = false;
   for (auto &BB : F) {
     for (auto It = BB.begin(); It != BB.end();) {
@@ -1051,7 +1080,7 @@ static bool fold_fptrunc_fpext_into_select(llvm::Function &F,
       /* Require >=1 constant arm for FPExt/FPTrunc (matching LLVM 15
        * InstCombinerImpl::foldOpIntoSelect for CastInst). Skip FPExt when a
        * non-constant arm is itself a SelectInst (chained half selects). */
-      if (is_ext && ((!CT && !CF) || (CT && CF) ||
+      if (is_ext && ((!CT && !CF) || (CT && CF && (is_frag || !CI->hasOneUse())) ||
                      llvm::isa<llvm::SelectInst>(TV) ||
                      llvm::isa<llvm::SelectInst>(FV)))
         continue;
@@ -1327,6 +1356,21 @@ static bool fold_select_arm_binop_equivalence(llvm::Function &F) {
               auto *ArmInnerBC = llvm::dyn_cast<llvm::BitCastInst>(ArmInner);
                 if (all_users_bc_or_sel && ArmInnerBC && ArmInnerBC->getSrcTy() == OpBC->getDestTy()) {
                   BO->setOperand(oi, ArmInnerBC->getOperand(0));
+                  bool inner_has_persistent_use = false;
+                  for (llvm::User *IU : InnerSI->users()) {
+                    if (IU == OpBC)
+                      continue;
+                    if (auto *USI = llvm::dyn_cast<llvm::SelectInst>(IU);
+                        USI && USI->getCondition() == InnerSI->getCondition() &&
+                        USI->getParent() == OpBC->getParent() &&
+                        USI->comesBefore(OpBC))
+                      continue;
+                    inner_has_persistent_use = true;
+                    break;
+                  }
+                  if (BO->isCommutative() && inner_has_persistent_use &&
+                      llvm::isa<llvm::CallInst>(BO->getOperand(1)))
+                    BO->swapOperands();
                   if (OpBC->use_empty())
                     OpBC->eraseFromParent();
                   changed = true;
@@ -1495,7 +1539,7 @@ static bool fold_multiuse_pow2_sext_abs(llvm::Function &F) {
           if (auto *C0 = llvm::dyn_cast<llvm::ConstantInt>(IC->getOperand(1)); C0 && C0->isZero()) {
             if (auto *AI = llvm::dyn_cast<llvm::BinaryOperator>(IC->getOperand(0));
                 AI && AI->getOpcode() == llvm::Instruction::And) {
-              if (auto *M = llvm::dyn_cast<llvm::ConstantInt>(AI->getOperand(1)); M && M->isOne())
+              if (auto *M = llvm::dyn_cast<llvm::ConstantInt>(AI->getOperand(1)); M && M->getValue().isPowerOf2())
                 is_and1_cond = true;
             }
           }
@@ -1558,7 +1602,7 @@ static bool fold_multiuse_pow2_sext_abs(llvm::Function &F) {
   return changed;
 }
 
-static bool simplify_complementary_selects(llvm::Function &F) {
+static bool simplify_complementary_selects(llvm::Function &F, llvm::SmallPtrSetImpl<const llvm::SelectInst *> *rewritten = nullptr) {
   bool changed = false;
   llvm::SmallVector<llvm::Instruction *, 16> dead_wl;
   auto push_if_inst = [&](llvm::Value *V) {
@@ -1602,7 +1646,7 @@ static bool simplify_complementary_selects(llvm::Function &F) {
           if (auto *InnerBC = llvm::dyn_cast<llvm::BitCastInst>(FSI->getFalseValue());
               InnerBC && InnerBC->getSrcTy() == SI->getType()) {
             /* select C, A, (bitcast (select C, X, (bitcast B))) -> select C, A, B */
-            SI->setFalseValue(InnerBC->getOperand(0));
+            (rewritten ? (void)rewritten->insert(SI) : (void)0), SI->setFalseValue(InnerBC->getOperand(0));
             push_if_inst(FBC);
             changed = true;
             continue;
@@ -1618,8 +1662,8 @@ static bool simplify_complementary_selects(llvm::Function &F) {
             uint32_t bits = static_cast<uint32_t>(
                 CFP->getValueAPF().bitcastToAPInt().getZExtValue());
             SI->setCondition(NotC);
-            SI->setTrueValue(llvm::ConstantInt::get(SI->getType(), bits));
-            SI->setFalseValue(TV);
+            (rewritten ? (void)rewritten->insert(SI) : (void)0), SI->setTrueValue(llvm::ConstantInt::get(SI->getType(), bits));
+            (rewritten ? (void)rewritten->insert(SI) : (void)0), SI->setFalseValue(TV);
             push_if_inst(C);
             push_if_inst(FBC);
             changed = true;
@@ -1630,7 +1674,7 @@ static bool simplify_complementary_selects(llvm::Function &F) {
       if (auto *FSI = llvm::dyn_cast<llvm::SelectInst>(FV)) {
         if (FSI->getCondition() == C) {
           /* SimplifySelectInst: select C, A, (select C, dead, B) -> select C, A, B */
-          SI->setFalseValue(FSI->getFalseValue());
+          (rewritten ? (void)rewritten->insert(SI) : (void)0), SI->setFalseValue(FSI->getFalseValue());
           push_if_inst(FSI);
           changed = true;
           continue;
@@ -1693,11 +1737,11 @@ static bool simplify_complementary_selects(llvm::Function &F) {
             continue;
           }
           if ((C->hasOneUse() && !llvm::isa<llvm::FCmpInst>(NotC)) || is_minmax_fcmp) {
-            SI->setFalseValue(FSI->getTrueValue());
+            (rewritten ? (void)rewritten->insert(SI) : (void)0), SI->setFalseValue(FSI->getTrueValue());
           } else {
             SI->setCondition(NotC);
-            SI->setTrueValue(FSI->getTrueValue());
-            SI->setFalseValue(TV);
+            (rewritten ? (void)rewritten->insert(SI) : (void)0), SI->setTrueValue(FSI->getTrueValue());
+            (rewritten ? (void)rewritten->insert(SI) : (void)0), SI->setFalseValue(TV);
             push_if_inst(C);
           }
           push_if_inst(FSI);
@@ -1706,7 +1750,7 @@ static bool simplify_complementary_selects(llvm::Function &F) {
         }
         if (llvm::Value *FNot = match_not_i1(FSI->getCondition()); FNot && FNot == C) {
           /* select C, A, (select !C, B, dead) -> select C, A, B (when C is false, !C is true) */
-          SI->setFalseValue(FSI->getTrueValue());
+          (rewritten ? (void)rewritten->insert(SI) : (void)0), SI->setFalseValue(FSI->getTrueValue());
           push_if_inst(FSI);
           changed = true;
           continue;
@@ -1715,21 +1759,21 @@ static bool simplify_complementary_selects(llvm::Function &F) {
       if (auto *TSI = llvm::dyn_cast<llvm::SelectInst>(TV)) {
         if (TSI->getCondition() == C) {
           /* SimplifySelectInst: select C, (select C, A, dead), B -> select C, A, B */
-          SI->setTrueValue(TSI->getTrueValue());
+          (rewritten ? (void)rewritten->insert(SI) : (void)0), SI->setTrueValue(TSI->getTrueValue());
           push_if_inst(TSI);
           changed = true;
           continue;
         }
         if (NotC && TSI->getCondition() == NotC) {
           /* select !X, (select X, dead, B), A -> select !X, B, A */
-          SI->setTrueValue(TSI->getFalseValue());
+          (rewritten ? (void)rewritten->insert(SI) : (void)0), SI->setTrueValue(TSI->getFalseValue());
           push_if_inst(TSI);
           changed = true;
           continue;
         }
         if (llvm::Value *TNot = match_not_i1(TSI->getCondition()); TNot && TNot == C) {
           /* select C, (select !C, dead, B), A -> select C, B, A */
-          SI->setTrueValue(TSI->getFalseValue());
+          (rewritten ? (void)rewritten->insert(SI) : (void)0), SI->setTrueValue(TSI->getFalseValue());
           push_if_inst(TSI);
           changed = true;
           continue;
@@ -1772,6 +1816,26 @@ static bool fold_fneg_of_fmul_native(llvm::Function &F) {
         continue;
       if (Mul->getParent() != UO->getParent())
         continue;
+      /* Fast-path (InstCombine Negator): fneg (fmul X, ConstantFP C) ->
+       * fmul X, -C (in-place, copying FMF from UO, 0 new instructions). */
+      if (auto *CFP = llvm::dyn_cast<llvm::ConstantFP>(Mul->getOperand(1))) {
+        Mul->setOperand(1, llvm::ConstantExpr::getFNeg(CFP));
+        Mul->copyFastMathFlags(UO);
+        Mul->moveBefore(UO);
+        UO->replaceAllUsesWith(Mul);
+        UO->eraseFromParent();
+        changed = true;
+        continue;
+      }
+      if (auto *CFP = llvm::dyn_cast<llvm::ConstantFP>(Mul->getOperand(0))) {
+        Mul->setOperand(0, llvm::ConstantExpr::getFNeg(CFP));
+        Mul->copyFastMathFlags(UO);
+        Mul->moveBefore(UO);
+        UO->replaceAllUsesWith(Mul);
+        UO->eraseFromParent();
+        changed = true;
+        continue;
+      }
       /* Walk down single-use LHS fmul chain to find root operand to negate. */
       llvm::SmallVector<llvm::BinaryOperator *, 4> chain;
       llvm::BinaryOperator *Cur = Mul;
@@ -2756,15 +2820,12 @@ bool run_mali_ic_pre(llvm::Function &F) {
        * simplify_complementary_selects + select-arm equivalence replaces LSel with
        * its true-arm value (fmul, complexity 3) before visitFMul commutes against CallInst. */
       if (BO->hasOneUse() && !llvm::isa<llvm::BitCastInst>(BO->getOperand(1))) {
-        llvm::SelectInst *OuterS = llvm::dyn_cast<llvm::SelectInst>(*BO->user_begin());
-        if (!OuterS) {
-          if (auto *BOBC = llvm::dyn_cast<llvm::BitCastInst>(*BO->user_begin());
-              BOBC && BOBC->hasOneUse()) {
-            OuterS = llvm::dyn_cast<llvm::SelectInst>(*BOBC->user_begin());
+        if (auto *BOBC = llvm::dyn_cast<llvm::BitCastInst>(*BO->user_begin());
+            BOBC && BOBC->hasOneUse()) {
+          if (auto *OuterS = llvm::dyn_cast<llvm::SelectInst>(*BOBC->user_begin());
+              OuterS && OuterS->getCondition() == LSel->getCondition()) {
+            continue;
           }
-        }
-        if (OuterS && OuterS->getCondition() == LSel->getCondition()) {
-          continue;
         }
       }
       if (llvm::isa<llvm::BitCastInst>(LSel->getTrueValue()) &&
@@ -3001,7 +3062,8 @@ bool run_mali_ic_pre(llvm::Function &F) {
       if (auto *SI = llvm::dyn_cast<llvm::SelectInst>(&I);
           SI && !SI->hasOneUse() && !SI->use_empty())
         multi_use_before_comp_sel.insert(SI);
-  changed |= simplify_complementary_selects(F);
+  llvm::SmallPtrSet<const llvm::SelectInst *, 32> comp_rewritten_selects;
+  changed |= simplify_complementary_selects(F, &comp_rewritten_selects);
   changed |= fold_multiuse_pow2_sext_abs(F);
   if (fold_fneg_of_fmul_native(F))
     changed = true;
@@ -3227,11 +3289,14 @@ bool run_mali_ic_pre(llvm::Function &F) {
                 llvm::isa<llvm::BitCastInst>(U))
               continue;
             if (auto *OS = llvm::dyn_cast<llvm::SelectInst>(U)) {
-              if (OS->getCondition() == LSel->getCondition() &&
-                  BO->hasOneUse()) {
-                if (auto *BOBC = llvm::dyn_cast<llvm::BitCastInst>(*BO->user_begin());
-                    BOBC && (OS->getTrueValue() == BOBC || OS->getFalseValue() == BOBC))
+              if (OS->getCondition() == LSel->getCondition()) {
+                if (comp_rewritten_selects.count(OS))
                   continue;
+                if (BO->hasOneUse()) {
+                  if (auto *BOBC = llvm::dyn_cast<llvm::BitCastInst>(*BO->user_begin());
+                      BOBC && (OS->getTrueValue() == BOBC || OS->getFalseValue() == BOBC))
+                    continue;
+                }
               }
             }
             return true;
@@ -3286,6 +3351,28 @@ bool run_mali_ic_pre(llvm::Function &F) {
           BO->getType()->isIntegerTy(1)) {
         llvm::Value *NotArg = match_not_i1(BO);
         auto *PN = llvm::dyn_cast_or_null<llvm::PHINode>(NotArg);
+        if (PN && BO->hasOneUse()) {
+          if (auto *OnlySI = llvm::dyn_cast<llvm::SelectInst>(*BO->user_begin());
+              OnlySI && OnlySI->getCondition() == BO &&
+              !(llvm::isa<llvm::Constant>(OnlySI->getTrueValue()) &&
+                llvm::isa<llvm::Constant>(OnlySI->getFalseValue()))) {
+            bool is_loop_latch = false;
+            if (llvm::Instruction *Term = BB.getTerminator()) {
+              for (unsigned s = 0, se = Term->getNumSuccessors(); s != se; ++s) {
+                llvm::BasicBlock *Succ = Term->getSuccessor(s);
+                for (unsigned i = 0, e = PN->getNumIncomingValues(); i != e; ++i) {
+                  if (PN->getIncomingBlock(i) == Succ) {
+                    is_loop_latch = true;
+                    break;
+                  }
+                }
+                if (is_loop_latch) break;
+              }
+            }
+            if (is_loop_latch)
+              continue;
+          }
+        }
         if (PN && PN->hasOneUse() && PN->getParent() == &BB &&
             PN->getNumIncomingValues() >= 2) {
           unsigned non_const = 0;
