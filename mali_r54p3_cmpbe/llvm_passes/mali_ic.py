@@ -522,6 +522,8 @@ def _fold_dom_branch_selects(work: list[str], *, skip_binop_bc_arms: bool = Fals
     for sreg, (def_bid, c_reg, tv, fv) in sels.items():
         if sreg in phi_used or def_bid not in br_conds:
             continue
+        if (tv, fv) in (("0", "1"), ("1", "0")):
+            continue
         if len(user_insts.get(sreg, ())) != 1 and not (
             def_blks.get(c_reg) == def_bid
             and sel_line.get(sreg, -99) == br_line.get(def_bid, -1) - 1
@@ -5146,9 +5148,36 @@ def _run_mali_ic_once(ir_text: str, allow_bc_commute: bool = True, after_pilot: 
     _lshr_map: dict[str, tuple[str, int]] = {}
     _add_lshr_emitted: dict[tuple[str, int], str] = {}
     _sel_map: dict[str, tuple[str, str, str, str]] = {}
+    _bc_f2i_h: dict[str, str] = {}
+    _bc_i2f_h: dict[str, str] = {}
     _sel_blk: dict[str, str] = {}
     _fneg_h: dict[str, str] = {}
     _uses_h = _count_uses(new_work)
+    # Compute live uses ignoring 0-use synthetic %_fsel_* selects and transitively dead
+    # non-constant `select i32` + `bitcast float to i32` pairs left by earlier bitcast folding.
+    _live_lines_h = list(new_work)
+    while True:
+        _lu_tmp = _count_uses(_live_lines_h)
+        _next_live_h = []
+        _dropped_lu = False
+        for _ll in _live_lines_h:
+            _mlu_f = re.match(r"^\s*(%_fsel_\d+)\s*=\s*select\s+", _ll)
+            if _mlu_f and _lu_tmp.get(_mlu_f.group(1), 0) == 0:
+                _dropped_lu = True
+                continue
+            _mlu_s = re.match(r"^\s*(%[a-zA-Z0-9_.]+)\s*=\s*select\s+i1\s+%[a-zA-Z0-9_.]+,\s*i32\s+%[a-zA-Z0-9_.]+,\s*i32\s+%[a-zA-Z0-9_.]+$", _ll)
+            if _mlu_s and _lu_tmp.get(_mlu_s.group(1), 0) == 0:
+                _dropped_lu = True
+                continue
+            _mlu_b = re.match(r"^\s*(%[a-zA-Z0-9_.]+)\s*=\s*bitcast\s+float\s+%[a-zA-Z0-9_.]+\s+to\s+i32$", _ll)
+            if _mlu_b and _lu_tmp.get(_mlu_b.group(1), 0) == 0:
+                _dropped_lu = True
+                continue
+            _next_live_h.append(_ll)
+        _live_lines_h = _next_live_h
+        if not _dropped_lu:
+            _live_uses_h = _lu_tmp
+            break
     _bitcast_srcs_h: set[str] = set()
     for _lbc_h in new_work:
         _mbc_h = re.match(r"^%[a-zA-Z0-9_.]+\s*=\s*bitcast\s+\S+\s+(%[a-zA-Z0-9_.]+)\s+to\s+", _lbc_h.strip())
@@ -5484,6 +5513,12 @@ def _run_mali_ic_once(ir_text: str, allow_bc_commute: bool = True, after_pilot: 
             _sel_map[_msel_fc.group(1)] = (_msel_fc.group(2), _msel_fc.group(3), _msel_fc.group(4).strip(), _msel_fc.group(6).strip())
             _sel_blk[_msel_fc.group(1)] = _cur_b
         # 2b. SimplifySelectInst + dominating branch condition
+        _mbc_h = re.match(r"^(%[a-zA-Z0-9_.]+)\s*=\s*bitcast\s+(float|i32)\s+(%[a-zA-Z0-9_.]+)\s+to\s+(i32|float)$", sh)
+        if _mbc_h:
+            if _mbc_h.group(2) == "float" and _mbc_h.group(4) == "i32":
+                _bc_f2i_h[_mbc_h.group(1)] = _mbc_h.group(3)
+            elif _mbc_h.group(2) == "i32" and _mbc_h.group(4) == "float":
+                _bc_i2f_h[_mbc_h.group(1)] = _mbc_h.group(3)
         msel = _sel_any_re.match(sh)
         if msel:
             sdst, sc, st1, sv1, st2, sv2 = msel.groups()
@@ -5516,9 +5551,10 @@ def _run_mali_ic_once(ir_text: str, allow_bc_commute: bool = True, after_pilot: 
                 new_work[idx_h] = ""
                 changed = True
                 continue
-            # Dominating single-pred branch condition
+            # Dominating single-pred branch condition (skip i32 0/1 bool selects
+            # which visitSelectInst turns into zext(xor) before TryToSinkInstruction).
             dom_c = _blk_dom_cond.get(_cur_b)
-            if dom_c is not None and dom_c[0] == sc:
+            if dom_c is not None and dom_c[0] == sc and not (st1 == "i32" and (sv1, sv2) in (("0", "1"), ("1", "0"))):
                 chosen = sv1 if dom_c[1] else sv2
                 new_work = _replace_ssa(new_work, sdst, chosen)
                 new_work[idx_h] = ""
@@ -5553,7 +5589,8 @@ def _run_mali_ic_once(ir_text: str, allow_bc_commute: bool = True, after_pilot: 
                 for _hop in range(2):
                     if not _cur_arm.startswith("%"):
                         break
-                    _arm_u = _uses_h.get(_cur_arm, 0)
+                    _both_nonconst_sel = sv1.startswith("%") and sv2.startswith("%")
+                    _arm_u = _live_uses_h.get(_cur_arm, _uses_h.get(_cur_arm, 0)) if _both_nonconst_sel else _uses_h.get(_cur_arm, 0)
                     _all_same_sel_arm = False
                     if _arm_u != 1:
                         break
@@ -5566,8 +5603,18 @@ def _run_mali_ic_once(ir_text: str, allow_bc_commute: bool = True, after_pilot: 
                                 _new_rhs_k = _rhs_k
                                 if _arm_u == 1 and not _rhs_k.startswith("bitcast "):
                                     for _tok in _REG_RE.findall(_rhs_k):
+                                        _rep = None
                                         if _tok in _sel_map and _sel_map[_tok][0] == sc:
+                                            if _uses_h.get(_cur_arm, 0) != 1 and (not (_sel_map[_tok][2].startswith("%") and _sel_map[_tok][3].startswith("%")) or _sel_blk.get(_tok) != _cur_b):
+                                                continue
                                             _rep = _sel_map[_tok][2] if _use_true else _sel_map[_tok][3]
+                                        elif _both_nonconst_sel and _tok in _bc_i2f_h and _bc_i2f_h[_tok] in _sel_map and _sel_map[_bc_i2f_h[_tok]][0] == sc and _sel_blk.get(_bc_i2f_h[_tok]) == _cur_b and _live_uses_h.get(_bc_i2f_h[_tok], 0) == 1:
+                                            _s_inner = _sel_map[_bc_i2f_h[_tok]]
+                                            _arm_i = _s_inner[2] if _use_true else _s_inner[3]
+                                            _other_i = _s_inner[3] if _use_true else _s_inner[2]
+                                            if _arm_i in _bc_f2i_h and _other_i.startswith("%"):
+                                                _rep = _bc_f2i_h[_arm_i]
+                                        if _rep is not None:
                                             _new_rhs_k = re.sub(rf"(?<![a-zA-Z0-9_.]){re.escape(_tok)}(?![a-zA-Z0-9_.])", _rep, _new_rhs_k)
                                 if _new_rhs_k != _rhs_k:
                                     new_work[_k] = f"  {_cur_arm} = {_new_rhs_k}"
@@ -8331,6 +8378,7 @@ def _run_mali_ic_once(ir_text: str, allow_bc_commute: bool = True, after_pilot: 
                 _ms_p3b.group(5).strip(),
                 _ms_p3b.group(6).strip(),
             )
+    _replaced_sels_pre3b: set[str] = set()
     for _i_p3b, _l_p3b in enumerate(new_work):
         _ms_p3b = _sc_sel_re_pre3b.match(_l_p3b.strip())
         if not _ms_p3b:
@@ -8346,12 +8394,23 @@ def _run_mali_ic_once(ir_text: str, allow_bc_commute: bool = True, after_pilot: 
         _ntv_p, _nfv_p = _stv_p, _sfv_p
         if _stv_p in _sc_sels_pre3b and _sc_sels_pre3b[_stv_p][0] == _sc_p and _sc_sels_pre3b[_stv_p][1] == _sty_p:
             _ntv_p = _sc_sels_pre3b[_stv_p][2]
+            _replaced_sels_pre3b.add(_stv_p)
         if _sfv_p in _sc_sels_pre3b and _sc_sels_pre3b[_sfv_p][0] == _sc_p and _sc_sels_pre3b[_sfv_p][1] == _sty_p:
             _nfv_p = _sc_sels_pre3b[_sfv_p][3]
+            _replaced_sels_pre3b.add(_sfv_p)
         if _ntv_p != _stv_p or _nfv_p != _sfv_p:
             new_work[_i_p3b] = f"  {_sd_p} = select{_sfmf_p} i1 {_sc_p}, {_sty_p} {_ntv_p}, {_sty_p} {_nfv_p}"
             _sc_sels_pre3b[_sd_p] = (_sc_p, _sty_p, _ntv_p, _nfv_p)
             changed = True
+    if _replaced_sels_pre3b:
+        _uses_p3b = _count_uses(new_work)
+        _dead_sels_p3b = {r for r in _replaced_sels_pre3b if _uses_p3b.get(r, 0) == 0}
+        if _dead_sels_p3b:
+            new_work = [
+                _l for _l in new_work
+                if not ((_m_ds := re.match(r"^(%[a-zA-Z0-9_.]+)\s*=", _l.strip())) and _m_ds.group(1) in _dead_sels_p3b and "%_bcsel_" not in _l)
+            ]
+            new_work = _sweep_newly_dead(new_work, _initially_live)
 
     # Pass 3b (post-fold/DCE): Sink single-block-used instructions into single-predecessor successor blocks
     if not single_bb:
