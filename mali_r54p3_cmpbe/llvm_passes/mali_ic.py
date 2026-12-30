@@ -3600,6 +3600,7 @@ def _run_mali_ic_once(ir_text: str, allow_bc_commute: bool = True, after_pilot: 
         _p_li, _p_pairs = _web_phis[_bc_src]
         if not _p_pairs or not new_work[_p_li].strip():
             continue
+
         # Must have at least one cheap/constant arm (poison/undef/const/bitcast) AND at least one non-cheap arm
         _has_const_cheap = False
         _has_bc_cheap = False
@@ -3637,7 +3638,26 @@ def _run_mali_ic_once(ir_text: str, allow_bc_commute: bool = True, after_pilot: 
                 _term_i -= 1
             _new_bc = f"%_fop_bc_{_p_li}_{_ai}"
             _tlines = new_work[_term_i].splitlines()
-            new_work[_term_i] = "\n".join(_tlines[:-1] + [f"  {_new_bc} = bitcast i32 {_av} to float", _tlines[-1]])
+            # If this multi-use PHI was delayed past Iteration 1 while its earlier
+            # select user folded, place its predecessor bitcast before an existing
+            # trailing bitcast in the same predecessor block from a sibling PHI.
+            _ins_before_prev = False
+            if not is_first_iter and len(_p_uses) >= 2 and _term_i > _brng[0]:
+                _prev_i = _term_i - 1
+                while _prev_i > _brng[0] and not new_work[_prev_i].strip():
+                    _prev_i -= 1
+                _prev_s = new_work[_prev_i].strip()
+                _mprev_bc = re.match(r"^(%[a-zA-Z0-9_.]+)\s*=\s*bitcast\s+i32\s+%[a-zA-Z0-9_.]+\s+to\s+float$", _prev_s)
+                if _mprev_bc:
+                    _pbc_reg = _mprev_bc.group(1)
+                    _my_pblk = _def_blk_2d.get(_bc_src)
+                    for _fp_r, _fp_arms in _web_fphis.items():
+                        if _def_blk_2d.get(_fp_r) == _my_pblk and any(_fv == _pbc_reg and _fb == _ab for _fv, _fb in _fp_arms):
+                            new_work[_prev_i] = f"  {_new_bc} = bitcast i32 {_av} to float\n" + new_work[_prev_i]
+                            _ins_before_prev = True
+                            break
+            if not _ins_before_prev:
+                new_work[_term_i] = "\n".join(_tlines[:-1] + [f"  {_new_bc} = bitcast i32 {_av} to float", _tlines[-1]])
             _arm_map[_ai] = _new_bc
         _new_arms: list[str] = []
         for _ai, (_av, _ab) in enumerate(_p_pairs):
@@ -6707,8 +6727,9 @@ def _run_mali_ic_once(ir_text: str, allow_bc_commute: bool = True, after_pilot: 
             _ac_v = int(_ac_s)
             _a_li, _ax = _ashr31_c2[_asrc]
             if _ac_v == 1:
-                new_work[_a_li] = ""
-                new_work[_ic2] = f"  {_adst} = lshr i32 {_ax}, 31"
+                # SimplifyDemandedUseBits replaces `ashr X, 31` in-place with `lshr X, 31`.
+                new_work[_a_li] = f"  {_adst} = lshr i32 {_ax}, 31"
+                new_work[_ic2] = ""
                 changed = True
                 continue
             elif _ac_v not in (0, -1):
