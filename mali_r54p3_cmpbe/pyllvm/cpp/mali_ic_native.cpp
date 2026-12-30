@@ -541,7 +541,7 @@ static bool fold_select_value_equiv_binop(llvm::Function &F) {
   for (auto &BB : F) {
     for (auto &I : BB) {
       auto *BO = llvm::dyn_cast<llvm::BinaryOperator>(&I);
-      if (!BO || BO->use_empty())
+      if (!BO || !BO->hasOneUse())
         continue;
       /* Check if BO has at least one SelectInst operand Inner(Cond, T, F). */
       for (unsigned k = 0; k < 2; ++k) {

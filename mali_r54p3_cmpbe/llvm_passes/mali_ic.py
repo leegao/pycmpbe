@@ -438,16 +438,7 @@ def _fold_select_value_equivalence(work: list[str]) -> tuple[list[str], bool]:
             _arm_v = _arm_raw
             _all_same_arm_sve = (
                 _arm_v in _binop_sve
-                and (
-                    _uses_sve.get(_arm_v, 0) == 1
-                    or (
-                        _uses_sve.get(_arm_v, 0) > 1
-                        and sum(
-                            1 for _sr2, (_sc2, _tv2, _fv2) in _sel_sve.items()
-                            if _sc2 == _sc_v and ((_pick_idx == 1 and _tv2 == _arm_v) or (_pick_idx == 2 and _fv2 == _arm_v))
-                        ) == _uses_sve.get(_arm_v, 0)
-                    )
-                )
+                and _uses_sve.get(_arm_v, 0) == 1
             )
             if _all_same_arm_sve:
                 _bi_v, _bop_v, _bfmf_v, _bty_v, _ba_v, _bb_v = _binop_sve[_arm_v]
@@ -3529,6 +3520,15 @@ def _run_mali_ic_once(ir_text: str, allow_bc_commute: bool = True, after_pilot: 
         _var_str = _sfv if _tv_c else _stv
         if not _var_str.startswith("%"):
             continue
+        # Do not push bitcast i32->float into `select C, ConstInt, %var` when
+        # %var is a multi-use `bitcast float->i32`: that does not eliminate %var
+        # and prevents matching oracle's `select i1 C, i32 Const, i32 %var` +
+        # `bitcast i32 to float` (08fcf1b5ebe1).
+        if _fios_uses.get(_var_str, 0) > 1 and any(
+            _vl.strip().startswith(f"{_var_str} = bitcast float ")
+            for _vl in new_work
+        ):
+            continue
         _cf32 = _i32_const_to_f32_str(_const_str)
         if _cf32 is None:
             continue
@@ -5505,16 +5505,7 @@ def _run_mali_ic_once(ir_text: str, allow_bc_commute: bool = True, after_pilot: 
                         break
                     _arm_u = _uses_h.get(_cur_arm, 0)
                     _all_same_sel_arm = False
-                    if _arm_u > 1:
-                        _matched_u = 0
-                        for _lchk in new_work:
-                            _mchk = re.match(r"^%[a-zA-Z0-9_.]+\s*=\s*select\s+i1\s+(%[a-zA-Z0-9_.]+),\s*\S+\s+([^,]+),\s*\S+\s+(.+)$", _lchk.strip())
-                            if _mchk and _mchk.group(1) == sc:
-                                _arm_s = _mchk.group(2).strip() if _use_true else _mchk.group(3).strip()
-                                if _arm_s == _cur_arm:
-                                    _matched_u += 1
-                        _all_same_sel_arm = (_matched_u == _arm_u)
-                    if _arm_u != 1 and not _all_same_sel_arm:
+                    if _arm_u != 1:
                         break
                     _found_next = None
                     for _k in range(idx_h - 1, -1, -1):
@@ -5523,19 +5514,11 @@ def _run_mali_ic_once(ir_text: str, allow_bc_commute: bool = True, after_pilot: 
                             _rhs_k = _lk.split("=", 1)[1].strip()
                             if _rhs_k.startswith(("fmul ", "fadd ", "fsub ", "fneg ", "add ", "sub ", "mul ", "shl ", "lshr ", "ashr ", "and ", "or ", "bitcast ")):
                                 _new_rhs_k = _rhs_k
-                                for _tok in _REG_RE.findall(_rhs_k):
-                                    if _tok in _sel_map and _sel_map[_tok][0] == sc:
-                                        _rep = _sel_map[_tok][2] if _use_true else _sel_map[_tok][3]
-                                        if _rhs_k.startswith("bitcast "):
-                                            _fconst = _i32_const_to_f32_str(_rep) if _rhs_k == f"bitcast i32 {_tok} to float" else None
-                                            if _fconst is not None and _hop == 0:
-                                                _new_sv1 = _fconst if _use_true else sv1
-                                                _new_sv2 = sv2 if _use_true else _fconst
-                                                new_work[idx_h] = f"  {sdst} = select i1 {sc}, {st1} {_new_sv1}, {st2} {_new_sv2}"
-                                                _sel_map[sdst] = (sc, st1, _new_sv1, _new_sv2)
-                                                changed = True
-                                            continue
-                                        _new_rhs_k = re.sub(rf"(?<![a-zA-Z0-9_.]){re.escape(_tok)}(?![a-zA-Z0-9_.])", _rep, _new_rhs_k)
+                                if _arm_u == 1 and not _rhs_k.startswith("bitcast "):
+                                    for _tok in _REG_RE.findall(_rhs_k):
+                                        if _tok in _sel_map and _sel_map[_tok][0] == sc:
+                                            _rep = _sel_map[_tok][2] if _use_true else _sel_map[_tok][3]
+                                            _new_rhs_k = re.sub(rf"(?<![a-zA-Z0-9_.]){re.escape(_tok)}(?![a-zA-Z0-9_.])", _rep, _new_rhs_k)
                                 if _new_rhs_k != _rhs_k:
                                     new_work[_k] = f"  {_cur_arm} = {_new_rhs_k}"
                                     changed = True
@@ -7693,7 +7676,7 @@ def _run_mali_ic_once(ir_text: str, allow_bc_commute: bool = True, after_pilot: 
                 _rem_uses_sc = _uses_h2.get(sc, 0)
                 _uses_h2[sc] = max(0, _rem_uses_sc - 1)
                 _did_oge = False
-                if _rem_uses_sc == 1 and st1 == "float" and st2 == "float":
+                if _rem_uses_sc >= 1 and st1 == "float" and st2 == "float":
                     _sv1_s, _sv2_s = sv1.strip(), sv2.strip()
                     for _lf_o in new_work:
                         _mf_o = re.match(
@@ -7705,6 +7688,7 @@ def _run_mali_ic_once(ir_text: str, allow_bc_commute: bool = True, after_pilot: 
                             if _sv1_s == _fr_o and _sv2_s == _fl_o:
                                 _aliases_o = {sdst}
                                 _first_is_minnum = False
+                                _minnum_rhs_o = ""
                                 for _ul_o in new_work[idx_xn + 1:]:
                                     if "=" not in _ul_o:
                                         continue
@@ -7714,6 +7698,7 @@ def _run_mali_ic_once(ir_text: str, allow_bc_commute: bool = True, after_pilot: 
                                         continue
                                     if "@llvm.minnum." in _rhs_o:
                                         _first_is_minnum = True
+                                        _minnum_rhs_o = _rhs_o
                                         break
                                     if any(_op_o in _rhs_o for _op_o in ("fsub ", "fneg ", "fadd ")):
                                         break
@@ -7721,7 +7706,31 @@ def _run_mali_ic_once(ir_text: str, allow_bc_commute: bool = True, after_pilot: 
                                         _aliases_o.add(_lhs_o)
                                 _xsrc_pat_o = re.compile(rf"(?<![A-Za-z0-9_.]){re.escape(_xsrc_s)}(?![A-Za-z0-9_.])")
                                 _has_and_o = any("= and i1 " in _ul_o and _xsrc_pat_o.search(_ul_o) for _ul_o in new_work)
-                                if _first_is_minnum and _has_and_o:
+                                _both_minnum_oge = False
+                                if _first_is_minnum and not (_has_and_o and _rem_uses_sc == 1):
+                                    _mm_o = re.search(r"@llvm\.minnum\.f32\(float\s+(%[a-zA-Z0-9_.]+),\s*float\s+(%[a-zA-Z0-9_.]+)\)", _minnum_rhs_o)
+                                    if _mm_o:
+                                        _other_arg = _mm_o.group(2) if _mm_o.group(1) in _aliases_o else _mm_o.group(1)
+                                        for _hop_o in range(2):
+                                            _next_arg = None
+                                            for _ol_o in new_work:
+                                                for _sub_ol in _ol_o.splitlines():
+                                                    _sub_s = _sub_ol.strip()
+                                                    if _sub_s.startswith(f"{_other_arg} = "):
+                                                        _mbc_o = re.match(r"^%[a-zA-Z0-9_.]+\s*=\s*bitcast\s+\S+\s+(%[a-zA-Z0-9_.]+)\s+to\s+", _sub_s)
+                                                        if _mbc_o:
+                                                            _next_arg = _mbc_o.group(1)
+                                                        else:
+                                                            _ms_other = re.match(r"^%[a-zA-Z0-9_.]+\s*=\s*select(?:\s+\w+)*\s+i1\s+(%[a-zA-Z0-9_.]+),", _sub_s)
+                                                            if _ms_other and (_ms_other.group(1) in _xor_not_h or _ms_other.group(1).startswith("%_fminoge_")):
+                                                                _both_minnum_oge = True
+                                                        break
+                                                if _both_minnum_oge or _next_arg is not None:
+                                                    break
+                                            if _both_minnum_oge or _next_arg is None:
+                                                break
+                                            _other_arg = _next_arg
+                                if _first_is_minnum and ((_has_and_o and _rem_uses_sc == 1) or _both_minnum_oge):
                                     _oge_r = f"%_fminoge_{idx_xn}"
                                     new_work[idx_xn] = (
                                         f"  {_oge_r} = fcmp{_ff_o} oge float {_fl_o}, {_fr_o}\n"
@@ -7809,6 +7818,11 @@ def _run_mali_ic_once(ir_text: str, allow_bc_commute: bool = True, after_pilot: 
                     # (matches MaliIC worklist canonicalization on cascaded fmax/fmin).
                     _sd_pat_h2 = re.compile(rf"(?<![A-Za-z0-9_.]){re.escape(_sd_h2)}(?![A-Za-z0-9_.])")
                     if not any("= fcmp" in _ul_h2 and _sd_pat_h2.search(_ul_h2) for _ul_h2 in new_work[_is_h2 + 1:]):
+                        continue
+                    _sc_pat_h2 = re.compile(rf"(?<![A-Za-z0-9_.]){re.escape(_sc_h2)}(?![A-Za-z0-9_.])")
+                    if any(f" oge float {_fl_h2}, {_fr_h2}" in _ul_h2 for _ul_h2 in new_work[_is_h2 + 1:]) and not any(
+                        "= and i1 " in _ul_h2 and _sc_pat_h2.search(_ul_h2) for _ul_h2 in new_work
+                    ):
                         continue
                     _nc_h2 = f"%_fmaxh2_{_is_h2}"
                     new_work[_is_h2] = (
