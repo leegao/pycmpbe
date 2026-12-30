@@ -141,9 +141,19 @@ jobs:
     needs: shard
     if: always()
     runs-on: ubuntu-24.04
+    permissions:
+      contents: write
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install plotting dependencies
+        run: pip install matplotlib numpy pyelftools capstone
 
       - name: Download shard artifacts
         uses: actions/download-artifact@v4
@@ -388,6 +398,27 @@ jobs:
           tar -cf - sweep-1000-diverging | xz -9 -T0 > sweep-1000-diverging.tar.xz
           ls -lh sweep-1000-diverging.tar.xz
 
+      - name: Render cumulative progress chart
+        if: always()
+        run: |
+          if ls shards_out/triage_shard_*.json >/dev/null 2>&1; then
+            python3 -m mali_r54p3_cmpbe.tools.plot_sweep_progress \
+              --shards-dir shards_out \
+              --out sweep_1000_progress.png
+            ls -lh sweep_1000_progress.png
+          else
+            echo "No triage_shard_*.json files found; skipping progress chart."
+          fi
+
+      - name: Upload progress chart to GitHub release
+        if: always() && hashFiles('sweep_1000_progress.png') != ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release upload "ddk-r54p3-compiler-x86-64" \
+            sweep_1000_progress.png \
+            --clobber
+
       - name: Upload collated waterfall and diverging shaders artifacts
         if: always()
         uses: actions/upload-artifact@v4
@@ -395,5 +426,6 @@ jobs:
           name: sweep-1000-waterfall-${{ github.sha }}
           path: |
             sweep_1000_waterfall.md
+            sweep_1000_progress.png
             sweep-1000-diverging.tar.xz
           if-no-files-found: ignore
