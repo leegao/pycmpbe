@@ -1,0 +1,97 @@
+name: PyCMPBE Sweep-1000 Track Main
+
+on:
+  push:
+    branches:
+      - main
+  workflow_dispatch:
+    inputs:
+      shard:
+        description: "Sweep-1000 shard index to run and plot (0..9)"
+        required: false
+        default: "0"
+        type: string
+      results_branch:
+        description: "Branch storing sweep-1000 markdown reports"
+        required: false
+        default: "sweep-1000-history"
+        type: string
+      force:
+        description: "Force re-run and overwrite existing report for HEAD"
+        required: false
+        default: false
+        type: boolean
+      release_tag:
+        description: "Release tag to upload sweep_1000_history_{2d,3d}.png to"
+        required: false
+        default: "ddk-r54p3-compiler-x86-64"
+        type: string
+
+permissions:
+  contents: write
+
+concurrency:
+  group: sweep-1000-track-main
+  cancel-in-progress: false
+
+jobs:
+  audit-current-commit:
+    name: Audit current commit (sweep-1000)
+    uses: ./.github/workflows/ci-audit-sweep-1000-commits.yml
+    with:
+      commits: ${{ github.sha }}
+      shard: ${{ inputs.shard || '0' }}
+      results_branch: ${{ inputs.results_branch || 'sweep-1000-history' }}
+      force: ${{ inputs.force || false }}
+    permissions:
+      contents: write
+
+  plot-and-upload:
+    name: Plot 2D/3D history & upload release assets
+    needs: audit-current-commit
+    if: always() && (needs.audit-current-commit.result == 'success' || needs.audit-current-commit.result == 'skipped')
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install plotting dependencies
+        run: pip install matplotlib numpy pyelftools capstone
+
+      - name: Fetch sweep history branch
+        env:
+          RESULTS_BRANCH: ${{ inputs.results_branch || 'sweep-1000-history' }}
+        run: git fetch --depth=1 origin "${RESULTS_BRANCH}:refs/remotes/origin/${RESULTS_BRANCH}"
+
+      - name: Render 2D and 3D sweep history plots
+        env:
+          RESULTS_BRANCH: ${{ inputs.results_branch || 'sweep-1000-history' }}
+          SHARD: ${{ inputs.shard || '0' }}
+        run: |
+          python3 -m mali_r54p3_cmpbe.tools.plot_sweep_history_2d \
+            --branch "${RESULTS_BRANCH}" \
+            --shard "${SHARD}" \
+            --mode area \
+            --out sweep_1000_history_2d.png
+          python3 -m mali_r54p3_cmpbe.tools.plot_sweep_history_3d \
+            --branch "${RESULTS_BRANCH}" \
+            --shard "${SHARD}" \
+            --out sweep_1000_history_3d.png
+          ls -lh sweep_1000_history_2d.png sweep_1000_history_3d.png
+
+      - name: Upload plots to GitHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ inputs.release_tag || 'ddk-r54p3-compiler-x86-64' }}
+        run: |
+          gh release upload "${RELEASE_TAG}" \
+            sweep_1000_history_2d.png \
+            sweep_1000_history_3d.png \
+            --clobber

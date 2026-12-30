@@ -23,6 +23,28 @@ on:
         required: false
         default: false
         type: boolean
+  workflow_call:
+    inputs:
+      commits:
+        description: "Space- or comma-separated list of up to 20 commits"
+        required: false
+        default: ""
+        type: string
+      shard:
+        description: "Sweep-1000 shard index to run (0..9)"
+        required: false
+        default: "0"
+        type: string
+      results_branch:
+        description: "Branch to store resulting markdown reports (created if missing)"
+        required: false
+        default: "sweep-1000-history"
+        type: string
+      force:
+        description: "Force re-run and overwrite existing report files on results_branch"
+        required: false
+        default: false
+        type: boolean
 
 permissions:
   contents: write
