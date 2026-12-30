@@ -1403,8 +1403,20 @@ static bool simplify_complementary_selects(llvm::Function &F) {
             llvm::Value *FR = strip_bc(FC->getOperand(1));
             llvm::Value *A0 = strip_bc(TV);
             llvm::Value *B0 = strip_bc(FSI->getTrueValue());
-            if ((A0 == FR && B0 == FL) || (A0 == FL && B0 == FR))
+            if (A0 == FR && B0 == FL) {
               is_minmax_fcmp = true;
+            } else if (A0 == FL && B0 == FR) {
+              bool fc_feeds_and = false;
+              for (llvm::User *FU : FC->users()) {
+                if (auto *FBO = llvm::dyn_cast<llvm::BinaryOperator>(FU);
+                    FBO && FBO->getOpcode() == llvm::Instruction::And) {
+                  fc_feeds_and = true;
+                  break;
+                }
+              }
+              if (C->hasOneUse() || fc_feeds_and)
+                is_minmax_fcmp = true;
+            }
           }
           if (TV == FSI->getTrueValue()) {
             SI->replaceAllUsesWith(TV);
@@ -2065,6 +2077,60 @@ static bool fold_const_phi_icmp_select(llvm::Function &F) {
   return changed;
 }
 
+
+static bool simplify_constant_phi_cycles(llvm::Function &F) {
+  bool changed = false;
+  std::vector<llvm::PHINode *> phis;
+  for (auto &BB : F)
+    for (auto &PN : BB.phis())
+      phis.push_back(&PN);
+  if (phis.empty())
+    return false;
+  for (llvm::PHINode *Start : phis) {
+    if (Start->use_empty()) {
+      Start->eraseFromParent();
+      return true;
+    }
+    std::unordered_set<llvm::PHINode *> visited;
+    llvm::SmallVector<llvm::PHINode *, 8> worklist;
+    visited.insert(Start);
+    worklist.push_back(Start);
+    llvm::Constant *CommonC = nullptr;
+    bool ok = true;
+    while (!worklist.empty() && ok) {
+      llvm::PHINode *Cur = worklist.pop_back_val();
+      for (unsigned i = 0, e = Cur->getNumIncomingValues(); i != e; ++i) {
+        llvm::Value *IV = Cur->getIncomingValue(i);
+        if (auto *IPN = llvm::dyn_cast<llvm::PHINode>(IV)) {
+          if (visited.insert(IPN).second)
+            worklist.push_back(IPN);
+        } else if (auto *C = llvm::dyn_cast<llvm::Constant>(IV)) {
+          if (llvm::isa<llvm::UndefValue>(C))
+            continue;
+          if (!CommonC)
+            CommonC = C;
+          else if (CommonC != C)
+            ok = false;
+        } else {
+          ok = false;
+        }
+      }
+    }
+    if (ok && CommonC) {
+      for (llvm::PHINode *PN : visited) {
+        PN->replaceAllUsesWith(CommonC);
+      }
+      for (llvm::PHINode *PN : visited) {
+        if (PN->use_empty())
+          PN->eraseFromParent();
+      }
+      changed = true;
+      break;
+    }
+  }
+  return changed;
+}
+
 bool run_mali_ic_pre(llvm::Function &F) {
   bool changed = fold_fmul_select_one_zero(F);
   /* Fold `select i1 C, iN -1, iN 0` -> `sext i1 C to iN` before complexity swaps
@@ -2196,6 +2262,39 @@ bool run_mali_ic_pre(llvm::Function &F) {
         TSI->eraseFromParent();
         changed = true;
       }
+    }
+  }
+  /* Forward-RPO InstCombinerImpl::visitBitCast -> foldOpIntoSelect (float -> i32):
+   * Fold `bitcast float (select i1 C, float 0.0, float X) to i32` (single-use select,
+   * C not fcmp) BEFORE multi-use BitCastInst foldSelectOpOp sees the outer select (`04f1c28a`). */
+  for (auto &BB : F) {
+    for (auto It = BB.begin(); It != BB.end();) {
+      auto *BC = llvm::dyn_cast<llvm::BitCastInst>(&*It++);
+      if (!BC || !BC->getSrcTy()->isFloatTy() || !BC->getDestTy()->isIntegerTy(32))
+        continue;
+      auto *SI = llvm::dyn_cast<llvm::SelectInst>(BC->getOperand(0));
+      if (!SI || !SI->hasOneUse() || SI->getParent() != &BB)
+        continue;
+      if (!llvm::isa<llvm::ICmpInst>(SI->getCondition()))
+        continue;
+      auto *CT = llvm::dyn_cast<llvm::ConstantFP>(SI->getTrueValue());
+      auto *CF = llvm::dyn_cast<llvm::ConstantFP>(SI->getFalseValue());
+      bool t_zero = CT && CT->isZero() && !CT->isNegative();
+      bool f_zero = CF && CF->isZero() && !CF->isNegative();
+      if (t_zero == f_zero)
+        continue;
+      llvm::Value *Other = t_zero ? SI->getFalseValue() : SI->getTrueValue();
+      if (llvm::isa<llvm::Constant>(Other) || llvm::isa<llvm::BitCastInst>(Other))
+        continue;
+      llvm::IRBuilder<> B(BC);
+      llvm::Value *OtherBC = B.CreateBitCast(Other, BC->getDestTy());
+      llvm::Value *ZeroI32 = llvm::ConstantInt::get(BC->getDestTy(), 0);
+      llvm::Value *NewSel = B.CreateSelect(
+          SI->getCondition(), t_zero ? ZeroI32 : OtherBC, f_zero ? ZeroI32 : OtherBC);
+      BC->replaceAllUsesWith(NewSel);
+      BC->eraseFromParent();
+      SI->eraseFromParent();
+      changed = true;
     }
   }
   /* Forward-RPO phase ordering: before simplify_complementary_selects substitutes
@@ -2401,16 +2500,26 @@ bool run_mali_ic_pre(llvm::Function &F) {
       };
       /* Check if BO feeds `select C, (bitcast BO), other` with same cond as LSel. */
       bool feeds_same_cond_sel = false;
+      bool outer_had_lsel_const_simplified = false;
       if (BO->hasOneUse()) {
         if (auto *BOBC = llvm::dyn_cast<llvm::BitCastInst>(*BO->user_begin());
             BOBC && BOBC->hasOneUse()) {
           if (auto *OuterS = llvm::dyn_cast<llvm::SelectInst>(*BOBC->user_begin());
-              OuterS && OuterS->getCondition() == LSel->getCondition() &&
-              (OuterS->getTrueValue() == LSel->getTrueValue() ||
-               OuterS->getFalseValue() == LSel->getFalseValue() ||
-               OuterS->getTrueValue() == LSel ||
-               OuterS->getFalseValue() == LSel)) {
-            feeds_same_cond_sel = true;
+              OuterS && OuterS->getCondition() == LSel->getCondition()) {
+            bool same_nonbc_t = (OuterS->getTrueValue() == LSel->getTrueValue() &&
+                                 (llvm::isa<llvm::Constant>(LSel->getTrueValue()) ||
+                                  llvm::isa<llvm::BinaryOperator>(LSel->getTrueValue())));
+            bool same_nonbc_f = (OuterS->getFalseValue() == LSel->getFalseValue() &&
+                                 (llvm::isa<llvm::Constant>(LSel->getFalseValue()) ||
+                                  llvm::isa<llvm::BinaryOperator>(LSel->getFalseValue())));
+            if (same_nonbc_t || same_nonbc_f) {
+              outer_had_lsel_const_simplified = true;
+            } else if (OuterS->getTrueValue() == LSel->getTrueValue() ||
+                       OuterS->getFalseValue() == LSel->getFalseValue() ||
+                       OuterS->getTrueValue() == LSel ||
+                       OuterS->getFalseValue() == LSel) {
+              feeds_same_cond_sel = true;
+            }
           }
         }
       }
@@ -2425,6 +2534,11 @@ bool run_mali_ic_pre(llvm::Function &F) {
         continue;
       }
       if (llvm::isa<llvm::CallInst>(R)) {
+        if (outer_had_lsel_const_simplified) {
+          BO->swapOperands();
+          changed = true;
+          continue;
+        }
         if (feeds_same_cond_sel && LSel->hasOneUse())
           continue;
         if (!(LSel->hasOneUse() &&
@@ -2439,6 +2553,116 @@ bool run_mali_ic_pre(llvm::Function &F) {
               arm_is_bc_or_const(arm_is_bc_or_const, LSel->getFalseValue(), 0))) {
           BO->swapOperands();
           changed = true;
+        }
+      }
+    }
+  }
+  /* InstCombinerImpl::foldOpIntoPhi for single-use i1 PHINodes:
+   * 1) `xor i1 %phi, true` when <=1 incoming value is non-constant (single-succ pred).
+   * 2) `select i1 %phi, Const1, Const2` when <=1 incoming value is non-constant (single-succ pred). */
+  for (auto &BB : F) {
+    for (auto It = BB.begin(); It != BB.end();) {
+      llvm::Instruction *Inst = &*It++;
+      /* Case 1: xor i1 %phi, true */
+      if (auto *BO = llvm::dyn_cast<llvm::BinaryOperator>(Inst);
+          BO && BO->getOpcode() == llvm::Instruction::Xor &&
+          BO->getType()->isIntegerTy(1)) {
+        llvm::Value *NotArg = match_not_i1(BO);
+        auto *PN = llvm::dyn_cast_or_null<llvm::PHINode>(NotArg);
+        if (PN && PN->hasOneUse() && PN->getParent() == &BB &&
+            PN->getNumIncomingValues() >= 2) {
+          unsigned non_const = 0;
+          bool ok = true;
+          for (unsigned i = 0, e = PN->getNumIncomingValues(); i != e; ++i) {
+            llvm::Value *IV = PN->getIncomingValue(i);
+            if (llvm::isa<llvm::ConstantInt>(IV))
+              continue;
+            ++non_const;
+            llvm::BasicBlock *Pred = PN->getIncomingBlock(i);
+            if (non_const > 1 || !Pred || !Pred->getTerminator() ||
+                Pred->getTerminator()->getNumSuccessors() != 1) {
+              ok = false;
+              break;
+            }
+          }
+          if (ok && non_const <= 1) {
+            auto *NewPN = llvm::PHINode::Create(
+                PN->getType(), PN->getNumIncomingValues(), "", PN);
+            for (unsigned i = 0, e = PN->getNumIncomingValues(); i != e; ++i) {
+              llvm::Value *IV = PN->getIncomingValue(i);
+              llvm::BasicBlock *Pred = PN->getIncomingBlock(i);
+              if (auto *CI = llvm::dyn_cast<llvm::ConstantInt>(IV)) {
+                NewPN->addIncoming(llvm::ConstantInt::get(
+                    CI->getType(), CI->isZero() ? 1 : 0), Pred);
+              } else {
+                llvm::Value *InvV = nullptr;
+                if (auto *FC = llvm::dyn_cast<llvm::FCmpInst>(IV);
+                    FC && FC->hasOneUse()) {
+                  FC->setPredicate(FC->getInversePredicate());
+                  InvV = FC;
+                } else if (auto *IC = llvm::dyn_cast<llvm::ICmpInst>(IV);
+                           IC && IC->hasOneUse()) {
+                  IC->setPredicate(IC->getInversePredicate());
+                  InvV = IC;
+                } else {
+                  llvm::IRBuilder<> PB(Pred->getTerminator());
+                  InvV = PB.CreateXor(IV, llvm::ConstantInt::getTrue(IV->getContext()));
+                }
+                NewPN->addIncoming(InvV, Pred);
+              }
+            }
+            BO->replaceAllUsesWith(NewPN);
+            BO->eraseFromParent();
+            PN->eraseFromParent();
+            changed = true;
+            continue;
+          }
+        }
+      }
+      /* Case 2: select i1 %phi, Const1, Const2 */
+      if (auto *SI = llvm::dyn_cast<llvm::SelectInst>(Inst);
+          SI && llvm::isa<llvm::Constant>(SI->getTrueValue()) &&
+          llvm::isa<llvm::Constant>(SI->getFalseValue())) {
+        auto *PN = llvm::dyn_cast<llvm::PHINode>(SI->getCondition());
+        if (PN && PN->hasOneUse() && PN->getParent() == &BB &&
+            PN->getNumIncomingValues() >= 2) {
+          unsigned non_const = 0;
+          bool ok = true;
+          for (unsigned i = 0, e = PN->getNumIncomingValues(); i != e; ++i) {
+            llvm::Value *IV = PN->getIncomingValue(i);
+            if (llvm::isa<llvm::ConstantInt>(IV))
+              continue;
+            ++non_const;
+            llvm::BasicBlock *Pred = PN->getIncomingBlock(i);
+            if (non_const > 1 || !Pred || !Pred->getTerminator() ||
+                Pred->getTerminator()->getNumSuccessors() != 1) {
+              ok = false;
+              break;
+            }
+          }
+          if (ok && non_const <= 1) {
+            auto *NewPN = llvm::PHINode::Create(
+                SI->getType(), PN->getNumIncomingValues(), "", PN);
+            for (unsigned i = 0, e = PN->getNumIncomingValues(); i != e; ++i) {
+              llvm::Value *IV = PN->getIncomingValue(i);
+              llvm::BasicBlock *Pred = PN->getIncomingBlock(i);
+              if (auto *CI = llvm::dyn_cast<llvm::ConstantInt>(IV)) {
+                NewPN->addIncoming(
+                    CI->isZero() ? SI->getFalseValue() : SI->getTrueValue(), Pred);
+              } else {
+                llvm::IRBuilder<> PB(Pred->getTerminator());
+                auto *NewSel = llvm::cast<llvm::SelectInst>(
+                    PB.CreateSelect(IV, SI->getTrueValue(), SI->getFalseValue()));
+                NewSel->copyFastMathFlags(SI);
+                NewPN->addIncoming(NewSel, Pred);
+              }
+            }
+            SI->replaceAllUsesWith(NewPN);
+            SI->eraseFromParent();
+            PN->eraseFromParent();
+            changed = true;
+            continue;
+          }
         }
       }
     }
@@ -2494,6 +2718,17 @@ bool run_mali_ic_pre(llvm::Function &F) {
       }
       if (rev_bcs.empty() || has_phi)
         continue;
+      if (!BC1->hasOneUse() && !BC2->hasOneUse()) {
+        bool same_blk_rev = false;
+        for (llvm::BitCastInst *UBC : rev_bcs) {
+          if (UBC->getParent() == SI->getParent()) {
+            same_blk_rev = true;
+            break;
+          }
+        }
+        if (!same_blk_rev)
+          continue;
+      }
       llvm::SelectInst *NewSel = llvm::SelectInst::Create(SI->getCondition(), A, B, "", SI);
       for (llvm::BitCastInst *UBC : rev_bcs) {
         if (&*It == UBC) ++It;
@@ -2823,6 +3058,8 @@ static bool fold_bool_and_sext_select_chains(llvm::Function &F) {
       if (!SE1 || !SE2 || !SE1->getSrcTy()->isIntegerTy(1) || !SE2->getSrcTy()->isIntegerTy(1))
         continue;
       bool feeds_icmp = SI->hasOneUse() && llvm::isa<llvm::ICmpInst>(*SI->user_begin());
+      if (feeds_icmp)
+        continue;
       if (!SE1->hasOneUse() && !SE2->hasOneUse() && !feeds_icmp)
         continue;
       llvm::SelectInst *NewSel = llvm::SelectInst::Create(
@@ -2832,6 +3069,68 @@ static bool fold_bool_and_sext_select_chains(llvm::Function &F) {
       SI->eraseFromParent();
       if (SE1->use_empty()) SE1->eraseFromParent();
       if (SE2->use_empty()) SE2->eraseFromParent();
+      changed = true;
+    }
+    /* 3b. icmp eq/ne (and X, Pow2), Pow2 -> icmp ne/eq (and X, Pow2), 0 */
+    for (auto It = BB.begin(); It != BB.end();) {
+      auto *IC = llvm::dyn_cast<llvm::ICmpInst>(&*It++);
+      if (!IC || !IC->isEquality())
+        continue;
+      auto *K = llvm::dyn_cast<llvm::ConstantInt>(IC->getOperand(1));
+      if (!K || !K->getValue().isPowerOf2())
+        continue;
+      auto *AndI = llvm::dyn_cast<llvm::BinaryOperator>(IC->getOperand(0));
+      if (!AndI || AndI->getOpcode() != llvm::Instruction::And)
+        continue;
+      auto *Mask = llvm::dyn_cast<llvm::ConstantInt>(AndI->getOperand(1));
+      if (!Mask || Mask->getValue() != K->getValue())
+        continue;
+      IC->setPredicate(IC->getInversePredicate());
+      IC->setOperand(1, llvm::ConstantInt::get(K->getType(), 0));
+      changed = true;
+    }
+    /* 3d. MaliInstCombiner::visitFMul:
+     * fmul [fmf] (select i1 C, float +/-1.0, float -/+1.0), X (1-use select)
+     *   -> bitcast i32 (xor i32 (select i1 C, i32 INT_MIN/0, i32 0/INT_MIN), bitcast(X)) to float */
+    for (auto It = BB.begin(); It != BB.end();) {
+      auto *BO = llvm::dyn_cast<llvm::BinaryOperator>(&*It++);
+      if (!BO || BO->getOpcode() != llvm::Instruction::FMul || !BO->getType()->isFloatTy())
+        continue;
+      llvm::SelectInst *SI = nullptr;
+      llvm::Value *X = nullptr;
+      for (unsigned oi = 0; oi < 2; ++oi) {
+        if (auto *Cand = llvm::dyn_cast<llvm::SelectInst>(BO->getOperand(oi));
+            Cand && Cand->hasOneUse()) {
+          SI = Cand;
+          X = BO->getOperand(1 - oi);
+          break;
+        }
+      }
+      if (!SI)
+        continue;
+      auto *CA = llvm::dyn_cast<llvm::ConstantFP>(SI->getTrueValue());
+      auto *CB = llvm::dyn_cast<llvm::ConstantFP>(SI->getFalseValue());
+      if (!CA || !CB)
+        continue;
+      bool a_pos1 = CA->isExactlyValue(1.0);
+      bool a_neg1 = CA->isExactlyValue(-1.0);
+      bool b_pos1 = CB->isExactlyValue(1.0);
+      bool b_neg1 = CB->isExactlyValue(-1.0);
+      if (!((a_neg1 && b_pos1) || (a_pos1 && b_neg1)))
+        continue;
+      llvm::Type *I32Ty = llvm::Type::getInt32Ty(BO->getContext());
+      llvm::Value *SignBit = llvm::ConstantInt::get(I32Ty, 0x80000000u);
+      llvm::Value *Zero = llvm::ConstantInt::get(I32Ty, 0u);
+      llvm::IRBuilder<> SB(SI);
+      llvm::Value *MaskSel = SB.CreateSelect(
+          SI->getCondition(), a_neg1 ? SignBit : Zero, b_neg1 ? SignBit : Zero);
+      llvm::IRBuilder<> BBld(BO);
+      llvm::Value *XBits = BBld.CreateBitCast(X, I32Ty);
+      llvm::Value *Xored = BBld.CreateXor(MaskSel, XBits);
+      llvm::Value *ResF = BBld.CreateBitCast(Xored, BO->getType());
+      BO->replaceAllUsesWith(ResF);
+      BO->eraseFromParent();
+      SI->eraseFromParent();
       changed = true;
     }
     /* 4. icmp eq/ne (sext i1 X to iN), -1 / 0 -> X / !X */
@@ -3826,6 +4125,7 @@ bool run_mali_ic_native(llvm::Function &F, llvm::DominatorTree &DT, bool after_p
     c |= fold_fmul_select_one_zero_post(F);
     c |= fold_zext_and1_and_or_icmps(F);
     c |= simplify_complementary_selects(F);
+    while (simplify_constant_phi_cycles(F)) c = true;
     c |= fold_select_bitcast_op_op(F);
     c |= fold_select_under_same_cond(F);
     c |= fold_select_value_equiv_binop(F);

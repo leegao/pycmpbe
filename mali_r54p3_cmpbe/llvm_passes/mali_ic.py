@@ -2485,6 +2485,17 @@ def _run_mali_ic_once(ir_text: str, allow_bc_commute: bool = True, after_pilot: 
                 p7_out.append(f"  {m_s22.group(1)} = insertelement <2 x {ety}> {t_ins}, {ety} {v1}, i64 1")
                 changed = True
                 continue
+        m_s2c = re.match(
+            r"^(%[a-zA-Z0-9_.]+)\s*=\s*shufflevector\s+<2\s+x\s+([a-z0-9]+)>\s+<([a-z0-9]+\s+[^,>]+),\s*[a-z0-9]+\s+[^>]+>,\s*<2\s+x\s+[a-z0-9]+>\s+(%[a-zA-Z0-9_.]+),\s*<2\s+x\s+i32>\s+<i32\s+0,\s*i32\s+3>$",
+            s,
+        )
+        if m_s2c:
+            dst_sc, ety_sc, c0_sc, src_sc = m_s2c.groups()
+            t_ext = f"%_p7e_{len(p7_out)}"
+            p7_out.append(f"  {t_ext} = extractelement <2 x {ety_sc}> {src_sc}, i64 1")
+            p7_out.append(f"  {dst_sc} = insertelement <2 x {ety_sc}> <{c0_sc}, {ety_sc} undef>, {ety_sc} {t_ext}, i64 1")
+            changed = True
+            continue
         p7_out.append(line)
     new_work = p7_out
 
@@ -3038,8 +3049,10 @@ def _run_mali_ic_once(ir_text: str, allow_bc_commute: bool = True, after_pilot: 
                         and s_li_g < idx_g
                         and not any(re.match(r"^\d+:", new_work[k].strip()) for k in range(s_li_g + 1, idx_g))
                     )
-                    arm1_ok = (not sv1.startswith("%")) or _uses_g.get(sv1, 0) == 1
-                    arm2_ok = (not sv2.startswith("%")) or _uses_g.get(sv2, 0) == 1
+                    arm1_ok = (sv1.startswith("%") and _uses_g.get(sv1, 0) == 1)
+                    arm2_ok = (sv2.startswith("%") and _uses_g.get(sv2, 0) == 1)
+                    if (not sv1.startswith("%")) and (not sv2.startswith("%")):
+                        arm1_ok = True
                     _fc_key_pre = scond if scond in fcmp_olt_2a else (xor_not_2a.get(scond) if xor_not_2a.get(scond) in fcmp_olt_2a else None)
                     _fc_inv_pre = (_fc_key_pre is not None and _fc_key_pre != scond)
                     _is_spf_fmin_2a = False
@@ -4517,7 +4530,7 @@ def _run_mali_ic_once(ir_text: str, allow_bc_commute: bool = True, after_pilot: 
                         if (_sc == _fck_p and _fa_p == _mfl2hp.group(3) and _fb_p == _mfl2hp.group(4)) or (_not_2h.get(_sc) == _fck_p and _fa_p == _mfl2hp.group(4) and _fb_p == _mfl2hp.group(3)):
                             _is_spf_fmin_2h = True
                             break
-            if not _cross_blk_rpo_defer and (((_a_const or _sa in _bc_f2i_2h) and (_b_const or _sb in _bc_f2i_2h) and (_a_const or _a_1bc or _b_const or _b_1bc or _is_spf_fmin_2h)) or _a_1bc or _b_1bc or (_a_phi and (_b_const or _sb in _bc_f2i_2h)) or (_b_phi and (_a_const or _sa in _bc_f2i_2h))):
+            if not _cross_blk_rpo_defer and (((_a_const or _sa in _bc_f2i_2h) and (_b_const or _sb in _bc_f2i_2h) and ((_a_const and _b_const) or _a_1bc or _b_1bc or _is_spf_fmin_2h)) or _a_1bc or _b_1bc or (_a_phi and (_b_const or _sb in _bc_f2i_2h)) or (_b_phi and (_a_const or _sa in _bc_f2i_2h))):
                 _pre_bc: list[str] = []
                 if _sa in _bc_f2i_2h:
                     _fa = _bc_f2i_2h[_sa][1]
@@ -5526,7 +5539,7 @@ def _run_mali_ic_once(ir_text: str, allow_bc_commute: bool = True, after_pilot: 
                                 if _new_rhs_k != _rhs_k:
                                     new_work[_k] = f"  {_cur_arm} = {_new_rhs_k}"
                                     changed = True
-                                elif (not _rhs_k.startswith("bitcast ")) or _all_same_sel_arm:
+                                elif _rhs_k.startswith("bitcast ") and _all_same_sel_arm:
                                     _hop_regs = [t for t in _REG_RE.findall(_rhs_k) if _uses_h.get(t, 0) == 1]
                                     if len(_hop_regs) == 1:
                                         _found_next = _hop_regs[0]
