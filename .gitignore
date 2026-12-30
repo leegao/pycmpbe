@@ -244,3 +244,4 @@ third_party/llvm-15/include/
 *.o
 docs/*/*.md
 shaders/sweep-1000/
+sweep_1000_history_3d.png

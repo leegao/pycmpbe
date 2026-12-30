@@ -2,6 +2,8 @@
 
 Python reimplementation of the r54p3 cmpbe compiler
 
+![Sweep 1000 history 3D](https://github.com/leegao/pycmpbe/releases/download/ddk-r54p3-compiler-x86-64/sweep_1000_history_3d.png)
+
 ## Quick Start
 
 ```bash
