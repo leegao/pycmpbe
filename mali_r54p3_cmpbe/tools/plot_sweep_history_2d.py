@@ -1,8 +1,9 @@
 """Plot a stacked 2D chart of sweep-1000 historical pass-progression from a results branch.
 
-Loads all `*_sweep_1000_shard_<shard>_*.md` reports from a git branch (default:
-`origin/sweep-1000-history`), maps every `(pass_name, occ)` onto HEAD's canonical
-pass order, and renders a stacked 2D chart:
+Loads all `*_sweep_1000_shard_<shard>_*.md` reports for one or more shards from a
+git branch (default: `origin/sweep-1000-history`), combines their counts per commit,
+maps every `(pass_name, occ)` onto HEAD's canonical pass order, and renders a stacked
+2D chart:
 
   - x-axis: commit # (from 0 onwards)
   - y-axis: # of shaders whose final correct pass is at that pass at that commit
@@ -11,23 +12,25 @@ pass order, and renders a stacked 2D chart:
 Supports both stacked bar (`--mode bar`, default) and stacked area (`--mode area`).
 
 Usage:
-    python3 -m mali_r54p3_cmpbe.tools.plot_sweep_history_2d --shard 0 --out sweep0_2d_bar.png
-    python3 -m mali_r54p3_cmpbe.tools.plot_sweep_history_2d --shard 0 --mode area --out sweep0_2d_area.png
-    python3 -m mali_r54p3_cmpbe.tools.plot_sweep_history_2d --shard 0 --mode area --normalize --show
+    python3 -m mali_r54p3_cmpbe.tools.plot_sweep_history_2d --shards 0 --out sweep0_2d_bar.png
+    python3 -m mali_r54p3_cmpbe.tools.plot_sweep_history_2d --shards 0,4,9 --mode area --out sweep_2d_area.png
+    python3 -m mali_r54p3_cmpbe.tools.plot_sweep_history_2d --shards 0,4,9 --mode area --normalize --show
 """
 from __future__ import annotations
 
 import argparse
 from collections import Counter
 import os
-from typing import Optional
+from typing import Optional, Sequence
 
 import matplotlib
 import numpy as np
 
 from mali_r54p3_cmpbe.tools.gap_finder import build_canonical_pass_order
 from mali_r54p3_cmpbe.tools.plot_sweep_history_3d import (
-    load_shard_history,
+    format_shards_label,
+    load_shards_history,
+    parse_shards,
     resolve_branch_ref,
 )
 
@@ -88,7 +91,7 @@ def plot_2d_stacked_history(
     canon_order: dict[tuple[str, int], tuple[int, str]],
     max_pass: int,
     *,
-    shard: int,
+    shards: Sequence[int],
     out_path: Optional[str],
     show: bool,
     mode: str = "bar",
@@ -288,8 +291,9 @@ def plot_2d_stacked_history(
 
     kind_label = "Stacked Bar" if mode == "bar" else "Stacked Area"
     share_suffix = " (Normalized %)" if normalize else ""
+    shards_label = format_shards_label(shards)
     ax.set_title(
-        f"PyCMPBE Sweep-1000 Shard {shard}: Final Correct Pass {kind_label}{share_suffix} "
+        f"PyCMPBE Sweep-1000 {shards_label}: Final Correct Pass {kind_label}{share_suffix} "
         f"({n_commits} Commits, #{commit_nums[0]}..#{commit_nums[-1]})",
         pad=14,
         fontsize=12,
@@ -318,10 +322,11 @@ def main(argv: Optional[list[str]] = None) -> int:
         help="Fetch origin/<branch> before reading reports",
     )
     parser.add_argument(
+        "--shards",
         "--shard",
-        type=int,
-        default=0,
-        help="Shard number to plot (default: 0)",
+        dest="shards",
+        default="0",
+        help="Comma- or space-separated shard numbers to plot and combine (default: 0)",
     )
     parser.add_argument(
         "--out",
@@ -374,20 +379,22 @@ def main(argv: Optional[list[str]] = None) -> int:
     )
     args = parser.parse_args(argv)
 
+    shards = parse_shards(args.shards)
     canon_order = build_canonical_pass_order()
     max_pass = max((idx for idx, _stage in canon_order.values()), default=0)
 
     ref = resolve_branch_ref(args.branch, fetch=args.fetch)
-    commit_nums, _shas, hist_counts = load_shard_history(
+    commit_nums, _shas, hist_counts = load_shards_history(
         ref,
-        args.shard,
+        shards,
         canon_order,
         max_pass,
         min_commit=args.min_commit,
         max_commit=args.max_commit,
     )
+    shards_label = format_shards_label(shards)
     print(
-        f"Loaded {len(commit_nums)} shard-{args.shard} reports from {ref} "
+        f"Loaded {len(commit_nums)} combined {shards_label.lower()} commits from {ref} "
         f"(commits #{commit_nums[0]}..#{commit_nums[-1]}, max_pass={max_pass})"
     )
     plot_2d_stacked_history(
@@ -395,7 +402,7 @@ def main(argv: Optional[list[str]] = None) -> int:
         hist_counts,
         canon_order,
         max_pass,
-        shard=args.shard,
+        shards=shards,
         out_path=args.out,
         show=args.show,
         mode=args.mode,

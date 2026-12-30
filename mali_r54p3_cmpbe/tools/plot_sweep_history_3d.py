@@ -1,16 +1,17 @@
 """Plot a 3D surface of sweep-1000 historical pass-progression from a results branch.
 
-Loads all `*_sweep_1000_shard_<shard>_*.md` reports from a git branch (default:
-`origin/sweep-1000-history`), maps every `(pass_name, occ)` onto HEAD's canonical
-pass order, and renders a 3D chart:
+Loads all `*_sweep_1000_shard_<shard>_*.md` reports for one or more shards from a
+git branch (default: `origin/sweep-1000-history`), combines their counts per commit,
+maps every `(pass_name, occ)` onto HEAD's canonical pass order, and renders a 3D chart:
 
   - x-axis: commit #
   - y-axis: pass # (with reference lines marking major passes)
   - z-axis: # of shaders whose final correct pass is at that pass at that commit
 
 Usage:
-    python3 -m mali_r54p3_cmpbe.tools.plot_sweep_history_3d --shard 0 --out sweep0_3d.png
-    python3 -m mali_r54p3_cmpbe.tools.plot_sweep_history_3d --shard 0 --show
+    python3 -m mali_r54p3_cmpbe.tools.plot_sweep_history_3d --shards 0 --out sweep0_3d.png
+    python3 -m mali_r54p3_cmpbe.tools.plot_sweep_history_3d --shards 0,4,9 --out sweep_3d.png
+    python3 -m mali_r54p3_cmpbe.tools.plot_sweep_history_3d --shards 0,4,9 --show
 """
 from __future__ import annotations
 
@@ -20,7 +21,7 @@ import os
 import re
 import subprocess
 import sys
-from typing import Optional
+from typing import Optional, Sequence
 
 import matplotlib
 import numpy as np
@@ -193,13 +194,89 @@ def load_shard_history(
     return commit_nums, commit_shas, hist_counts
 
 
+def parse_shards(raw: str) -> list[int]:
+    """Parse a comma- or space-separated list of shard indices (0..9)."""
+    tokens = [t for t in re.split(r"[\s,]+", raw.strip()) if t]
+    if not tokens:
+        raise ValueError("No shards specified (expected e.g. '0' or '0,4,9').")
+    shards: list[int] = []
+    for t in tokens:
+        if not re.fullmatch(r"[0-9]", t):
+            raise ValueError(f"Invalid shard {t!r} (expected integer 0..9).")
+        val = int(t)
+        if val not in shards:
+            shards.append(val)
+    return shards
+
+
+def format_shards_label(shards: Sequence[int]) -> str:
+    """Format shard list for plot titles."""
+    if len(shards) == 1:
+        return f"Shard {shards[0]}"
+    return f"Shards {','.join(str(s) for s in shards)}"
+
+
+def load_shards_history(
+    ref: str,
+    shards: Sequence[int],
+    canon_order: dict[tuple[str, int], tuple[int, str]],
+    max_pass: int,
+    *,
+    min_commit: Optional[int] = None,
+    max_commit: Optional[int] = None,
+) -> tuple[list[int], list[str], list[Counter[int]]]:
+    """Load and combine reports across multiple shards from git ref `ref`."""
+    if not shards:
+        raise ValueError("shards must not be empty")
+    if len(shards) == 1:
+        return load_shard_history(
+            ref,
+            shards[0],
+            canon_order,
+            max_pass,
+            min_commit=min_commit,
+            max_commit=max_commit,
+        )
+
+    combined_counts: dict[int, Counter[int]] = {}
+    commit_sha_by_num: dict[int, str] = {}
+    loaded_shards: list[int] = []
+
+    for shard in shards:
+        try:
+            cnums, cshas, hcounts = load_shard_history(
+                ref,
+                shard,
+                canon_order,
+                max_pass,
+                min_commit=min_commit,
+                max_commit=max_commit,
+            )
+        except RuntimeError as exc:
+            print(f"Warning: skipping shard {shard}: {exc}", file=sys.stderr)
+            continue
+        loaded_shards.append(shard)
+        for cnum, csha, counts in zip(cnums, cshas, hcounts):
+            commit_sha_by_num.setdefault(cnum, csha)
+            combined_counts.setdefault(cnum, Counter()).update(counts)
+
+    if not loaded_shards or not combined_counts:
+        shard_str = ",".join(str(s) for s in shards)
+        raise RuntimeError(f"No parseable reports found for shards [{shard_str}] on '{ref}'.")
+
+    commit_nums = sorted(combined_counts)
+    commit_shas = [commit_sha_by_num[cnum] for cnum in commit_nums]
+    hist_counts = [combined_counts[cnum] for cnum in commit_nums]
+    return commit_nums, commit_shas, hist_counts
+
+
 def plot_3d_history(
     commit_nums: list[int],
     hist_counts: list[Counter[int]],
     canon_order: dict[tuple[str, int], tuple[int, str]],
     max_pass: int,
     *,
-    shard: int,
+    shards: Sequence[int],
     out_path: Optional[str],
     show: bool,
     elev: float,
@@ -324,8 +401,9 @@ def plot_3d_history(
     ax.set_ylim(0, max(len(active_passes) - 1, 1))
     ax.set_zlim(0, z_max * 1.05)
     ax.view_init(elev=elev, azim=azim)
+    shards_label = format_shards_label(shards)
     ax.set_title(
-        f"PyCMPBE Sweep-1000 Shard {shard}: Final Correct Pass Across {n_commits} Commits "
+        f"PyCMPBE Sweep-1000 {shards_label}: Final Correct Pass Across {n_commits} Commits "
         f"(#{commit_nums[0]}..#{commit_nums[-1]})",
         pad=16,
         fontsize=12,
@@ -345,7 +423,13 @@ def main(argv: Optional[list[str]] = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--branch", default="sweep-1000-history", help="Git branch holding sweep-1000 markdown reports")
     parser.add_argument("--fetch", action="store_true", help="Fetch origin/<branch> before reading reports")
-    parser.add_argument("--shard", type=int, default=0, help="Shard number to plot (default: 0)")
+    parser.add_argument(
+        "--shards",
+        "--shard",
+        dest="shards",
+        default="0",
+        help="Comma- or space-separated shard numbers to plot and combine (default: 0)",
+    )
     parser.add_argument("--out", default="sweep_1000_history_3d.png", help="Output PNG path")
     parser.add_argument("--show", action="store_true", help="Open interactive matplotlib window")
     parser.add_argument("--mode", choices=("surface", "bars"), default="bars", help="3D plot style (default: bars)")
@@ -356,20 +440,22 @@ def main(argv: Optional[list[str]] = None) -> int:
     parser.add_argument("--full-y-axis", action="store_true", help="Include passes with zero final-correct hits on the y-axis")
     args = parser.parse_args(argv)
 
+    shards = parse_shards(args.shards)
     canon_order = build_canonical_pass_order()
     max_pass = max((idx for idx, _stage in canon_order.values()), default=0)
 
     ref = resolve_branch_ref(args.branch, fetch=args.fetch)
-    commit_nums, _shas, hist_counts = load_shard_history(
+    commit_nums, _shas, hist_counts = load_shards_history(
         ref,
-        args.shard,
+        shards,
         canon_order,
         max_pass,
         min_commit=args.min_commit,
         max_commit=args.max_commit,
     )
+    shards_label = format_shards_label(shards)
     print(
-        f"Loaded {len(commit_nums)} shard-{args.shard} reports from {ref} "
+        f"Loaded {len(commit_nums)} combined {shards_label.lower()} commits from {ref} "
         f"(commits #{commit_nums[0]}..#{commit_nums[-1]}, max_pass={max_pass})"
     )
     plot_3d_history(
@@ -377,7 +463,7 @@ def main(argv: Optional[list[str]] = None) -> int:
         hist_counts,
         canon_order,
         max_pass,
-        shard=args.shard,
+        shards=shards,
         out_path=args.out,
         show=args.show,
         elev=args.elev,

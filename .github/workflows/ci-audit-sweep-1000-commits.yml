@@ -104,8 +104,8 @@ jobs:
           # Deduplicate while preserving input order
           refs = list(dict.fromkeys(tokens))
           auto_pick = len(refs) == 0
-          if len(refs) > 20:
-              print(f"::error::Too many commits ({len(refs)}); maximum is 20 per run.")
+          if len(refs) > 50:
+              print(f"::error::Too many commits ({len(refs)}); maximum is 50 per run.")
               sys.exit(1)
 
           # Check which report files already exist on results_branch
@@ -157,7 +157,7 @@ jobs:
                       "report_file": report_file,
                       "overwrites": exists,
                   })
-                  if len(matrix_entries) >= 20:
+                  if len(matrix_entries) >= 50:
                       break
               print(
                   f"Auto-picked {len(matrix_entries)} commit(s) from {total_commits} total "

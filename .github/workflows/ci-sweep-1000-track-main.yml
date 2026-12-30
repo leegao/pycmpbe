@@ -6,10 +6,10 @@ on:
       - main
   workflow_dispatch:
     inputs:
-      shard:
-        description: "Sweep-1000 shard index to run and plot (0..9)"
+      shards:
+        description: "Comma- or space-separated sweep-1000 shard indices to run and plot (0..9)"
         required: false
-        default: "0"
+        default: "0,4,9"
         type: string
       results_branch:
         description: "Branch storing sweep-1000 markdown reports"
@@ -35,12 +35,53 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
+  prepare-shards:
+    name: Parse shards list
+    runs-on: ubuntu-24.04
+    outputs:
+      shards_json: ${{ steps.parse.outputs.shards_json }}
+      shards_csv: ${{ steps.parse.outputs.shards_csv }}
+    steps:
+      - name: Parse and validate shards
+        id: parse
+        env:
+          INPUT_SHARDS: ${{ inputs.shards || '0,4,9' }}
+        run: |
+          python3 - <<'PY'
+          import json
+          import os
+          import re
+          import sys
+
+          raw = os.environ.get("INPUT_SHARDS", "0,4,9").strip() or "0,4,9"
+          tokens = [t for t in re.split(r"[\s,]+", raw) if t]
+          if not tokens:
+              print("::error::No shards specified")
+              sys.exit(1)
+          shards = []
+          for t in tokens:
+              if not re.fullmatch(r"[0-9]", t):
+                  print(f"::error::Invalid shard '{t}' (expected integer 0..9)")
+                  sys.exit(1)
+              if t not in shards:
+                  shards.append(t)
+          gh_out = os.environ["GITHUB_OUTPUT"]
+          with open(gh_out, "a", encoding="utf-8") as f:
+              f.write(f"shards_json={json.dumps(shards)}\n")
+              f.write(f"shards_csv={','.join(shards)}\n")
+          PY
+
   audit-current-commit:
-    name: Audit current commit (sweep-1000)
+    name: Audit current commit (sweep-1000 shard ${{ matrix.shard }})
+    needs: prepare-shards
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: ${{ fromJson(needs.prepare-shards.outputs.shards_json) }}
     uses: ./.github/workflows/ci-audit-sweep-1000-commits.yml
     with:
       commits: ${{ github.sha }}
-      shard: ${{ inputs.shard || '0' }}
+      shard: ${{ matrix.shard }}
       results_branch: ${{ inputs.results_branch || 'sweep-1000-history' }}
       force: ${{ inputs.force || false }}
     permissions:
@@ -48,7 +89,7 @@ jobs:
 
   plot-and-upload:
     name: Plot 2D/3D history & upload release assets
-    needs: audit-current-commit
+    needs: [prepare-shards, audit-current-commit]
     if: always() && (needs.audit-current-commit.result == 'success' || needs.audit-current-commit.result == 'skipped')
     runs-on: ubuntu-24.04
     permissions:
@@ -73,16 +114,16 @@ jobs:
       - name: Render 2D and 3D sweep history plots
         env:
           RESULTS_BRANCH: ${{ inputs.results_branch || 'sweep-1000-history' }}
-          SHARD: ${{ inputs.shard || '0' }}
+          SHARDS: ${{ needs.prepare-shards.outputs.shards_csv }}
         run: |
           python3 -m mali_r54p3_cmpbe.tools.plot_sweep_history_2d \
             --branch "${RESULTS_BRANCH}" \
-            --shard "${SHARD}" \
+            --shards "${SHARDS}" \
             --mode area \
             --out sweep_1000_history_2d.png
           python3 -m mali_r54p3_cmpbe.tools.plot_sweep_history_3d \
             --branch "${RESULTS_BRANCH}" \
-            --shard "${SHARD}" \
+            --shards "${SHARDS}" \
             --out sweep_1000_history_3d.png
           ls -lh sweep_1000_history_2d.png sweep_1000_history_3d.png
 
