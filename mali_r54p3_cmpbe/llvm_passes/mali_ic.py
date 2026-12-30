@@ -1036,13 +1036,18 @@ def _compute_sink_release_positions(
                     continue
                 target_orr = orr
                 if cur_total_uses.get(orr, 0) != 1:
-                    # Check if `orr` was folded in-place into its single bitcast user in `orig_lines`
-                    _bc_users = [
-                        ud for _, ud in orig_uses_in_blk.get(orr, ())
-                        if ud and ud in orig_bc_src and orig_bc_src[ud][1] == orr
-                    ]
-                    if len(_bc_users) == 1 and cur_total_uses.get(_bc_users[0], 0) == 1:
-                        target_orr = _bc_users[0]
+                    # Only transfer release_pos to a bitcast user when `orr` itself was folded
+                    # away (0 remaining uses), never when `orr` is still multi-use and its
+                    # single-use bitcast was already sinkable on iteration 1.
+                    if cur_total_uses.get(orr, 0) == 0:
+                        _bc_users = [
+                            ud for _, ud in orig_uses_in_blk.get(orr, ())
+                            if ud and ud in orig_bc_src and orig_bc_src[ud][1] == orr
+                        ]
+                        if len(_bc_users) == 1 and cur_total_uses.get(_bc_users[0], 0) == 1:
+                            target_orr = _bc_users[0]
+                        else:
+                            continue
                     else:
                         continue
                 max_drop_score = -1
@@ -1394,7 +1399,8 @@ def _fold_select_bitcast_op_op(lines: list[str]) -> tuple[list[str], bool]:
         sty2, b, dty2 = bc_defs[fv]
         if sty1 != sty2 or dty1 != ty1 or dty2 != ty1:
             continue
-        if uses.get(tv, 0) != 1 and uses.get(fv, 0) != 1:
+        # RE: MaliInstCombiner::foldSelectOpOp (0x0227d910) requires BOTH arms single-use
+        if uses.get(tv, 0) != 1 or uses.get(fv, 0) != 1:
             continue
         if sel_conds.get(a) == cond or sel_conds.get(b) == cond:
             continue
@@ -2319,7 +2325,7 @@ def _run_mali_ic_once(ir_text: str, allow_bc_commute: bool = True, after_pilot: 
                 continue
             if a_s in fneg_defs and fneg_defs[a_s][1] == ty and _pass1_use_counts.get(a_s, 0) == 1:
                 add_tmp = f"%_ic_fsub_add_{len(new_work)}"
-                new_work.append(f"  {add_tmp} = fadd{fmf} {ty} {b_s}, {fneg_defs[a_s][2]}")
+                new_work.append(f"  {add_tmp} = fadd{fmf} {ty} {fneg_defs[a_s][2]}, {b_s}")
                 new_work.append(f"  {dst} = fneg{fmf} {ty} {add_tmp}")
                 changed = True
                 continue
@@ -3097,7 +3103,12 @@ def _run_mali_ic_once(ir_text: str, allow_bc_commute: bool = True, after_pilot: 
                         _, _fty_p, _fl_p, _fr_p = fcmp_olt_2a[_fc_key_pre]
                         if _fty_p == "float" and ((not _fc_inv_pre and r1 == _fl_p and r2 == _fr_p) or (_fc_inv_pre and r1 == _fr_p and r2 == _fl_p)):
                             _is_spf_fmin_2a = True
-                    if same_blk_sel and r1 is not None and r2 is not None and (arm1_ok or arm2_ok or _is_spf_fmin_2a):
+                    # RE: InstCombinerImpl::visitBitCast (0x022b9840) folds bitcast(one-use select)
+                    # whenever EITHER arm is a single-use bitcast from DestTy (not both required).
+                    # Placement is at s_li_g iff foldSelectOpOp (0x0227d910) fired (both arms single-use),
+                    # otherwise at idx_g (visitBitCast position).
+                    _arms_use_ok = (arm1_ok or arm2_ok)
+                    if same_blk_sel and r1 is not None and r2 is not None and (_arms_use_ok or _is_spf_fmin_2a):
                         # Upstream InstCombine visitSelectInst (foldSelectOpOp) runs before visitBitCast
                         # when both arms are single-use bitcasts from the same type, placing the new
                         # select at the select's position (s_li_g) rather than the trailing bitcast's.
@@ -3113,6 +3124,7 @@ def _run_mali_ic_once(ir_text: str, allow_bc_commute: bool = True, after_pilot: 
                                 or (_same_cond_nested_bc and (_uses_g.get(sv1, 0) == 1 or _uses_g.get(sv2, 0) == 1))
                             )
                         )
+
                         if (
                             is_first_iter
                             and both_single_use_bc
@@ -3664,10 +3676,10 @@ def _run_mali_ic_once(ir_text: str, allow_bc_commute: bool = True, after_pilot: 
                     _ok_2d = False
                     break
                 _need_bc.append((_ai, _av, _ab))
-        if not _has_const_cheap and _has_bc_cheap:
-            if not all(_def_blk_2d.get(_av) == _ab for _, _av, _ab in _need_bc):
-                _ok_2d = False
-        if not (_ok_2d and (_has_const_cheap or _has_bc_cheap) and _need_bc):
+        # RE: InstCombinerImpl::foldOpIntoPhi (0x022612c0, lines 88-112) only treats
+        # Constant incoming values as cheap (never non-constant bitcasts) and allows
+        # at most one non-constant incoming value.
+        if not (_ok_2d and _has_const_cheap and _need_bc):
             continue
         # Materialize bitcast before each needed predecessor's terminator
         _arm_map: dict[int, str] = {}
@@ -4582,7 +4594,28 @@ def _run_mali_ic_once(ir_text: str, allow_bc_commute: bool = True, after_pilot: 
                         if (_sc == _fck_p and _fa_p == _mfl2hp.group(3) and _fb_p == _mfl2hp.group(4)) or (_not_2h.get(_sc) == _fck_p and _fa_p == _mfl2hp.group(4) and _fb_p == _mfl2hp.group(3)):
                             _is_spf_fmin_2h = True
                             break
-            if not _cross_blk_rpo_defer and (((_a_const or _sa in _bc_f2i_2h) and (_b_const or _sb in _bc_f2i_2h) and ((_a_const and _b_const) or _a_1bc or _b_1bc or _is_spf_fmin_2h)) or _a_1bc or _b_1bc or (_a_phi and (_b_const or _sb in _bc_f2i_2h)) or (_b_phi and (_a_const or _sa in _bc_f2i_2h))):
+            # RE: InstCombinerImpl::commonCastTransforms (0x022b1e60, lines 62-63) skips
+            # FoldOpIntoSelect when Cond is a CmpInst whose operand type == Select's type (i32).
+            _cond_is_i32_cmp_2h = False
+            _sc_unnot = _not_2h.get(_sc)
+            for _cl2h in new_work:
+                _cs2h = _cl2h.strip()
+                if (_cs2h.startswith(f"{_sc} = icmp ") or (_sc_unnot and _cs2h.startswith(f"{_sc_unnot} = icmp "))) and " i32 " in _cs2h:
+                    _cond_is_i32_cmp_2h = True
+                    break
+            # RE: InstCombinerImpl::visitBitCast (0x022b9840) folds bitcast(one-use select)
+            # whenever EITHER arm is a single-use bitcast from DestTy; FoldOpIntoSelect
+            # (0x02260d50) fires on >=1 Constant arm only when Cond is not a same-type CmpInst.
+            _2h_fold_ok = (
+                ((_a_const or _sa in _bc_f2i_2h) and (_b_const or _sb in _bc_f2i_2h)
+                 and (((_a_const or _b_const) and not _cond_is_i32_cmp_2h)
+                      or (_a_const and _b_const) or _a_1bc or _b_1bc or _is_spf_fmin_2h))
+                or _a_1bc
+                or _b_1bc
+                or (_a_phi and (_b_const or _sb in _bc_f2i_2h) and not _cond_is_i32_cmp_2h)
+                or (_b_phi and (_a_const or _sa in _bc_f2i_2h) and not _cond_is_i32_cmp_2h)
+            )
+            if not _cross_blk_rpo_defer and _2h_fold_ok:
                 _pre_bc: list[str] = []
                 if _sa in _bc_f2i_2h:
                     _fa = _bc_f2i_2h[_sa][1]

@@ -18,7 +18,7 @@ define i32 @test_pow2_bit_extract(i32 %x) {
 """
         out, _ = run_mali_ic(ir)
         self.assertIn("shl i32", out)
-        self.assertIn("ashr i32", out)
+        self.assertIn("ashr exact i32", out)
         self.assertNotIn("sext i1", out)
 
     def test_fix24a_fpext_const_select_vertex_vs_fragment(self):
