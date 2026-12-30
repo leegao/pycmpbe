@@ -437,7 +437,7 @@ static bool fold_bool_select_and_demorgan(llvm::Function &F) {
                 llvm::isa<llvm::FCmpInst>(NewR)) {
               std::swap(NewL, NewR);
             }
-            llvm::IRBuilder<> Builder(&I);
+            llvm::IRBuilder<> Builder(BO);
             llvm::Value *NewV =
                 (BO->getOpcode() == llvm::Instruction::Or)
                     ? Builder.CreateAnd(NewL, NewR)
@@ -2131,8 +2131,86 @@ static bool simplify_constant_phi_cycles(llvm::Function &F) {
   return changed;
 }
 
+/* Mirror LLVM 15 `visitICmpInst` (`icmp eq/ne (and X, Pow2), Pow2 ->
+ * icmp ne/eq (and X, Pow2), 0`) + `visitXor` `freelyInvertAllUsersOf`
+ * (libGLES_mali.so 0x22608a0) before `select(-1, 0) -> sext` and De Morgan,
+ * so multi-use `icmp ne` feeding `select`/`br` + `xor(..., true)` inverts
+ * cleanly in-place and eliminates the `xor`. */
+static bool fold_icmp_pow2_and_freely_invert_not(llvm::Function &F) {
+  bool changed = false;
+  for (auto &BB : F) {
+    for (auto &I : BB) {
+      auto *IC = llvm::dyn_cast<llvm::ICmpInst>(&I);
+      if (!IC || !IC->isEquality())
+        continue;
+      auto *K = llvm::dyn_cast<llvm::ConstantInt>(IC->getOperand(1));
+      if (!K || !K->getValue().isPowerOf2())
+        continue;
+      auto *AndI = llvm::dyn_cast<llvm::BinaryOperator>(IC->getOperand(0));
+      if (!AndI || AndI->getOpcode() != llvm::Instruction::And)
+        continue;
+      if (AndI->getOperand(1) != K && AndI->getOperand(0) != K)
+        continue;
+      IC->setPredicate(IC->getInversePredicate());
+      IC->setOperand(1, llvm::ConstantInt::get(K->getType(), 0));
+      changed = true;
+    }
+  }
+  for (auto &BB : F) {
+    for (auto &I : BB) {
+      auto *IC = llvm::dyn_cast<llvm::ICmpInst>(&I);
+      if (!IC || IC->getPredicate() != llvm::ICmpInst::ICMP_NE || IC->use_empty())
+        continue;
+      llvm::SmallVector<llvm::SelectInst *, 4> sels;
+      llvm::SmallVector<llvm::BranchInst *, 4> brs;
+      llvm::SmallVector<llvm::BinaryOperator *, 4> xors;
+      bool all_inv = true;
+      for (llvm::Use &U : IC->uses()) {
+        llvm::User *Usr = U.getUser();
+        if (auto *SI = llvm::dyn_cast<llvm::SelectInst>(Usr)) {
+          if (U.getOperandNo() == 0) {
+            sels.push_back(SI);
+            continue;
+          }
+        } else if (auto *BI = llvm::dyn_cast<llvm::BranchInst>(Usr)) {
+          if (BI->isConditional() && U.getOperandNo() == 0) {
+            brs.push_back(BI);
+            continue;
+          }
+        } else if (auto *BO = llvm::dyn_cast<llvm::BinaryOperator>(Usr)) {
+          if (BO->getOpcode() == llvm::Instruction::Xor) {
+            llvm::Value *Other = BO->getOperand(1 - U.getOperandNo());
+            if (auto *CI = llvm::dyn_cast<llvm::ConstantInt>(Other)) {
+              if (CI->isOne()) {
+                xors.push_back(BO);
+                continue;
+              }
+            }
+          }
+        }
+        all_inv = false;
+        break;
+      }
+      if (!all_inv || xors.empty() || (sels.empty() && brs.empty()))
+        continue;
+      IC->setPredicate(llvm::ICmpInst::ICMP_EQ);
+      for (auto *SI : sels)
+        SI->swapValues();
+      for (auto *BI : brs)
+        BI->swapSuccessors();
+      for (auto *XO : xors) {
+        XO->replaceAllUsesWith(IC);
+        XO->eraseFromParent();
+      }
+      changed = true;
+    }
+  }
+  return changed;
+}
+
 bool run_mali_ic_pre(llvm::Function &F) {
   bool changed = fold_fmul_select_one_zero(F);
+  changed |= fold_icmp_pow2_and_freely_invert_not(F);
   /* Fold `select i1 C, iN -1, iN 0` -> `sext i1 C to iN` before complexity swaps
    * so `mul (bitcast [2]), (sext [2])` is not spuriously swapped by Python MaliIC. */
   for (auto &BB : F) {

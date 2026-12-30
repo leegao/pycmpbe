@@ -977,8 +977,14 @@ def _compute_sink_release_positions(
                 oi_i = 0
                 np_i = len(p_items)
                 no_i = len(o_items)
+                def _sel_type_folded(pk: str, ok: str) -> bool:
+                    return (
+                        (pk == "select i1 %R, i32 %R, i32 %R" and ok == "select i1 %R, float %R, float %R")
+                        or (pk == "select i1 %R, float %R, float %R" and ok == "select i1 %R, i32 %R, i32 %R")
+                    )
+
                 while pi_i < np_i and oi_i < no_i:
-                    if p_items[pi_i][5] == o_items[oi_i][5]:
+                    if p_items[pi_i][5] == o_items[oi_i][5] or _sel_type_folded(p_items[pi_i][5], o_items[oi_i][5]):
                         pre_gi_to_org_li[p_items[pi_i][2]] = (ob, o_items[oi_i][1])
                         if p_items[pi_i][3] and o_items[oi_i][3]:
                             pre_reg_to_org[p_items[pi_i][3]] = o_items[oi_i][3]
@@ -988,11 +994,11 @@ def _compute_sink_release_positions(
                         # Look ahead up to 12 in p_items (deletions in pre) or o_items (insertions)
                         matched = False
                         for d in range(1, 13):
-                            if pi_i + d < np_i and p_items[pi_i + d][5] == o_items[oi_i][5]:
+                            if pi_i + d < np_i and (p_items[pi_i + d][5] == o_items[oi_i][5] or _sel_type_folded(p_items[pi_i + d][5], o_items[oi_i][5])):
                                 pi_i += d
                                 matched = True
                                 break
-                            if oi_i + d < no_i and p_items[pi_i][5] == o_items[oi_i + d][5]:
+                            if oi_i + d < no_i and (p_items[pi_i][5] == o_items[oi_i + d][5] or _sel_type_folded(p_items[pi_i][5], o_items[oi_i + d][5])):
                                 oi_i += d
                                 matched = True
                                 break
@@ -5512,7 +5518,7 @@ def _run_mali_ic_once(ir_text: str, allow_bc_commute: bool = True, after_pilot: 
                         _lk = new_work[_k].strip()
                         if _lk.startswith(_cur_arm + " ="):
                             _rhs_k = _lk.split("=", 1)[1].strip()
-                            if _rhs_k.startswith(("fmul ", "fadd ", "fsub ", "fneg ", "add ", "sub ", "mul ", "shl ", "lshr ", "ashr ", "and ", "or ", "bitcast ")):
+                            if _rhs_k.startswith(("fmul ", "fadd ", "fsub ", "add ", "sub ", "mul ", "shl ", "lshr ", "ashr ", "and ", "or ", "bitcast ")):
                                 _new_rhs_k = _rhs_k
                                 if _arm_u == 1 and not _rhs_k.startswith("bitcast "):
                                     for _tok in _REG_RE.findall(_rhs_k):
@@ -6525,7 +6531,7 @@ def _run_mali_ic_once(ir_text: str, allow_bc_commute: bool = True, after_pilot: 
                         new_work[_i1b] = ""
                         changed = True
                         continue
-        if _xsrc in _bin_i1_h1b and _uses_h1b.get(_xsrc, 0) == 1:
+        if _xsrc in _bin_i1_h1b and (_uses_h1b.get(_xsrc, 0) == 1 or _live_uses_h1b.get(_xsrc, 0) == 1):
             _bi, _bop, _ba, _bb = _bin_i1_h1b[_xsrc]
             def _can_inv(r: str) -> bool:
                 if r in _xor_not_h1b:
@@ -6554,8 +6560,14 @@ def _run_mali_ic_once(ir_text: str, allow_bc_commute: bool = True, after_pilot: 
                 if _bb_is_not and not _ba_is_not:
                     _nba, _nbb = _nbb, _nba
                 _invop = "and" if _bop == "or" else "or"
-                new_work[_i1b] = f"  {_xdst} = {_invop} i1 {_nba}, {_nbb}"
-                new_work[_bi] = ""
+                if _ba_is_not or _bb_is_not:
+                    if _ba_is_not and _bb_is_not and _nba in _icmp_defs_h1b and _nbb in _fcmp_defs_h1b:
+                        _nba, _nbb = _nbb, _nba
+                    new_work[_bi] = f"  {_xdst} = {_invop} i1 {_nba}, {_nbb}"
+                    new_work[_i1b] = ""
+                else:
+                    new_work[_i1b] = f"  {_xdst} = {_invop} i1 {_nba}, {_nbb}"
+                    new_work[_bi] = ""
                 changed = True
                 continue
         _xor_not_h1b[_xdst] = _xsrc
@@ -7751,6 +7763,7 @@ def _run_mali_ic_once(ir_text: str, allow_bc_commute: bool = True, after_pilot: 
                 _sel_use_idxs: list[tuple[int, str, str, str, str, str]] = []
                 _br_use_idxs: list[tuple[int, str, str]] = []
                 _xor_use_idxs: list[tuple[int, str]] = []
+                _sext_use_idxs: list[tuple[int, str, str]] = []
                 _all_sel_ne = True
                 for _ui, _ul in enumerate(new_work):
                     if _ui == _icmp_ne_h[sc][0] or not _ul:
@@ -7770,6 +7783,10 @@ def _run_mali_ic_once(ir_text: str, allow_bc_commute: bool = True, after_pilot: 
                     if _mxru and _mxru.group(2) == sc:
                         _xor_use_idxs.append((_ui, _mxru.group(1)))
                         continue
+                    _msextu = re.match(r"^(%[a-zA-Z0-9_.]+)\s*=\s*sext\s+i1\s+(%[a-zA-Z0-9_.]+)\s+to\s+(i\d+)$", _ul.strip())
+                    if _msextu and _msextu.group(2) == sc:
+                        _sext_use_idxs.append((_ui, _msextu.group(1), _msextu.group(3)))
+                        continue
                     _all_sel_ne = False
                     break
                 if _all_sel_ne and _sel_use_idxs:
@@ -7783,6 +7800,9 @@ def _run_mali_ic_once(ir_text: str, allow_bc_commute: bool = True, after_pilot: 
                     for _ui, _xd in _xor_use_idxs:
                         new_work[_ui] = ""
                         new_work = _replace_ssa(new_work, _xd, sc)
+                    for _ui, _sxd, _sxty in _sext_use_idxs:
+                        _sxnot = f"%_ne_sxnot_{_ui}"
+                        new_work[_ui] = f"  {_sxnot} = xor i1 {sc}, true\n  {_sxd} = sext i1 {_sxnot} to {_sxty}"
                     changed = True
                     continue
     if any("\n" in _ln_h2 for _ln_h2 in new_work):
