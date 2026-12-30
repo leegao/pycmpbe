@@ -1078,6 +1078,7 @@ def _sink_single_bb_uses(
     orig_pos: Optional[dict[str, int]] = None,
     release_pos: Optional[dict[str, int]] = None,
     cross_bb_une_regs: Optional[set[str]] = None,
+    deferred_out: Optional[dict[tuple[int, str], int]] = None,
 ) -> tuple[list[str], bool]:
     """Mirror InstCombinerImpl::TryToSinkInstruction for single-pred successor blocks.
 
@@ -1151,6 +1152,7 @@ def _sink_single_bb_uses(
 
     changed = False
     pending_stack: list[tuple[str, int]] = []
+    _sank_bc_tgts: set[int] = set()
     _orig_pos = orig_pos or {}
     _release_pos = release_pos or {}
 
@@ -1256,7 +1258,7 @@ def _sink_single_bb_uses(
                 and all(" = select " in blocks[ubi][2][uli] for ubi, uli in user_locs.get(reg, ()))
             )
             is_pure = ((rhs.startswith(sinkable_pure) or rhs.startswith("extractelement ")) and len(user_locs.get(reg, ())) == 1) or _is_multi_bc_sel or (cross_bb_une_regs is not None and reg in cross_bb_une_regs)
-            is_pure_call = rhs.startswith("call ") and any(k in rhs for k in _sinkable_calls) and len(user_locs.get(reg, ())) == 1
+            is_pure_call = rhs.startswith("call ") and any(k in rhs for k in _sinkable_calls) and "@llvm.bifrost.texture.conv." not in rhs and len(user_locs.get(reg, ())) == 1
             is_load = rhs.startswith("load ") and reg not in phi_used_regs and len(user_locs.get(reg, ())) == 1
             if not (is_pure or is_load or is_pure_call):
                 return None
@@ -1307,8 +1309,25 @@ def _sink_single_bb_uses(
                 for li in order:
                     s_li = body[li].strip()
                     m_li = re.match(r"^(%[a-zA-Z0-9_.]+)\s*=", s_li)
-                    ep_li = _eff_pos_of(m_li.group(1), li) if m_li else li
+                    r_li = m_li.group(1) if m_li else ""
+                    ep_li = _eff_pos_of(r_li, li) if r_li else li
+                    if (
+                        r_li
+                        and _release_pos
+                        and _release_pos.get(r_li, -1) >= 10000
+                        and len(use_blocks.get(r_li, ())) == 1
+                        and next(iter(use_blocks[r_li])) in _sank_bc_tgts
+                    ):
+                        if deferred_out is not None:
+                            _dmd_s = re.match(r"^(%[a-zA-Z0-9_.]+)\s*=\s*(.+)$", s_li)
+                            if _dmd_s:
+                                deferred_out[(bi, re.sub(r"%[a-zA-Z0-9_.]+", "%R", _dmd_s.group(2)))] = _release_pos[r_li]
+                        continue
+                    _is_bc_li = " = bitcast " in s_li
+                    _tgt_bi_li = next(iter(use_blocks[r_li])) if (r_li and len(use_blocks.get(r_li, ())) == 1) else -1
                     ops = _try_sink_at(bi, li)
+                    if ops is not None and _is_bc_li and _tgt_bi_li >= 0:
+                        _sank_bc_tgts.add(_tgt_bi_li)
                     if ops is not None:
                         pending_stack.extend((op, ep_li) for op in ops)
                         sank_any = True
@@ -1748,14 +1767,19 @@ def run_mali_ic(ir_text: str, *, after_pilot: bool = False) -> tuple[str, bool]:
             any_changed = True
     except Exception:
         pass
+    _deferred_sink_rel: dict[tuple[int, str], int] = {}
     for _iter_idx in range(8):
+        _next_deferred_rel: dict[tuple[int, str], int] = {}
         nxt, ch = _run_mali_ic_once(
             cur,
             allow_bc_commute=False,
             after_pilot=after_pilot,
             is_first_iter=(_iter_idx == 0),
             pre_orig_ir=(pre_orig_ir if _iter_idx == 0 else None),
+            deferred_sink_rel_in=_deferred_sink_rel if _iter_idx > 0 else None,
+            deferred_sink_rel_out=_next_deferred_rel,
         )
+        _deferred_sink_rel = _next_deferred_rel
         if not ch:
             if "= bitcast " in cur and ("= phi " in cur or "= select " in cur):
                 nxt2, ch2 = _run_mali_ic_once(cur, allow_bc_commute=True, after_pilot=after_pilot, is_first_iter=False)
@@ -1788,7 +1812,7 @@ def run_mali_ic(ir_text: str, *, after_pilot: bool = False) -> tuple[str, bool]:
     return cur, any_changed
 
 
-def _run_mali_ic_once(ir_text: str, allow_bc_commute: bool = True, after_pilot: bool = False, is_first_iter: bool = True, pre_orig_ir: Optional[str] = None) -> tuple[str, bool]:
+def _run_mali_ic_once(ir_text: str, allow_bc_commute: bool = True, after_pilot: bool = False, is_first_iter: bool = True, pre_orig_ir: Optional[str] = None, deferred_sink_rel_in: Optional[dict[tuple[int, str], int]] = None, deferred_sink_rel_out: Optional[dict[tuple[int, str], int]] = None) -> tuple[str, bool]:
     """Single iteration of MaliIC instruction-combining rules on @__start."""
     m = re.search(r"(define void @__start\(\)[^{]*\{\n)(.*?)(\n\})", ir_text, re.S)
     if not m:
@@ -2928,6 +2952,20 @@ def _run_mali_ic_once(ir_text: str, allow_bc_commute: bool = True, after_pilot: 
             return f"{fv:.6e}"
         return f"0x{d_bits:016X}"
 
+    def _f32_const_to_i32_str(tok: str) -> Optional[str]:
+        t = tok.strip()
+        if t.startswith("0x") and len(t) == 18:
+            try:
+                d = struct.unpack(">d", bytes.fromhex(t[2:]))[0]
+                return str(struct.unpack("<i", struct.pack("<f", d))[0])
+            except (ValueError, OverflowError):
+                return None
+        try:
+            d = float(t)
+            return str(struct.unpack("<i", struct.pack("<f", d))[0])
+        except (ValueError, OverflowError):
+            return None
+
     bc_defs: dict[str, tuple[str, str, str]] = {}
     sel_defs: dict[str, tuple[str, str, str, str]] = {}
     fcmp_olt_2a: dict[str, tuple[str, str, str, str]] = {}
@@ -2969,7 +3007,7 @@ def _run_mali_ic_once(ir_text: str, allow_bc_commute: bool = True, after_pilot: 
         if _mx2a:
             xor_not_2a[_mx2a.group(1)] = _mx2a.group(2)
             continue
-        _ms = re.match(r"^(%[a-zA-Z0-9_.]+)\s*=\s*select\s+i1\s+(%[a-zA-Z0-9_.]+),\s*(\S+)\s+([^,]+),\s*\S+\s+(.+)$", _ps)
+        _ms = re.match(r"^(%[a-zA-Z0-9_.]+)\s*=\s*select(?:\s+(?:nsz|contract|malinnan|nnan|ninf|arcp|afn|reassoc|fast))*\s+i1\s+(%[a-zA-Z0-9_.]+),\s*(\S+)\s+([^,]+),\s*\S+\s+(.+)$", _ps)
         if _ms:
             sel_defs[_ms.group(1)] = (_ms.group(2), _ms.group(3), _ms.group(4).strip(), _ms.group(5).strip())
             sel_line_idx[_ms.group(1)] = _pi
@@ -3697,20 +3735,6 @@ def _run_mali_ic_once(ir_text: str, allow_bc_commute: bool = True, after_pilot: 
         _mi2f = re.match(r"^(%[a-zA-Z0-9_.]+)\s*=\s*bitcast\s+i32\s+(%[a-zA-Z0-9_.]+)\s+to\s+float$", _s2df)
         if _mi2f:
             _i2f_2d_src[_mi2f.group(1)] = _mi2f.group(2)
-
-    def _f32_const_to_i32_str(tok: str) -> Optional[str]:
-        t = tok.strip()
-        if t.startswith("0x") and len(t) == 18:
-            try:
-                d = struct.unpack(">d", bytes.fromhex(t[2:]))[0]
-                return str(struct.unpack("<i", struct.pack("<f", d))[0])
-            except (ValueError, OverflowError):
-                return None
-        try:
-            d = float(t)
-            return str(struct.unpack("<i", struct.pack("<f", d))[0])
-        except (ValueError, OverflowError):
-            return None
 
     # Build CFG successor map for LLVM 15 llvm::isPotentiallyReachable (Analysis/CFG.cpp, Limit=32).
     # In LLVM 15 InstructionCombining.cpp::foldOpIntoPhi, hoisting a non-simplifying op (e.g. bitcast)
@@ -8299,6 +8323,44 @@ def _run_mali_ic_once(ir_text: str, allow_bc_commute: bool = True, after_pilot: 
                 changed = True
                 continue
 
+    # Collapse same-condition nested selects (`select C, A, (select C, B, D) -> select C, A, D`
+    # and `select C, (select C, A, B), D -> select C, A, D`) before Pass 3b so inner selects
+    # that drop to single-use participate in the same sink release wave (d937ef27d390).
+    _sc_sels_pre3b: dict[str, tuple[str, str, str, str]] = {}
+    _sc_sel_re_pre3b = re.compile(
+        r"^(%[a-zA-Z0-9_.]+)\s*=\s*select((?:\s+(?:nsz|contract|malinnan|nnan|ninf|arcp|afn|reassoc|fast))*)\s+i1\s+(%[a-zA-Z0-9_.]+),\s*(\S+)\s+([^,]+),\s*\S+\s+(.+)$"
+    )
+    for _l_p3b in new_work:
+        _ms_p3b = _sc_sel_re_pre3b.match(_l_p3b.strip())
+        if _ms_p3b:
+            _sc_sels_pre3b[_ms_p3b.group(1)] = (
+                _ms_p3b.group(3),
+                _ms_p3b.group(4),
+                _ms_p3b.group(5).strip(),
+                _ms_p3b.group(6).strip(),
+            )
+    for _i_p3b, _l_p3b in enumerate(new_work):
+        _ms_p3b = _sc_sel_re_pre3b.match(_l_p3b.strip())
+        if not _ms_p3b:
+            continue
+        _sd_p, _sfmf_p, _sc_p, _sty_p, _stv_p, _sfv_p = (
+            _ms_p3b.group(1),
+            _ms_p3b.group(2),
+            _ms_p3b.group(3),
+            _ms_p3b.group(4),
+            _ms_p3b.group(5).strip(),
+            _ms_p3b.group(6).strip(),
+        )
+        _ntv_p, _nfv_p = _stv_p, _sfv_p
+        if _stv_p in _sc_sels_pre3b and _sc_sels_pre3b[_stv_p][0] == _sc_p and _sc_sels_pre3b[_stv_p][1] == _sty_p:
+            _ntv_p = _sc_sels_pre3b[_stv_p][2]
+        if _sfv_p in _sc_sels_pre3b and _sc_sels_pre3b[_sfv_p][0] == _sc_p and _sc_sels_pre3b[_sfv_p][1] == _sty_p:
+            _nfv_p = _sc_sels_pre3b[_sfv_p][3]
+        if _ntv_p != _stv_p or _nfv_p != _sfv_p:
+            new_work[_i_p3b] = f"  {_sd_p} = select{_sfmf_p} i1 {_sc_p}, {_sty_p} {_ntv_p}, {_sty_p} {_nfv_p}"
+            _sc_sels_pre3b[_sd_p] = (_sc_p, _sty_p, _ntv_p, _nfv_p)
+            changed = True
+
     # Pass 3b (post-fold/DCE): Sink single-block-used instructions into single-predecessor successor blocks
     if not single_bb:
         _pre_orig_body_lines: Optional[list[str]] = None
@@ -8309,7 +8371,19 @@ def _run_mali_ic_once(ir_text: str, allow_bc_commute: bool = True, after_pilot: 
         _sink_orig_pos, _sink_rel_pos = _compute_sink_release_positions(
             raw_lines, new_work, pre_orig_lines=_pre_orig_body_lines
         )
-        new_work, sank = _sink_single_bb_uses(new_work, orig_pos=_sink_orig_pos, release_pos=_sink_rel_pos, cross_bb_une_regs=_cross_bb_une_regs)
+        if deferred_sink_rel_in:
+            _dbi = 0
+            for _dl in new_work:
+                _ds = _dl.strip()
+                if re.match(r"^\d+:", _ds):
+                    _dbi += 1
+                    continue
+                _dmd = re.match(r"^(%[a-zA-Z0-9_.]+)\s*=\s*(.+)$", _ds)
+                if _dmd:
+                    _dkey = (_dbi, re.sub(r"%[a-zA-Z0-9_.]+", "%R", _dmd.group(2)))
+                    if _dkey in deferred_sink_rel_in:
+                        _sink_rel_pos[_dmd.group(1)] = max(_sink_rel_pos.get(_dmd.group(1), -1), deferred_sink_rel_in[_dkey])
+        new_work, sank = _sink_single_bb_uses(new_work, orig_pos=_sink_orig_pos, release_pos=_sink_rel_pos, cross_bb_une_regs=_cross_bb_une_regs, deferred_out=deferred_sink_rel_out)
         if sank:
             changed = True
 
