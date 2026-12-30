@@ -340,11 +340,35 @@ jobs:
         if: steps.exists.outputs.skip != 'true'
         run: pip install pyelftools capstone
 
+      - name: Restore apt .deb cache (LLVM 15, CMake, build-essential)
+        id: apt_cache
+        if: steps.exists.outputs.skip != 'true' && steps.overlay.outputs.has_cmake == 'true'
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/apt_debs
+          key: pycmpbe-apt-debs-ubuntu2404-llvm15-cmake-build-essential-v1
+
       - name: Install LLVM 15 and CMake
         if: steps.exists.outputs.skip != 'true' && steps.overlay.outputs.has_cmake == 'true'
+        env:
+          APT_DEBS: ${{ runner.temp }}/apt_debs
         run: |
+          set -euo pipefail
+          if [ "${{ steps.apt_cache.outputs.cache-hit }}" = "true" ] && compgen -G "${APT_DEBS}/*.deb" >/dev/null; then
+            echo "Installing LLVM 15 and CMake from cached .deb packages..."
+            if sudo dpkg -i "${APT_DEBS}"/*.deb; then
+              exit 0
+            fi
+            echo "Cached dpkg install had unresolved dependencies; falling back to apt-get..."
+          fi
+          mkdir -p "${APT_DEBS}"
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends llvm-15 llvm-15-dev cmake build-essential
+          sudo apt-get install -y --no-install-recommends \
+            -o Dir::Cache::archives="${APT_DEBS}" \
+            -o APT::Keep-Downloaded-Packages=true \
+            llvm-15 llvm-15-dev cmake build-essential
+          sudo rm -rf "${APT_DEBS}/partial" "${APT_DEBS}/lock" "${APT_DEBS}/auxfiles"
+          sudo chown -R "$(id -u):$(id -g)" "${APT_DEBS}"
 
       - name: Build libpyllvm15.so
         if: steps.exists.outputs.skip != 'true' && steps.overlay.outputs.has_cmake == 'true'
