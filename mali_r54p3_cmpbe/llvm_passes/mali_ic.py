@@ -6301,27 +6301,19 @@ def _run_mali_ic_once(ir_text: str, allow_bc_commute: bool = True, after_pilot: 
 
     for _sdst_sv, (_scond_sv, _stv_sv, _sfv_sv) in _sel_defs_sv.items():
         for _arm_val, _is_true_arm in ((_stv_sv, True), (_sfv_sv, False)):
-            _q_sv = [_arm_val]
-            _seen_sv: set[str] = set()
-            while _q_sv:
-                _cur_sv = _q_sv.pop()
-                if _cur_sv in _seen_sv or _cur_sv not in _binop_defs_sv or _uses_sv.get(_cur_sv, 0) != 1:
-                    continue
-                _seen_sv.add(_cur_sv)
-                _bi_sv, _bop_sv, _bfl_sv, _bty_sv, _ba_sv, _bb_sv = _binop_defs_sv[_cur_sv]
-                _nba, _nbb = _ba_sv, _bb_sv
-                if _ba_sv in _sel_defs_sv and _sel_defs_sv[_ba_sv][0] == _scond_sv:
-                    _nba = _sel_defs_sv[_ba_sv][1] if _is_true_arm else _sel_defs_sv[_ba_sv][2]
-                else:
-                    _q_sv.append(_ba_sv)
-                if _bb_sv in _sel_defs_sv and _sel_defs_sv[_bb_sv][0] == _scond_sv:
-                    _nbb = _sel_defs_sv[_bb_sv][1] if _is_true_arm else _sel_defs_sv[_bb_sv][2]
-                else:
-                    _q_sv.append(_bb_sv)
-                if _nba != _ba_sv or _nbb != _bb_sv:
-                    new_work[_bi_sv] = f"  {_cur_sv} = {_bop_sv}{_bfl_sv} {_bty_sv} {_nba}, {_nbb}"
-                    _binop_defs_sv[_cur_sv] = (_bi_sv, _bop_sv, _bfl_sv, _bty_sv, _nba, _nbb)
-                    changed = True
+            _cur_sv = _arm_val
+            if _cur_sv not in _binop_defs_sv or _uses_sv.get(_cur_sv, 0) != 1:
+                continue
+            _bi_sv, _bop_sv, _bfl_sv, _bty_sv, _ba_sv, _bb_sv = _binop_defs_sv[_cur_sv]
+            _nba, _nbb = _ba_sv, _bb_sv
+            if _ba_sv in _sel_defs_sv and _sel_defs_sv[_ba_sv][0] == _scond_sv:
+                _nba = _sel_defs_sv[_ba_sv][1] if _is_true_arm else _sel_defs_sv[_ba_sv][2]
+            if _bb_sv in _sel_defs_sv and _sel_defs_sv[_bb_sv][0] == _scond_sv:
+                _nbb = _sel_defs_sv[_bb_sv][1] if _is_true_arm else _sel_defs_sv[_bb_sv][2]
+            if _nba != _ba_sv or _nbb != _bb_sv:
+                new_work[_bi_sv] = f"  {_cur_sv} = {_bop_sv}{_bfl_sv} {_bty_sv} {_nba}, {_nbb}"
+                _binop_defs_sv[_cur_sv] = (_bi_sv, _bop_sv, _bfl_sv, _bty_sv, _nba, _nbb)
+                changed = True
 
     # (h1b0) InstCombinerImpl::sinkNotIntoOtherHandOfAndOrOr (0x22a37c0) + visitBranchInst:
     #        For `br i1 %c, label %T, label %F` where `%c = and i1 %a, %b` (1-use), one hand is
