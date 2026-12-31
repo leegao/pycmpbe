@@ -33,20 +33,24 @@ from mali_r54p3_cmpbe.tools.plot_sweep_history_3d import (
     parse_shards,
     resolve_branch_ref,
 )
+from mali_r54p3_cmpbe.tools.plot_sweep_progress import (
+    DEFAULT_CMAP_NAME,
+    pass_palette,
+)
 
 
 def _build_pass_labels(
     canon_order: dict[tuple[str, int], tuple[int, str]],
     max_pass: int,
 ) -> dict[int, str]:
-    """Map canonical pass index -> concise human-readable label."""
+    """Map canonical pass index -> concise human-readable label (exact_match at `max_pass + 1`)."""
     by_idx: dict[int, str] = {}
     for (pname, occ), (pidx, _stage) in canon_order.items():
         if pidx in by_idx:
             continue
         suffix = f" ({occ})" if occ > 1 else ""
         by_idx[pidx] = f"#{pidx:3d}  {pname}{suffix}"
-    by_idx[max_pass] = f"#{max_pass:3d}  Exact (all)"
+    by_idx[max_pass + 1] = "exact_match"
     return by_idx
 
 
@@ -96,7 +100,7 @@ def plot_2d_stacked_history(
     show: bool,
     mode: str = "bar",
     normalize: bool = False,
-    cmap_name: str = "turbo",
+    cmap_name: str = DEFAULT_CMAP_NAME,
     max_legend: int = 24,
     start_at_zero: bool = True,
     show_final_tally: bool = True,
@@ -106,6 +110,7 @@ def plot_2d_stacked_history(
     import matplotlib.pyplot as plt
     from matplotlib.patches import Patch
 
+    exact_idx = max_pass + 1
     n_commits = len(commit_nums)
     x_vals = np.array(commit_nums, dtype=float)
 
@@ -114,7 +119,7 @@ def plot_2d_stacked_history(
             pass_idx
             for counts in hist_counts
             for pass_idx, cnt in counts.items()
-            if cnt > 0 and 0 <= pass_idx <= max_pass
+            if cnt > 0 and 0 <= pass_idx <= exact_idx
         }
     )
     if not active_passes:
@@ -135,12 +140,8 @@ def plot_2d_stacked_history(
     else:
         Y_plot = Y
 
-    cmap = matplotlib.colormaps[cmap_name]
     n_passes = len(active_passes)
-    if n_passes == 1:
-        colors = [cmap(0.75)]
-    else:
-        colors = [cmap(0.05 + 0.90 * (i / (n_passes - 1))) for i in range(n_passes)]
+    colors = pass_palette(active_passes, exact_idx, cmap_name=cmap_name)
 
     pass_labels = _build_pass_labels(canon_order, max_pass)
 
@@ -180,18 +181,18 @@ def plot_2d_stacked_history(
     # Pick legend entries (always ordered top-to-bottom matching stack order).
     if max_legend <= 0 or n_passes <= max_legend:
         legend_rows = list(range(n_passes - 1, -1, -1))
-        legend_title = f"Final Correct Pass ({n_passes} active)"
+        legend_title = f"First-Divergence Pass ({n_passes} active)"
     else:
         row_scores = Y.sum(axis=1)
         top_rows = set(np.argsort(row_scores)[-(max_legend - 1) :].tolist())
-        # Always include the Exact (all) pass if present.
-        if max_pass in pass_to_row:
-            top_rows.add(pass_to_row[max_pass])
+        # Always include exact_match if present.
+        if exact_idx in pass_to_row:
+            top_rows.add(pass_to_row[exact_idx])
         # If exact wasn't present, keep the top `max_legend` rows.
         if len(top_rows) < max_legend:
             top_rows = set(np.argsort(row_scores)[-max_legend:].tolist())
         legend_rows = sorted(top_rows, reverse=True)
-        legend_title = f"Final Correct Pass (top {len(legend_rows)} of {n_passes})"
+        legend_title = f"First-Divergence Pass (top {len(legend_rows)} of {n_passes})"
 
     handles = [
         Patch(
@@ -293,7 +294,7 @@ def plot_2d_stacked_history(
     share_suffix = " (Normalized %)" if normalize else ""
     shards_label = format_shards_label(shards)
     ax.set_title(
-        f"PyCMPBE Sweep-1000 {shards_label}: Final Correct Pass {kind_label}{share_suffix} "
+        f"PyCMPBE Sweep-1000 {shards_label}: First-Divergence Pass {kind_label}{share_suffix} "
         f"({n_commits} Commits, #{commit_nums[0]}..#{commit_nums[-1]})",
         pad=14,
         fontsize=12,
@@ -351,8 +352,8 @@ def main(argv: Optional[list[str]] = None) -> int:
     )
     parser.add_argument(
         "--cmap",
-        default="turbo",
-        help="Matplotlib colormap ordered from early to late pass (default: turbo)",
+        default=DEFAULT_CMAP_NAME,
+        help="Matplotlib colormap ordered from early to late pass (default: rbg = red -> blue -> green)",
     )
     parser.add_argument(
         "--max-legend",

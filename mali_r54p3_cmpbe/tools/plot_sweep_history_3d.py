@@ -27,6 +27,11 @@ import matplotlib
 import numpy as np
 
 from mali_r54p3_cmpbe.tools.gap_finder import build_canonical_pass_order
+from mali_r54p3_cmpbe.tools.plot_sweep_progress import (
+    DEFAULT_CMAP_NAME,
+    pass_palette,
+    resolve_colormap,
+)
 
 _FILE_RE_TMPL = r"^(\d+)_sweep_1000_shard_{shard}_([0-9a-fA-F]+)\.md$"
 _HEADER_EXACT_RE = re.compile(r"\*\*Early-Exit Exact \(`all`\):\*\*\s*(\d+)/(\d+)")
@@ -84,8 +89,8 @@ def parse_report_md(
     canon_order: dict[tuple[str, int], tuple[int, str]],
     max_pass: int,
 ) -> tuple[Counter[int], dict[str, int]]:
-    """Parse a triage markdown report into `Counter[final_correct_pass_idx]`."""
-    final_correct: Counter[int] = Counter()
+    """Parse a triage markdown report into `Counter[first_divergence_pass_idx]` (exact at `max_pass + 1`)."""
+    first_div: Counter[int] = Counter()
     stats = {"total": 0, "exact": 0, "errors": 0, "parsed_diffs": 0}
 
     m = _HEADER_TOTAL_RE.search(text)
@@ -127,18 +132,15 @@ def parse_report_md(
         if info is None:
             # Fallback to occ=1 if a historical report has an extra occurrence.
             info = canon_order.get((pname, 1))
-        if info is None:
-            continue
-        pass_idx = info[0]
-        # A shader whose first divergence is at `pass_idx` passed `pass_idx - 1`.
-        last_ok = max(0, pass_idx - 1)
-        final_correct[last_ok] += count
+        pass_idx = info[0] if info is not None else max_pass
+        first_div[pass_idx] += count
         stats["parsed_diffs"] += count
 
+    exact_idx = max_pass + 1
     if stats["exact"] > 0:
-        final_correct[max_pass] += stats["exact"]
+        first_div[exact_idx] += stats["exact"]
 
-    return final_correct, stats
+    return first_div, stats
 
 
 def load_shard_history(
@@ -283,27 +285,28 @@ def plot_3d_history(
     azim: float,
     mode: str,
     full_y_axis: bool = False,
+    cmap_name: str = DEFAULT_CMAP_NAME,
 ) -> None:
     if not show:
         matplotlib.use("Agg")
     import matplotlib.pyplot as plt
-    from matplotlib import cm
 
+    exact_idx = max_pass + 1
     n_commits = len(commit_nums)
     x_vals = np.array(commit_nums, dtype=float)
 
     if full_y_axis:
-        active_passes = list(range(0, max_pass + 1))
+        active_passes = list(range(0, exact_idx + 1))
     else:
         hit_passes = sorted(
             {
                 pass_idx
                 for counts in hist_counts
                 for pass_idx, cnt in counts.items()
-                if cnt > 0 and 0 <= pass_idx <= max_pass
+                if cnt > 0 and 0 <= pass_idx <= exact_idx
             }
         )
-        active_passes = hit_passes if hit_passes else list(range(0, max_pass + 1))
+        active_passes = hit_passes if hit_passes else list(range(0, exact_idx + 1))
 
     pass_to_row = {pidx: row for row, pidx in enumerate(active_passes)}
     y_vals = np.arange(len(active_passes), dtype=float)
@@ -327,14 +330,16 @@ def plot_3d_history(
         dz = Z[nz_y, nz_x]
         dx = max(0.8, (x_vals[-1] - x_vals[0]) / max(n_commits * 1.4, 1.0))
         dy = 0.72
-        colors = cm.viridis(np.clip(by / max(len(active_passes) - 1, 1), 0.0, 1.0))
+        row_colors = pass_palette(active_passes, exact_idx, cmap_name=cmap_name)
+        colors = [row_colors[int(r)] for r in nz_y]
         ax.bar3d(bx - dx / 2, by - dy / 2, np.zeros_like(dz), dx, dy, dz, color=colors, shade=True, alpha=0.9)
     else:
+        cmap = resolve_colormap(cmap_name)
         surf = ax.plot_surface(
             X,
             Y,
             Z,
-            cmap="viridis",
+            cmap=cmap,
             rstride=1,
             cstride=1,
             linewidth=0.15,
@@ -343,7 +348,7 @@ def plot_3d_history(
             alpha=0.92,
         )
         cbar = fig.colorbar(surf, ax=ax, shrink=0.58, pad=0.08)
-        cbar.set_label("Shaders ending cleanly at pass")
+        cbar.set_label("Shaders diverging at pass (exact_match at top)")
 
     # Map major pass indices onto the (possibly compressed) y-axis.
     active_arr = np.array(active_passes, dtype=float)
@@ -389,10 +394,14 @@ def plot_3d_history(
     tick_rows = list(range(0, len(active_passes), step))
     if tick_rows[-1] != len(active_passes) - 1:
         tick_rows.append(len(active_passes) - 1)
-    tick_labels = [f"{active_passes[r]}" for r in tick_rows]
+    tick_labels = ["exact_match" if active_passes[r] == exact_idx else f"{active_passes[r]}" for r in tick_rows]
 
     ax.set_xlabel("Commit #", labelpad=10)
-    y_label = "Final Correct Pass #" if full_y_axis else f"Final Correct Pass # ({len(active_passes)} active passes)"
+    y_label = (
+        "First-Divergence Pass # / exact_match"
+        if full_y_axis
+        else f"First-Divergence Pass # / exact_match ({len(active_passes)} active)"
+    )
     ax.set_ylabel(y_label, labelpad=12)
     ax.set_zlabel("# of Shaders", labelpad=8)
     ax.set_yticks(tick_rows)
@@ -403,7 +412,7 @@ def plot_3d_history(
     ax.view_init(elev=elev, azim=azim)
     shards_label = format_shards_label(shards)
     ax.set_title(
-        f"PyCMPBE Sweep-1000 {shards_label}: Final Correct Pass Across {n_commits} Commits "
+        f"PyCMPBE Sweep-1000 {shards_label}: First-Divergence Pass Across {n_commits} Commits "
         f"(#{commit_nums[0]}..#{commit_nums[-1]})",
         pad=16,
         fontsize=12,
@@ -437,7 +446,12 @@ def main(argv: Optional[list[str]] = None) -> int:
     parser.add_argument("--azim", type=float, default=-128.0, help="Camera azimuth angle")
     parser.add_argument("--min-commit", type=int, default=None, help="Optional minimum commit # filter")
     parser.add_argument("--max-commit", type=int, default=None, help="Optional maximum commit # filter")
-    parser.add_argument("--full-y-axis", action="store_true", help="Include passes with zero final-correct hits on the y-axis")
+    parser.add_argument(
+        "--cmap",
+        default=DEFAULT_CMAP_NAME,
+        help="Matplotlib colormap name (default: rbg = red -> blue -> green)",
+    )
+    parser.add_argument("--full-y-axis", action="store_true", help="Include passes with zero hits on the y-axis")
     args = parser.parse_args(argv)
 
     shards = parse_shards(args.shards)
@@ -470,6 +484,7 @@ def main(argv: Optional[list[str]] = None) -> int:
         azim=args.azim,
         mode=args.mode,
         full_y_axis=args.full_y_axis,
+        cmap_name=args.cmap,
     )
     return 0
 

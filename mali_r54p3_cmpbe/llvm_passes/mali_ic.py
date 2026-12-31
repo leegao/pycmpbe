@@ -1281,11 +1281,19 @@ def _sink_single_bb_uses(
                 # Mirror LLVM 15 TryToSinkInstruction: pure fneg dominated by bid
                 # can sink directly to a non-loop single-pred target block when its
                 # sole consumer already sank there in the same worklist wave.
+                _sp_cur = tgt_bid
+                _sp_chain_to_bid = False
+                _sp_seen = set()
+                while _sp_cur in single_pred and _sp_cur not in _sp_seen:
+                    _sp_seen.add(_sp_cur)
+                    _sp_cur = single_pred[_sp_cur]
+                    if _sp_cur == bid:
+                        _sp_chain_to_bid = True
+                        break
                 if not (
                     rhs.startswith("fneg ")
-                    and tgt_bid in single_pred
+                    and _sp_chain_to_bid
                     and tgt_bid not in loop_blks
-                    and bid in dom.get(tgt_bid, set())
                 ):
                     return None
             _is_multi_bc_sel = (
@@ -4775,7 +4783,16 @@ def _run_mali_ic_once(ir_text: str, allow_bc_commute: bool = True, after_pilot: 
                 or (_a_phi and (_b_const or _sb in _bc_f2i_2h) and not _cond_is_i32_cmp_2h)
                 or (_b_phi and (_a_const or _sa in _bc_f2i_2h) and not _cond_is_i32_cmp_2h)
             )
-            if not _cross_blk_rpo_defer and _2h_fold_ok:
+            # Upstream LLVM 15 visitSelectInst (SimplifySelectInst) collapses
+            # `select C, A, (select C/!C, B, D)` before visitBitCast runs, which
+            # can turn the outer select into a 2-bitcast foldSelectOpOp at _si.
+            _other_is_same_cond_sel_2h = (
+                (_a_1bc and not _b_1bc and _sb in _sel_i32_2h
+                 and (_sel_i32_2h[_sb][1] == _sc or _not_2h.get(_sel_i32_2h[_sb][1]) == _sc or _not_2h.get(_sc) == _sel_i32_2h[_sb][1]))
+                or (_b_1bc and not _a_1bc and _sa in _sel_i32_2h
+                    and (_sel_i32_2h[_sa][1] == _sc or _not_2h.get(_sel_i32_2h[_sa][1]) == _sc or _not_2h.get(_sc) == _sel_i32_2h[_sa][1]))
+            )
+            if not _cross_blk_rpo_defer and not _other_is_same_cond_sel_2h and _2h_fold_ok:
                 _pre_bc: list[str] = []
                 if _sa in _bc_f2i_2h:
                     _fa = _bc_f2i_2h[_sa][1]
@@ -4797,9 +4814,14 @@ def _run_mali_ic_once(ir_text: str, allow_bc_commute: bool = True, after_pilot: 
                     _pre_bc.append(f"  {_fb} = bitcast i32 {_sb} to float")
                 _simplify_fbinop_arm_2h(_fa, _sc, True)
                 _simplify_fbinop_arm_2h(_fb, _sc, False)
-                new_work[_si] = ""
-                new_work[_i2h] = "\n".join(_pre_bc + [f"  {_bd} = select i1 {_sc}, float {_fa}, float {_fb}"])
-                _sel_f32_2h[_bd] = (_i2h, _sc, _fa, _fb)
+                if _a_1bc and _b_1bc and not _pre_bc:
+                    new_work[_si] = f"  {_bd} = select i1 {_sc}, float {_fa}, float {_fb}"
+                    new_work[_i2h] = ""
+                    _sel_f32_2h[_bd] = (_si, _sc, _fa, _fb)
+                else:
+                    new_work[_si] = ""
+                    new_work[_i2h] = "\n".join(_pre_bc + [f"  {_bd} = select i1 {_sc}, float {_fa}, float {_fb}"])
+                    _sel_f32_2h[_bd] = (_i2h, _sc, _fa, _fb)
                 _2h_changed = True
                 changed = True
                 continue
@@ -5382,9 +5404,12 @@ def _run_mali_ic_once(ir_text: str, allow_bc_commute: bool = True, after_pilot: 
     _extra_before: dict[int, list[str]] = {}
     _val_complexity: dict[str, int] = {}
     _phi_or_sel_regs: set[str] = set()
+    _phi_regs_c: set[str] = set()
+    _sel_of_phis_c: set[str] = set()
     _cmp_regs_c: set[str] = set()
     _fcmp_regs_c: set[str] = set()
     _bc_of_phi_or_sel: set[str] = set()
+    _bc_of_phi_sel_c: set[str] = set()
     _sext_i1_c: set[str] = set()
     _dead_defs_vc = _find_transitive_dead_defs(new_work, _uses_h)
     for _lc in new_work:
@@ -5394,8 +5419,14 @@ def _run_mali_ic_once(ir_text: str, allow_bc_commute: bool = True, after_pilot: 
             _op_c = _mc.group(2)
             if _op_c in ("phi", "select"):
                 _phi_or_sel_regs.add(_mc.group(1))
-                if _op_c == "select" and re.match(r"^%[a-zA-Z0-9_.]+\s*=\s*select\s+i1\s+%[a-zA-Z0-9_.]+,\s*i\d+\s+-1,\s*i\d+\s+0$", _sc):
-                    _sext_i1_c.add(_mc.group(1))
+                if _op_c == "phi":
+                    _phi_regs_c.add(_mc.group(1))
+                elif _op_c == "select":
+                    if re.match(r"^%[a-zA-Z0-9_.]+\s*=\s*select\s+i1\s+%[a-zA-Z0-9_.]+,\s*i\d+\s+-1,\s*i\d+\s+0$", _sc):
+                        _sext_i1_c.add(_mc.group(1))
+                    _msp = re.match(r"^%[a-zA-Z0-9_.]+\s*=\s*select(?:\s+\S+)*\s+i1\s+[^,]+,\s*\S+\s+(%[a-zA-Z0-9_.]+),\s*\S+\s+(%[a-zA-Z0-9_.]+)$", _sc)
+                    if _msp and _msp.group(1) in _phi_regs_c and _msp.group(2) in _phi_regs_c:
+                        _sel_of_phis_c.add(_mc.group(1))
             if _op_c == "sext" and " i1 " in _sc:
                 _sext_i1_c.add(_mc.group(1))
             if _op_c == "icmp":
@@ -5409,6 +5440,8 @@ def _run_mali_ic_once(ir_text: str, allow_bc_commute: bool = True, after_pilot: 
                     _mbps = re.match(r"^%[a-zA-Z0-9_.]+\s*=\s*bitcast\s+\S+\s+(%[a-zA-Z0-9_.]+)\s+to\s+\S+$", _sc)
                     if _mbps and _mbps.group(1) in _phi_or_sel_regs:
                         _bc_of_phi_or_sel.add(_mc.group(1))
+                        if _mbps.group(1) in _sel_of_phis_c:
+                            _bc_of_phi_sel_c.add(_mc.group(1))
             elif _op_c == "xor" and (_sc.endswith(", true") or _sc.endswith(", -1")):
                 _mx_c = re.match(r"^%[a-zA-Z0-9_.]+\s*=\s*xor\s+i1\s+(%[a-zA-Z0-9_.]+),\s*true$", _sc)
                 if _mx_c and _mx_c.group(1) in _cmp_regs_c:
@@ -5541,7 +5574,7 @@ def _run_mali_ic_once(ir_text: str, allow_bc_commute: bool = True, after_pilot: 
                 return _val_complexity.get(v, 3)
             if _ic_complexity(blhs) < _ic_complexity(brhs):
                 # Defer commuting a bitcast of a phi/select until bitcast-folding has settled
-                if not allow_bc_commute and blhs in _bc_of_phi_or_sel:
+                if (not allow_bc_commute and blhs in _bc_of_phi_or_sel) or blhs in _bc_of_phi_sel_c:
                     pass
                 else:
                     new_work[idx_h] = f"  {bdst} = {bop}{bfl} {bty} {brhs}, {blhs}"

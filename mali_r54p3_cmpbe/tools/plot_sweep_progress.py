@@ -106,6 +106,48 @@ def _resolve_pass_index(
     return max_pass
 
 
+DEFAULT_CMAP_NAME = "rbg"
+EXACT_MATCH_COLOR = "#2e7d32"
+_RBG_STOPS = [
+    (0.00, "#d32f2f"),  # red (earliest divergence)
+    (0.50, "#1e88e5"),  # blue (mid pipeline)
+    (1.00, "#2e7d32"),  # green (latest / exact_match)
+]
+
+
+def resolve_colormap(cmap_name: str = DEFAULT_CMAP_NAME):
+    """Return the shared red->blue->green colormap, or a named matplotlib cmap."""
+    if cmap_name == DEFAULT_CMAP_NAME:
+        from matplotlib.colors import LinearSegmentedColormap
+
+        return LinearSegmentedColormap.from_list("pycmpbe_rbg", _RBG_STOPS)
+    return matplotlib.colormaps[cmap_name]
+
+
+def pass_palette(
+    active_passes: list[int],
+    exact_idx: int,
+    cmap_name: str = DEFAULT_CMAP_NAME,
+) -> list:
+    """Assign consistent red->blue->green colors across ordered pass indices."""
+    cmap = resolve_colormap(cmap_name)
+    non_exact = [p for p in active_passes if p != exact_idx]
+    n_non_exact = len(non_exact)
+    colors = []
+    ne_i = 0
+    for p in active_passes:
+        if p == exact_idx:
+            colors.append(EXACT_MATCH_COLOR)
+        else:
+            if n_non_exact <= 1:
+                t = 0.0
+            else:
+                t = 0.85 * (ne_i / (n_non_exact - 1))
+            colors.append(cmap(t))
+            ne_i += 1
+    return colors
+
+
 def plot_progress_cumulative(
     pass_diffs: Counter[tuple[str, int]],
     exact_count: int,
@@ -115,7 +157,7 @@ def plot_progress_cumulative(
     out_path: Optional[str],
     show: bool = False,
     title: Optional[str] = None,
-    cmap_name: str = "turbo",
+    cmap_name: str = DEFAULT_CMAP_NAME,
 ) -> None:
     if not show:
         matplotlib.use("Agg")
@@ -147,11 +189,8 @@ def plot_progress_cumulative(
     fig, ax = plt.subplots(figsize=(fig_w, 7.5), dpi=140)
     x = np.arange(n_bars, dtype=float)
 
-    cmap = matplotlib.colormaps[cmap_name]
-    bar_colors = [
-        "#2e7d32" if i == n_bars - 1 else cmap(0.08 + 0.80 * (i / max(n_bars - 2, 1)))
-        for i in range(n_bars)
-    ]
+    exact_idx = max_pass + 1
+    bar_colors = pass_palette([e[0] for e in entries], exact_idx, cmap_name=cmap_name)
 
     # Cumulative base (all earlier passes)
     ax.bar(
@@ -241,7 +280,11 @@ def main(argv: Optional[list[str]] = None) -> int:
     parser.add_argument("--out", default="sweep_1000_progress.png", help="Output PNG path")
     parser.add_argument("--show", action="store_true", help="Open interactive matplotlib window")
     parser.add_argument("--title", default=None, help="Optional chart title override")
-    parser.add_argument("--cmap", default="turbo", help="Matplotlib colormap (default: turbo)")
+    parser.add_argument(
+        "--cmap",
+        default=DEFAULT_CMAP_NAME,
+        help="Matplotlib colormap name (default: rbg = red -> blue -> green)",
+    )
     args = parser.parse_args(argv)
 
     error_count = 0
