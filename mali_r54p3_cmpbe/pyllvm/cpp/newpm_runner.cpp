@@ -14,6 +14,7 @@
 #include "mali_licm.h"
 #include "mali_find_best_block.h"
 #include "mali_indvar_simplify.h"
+#include "mali_store_load_forwarding.h"
 
 #include "llvm/Analysis/LoopAnalysisManager.h"
 #include "llvm/AsmParser/Parser.h"
@@ -164,7 +165,40 @@ struct SingleLoopFilterPass
   }
 };
 
-extern "C" int pyllvm_run_newpm_pass(const char *ir_text,
+extern "C" 
+/* Wrapper around llvm::JumpThreadingPass: libGLES_mali.so's JumpThreading
+ * (pre-freeze LLVM 15 fork) never inserts `freeze` instructions when threading
+ * across a conditional branch (`0/102` oracle JumpThreadingPass dumps contain
+ * `freeze`). Strip any `FreezeInst` newly introduced by LLVM 15.0.7's
+ * JumpThreadingPass while preserving any pre-existing `freeze`. */
+struct MaliJumpThreadingWrapperPass
+    : public llvm::PassInfoMixin<MaliJumpThreadingWrapperPass> {
+  llvm::JumpThreadingPass Inner;
+  explicit MaliJumpThreadingWrapperPass(int T) : Inner(T) {}
+  llvm::PreservedAnalyses run(llvm::Function &F,
+                              llvm::FunctionAnalysisManager &FAM) {
+    llvm::SmallPtrSet<llvm::Instruction *, 8> ExistingFreezes;
+    for (auto &BB : F) {
+      for (auto &I : BB) {
+        if (llvm::isa<llvm::FreezeInst>(&I))
+          ExistingFreezes.insert(&I);
+      }
+    }
+    auto PA = Inner.run(F, FAM);
+    for (auto &BB : F) {
+      for (auto It = BB.begin(); It != BB.end();) {
+        auto *FI = llvm::dyn_cast<llvm::FreezeInst>(&*It++);
+        if (FI && !ExistingFreezes.count(FI)) {
+          FI->replaceAllUsesWith(FI->getOperand(0));
+          FI->eraseFromParent();
+        }
+      }
+    }
+    return PA;
+  }
+};
+
+int pyllvm_run_newpm_pass(const char *ir_text,
                                      uint32_t pass_id,
                                      char **out_ir_text,
                                      uint32_t *out_changed,
@@ -337,7 +371,7 @@ extern "C" int pyllvm_run_newpm_loop_pass(const char *ir_text,
         FPM.addPass(llvm::SROAPass());
         break;
       case PYLLVM_NEWPM_JUMP_THREADING:
-        FPM.addPass(llvm::JumpThreadingPass(/*T=*/1));  // libGLES_mali.so @ 0x1c7c2dc sets BBDupThreshold = 1
+        FPM.addPass(MaliJumpThreadingWrapperPass(/*T=*/1));  // libGLES_mali.so @ 0x1c7c2dc sets BBDupThreshold = 1
         break;
       case PYLLVM_NEWPM_INDVAR_SIMPLIFY:
         FPM.addPass(llvm::createFunctionToLoopPassAdaptor(
@@ -402,6 +436,9 @@ extern "C" int pyllvm_run_newpm_loop_pass(const char *ir_text,
       case PYLLVM_NEWPM_MALI_INDVAR_SIMPLIFY:
         FPM.addPass(llvm::createFunctionToLoopPassAdaptor(
             pyllvm_mali::MaliIndVarSimplifyPass()));
+        break;
+      case PYLLVM_NEWPM_MALI_STORE_LOAD_FORWARDING:
+        FPM.addPass(pyllvm_mali::MaliStoreLoadForwardingPass());
         break;
       case PYLLVM_NEWPM_LICM:
         FPM.addPass(llvm::createFunctionToLoopPassAdaptor(

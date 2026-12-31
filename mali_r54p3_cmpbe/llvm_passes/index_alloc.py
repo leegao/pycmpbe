@@ -31,10 +31,21 @@ _INTTOPTR_AS_RE = re.compile(
 )
 
 
+_YAML_SYMB_RE = re.compile(
+    r'^!(\d+)\s*=\s*!\{!!\*"---\n(.*?)\n\.\.\.\n"\}',
+    re.M | re.S,
+)
+_SYMB_LIST_RE = re.compile(r"^!symb\.(sinp|sout)\s*=\s*!\{([^}]*)\}", re.M)
+
+
 def _parse_symb_slots(
     ir_text: str,
 ) -> dict[str, dict[int, tuple[int, int, Optional[int]]]]:
-    """Return {kind: {md_id: (slot_count, order_idx, fixed_loc)}} from metadata."""
+    """Return {kind: {md_id: (slot_count, order_idx, fixed_loc)}} from metadata.
+
+    Supports both pycmpbe compact metadata (`!2 = !{!"sinp", i32 1, i32 0[, i32 loc]}`)
+    and native oracle YAML metadata (`!2 = !{!!*"---\n296: <slot>\n...\n  370: <slots>\n..."}`).
+    """
     info: dict[str, dict[int, tuple[int, int, Optional[int]]]] = {"sinp": {}, "sout": {}}
     for line in ir_text.splitlines():
         m = _SYMB_MD_RE.match(line.strip())
@@ -45,6 +56,24 @@ def _parse_symb_slots(
             order_idx = int(m.group(4))
             fixed_loc = int(m.group(5)) if m.group(5) is not None else None
             info[kind][md_id] = (slots, order_idx, fixed_loc)
+    if not info["sinp"] and not info["sout"] and '!!*"---' in ir_text:
+        md_to_kind_ord: dict[int, tuple[str, int]] = {}
+        for lm in _SYMB_LIST_RE.finditer(ir_text):
+            kind = lm.group(1)
+            for ord_i, ref in enumerate(re.findall(r"!(\d+)", lm.group(2))):
+                md_to_kind_ord[int(ref)] = (kind, ord_i)
+        for ym in _YAML_SYMB_RE.finditer(ir_text):
+            mid = int(ym.group(1))
+            if mid not in md_to_kind_ord:
+                continue
+            kind, ord_i = md_to_kind_ord[mid]
+            body = ym.group(2)
+            m_loc = re.search(r"^296:\s+(\d+)", body, re.M)
+            m_slots = re.search(r"^\s+370:\s+(\d+)", body, re.M)
+            slots = int(m_slots.group(1)) if m_slots else 1
+            loc_val = int(m_loc.group(1)) if m_loc else 65535
+            fixed_loc = loc_val if loc_val < 65535 else None
+            info[kind][mid] = (slots, ord_i, fixed_loc)
     return info
 
 

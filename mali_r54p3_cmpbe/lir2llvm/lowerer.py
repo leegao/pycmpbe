@@ -3845,12 +3845,27 @@ class Lir2LlvmLowerer:
         if sinp_slot_info:
             sinp_refs = ", ".join(f"!{mid}" for mid in sorted(sinp_slot_info))
             md_block.append(f"!symb.sinp = !{{{sinp_refs}}}")
-            for ord_i, mid in enumerate(sorted(sinp_slot_info)):
+            _sinp_ord_map: dict[int, int] = {}
+            _sorted_sinp_mids = sorted(sinp_slot_info)
+            if self.cfg.stage == "fragment" and _io_sigs and _io_sigs.get("inputs"):
+                _user_spv_ins = [
+                    _ss for _ss in _io_sigs["inputs"] if getattr(_ss, "builtin", None) is None
+                ]
+                _n_in = len(_user_spv_ins)
+                if _n_in >= 2 and _n_in == len(_sorted_sinp_mids):
+                    _ranked_in = sorted(
+                        range(_n_in),
+                        key=lambda idx: f"_{_user_spv_ins[idx].vid}",
+                    )
+                    for _rank, _orig_idx in enumerate(_ranked_in):
+                        _sinp_ord_map[_sorted_sinp_mids[_orig_idx]] = _rank
+            for ord_i, mid in enumerate(_sorted_sinp_mids):
                 slots, fixed_loc = sinp_slot_info[mid]
+                _eff_ord = _sinp_ord_map.get(mid, ord_i)
                 if fixed_loc is not None:
-                    md_block.append(f'!{mid} = !{{!"sinp", i32 {slots}, i32 {ord_i}, i32 {fixed_loc}}}')
+                    md_block.append(f'!{mid} = !{{!"sinp", i32 {slots}, i32 {_eff_ord}, i32 {fixed_loc}}}')
                 else:
-                    md_block.append(f'!{mid} = !{{!"sinp", i32 {slots}, i32 {ord_i}}}')
+                    md_block.append(f'!{mid} = !{{!"sinp", i32 {slots}, i32 {_eff_ord}}}')
         if sout_slot_counts:
             sout_refs = ", ".join(f"!{mid}" for mid in sorted(sout_slot_counts))
             md_block.append(f"!symb.sout = !{{{sout_refs}}}")

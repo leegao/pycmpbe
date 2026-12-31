@@ -26,6 +26,7 @@ from mali_r54p3_cmpbe.pyllvm.ffi import (
     PYLLVM_NEWPM_LOOP_UNROLL,
     PYLLVM_NEWPM_LOOP_STRENGTH_REDUCE,
     PYLLVM_NEWPM_MALI_INDVAR_SIMPLIFY,
+    PYLLVM_NEWPM_MALI_STORE_LOAD_FORWARDING,
     PYLLVM_NEWPM_MALI_FIND_BEST_BLOCK,
     PYLLVM_NEWPM_MALI_FIND_BEST_BLOCK_FRAGMENT,
 )
@@ -759,8 +760,13 @@ def run_newpm_pipeline(
             cur_ir, _jt_ch = run_mali_simplifycfg(cur_ir, allow_speculate=False)
             cur_ir, _iv_ch = run_mali_indvar_simplify(cur_ir)
             _jt_ch = _jt_ch or _iv_ch
-        elif pname == "GVNPass" and occ == 2 and not has_dse:
-            cur_ir, _jt_ch = run_eliminate_dead_stores(cur_ir)
+        elif pname == "GVNPass" and occ == 2:
+            if _use_pyllvm_newpm():
+                cur_ir, _jt_ch = run_newpm_pass_llvm15(cur_ir, PYLLVM_NEWPM_MALI_STORE_LOAD_FORWARDING)
+            elif not has_dse:
+                cur_ir, _jt_ch = run_eliminate_dead_stores(cur_ir)
+            else:
+                _jt_ch = False
         elif pname == "MaliIC" and occ == 2 and not has_scfg:
             cur_ir, _jt_ch = run_mali_simplifycfg(cur_ir)
         elif pname == "MaliPilotShader" and occ == 1 and occ_counts.get("LoopUnrollPass", 0) >= 1 and occ_counts.get("MaliIC", 0) < 2 and not has_scfg:

@@ -33,6 +33,28 @@ public:
         unsigned ASB = TyB->getAddressSpace();
         if (ASA != ASB)
           return llvm::AliasResult::NoAlias;
+        // Distinct SSBO descriptor base pointers loaded via @llvm.bifrost.ld.uniform.p1i8(buf, off, flags)
+        // correspond to separate MaliMemDeps alias scopes and do not alias each other.
+        if (ASA == 1) {
+          const llvm::Value *ObjA = llvm::getUnderlyingObject(LocA.Ptr);
+          const llvm::Value *ObjB = llvm::getUnderlyingObject(LocB.Ptr);
+          auto *CA = llvm::dyn_cast_or_null<llvm::CallBase>(ObjA);
+          auto *CB = llvm::dyn_cast_or_null<llvm::CallBase>(ObjB);
+          if (CA && CB && CA->getCalledFunction() && CB->getCalledFunction() &&
+              CA->getCalledFunction()->getName() == "llvm.bifrost.ld.uniform.p1i8" &&
+              CB->getCalledFunction()->getName() == "llvm.bifrost.ld.uniform.p1i8" &&
+              CA->arg_size() >= 2 && CB->arg_size() >= 2) {
+            auto *BufA = llvm::dyn_cast<llvm::ConstantInt>(CA->getArgOperand(0));
+            auto *OffA = llvm::dyn_cast<llvm::ConstantInt>(CA->getArgOperand(1));
+            auto *BufB = llvm::dyn_cast<llvm::ConstantInt>(CB->getArgOperand(0));
+            auto *OffB = llvm::dyn_cast<llvm::ConstantInt>(CB->getArgOperand(1));
+            if (BufA && OffA && BufB && OffB &&
+                (BufA->getZExtValue() != BufB->getZExtValue() ||
+                 OffA->getZExtValue() != OffB->getZExtValue())) {
+              return llvm::AliasResult::NoAlias;
+            }
+          }
+        }
       }
     }
     return llvm::AAResultBase<MaliAddrSpaceAAResult>::alias(LocA, LocB, AAQI);
