@@ -2837,8 +2837,10 @@ def _run_mali_find_best_block_pre_ua(ir_text: str) -> tuple[str, bool]:
     _HOISTABLE_KEYS = (
         "@llvm.bifrost.get.internal.vertex.id()",
         "@llvm.bifrost.lea.attr.",
+        "@llvm.bifrost.ld.uniform.",
         "@llvm.bifrost.sitofp.",
         "@llvm.bifrost.uitofp.",
+        "@llvm.fma.",
         "= extractelement ",
         "= insertelement ",
         "= bitcast ",
@@ -2953,7 +2955,8 @@ def _run_mali_find_best_block_pre_ua(ir_text: str) -> tuple[str, bool]:
                                         "@llvm.bifrost.recip.", "@llvm.bifrost.rsqrt.", "@llvm.bifrost.sqrt.",
                                         "@llvm.bifrost.log2.", "@llvm.bifrost.exp2.", "@llvm.bifrost.sin.",
                                         "@llvm.bifrost.cos.", "@llvm.bifrost.fclamp.", "@llvm.bifrost.f2i",
-                                        "@llvm.bifrost.i2f", "@llvm.bifrost.cvt.")):
+                                        "@llvm.bifrost.i2f", "@llvm.bifrost.cvt.",
+                                        "@llvm.bifrost.isnan.")):
                 return True
             return False
         return True
@@ -3198,28 +3201,6 @@ def run_mali_hoist_atest(ir_text: str) -> tuple[str, bool]:
                     break
                 target_lbl = idom_h
                 cur_h = idom_h
-            if target_lbl is None:
-                # Intra-block hoisting (MaliHoistATest 0x244c7f0): when inter-block hoisting
-                # is blocked (e.g. by memory/atomic barriers in `btw`), hoist `atest` up within
-                # its own block past preceding non-barrier instructions that do not define any
-                # of its operands (i.e. right after the last PHI, operand def, or barrier).
-                insert_pos = 0
-                for idx_k in range(li):
-                    ins_k = b_insns[idx_k]
-                    if _PHI_RE.match(ins_k):
-                        insert_pos = idx_k + 1
-                        continue
-                    eq_k = ins_k.find(" = ")
-                    if eq_k != -1 and ins_k[:eq_k].strip() in op_regs:
-                        insert_pos = idx_k + 1
-                        continue
-                    if not _is_pure_intra(ins_k):
-                        insert_pos = idx_k + 1
-                        continue
-                if insert_pos < li:
-                    moved = b_insns.pop(li)
-                    b_insns.insert(insert_pos, moved)
-                    changed = True
             if target_lbl is not None:
                 moved = b_insns.pop(li)
                 t_idx = by_lbl[target_lbl]

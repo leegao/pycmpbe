@@ -1448,10 +1448,10 @@ KNOWN_PASS_SHAPES: dict[str, PassShapeSpec] = {
     ),
     "MaliOptimizeDiscard": PassShapeSpec(
         pass_name="MaliOptimizeDiscard",
-        py_symbol="mali_r54p3_cmpbe.llvm_passes.pipeline:_noop_pass",
-        oracle_entry_rva="0x2f73350",
+        py_symbol="mali_r54p3_cmpbe.llvm_passes.pipeline:_run_mali_optimize_discard",
+        oracle_entry_rva="0x24896f0",
         expected_helpers={
-            "Mali::MaliOptimizeDiscard::run": "pipeline._noop_pass (0x2f73350)",
+            "Mali::MaliOptimizeDiscard::run": "newpm_runner.cpp:run_mali_optimize_discard (0x24896f0)",
         },
     ),
     "SLPVectorizerPass": PassShapeSpec(

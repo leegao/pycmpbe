@@ -14,9 +14,17 @@ from mali_r54p3_cmpbe.pyllvm.ffi import (
     PYLLVM_NEWPM_EARLY_CSE,
     PYLLVM_NEWPM_GVN,
     PYLLVM_NEWPM_INDVAR_SIMPLIFY,
+    PYLLVM_NEWPM_LICM,
     PYLLVM_NEWPM_SROA,
     PYLLVM_NEWPM_JUMP_THREADING,
     PYLLVM_NEWPM_SIMPLIFY_CFG,
+    PYLLVM_NEWPM_MALI_OPTIMIZE_DISCARD,
+    PYLLVM_NEWPM_MALI_LATE_SIMPLIFY_CFG,
+    PYLLVM_NEWPM_SIMPLIFY_CFG_STD,
+    PYLLVM_NEWPM_LOOP_SIMPLIFY_LCSSA,
+    PYLLVM_NEWPM_LOOP_DELETION,
+    PYLLVM_NEWPM_LOOP_UNROLL,
+        PYLLVM_NEWPM_LOOP_STRENGTH_REDUCE,
 )
 from mali_r54p3_cmpbe.pyllvm.passes import run_newpm_pass_llvm15
 from mali_r54p3_cmpbe.llvm_passes.index_alloc import run_mali_index_allocation
@@ -496,6 +504,62 @@ def _run_mali_simplifycfg_dispatch(ir_text: str) -> tuple[str, bool]:
     return run_mali_simplifycfg(ir_text)
 
 
+def _run_mali_late_simplifycfg_dispatch(ir_text: str) -> tuple[str, bool]:
+    """Run mali-latesimplifycfg via LLVM 15 NewPM (NeedCanonicalLoop=false, HoistCommonInsts=true)."""
+    if _use_pyllvm_newpm():
+        return run_newpm_pass_llvm15(ir_text, PYLLVM_NEWPM_MALI_LATE_SIMPLIFY_CFG)
+    return run_mali_simplifycfg(ir_text)
+
+
+def _run_simplifycfg_std_dispatch(ir_text: str) -> tuple[str, bool]:
+    """Run upstream SimplifyCFGPass via LLVM 15 NewPM (HoistCommonInsts=false)."""
+    if _use_pyllvm_newpm():
+        return run_newpm_pass_llvm15(ir_text, PYLLVM_NEWPM_SIMPLIFY_CFG_STD)
+    return _run_simplifycfg_pass(ir_text)
+
+
+def _run_mali_optimize_discard_dispatch(ir_text: str) -> tuple[str, bool]:
+    """Run MaliOptimizeDiscard via native C++ pyllvm (libGLES_mali.so @ 0x024896f0)."""
+    if _use_pyllvm_newpm():
+        return run_newpm_pass_llvm15(ir_text, PYLLVM_NEWPM_MALI_OPTIMIZE_DISCARD)
+    return ir_text, False
+
+
+def _run_mali_loop_schedule_dispatch(ir_text: str) -> tuple[str, bool]:
+    """Run LoopSimplifyPass + LCSSAPass via LLVM 15 NewPM, with Python fallback."""
+    if _use_pyllvm_newpm():
+        return run_newpm_pass_llvm15(ir_text, PYLLVM_NEWPM_LOOP_SIMPLIFY_LCSSA)
+    return _run_mali_loop_schedule(ir_text)
+
+
+def _run_licm_dispatch(ir_text: str) -> tuple[str, bool]:
+    """Run upstream LLVM 15 LICMPass via pyllvm (MemorySSA + MaliAddrSpaceAA + MaliTTIImpl)."""
+    if _use_pyllvm_newpm():
+        return run_newpm_pass_llvm15(ir_text, PYLLVM_NEWPM_LICM)
+    return run_loop_unroll_and_indvars(ir_text, mode="licm")
+
+
+def _run_loop_deletion_dispatch(ir_text: str) -> tuple[str, bool]:
+    """Run upstream LLVM 15 LoopDeletionPass via pyllvm."""
+    if _use_pyllvm_newpm():
+        return run_newpm_pass_llvm15(ir_text, PYLLVM_NEWPM_LOOP_DELETION)
+    return ir_text, False
+
+
+def _run_loop_unroll_dispatch(ir_text: str) -> tuple[str, bool]:
+    """Run upstream LLVM 15 LoopUnrollPass via pyllvm."""
+    if _use_pyllvm_newpm():
+        return run_newpm_pass_llvm15(ir_text, PYLLVM_NEWPM_LOOP_UNROLL)
+    return run_loop_unroll_and_indvars(ir_text, mode="unroll")
+
+
+def _run_loop_strength_reduce_dispatch(ir_text: str) -> tuple[str, bool]:
+    """Run upstream LLVM 15 LoopStrengthReducePass (unhooked before MaliTripcountTracking)."""
+    if _use_pyllvm_newpm():
+        return run_newpm_pass_llvm15(ir_text, PYLLVM_NEWPM_LOOP_STRENGTH_REDUCE)
+    return ir_text, False
+
+
 def _run_early_cse_dispatch(ir_text: str) -> tuple[str, bool]:
     """Run EarlyCSEPass via LLVM 15 NewPM (libpyllvm15.so), with Python fallback."""
     if _use_pyllvm_newpm():
@@ -584,7 +648,7 @@ NEWPM_PASS_REGISTRY: dict[str, NewPMPassFn] = {
     "MaliExpandLibCallsEarly": _noop_pass,
     "MaliMemDeps": _noop_pass,
     "mali-simplifycfg": _run_mali_simplifycfg_dispatch,
-    "mali-latesimplifycfg": run_mali_simplifycfg,
+    "mali-latesimplifycfg": _run_mali_late_simplifycfg_dispatch,
     "MaliScalarizer": run_mali_scalarizer,
     "DCEPass": _run_dce_dispatch,
     "ADCEPass": _run_adce_dispatch,
@@ -597,14 +661,14 @@ NEWPM_PASS_REGISTRY: dict[str, NewPMPassFn] = {
     "MaliOptimizeNode": run_mali_optimize_node,
     "MaliIC": run_mali_ic,
     "SeparateConstOffsetFromGEPPass": _noop_pass,
-    "MaliOptimizeDiscard": _noop_pass,
-    "mali-loop-schedule": _run_mali_loop_schedule,
+    "MaliOptimizeDiscard": _run_mali_optimize_discard_dispatch,
+    "mali-loop-schedule": _run_mali_loop_schedule_dispatch,
     "IndVarSimplifyPass": _run_indvar_simplify_pass,
-    "LICMPass": lambda ir: run_loop_unroll_and_indvars(ir, mode="licm"),
-    "LoopDeletionPass": _noop_pass,
-    "LoopUnrollPass": lambda ir: run_loop_unroll_and_indvars(ir, mode="unroll"),
-    "MaliTripcountTracking": _noop_pass,
-    "SimplifyCFGPass": _run_simplifycfg_pass,
+    "LICMPass": _run_licm_dispatch,
+    "LoopDeletionPass": _run_loop_deletion_dispatch,
+    "LoopUnrollPass": _run_loop_unroll_dispatch,
+    "MaliTripcountTracking": _run_loop_strength_reduce_dispatch,
+    "SimplifyCFGPass": _run_simplifycfg_std_dispatch,
     "MaliRangeOptimize": run_mali_range_optimize,
     "MaliPilotShader": run_mali_pilot_shader,
     "MaliIDVSVariants": _noop_pass,
@@ -698,19 +762,32 @@ def run_newpm_pipeline(
             cur_ir, changed = run_mali_ic(cur_ir, after_pilot=occ_counts.get("MaliPilotShader", 0) >= 1)
         elif pname == "MaliTexGatherOptimize" and not has_inv_contract:
             cur_ir, changed = run_mali_invariant_contract(cur_ir)
-        elif pname == "IndVarSimplifyPass" and has_licm:
-            if _use_pyllvm_newpm() and seq.count("IndVarSimplifyPass") == 1:
-                cur_ir, changed = run_newpm_pass_llvm15(cur_ir, PYLLVM_NEWPM_INDVAR_SIMPLIFY)
-            else:
+        elif pname == "IndVarSimplifyPass":
+            if _use_pyllvm_newpm():
+                cur_ir, changed = run_newpm_pass_llvm15(cur_ir, PYLLVM_NEWPM_INDVAR_SIMPLIFY, loop_index=occ - 1)
+            elif has_licm:
                 cur_ir, changed = run_loop_unroll_and_indvars(cur_ir, mode="indvars", loop_index=occ - 1)
+            else:
+                cur_ir, changed = _run_indvar_simplify_pass(cur_ir)
         elif pname == "LICMPass":
-            cur_ir, changed = run_loop_unroll_and_indvars(cur_ir, mode="licm", loop_index=occ - 1)
-        elif pname == "LoopUnrollPass" and not has_indvars:
-            cur_ir, changed = run_loop_unroll_and_indvars(cur_ir)
-        elif pname == "LoopUnrollPass" and has_indvars:
-            cur_ir, ch_u = run_loop_unroll_and_indvars(cur_ir, mode="unroll")
-            cur_ir, ch_m = run_mali_indvar_simplify(cur_ir)
-            changed = ch_u or ch_m
+            if _use_pyllvm_newpm():
+                cur_ir, changed = run_newpm_pass_llvm15(cur_ir, PYLLVM_NEWPM_LICM, loop_index=occ - 1)
+            else:
+                cur_ir, changed = run_loop_unroll_and_indvars(cur_ir, mode="licm", loop_index=occ - 1)
+        elif pname == "LoopDeletionPass":
+            if _use_pyllvm_newpm():
+                cur_ir, changed = run_newpm_pass_llvm15(cur_ir, PYLLVM_NEWPM_LOOP_DELETION, loop_index=occ - 1)
+            else:
+                changed = False
+        elif pname == "LoopUnrollPass":
+            if _use_pyllvm_newpm():
+                cur_ir, changed = run_newpm_pass_llvm15(cur_ir, PYLLVM_NEWPM_LOOP_UNROLL)
+            elif not has_indvars:
+                cur_ir, changed = run_loop_unroll_and_indvars(cur_ir)
+            else:
+                cur_ir, ch_u = run_loop_unroll_and_indvars(cur_ir, mode="unroll")
+                cur_ir, ch_m = run_mali_indvar_simplify(cur_ir)
+                changed = ch_u or ch_m
         elif pname == "MaliPilotShader" and has_range_opt:
             cur_ir, changed = run_mali_pilot_shader(cur_ir, bundled=False)
         elif pname == "MaliUniformAllocation" and has_fbb:

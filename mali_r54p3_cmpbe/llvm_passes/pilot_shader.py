@@ -181,12 +181,8 @@ def run_mali_range_optimize(ir_text: str) -> tuple[str, bool]:
             out_lines.append(l)
             continue
 
-        ma = _AND_CONST_RE.match(s)
-        if ma:
-            dst, w, imm = ma.group(1), int(ma.group(2)), int(ma.group(3))
-            urange[dst] = (0, imm & ((1 << w) - 1), w)
-            out_lines.append(l)
-            continue
+        # MaliRangeOptimize (0x24aca80) only seeds ranges from ZExt (0x42) and
+        # Call intrinsics (0x58), NOT And (0x37); do not seed urange from `and`.
 
         ml = _LSHR_CONST_RE.match(s)
         if ml:

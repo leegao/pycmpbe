@@ -4,7 +4,9 @@
 
 #include "llvm/Analysis/AliasAnalysis.h"
 #include "llvm/Analysis/TargetTransformInfo.h"
+#include "llvm/Analysis/LoopInfo.h"
 #include "llvm/Analysis/TargetTransformInfoImpl.h"
+#include "llvm/Analysis/ValueTracking.h"
 #include "llvm/IR/Instructions.h"
 #include "llvm/IR/IntrinsicInst.h"
 
@@ -180,6 +182,97 @@ public:
         return llvm::TargetTransformInfo::TCC_Free;
     }
     return BaseT::getUserCost(U, Operands, CostKind);
+  }
+
+  /* ValhallTargetLowering vtable 0x02f70948 (+0x420/+0x430/+0x438/+0x470/+0x490)
+   * & ValhallTTIImpl::getUnrollingPreferences (0x01f66ea0). */
+  bool isLegalAddImmediate(int64_t) const { return true; }
+  bool isLegalICmpImmediate(int64_t) const { return true; }
+  bool isProfitableToHoist(llvm::Instruction *) const { return true; }
+  bool isTruncateFree(llvm::Type *, llvm::Type *) const { return false; }
+
+  /* ValhallTTIImpl::isTypeLegal (0x01f67e60): Valhall native register types. */
+  bool isTypeLegal(llvm::Type *Ty) const {
+    if (!Ty)
+      return false;
+    if (Ty->isPointerTy())
+      return true;
+    if (Ty->isIntegerTy()) {
+      unsigned BW = Ty->getIntegerBitWidth();
+      return BW == 16 || BW == 32 || BW == 64;
+    }
+    if (Ty->isHalfTy() || Ty->isFloatTy() || Ty->isDoubleTy())
+      return true;
+    if (auto *VTy = llvm::dyn_cast<llvm::FixedVectorType>(Ty)) {
+      unsigned NumElts = VTy->getNumElements();
+      llvm::Type *Elt = VTy->getElementType();
+      if (NumElts == 2 && (Elt->isIntegerTy(16) || Elt->isHalfTy()))
+        return true;
+      if (NumElts == 4 && Elt->isIntegerTy(8))
+        return true;
+    }
+    return false;
+  }
+
+  bool isLegalAddressingMode(llvm::Type *, llvm::GlobalValue *BaseGV,
+                             int64_t BaseOffset, bool /*HasBaseReg*/,
+                             int64_t Scale, unsigned /*AddrSpace*/ = 0,
+                             llvm::Instruction * /*I*/ = nullptr) const {
+    if (BaseGV != nullptr || Scale != 0)
+      return false;
+    uint64_t UOff = static_cast<uint64_t>(BaseOffset) + 0x7fffULL;
+    return UOff <= 0xfffdULL;
+  }
+
+  void getUnrollingPreferences(llvm::Loop *L, llvm::ScalarEvolution &SE,
+                               llvm::TargetTransformInfo::UnrollingPreferences &UP,
+                               llvm::OptimizationRemarkEmitter *ORE) const {
+    bool HasLoweredCall = false;
+    for (llvm::BasicBlock *BB : L->blocks()) {
+      for (llvm::Instruction &I : *BB) {
+        if (auto *CB = llvm::dyn_cast<llvm::CallBase>(&I)) {
+          llvm::Function *Callee = CB->getCalledFunction();
+          if (!Callee || !Callee->isIntrinsic()) {
+            HasLoweredCall = true;
+            break;
+          }
+        }
+      }
+      if (HasLoweredCall)
+        break;
+    }
+
+    // On Valhall r54p3, Subtarget->partialUnrollThreshold() (*(+0xa0)+8) is 0
+    // unless overridden by -mali-partial-unroll-threshold, so Runtime stays false.
+    (void)HasLoweredCall;
+
+    UP.Threshold = 300;
+    UP.Partial = true;
+    UP.AllowRemainder = true;
+    UP.UpperBound = true;
+
+    for (llvm::BasicBlock *BB : L->blocks()) {
+      bool InSubLoop = false;
+      for (llvm::Loop *SubL : L->getSubLoops()) {
+        if (SubL->contains(BB)) {
+          InSubLoop = true;
+          break;
+        }
+      }
+      if (InSubLoop)
+        continue;
+      for (llvm::Instruction &I : *BB) {
+        if (auto *GEP = llvm::dyn_cast<llvm::GetElementPtrInst>(&I)) {
+          const llvm::Value *Obj = llvm::getUnderlyingObject(GEP->getPointerOperand(), 6);
+          if (const auto *AI = llvm::dyn_cast_or_null<llvm::AllocaInst>(Obj)) {
+            if (AI->isStaticAlloca()) {
+              UP.Threshold = 1000;
+              return;
+            }
+          }
+        }
+      }
+    }
   }
 };
 

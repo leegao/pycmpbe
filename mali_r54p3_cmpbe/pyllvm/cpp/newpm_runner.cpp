@@ -11,6 +11,7 @@
 #include "pyllvm_c_api.h"
 #include "newpm_internal.h"
 #include "mali_aa_tti.h"
+#include "mali_licm.h"
 
 #include "llvm/Analysis/LoopAnalysisManager.h"
 #include "llvm/AsmParser/Parser.h"
@@ -32,7 +33,13 @@
 #include "llvm/Transforms/Scalar/JumpThreading.h"
 #include "llvm/Transforms/Scalar/LICM.h"
 #include "llvm/Transforms/Scalar/SROA.h"
+#include "llvm/IR/IRBuilder.h"
+#include "llvm/Transforms/Scalar/LoopDeletion.h"
+#include "llvm/Transforms/Scalar/LoopStrengthReduce.h"
+#include "llvm/Transforms/Scalar/LoopUnrollPass.h"
 #include "llvm/Transforms/Scalar/SimplifyCFG.h"
+#include "llvm/Transforms/Utils/LCSSA.h"
+#include "llvm/Transforms/Utils/LoopSimplify.h"
 
 #include <cstdlib>
 #include <cstring>
@@ -61,13 +68,115 @@ static void set_err(char **err_out, const std::string &msg) {
 }
 
 
+/*
+ * Mali::MaliOptimizeDiscard::run (libGLES_mali.so @ 0x024896f0).
+ * Splits `call void @llvm.bifrost.discard(i1 (or A, B))` along single-use
+ * `Instruction::Or` chains into separate discard calls in exact DDK order:
+ * Conds[0] replaces the original call's operand (appearing last), while
+ * Conds[1..N-1] are inserted immediately before it via IRBuilder(Call).
+ */
+static bool run_mali_optimize_discard(llvm::Function &F) {
+  bool changed = false;
+  for (auto &BB : F) {
+    for (auto It = BB.begin(), End = BB.end(); It != End;) {
+      llvm::Instruction *I = &*It++;
+      auto *CI = llvm::dyn_cast<llvm::CallInst>(I);
+      if (!CI)
+        continue;
+      llvm::Function *Callee = CI->getCalledFunction();
+      if (!Callee || Callee->getName() != "llvm.bifrost.discard")
+        continue;
+      if (CI->arg_size() < 1)
+        continue;
+      llvm::Value *V = CI->getArgOperand(0);
+      auto *OrInst = llvm::dyn_cast<llvm::BinaryOperator>(V);
+      if (!OrInst || OrInst->getOpcode() != llvm::Instruction::Or ||
+          OrInst->hasNUsesOrMore(2)) {
+        continue;
+      }
+
+      llvm::SmallVector<llvm::Instruction *, 8> ToErase;
+      llvm::SmallVector<llvm::Value *, 8> Conds;
+      while (true) {
+        ToErase.push_back(OrInst);
+        llvm::Value *LHS = OrInst->getOperand(0);
+        llvm::Value *RHS = OrInst->getOperand(1);
+        auto *LHSOr = llvm::dyn_cast<llvm::BinaryOperator>(LHS);
+        if (LHSOr && LHSOr->getOpcode() == llvm::Instruction::Or &&
+            !LHSOr->hasNUsesOrMore(2)) {
+          Conds.push_back(RHS);
+          OrInst = LHSOr;
+          continue;
+        }
+        auto *RHSOr = llvm::dyn_cast<llvm::BinaryOperator>(RHS);
+        if (RHSOr && RHSOr->getOpcode() == llvm::Instruction::Or &&
+            !RHSOr->hasNUsesOrMore(2)) {
+          Conds.push_back(LHS);
+          OrInst = RHSOr;
+          continue;
+        }
+        Conds.push_back(LHS);
+        Conds.push_back(RHS);
+        break;
+      }
+
+      if (!Conds.empty()) {
+        llvm::IRBuilder<> Builder(CI);
+        CI->setArgOperand(0, Conds[0]);
+        llvm::AAMDNodes AAMD = CI->getAAMetadata();
+        for (size_t i = 1; i < Conds.size(); ++i) {
+          llvm::CallInst *NewCI = Builder.CreateCall(
+              Callee->getFunctionType(), Callee, {Conds[i]});
+          NewCI->setAAMetadata(AAMD);
+        }
+        for (llvm::Instruction *Dead : ToErase) {
+          Dead->eraseFromParent();
+        }
+        changed = true;
+      }
+    }
+  }
+  return changed;
+}
+
 } /* anonymous namespace */
+
+
+template <typename InnerLoopPassT>
+struct SingleLoopFilterPass
+    : public llvm::PassInfoMixin<SingleLoopFilterPass<InnerLoopPassT>> {
+  InnerLoopPassT Inner;
+  int32_t TargetLoopIdx;
+  int32_t CurrentIdx = 0;
+
+  SingleLoopFilterPass(InnerLoopPassT P, int32_t Idx)
+      : Inner(std::move(P)), TargetLoopIdx(Idx) {}
+
+  llvm::PreservedAnalyses run(llvm::Loop &L, llvm::LoopAnalysisManager &AM,
+                              llvm::LoopStandardAnalysisResults &AR,
+                              llvm::LPMUpdater &U) {
+    int32_t Idx = CurrentIdx++;
+    if (TargetLoopIdx >= 0 && Idx != TargetLoopIdx)
+      return llvm::PreservedAnalyses::all();
+    return Inner.run(L, AM, AR, U);
+  }
+};
 
 extern "C" int pyllvm_run_newpm_pass(const char *ir_text,
                                      uint32_t pass_id,
                                      char **out_ir_text,
                                      uint32_t *out_changed,
                                      char **err_out) {
+  return pyllvm_run_newpm_loop_pass(ir_text, pass_id, -1, out_ir_text,
+                                    out_changed, err_out);
+}
+
+extern "C" int pyllvm_run_newpm_loop_pass(const char *ir_text,
+                                          uint32_t pass_id,
+                                          int32_t loop_index,
+                                          char **out_ir_text,
+                                          uint32_t *out_changed,
+                                          char **err_out) {
   /* libGLES_mali.so (_GLOBAL__sub_I_SimplifyCFG.cpp @ 0x02a6c340) uses
    * -phi-node-folding-threshold=2 and -two-entry-phi-node-folding-threshold=4
    * (matching LLVM 15 defaults); FP op cost=2 in MaliTTIImpl handles the rest. */
@@ -90,7 +199,10 @@ extern "C" int pyllvm_run_newpm_pass(const char *ir_text,
   std::string orig_fn = orig_ir.substr(orig_span.start, orig_span.end - orig_span.start);
   std::string fn_nnan = rewrite_malinnan_to_nnan(orig_fn);
   std::set<int> md_ids;
-  bool allow_spec = (pass_id == PYLLVM_NEWPM_SIMPLIFY_CFG || pass_id == PYLLVM_NEWPM_LICM);
+  bool allow_spec = (pass_id == PYLLVM_NEWPM_SIMPLIFY_CFG ||
+                     pass_id == PYLLVM_NEWPM_MALI_LATE_SIMPLIFY_CFG ||
+                     pass_id == PYLLVM_NEWPM_SIMPLIFY_CFG_STD ||
+                     pass_id == PYLLVM_NEWPM_LICM);
   std::string wrapped = build_parseable_module(fn_nnan, orig_ir, md_ids, allow_spec);
 
   llvm::LLVMContext ctx;
@@ -133,6 +245,13 @@ extern "C" int pyllvm_run_newpm_pass(const char *ir_text,
       if (F.isDeclaration())
         continue;
       if (run_mali_ic_pre(F))
+        changed = true;
+    }
+  } else if (pass_id == PYLLVM_NEWPM_MALI_OPTIMIZE_DISCARD) {
+    for (auto &F : *M) {
+      if (F.isDeclaration())
+        continue;
+      if (run_mali_optimize_discard(F))
         changed = true;
     }
   } else if (pass_id == PYLLVM_NEWPM_MALI_IC ||
@@ -219,11 +338,64 @@ extern "C" int pyllvm_run_newpm_pass(const char *ir_text,
         FPM.addPass(llvm::JumpThreadingPass(/*T=*/1));  // libGLES_mali.so @ 0x1c7c2dc sets BBDupThreshold = 1
         break;
       case PYLLVM_NEWPM_INDVAR_SIMPLIFY:
-        FPM.addPass(llvm::createFunctionToLoopPassAdaptor(llvm::IndVarSimplifyPass(/*WidenIndVars=*/false)));
+        FPM.addPass(llvm::createFunctionToLoopPassAdaptor(
+            SingleLoopFilterPass<llvm::IndVarSimplifyPass>(
+                llvm::IndVarSimplifyPass(/*WidenIndVars=*/false), loop_index)));
+        break;
+      case PYLLVM_NEWPM_MALI_LATE_SIMPLIFY_CFG:
+        /* MaliLateSimplifyCFG::MaliLateSimplifyCFG() (0x01f60e90):
+         * Same as MaliSimplifyCFG except NeedCanonicalLoop=false. */
+        {
+          llvm::SimplifyCFGOptions Opts;
+          Opts.BonusInstThreshold = 1;
+          Opts.ForwardSwitchCondToPhi = false;
+          Opts.ConvertSwitchRangeToICmp = false;
+          Opts.ConvertSwitchToLookupTable = false;
+          Opts.NeedCanonicalLoop = false;
+          Opts.HoistCommonInsts = true;
+          Opts.SinkCommonInsts = false;
+          Opts.SimplifyCondBranch = true;
+          Opts.FoldTwoEntryPHINode = true;
+          FPM.addPass(llvm::SimplifyCFGPass(Opts));
+        }
+        break;
+      case PYLLVM_NEWPM_SIMPLIFY_CFG_STD:
+        /* Upstream SimplifyCFGPass (0x02928990): HoistCommonInsts=false. */
+        {
+          llvm::SimplifyCFGOptions Opts;
+          Opts.BonusInstThreshold = 1;
+          Opts.ForwardSwitchCondToPhi = false;
+          Opts.ConvertSwitchRangeToICmp = false;
+          Opts.ConvertSwitchToLookupTable = false;
+          Opts.NeedCanonicalLoop = true;
+          Opts.HoistCommonInsts = false;
+          Opts.SinkCommonInsts = false;
+          Opts.SimplifyCondBranch = true;
+          Opts.FoldTwoEntryPHINode = true;
+          FPM.addPass(llvm::SimplifyCFGPass(Opts));
+        }
+        break;
+      case PYLLVM_NEWPM_LOOP_SIMPLIFY_LCSSA:
+        FPM.addPass(llvm::LoopSimplifyPass());
+        FPM.addPass(llvm::LCSSAPass());
+        break;
+      case PYLLVM_NEWPM_LOOP_DELETION:
+        FPM.addPass(llvm::createFunctionToLoopPassAdaptor(
+            SingleLoopFilterPass<llvm::LoopDeletionPass>(
+                llvm::LoopDeletionPass(), loop_index)));
+        break;
+      case PYLLVM_NEWPM_LOOP_UNROLL:
+        FPM.addPass(llvm::LoopUnrollPass(llvm::LoopUnrollOptions()));
+        break;
+      case PYLLVM_NEWPM_LOOP_STRENGTH_REDUCE:
+        FPM.addPass(llvm::createFunctionToLoopPassAdaptor(
+            llvm::LoopStrengthReducePass()));
         break;
       case PYLLVM_NEWPM_LICM:
         FPM.addPass(llvm::createFunctionToLoopPassAdaptor(
-            llvm::LICMPass(llvm::LICMOptions()), /*UseMemorySSA=*/true));
+            SingleLoopFilterPass<pyllvm_mali::MaliLICMPass>(
+                pyllvm_mali::MaliLICMPass(), loop_index),
+            /*UseMemorySSA=*/true));
         break;
       default:
         set_err(err_out, "pyllvm_run_newpm_pass: unknown pass_id " +
@@ -238,7 +410,9 @@ extern "C" int pyllvm_run_newpm_pass(const char *ir_text,
       unsigned malinnan_md_id = 0;
       llvm::SmallPtrSet<llvm::Instruction *, 32> saved_fcmp_ptrs;
       std::vector<std::tuple<unsigned, llvm::Value *, llvm::Value *>> saved_fcmp_keys;
-      if (pass_id == PYLLVM_NEWPM_SIMPLIFY_CFG) {
+      if (pass_id == PYLLVM_NEWPM_SIMPLIFY_CFG ||
+          pass_id == PYLLVM_NEWPM_MALI_LATE_SIMPLIFY_CFG ||
+          pass_id == PYLLVM_NEWPM_SIMPLIFY_CFG_STD) {
         malinnan_md_id = ctx.getMDKindID("pyllvm.malinnan");
         llvm::MDNode *tag = llvm::MDNode::get(ctx, {});
         for (auto &BB : F) {

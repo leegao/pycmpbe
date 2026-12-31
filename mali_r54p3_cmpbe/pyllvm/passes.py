@@ -816,7 +816,7 @@ def _preserve_newpm_preds_order(before_ir: str, after_ir: str) -> str:
     return "\n".join(a_lines) + ("\n" if after_ir.endswith("\n") else "")
 
 
-def run_newpm_pass_llvm15(ir_text: str, pass_id: int) -> tuple[str, bool]:
+def run_newpm_pass_llvm15(ir_text: str, pass_id: int, loop_index: int = -1) -> tuple[str, bool]:
     """Run an LLVM 15.0.6 NewPM IR pass via libpyllvm15.so (`newpm_runner.cpp`).
 
     Accepts either a full LLVM module or a standalone `define ... { ... }`
@@ -827,9 +827,10 @@ def run_newpm_pass_llvm15(ir_text: str, pass_id: int) -> tuple[str, bool]:
     out_ptr = ctypes.c_void_p(0)
     changed = ctypes.c_uint32(0)
     err = ctypes.c_void_p(0)
-    rc = lib.pyllvm_run_newpm_pass(
+    rc = lib.pyllvm_run_newpm_loop_pass(
         ir_text.encode("utf-8"),
         ctypes.c_uint32(pass_id),
+        ctypes.c_int32(loop_index),
         ctypes.byref(out_ptr),
         ctypes.byref(changed),
         ctypes.byref(err),

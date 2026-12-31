@@ -2616,7 +2616,7 @@ def run_machine_licm_base(mir_text: str) -> tuple[str, bool]:
     """
     mf = parse_mir(mir_text)
     _restore_next_vreg(mir_text, mf)
-    if os.environ.get("PYCMPBE_USE_PYLLVM_LICM", "0") == "1":
+    if os.environ.get("PYCMPBE_USE_PYLLVM_LICM", "1") != "0":
         from mali_r54p3_cmpbe.pyllvm.passes import run_machine_licm_llvm15
         verify = os.environ.get("PYCMPBE_PYLLVM_VERIFY", "1") != "0"
         mf_out = run_machine_licm_llvm15(mf, verify=verify)

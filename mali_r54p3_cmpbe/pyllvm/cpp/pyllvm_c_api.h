@@ -363,6 +363,13 @@ typedef enum PyLLVMNewPMPass {
   PYLLVM_NEWPM_JUMP_THREADING  = 10, /* llvm::JumpThreadingPass */
   PYLLVM_NEWPM_INDVAR_SIMPLIFY = 11, /* llvm::IndVarSimplifyPass */
   PYLLVM_NEWPM_LICM            = 12, /* llvm::LICMPass */
+  PYLLVM_NEWPM_MALI_OPTIMIZE_DISCARD = 15, /* Mali::MaliOptimizeDiscard (0x024896f0) */
+  PYLLVM_NEWPM_MALI_LATE_SIMPLIFY_CFG = 16, /* Mali::MaliLateSimplifyCFG (0x01f60e90) */
+  PYLLVM_NEWPM_SIMPLIFY_CFG_STD = 17, /* llvm::SimplifyCFGPass (HoistCommonInsts=false) */
+  PYLLVM_NEWPM_LOOP_SIMPLIFY_LCSSA = 18, /* llvm::LoopSimplifyPass + llvm::LCSSAPass */
+  PYLLVM_NEWPM_LOOP_DELETION   = 19, /* llvm::LoopDeletionPass */
+  PYLLVM_NEWPM_LOOP_UNROLL     = 20, /* llvm::LoopUnrollPass */
+  PYLLVM_NEWPM_LOOP_STRENGTH_REDUCE = 21, /* llvm::LoopStrengthReducePass */
 } PyLLVMNewPMPass;
 
 /* Run an LLVM 15 NewPM IR pass on `ir_text` (module or bare function).
@@ -373,6 +380,16 @@ int pyllvm_run_newpm_pass(const char *ir_text,
                           char **out_ir_text,
                           uint32_t *out_changed,
                           char **err_out);
+
+/* Run an LLVM 15 NewPM pass with optional single-loop targeting
+ * (`loop_index >= 0` selects the Nth loop in FunctionToLoopPassAdaptor order;
+ * `loop_index < 0` runs on all loops / non-loop passes). */
+int pyllvm_run_newpm_loop_pass(const char *ir_text,
+                               uint32_t pass_id,
+                               int32_t loop_index,
+                               char **out_ir_text,
+                               uint32_t *out_changed,
+                               char **err_out);
 
 void pyllvm_free_sched_result(PyLLVMSchedResult *res);
 void pyllvm_free_live_result(PyLLVMLiveInfoResult *res);
