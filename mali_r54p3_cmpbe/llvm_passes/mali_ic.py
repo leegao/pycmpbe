@@ -975,38 +975,69 @@ def _compute_sink_release_positions(
                             if pi_it[3] and oi_it[3]:
                                 pre_reg_to_org[pi_it[3]] = oi_it[3]
                     continue
-                pi_i = 0
-                oi_i = 0
-                np_i = len(p_items)
-                no_i = len(o_items)
-                def _sel_type_folded(pk: str, ok: str) -> bool:
-                    return (
-                        (pk == "select i1 %R, i32 %R, i32 %R" and ok == "select i1 %R, float %R, float %R")
-                        or (pk == "select i1 %R, float %R, float %R" and ok == "select i1 %R, i32 %R, i32 %R")
-                    )
+                def _norm_align_key(k: str) -> str:
+                    if k in ("select i1 %R, i32 %R, i32 %R", "select i1 %R, float %R, float %R"):
+                        return "select i1 %R, <32> %R, <32> %R"
+                    return k
 
-                while pi_i < np_i and oi_i < no_i:
-                    if p_items[pi_i][5] == o_items[oi_i][5] or _sel_type_folded(p_items[pi_i][5], o_items[oi_i][5]):
-                        pre_gi_to_org_li[p_items[pi_i][2]] = (ob, o_items[oi_i][1])
-                        if p_items[pi_i][3] and o_items[oi_i][3]:
-                            pre_reg_to_org[p_items[pi_i][3]] = o_items[oi_i][3]
-                        pi_i += 1
-                        oi_i += 1
-                    else:
-                        # Look ahead up to 12 in p_items (deletions in pre) or o_items (insertions)
-                        matched = False
-                        for d in range(1, 13):
-                            if pi_i + d < np_i and (p_items[pi_i + d][5] == o_items[oi_i][5] or _sel_type_folded(p_items[pi_i + d][5], o_items[oi_i][5])):
-                                pi_i += d
-                                matched = True
+                import difflib as _difflib
+                p_blk_defs = {it[3] for it in p_items if it[3]}
+                # Pass 1: Align non-bitcast instructions via LCS so inserted/deleted
+                # bitcasts (from foldSelectOpOp / optimizeBitCastFromPhi) never
+                # displace select/fmul anchors.
+                p_nb = [(idx, it) for idx, it in enumerate(p_items) if not it[5].startswith("bitcast ")]
+                o_nb = [(idx, it) for idx, it in enumerate(o_items) if not it[5].startswith("bitcast ")]
+                sm_nb = _difflib.SequenceMatcher(
+                    None,
+                    [_norm_align_key(it[5]) for _, it in p_nb],
+                    [_norm_align_key(it[5]) for _, it in o_nb],
+                    autojunk=False,
+                )
+                matched_p_idx: set[int] = set()
+                matched_o_idx: set[int] = set()
+                for tag, i1, i2, j1, j2 in sm_nb.get_opcodes():
+                    if tag == "equal":
+                        for k in range(i2 - i1):
+                            pi_idx, p_it = p_nb[i1 + k]
+                            oi_idx, o_it = o_nb[j1 + k]
+                            pre_gi_to_org_li[p_it[2]] = (ob, o_it[1])
+                            if p_it[3] and o_it[3]:
+                                pre_reg_to_org[p_it[3]] = o_it[3]
+                            matched_p_idx.add(pi_idx)
+                            matched_o_idx.add(oi_idx)
+
+                # Pass 2: Align bitcast instructions using operand-verified matching
+                # so deleted multi-use bitcasts (e.g. folded phi bitcasts) never
+                # alias surviving single-use bitcasts.
+                p_bcs = [(idx, it) for idx, it in enumerate(p_items) if it[5].startswith("bitcast ")]
+                o_bcs = [(idx, it) for idx, it in enumerate(o_items) if it[5].startswith("bitcast ")]
+                used_p_bcs: set[int] = set()
+                for oi_idx, o_it in o_bcs:
+                    o_ops = set(_REG_RE.findall(o_it[4]))
+                    best_pi = None
+                    # First preference: exact key + mapped intra-block operand match
+                    for pi_idx, p_it in p_bcs:
+                        if pi_idx in used_p_bcs or p_it[5] != o_it[5]:
+                            continue
+                        p_ops = [r for r in _REG_RE.findall(p_it[4]) if r in p_blk_defs]
+                        if p_ops and all(pre_reg_to_org.get(po) in o_ops for po in p_ops):
+                            best_pi = (pi_idx, p_it)
+                            break
+                    # Second preference: external-operand bitcast with identical key
+                    if best_pi is None:
+                        for pi_idx, p_it in p_bcs:
+                            if pi_idx in used_p_bcs or p_it[5] != o_it[5]:
+                                continue
+                            p_ops = [r for r in _REG_RE.findall(p_it[4]) if r in p_blk_defs]
+                            if not p_ops:
+                                best_pi = (pi_idx, p_it)
                                 break
-                            if oi_i + d < no_i and (p_items[pi_i][5] == o_items[oi_i + d][5] or _sel_type_folded(p_items[pi_i][5], o_items[oi_i + d][5])):
-                                oi_i += d
-                                matched = True
-                                break
-                        if not matched:
-                            pi_i += 1
-                            oi_i += 1
+                    if best_pi is not None:
+                        pi_idx, p_it = best_pi
+                        used_p_bcs.add(pi_idx)
+                        pre_gi_to_org_li[p_it[2]] = (ob, o_it[1])
+                        if p_it[3] and o_it[3]:
+                            pre_reg_to_org[p_it[3]] = o_it[3]
 
             # Build global uses and bitcast map in p_all
             p_uses_all: dict[str, list[tuple[str, int, int, Optional[str]]]] = {}

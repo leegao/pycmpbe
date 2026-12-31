@@ -552,23 +552,38 @@ static bool fold_bool_select_and_demorgan(llvm::Function &F) {
 }
 
 /* Transform 4: Safe llvm::simplifyInstruction + dead-instruction sweep. */
+/* RE: LLVM 15 InstCombinePHI.cpp::isDeadPHICycle (called from
+ * InstCombinerImpl::visitPHINode at libGLES_mali.so 0x0231b7f0).
+ * Detects dead PHI cycles where every PHI in the cycle has at most one user
+ * (hasOneUse), while leaving multi-use dead PHI webs intact. */
+static bool is_dead_phi_cycle(llvm::PHINode *PN,
+                              llvm::SmallPtrSetImpl<llvm::PHINode *> &Visited) {
+  if (PN->use_empty())
+    return true;
+  if (!PN->hasOneUse()) {
+    /* Also allow single-PHI self-cycle where PN uses itself multiple times. */
+    for (llvm::User *U : PN->users()) {
+      if (U != PN)
+        return false;
+    }
+    return true;
+  }
+  if (!Visited.insert(PN).second)
+    return true;
+  if (auto *U = llvm::dyn_cast<llvm::PHINode>(PN->user_back()))
+    return is_dead_phi_cycle(U, Visited);
+  return false;
+}
+
 static bool simplify_and_sweep_dead(llvm::Function &F, const llvm::SimplifyQuery &SQ) {
   bool changed = false;
   for (auto &BB : F) {
     for (auto It = BB.begin(); It != BB.end();) {
       llvm::Instruction &I = *It++;
       if (auto *PN = llvm::dyn_cast<llvm::PHINode>(&I)) {
-        /* RE: InstCombine visitPHINode deletes trivially dead or single-PHI self-cycles,
-         * NOT multi-PHI dead cycles (which survive InstCombine in libGLES_mali.so). */
-        bool only_self_or_dead = true;
-        for (llvm::User *U : PN->users()) {
-          if (U != PN) {
-            only_self_or_dead = false;
-            break;
-          }
-        }
-        if (only_self_or_dead) {
-          PN->replaceAllUsesWith(llvm::UndefValue::get(PN->getType()));
+        llvm::SmallPtrSet<llvm::PHINode *, 8> Visited;
+        if (is_dead_phi_cycle(PN, Visited)) {
+          PN->replaceAllUsesWith(llvm::PoisonValue::get(PN->getType()));
           PN->eraseFromParent();
           changed = true;
           break;
@@ -2562,13 +2577,10 @@ static bool optimize_bitcast_from_phi(llvm::Function &F) {
         for (llvm::PHINode *PN : Worklist) {
           if (ErasedPhis.count(PN))
             continue;
-          bool only_self = true;
-          for (llvm::User *U : PN->users()) {
-            if (U != PN) { only_self = false; break; }
-          }
-          if (only_self) {
+          llvm::SmallPtrSet<llvm::PHINode *, 8> CycleVisited;
+          if (is_dead_phi_cycle(PN, CycleVisited)) {
             if (!PN->use_empty())
-              PN->replaceAllUsesWith(llvm::UndefValue::get(SrcTy));
+              PN->replaceAllUsesWith(llvm::PoisonValue::get(SrcTy));
             PN->eraseFromParent();
             ErasedPhis.insert(PN);
             erased_phi = true;
@@ -4059,7 +4071,54 @@ bool run_mali_ic_pre(llvm::Function &F) {
             }
           }
         }
-        bool multi_use_folds = (num_bc_arms > 0) && (!r_is_call_or_load || all_users_bc);
+        /* RE: InstCombinerImpl::visitPHINode (0x0231b7f0) -> foldPHIArgOpIntoPHI
+         * runs before visitBitCast/visitFMul. When every incoming value of LPhi is
+         * a BitCastInst(DestTy -> IntTy) used exclusively by LPhi, foldPHIArgOpIntoPHI
+         * sinks the bitcast out of LPhi, so LBC cancels to `phi DestTy` on first visit
+         * regardless of LPhi's other users. */
+        std::function<bool(llvm::Value *, llvm::User *, int)> is_pred_single_use_bc =
+            [&](llvm::Value *V, llvm::User *OnlyUser, int depth) -> bool {
+          if (depth > 3)
+            return false;
+          if (auto *IBC = llvm::dyn_cast<llvm::BitCastInst>(V)) {
+            if (IBC->getSrcTy() != DestTy)
+              return false;
+            for (llvm::User *IU : IBC->users()) {
+              if (IU != OnlyUser)
+                return false;
+            }
+            return true;
+          }
+          if (auto *ISI = llvm::dyn_cast<llvm::SelectInst>(V)) {
+            if (OnlyUser == LPhi) {
+              for (llvm::User *IU : ISI->users()) {
+                if (IU != OnlyUser)
+                  return false;
+              }
+            }
+            auto *TBC = llvm::dyn_cast<llvm::BitCastInst>(ISI->getTrueValue());
+            auto *FBC = llvm::dyn_cast<llvm::BitCastInst>(ISI->getFalseValue());
+            if (TBC && FBC && TBC->getSrcTy() == DestTy && FBC->getSrcTy() == DestTy &&
+                TBC->hasOneUse() && FBC->hasOneUse())
+              return true;
+            if (TBC && TBC->getSrcTy() == DestTy && TBC->hasOneUse() &&
+                is_pred_single_use_bc(ISI->getFalseValue(), ISI, depth + 1))
+              return true;
+            if (FBC && FBC->getSrcTy() == DestTy && FBC->hasOneUse() &&
+                is_pred_single_use_bc(ISI->getTrueValue(), ISI, depth + 1))
+              return true;
+          }
+          return false;
+        };
+        bool all_incoming_single_use_bc = (LPhi->getNumIncomingValues() > 0);
+        for (unsigned bi = 0, be = LPhi->getNumIncomingValues(); bi != be; ++bi) {
+          if (!is_pred_single_use_bc(LPhi->getIncomingValue(bi), LPhi, 0)) {
+            all_incoming_single_use_bc = false;
+            break;
+          }
+        }
+        bool multi_use_folds = (num_bc_arms > 0) &&
+                               (!r_is_call_or_load || all_users_bc || all_incoming_single_use_bc);
         bool folds_on_first_visit =
             promoted_by_earlier_select ||
             (LPhi->getParent() == LBC->getParent() &&
@@ -4783,7 +4842,9 @@ static bool fold_bool_and_sext_select_chains(llvm::Function &F) {
       bool feeds_icmp = SI->hasOneUse() && llvm::isa<llvm::ICmpInst>(*SI->user_begin());
       if (feeds_icmp)
         continue;
-      if (!SE1->hasOneUse() && !SE2->hasOneUse() && !feeds_icmp)
+      /* RE: MaliInstCombiner::foldSelectOpOp (0x0227d910) requires BOTH arms
+       * to be single-use (hasOneUse). */
+      if (!SE1->hasOneUse() || !SE2->hasOneUse())
         continue;
       llvm::SelectInst *NewSel = llvm::SelectInst::Create(
           SI->getCondition(), SE1->getOperand(0), SE2->getOperand(0), "", SI);

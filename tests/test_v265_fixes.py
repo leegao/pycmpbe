@@ -183,7 +183,9 @@ exit:
         out, _ = run_mali_ic(ir)
         self.assertIn("phi float", out)
         # Dead 2-PHI cycle (%4 <-> %5) is preserved by InstCombine (0x022b8340)
-        self.assertIn("phi i32", out)
+        # Updated in v266: RE of libGLES_mali.so 0x0231b7f0 (isDeadPHICycle) proved
+        # single-use 2-PHI dead cycles ARE swept to poison (aca326d3bc69).
+        self.assertNotIn("phi i32", out)
 
     def test_double_fneg_of_fmul_cancels(self):
         ir = """define float @__start(float %0, float %1) {
