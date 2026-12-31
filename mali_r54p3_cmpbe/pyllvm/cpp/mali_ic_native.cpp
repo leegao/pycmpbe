@@ -2466,7 +2466,19 @@ static bool optimize_bitcast_from_phi(llvm::Function &F) {
                 return ABC && ABC->hasOneUse() && ABC->getSrcTy() == SrcTy &&
                        !llvm::isa<llvm::Constant>(ABC->getOperand(0));
               };
-              if (is_1u_bc_from(Sel->getTrueValue()) || is_1u_bc_from(Sel->getFalseValue())) {
+              /* RE: InstCombinerImpl::commonCastTransforms (0x022b1e60) ->
+               * FoldOpIntoSelect (0x02260d50) folds `bitcast (select C, Const, X)`
+               * in RPO order before visitPHINode reaches downstream PHIs whenever
+               * C is not a CmpInst comparing Sel's type; IBC then becomes a
+               * SelectInst rather than a BitCastInst. */
+              auto is_same_ty_cmp = [&](llvm::Value *Cond) {
+                auto *CI = llvm::dyn_cast<llvm::CmpInst>(Cond);
+                return CI && CI->getOperand(0)->getType() == Sel->getType();
+              };
+              bool has_const_arm = llvm::isa<llvm::Constant>(Sel->getTrueValue()) ||
+                                   llvm::isa<llvm::Constant>(Sel->getFalseValue());
+              if (is_1u_bc_from(Sel->getTrueValue()) || is_1u_bc_from(Sel->getFalseValue()) ||
+                  (has_const_arm && !is_same_ty_cmp(Sel->getCondition()))) {
                 ok = false;
                 break;
               }
@@ -5000,9 +5012,27 @@ static bool fold_bool_and_sext_select_chains(llvm::Function &F) {
         MaskSel = BBld.CreateSelect(
             SI->getCondition(), a_neg1 ? SignBit : Zero, b_neg1 ? SignBit : Zero);
       }
-      llvm::Value *XBits = BBld.CreateBitCast(X, I32Ty);
-      llvm::Value *Xored = BBld.CreateXor(MaskSel, XBits);
+      /* LLVM 15 getComplexity: CastInst (2) < SelectInst (3). When X is a
+       * BitCastInst(i32 -> float), bitcast(X) cancels to its i32 source (e.g.
+       * SelectInst/LoadInst, complexity 3 == MaskSel), keeping `xor XBits, MaskSel`;
+       * when a new BitCastInst is created (complexity 2 < 3), SimplifyCommutative
+       * swaps to `xor MaskSel, XBits`. */
+      llvm::Value *XBits = nullptr;
+      llvm::Value *Xored = nullptr;
+      if (auto *XBC = llvm::dyn_cast<llvm::BitCastInst>(X);
+          XBC && XBC->getSrcTy() == I32Ty) {
+        XBits = XBC->getOperand(0);
+        Xored = BBld.CreateXor(XBits, MaskSel);
+      } else {
+        XBits = BBld.CreateBitCast(X, I32Ty);
+        Xored = BBld.CreateXor(MaskSel, XBits);
+      }
       llvm::Value *ResF = BBld.CreateBitCast(Xored, BO->getType());
+      if (!BO->hasNoSignedZeros()) {
+        llvm::Value *IsZero =
+            BBld.CreateFCmpOEQ(X, llvm::ConstantFP::get(BO->getType(), 0.0));
+        ResF = BBld.CreateSelect(IsZero, X, ResF);
+      }
       BO->replaceAllUsesWith(ResF);
       BO->eraseFromParent();
       if (SI->use_empty())
@@ -6039,7 +6069,18 @@ static bool fold_zext_and1_and_or_icmps(llvm::Function &F) {
           llvm::APInt Mask = C1->getValue() | C2->getValue();
           llvm::IRBuilder<> B(Or);
           llvm::Value *NewAnd = B.CreateAnd(X1, llvm::ConstantInt::get(X1->getType(), Mask));
-          llvm::Value *NewIC = B.CreateICmpNE(NewAnd, llvm::ConstantInt::get(X1->getType(), 0));
+          llvm::BranchInst *OnlyBr = nullptr;
+          if (Or->hasOneUse()) {
+            if (auto *BI = llvm::dyn_cast<llvm::BranchInst>(*Or->user_begin());
+                BI && BI->isConditional() && BI->getCondition() == Or) {
+              OnlyBr = BI;
+            }
+          }
+          llvm::Value *NewIC = OnlyBr
+              ? B.CreateICmpEQ(NewAnd, llvm::ConstantInt::get(X1->getType(), 0))
+              : B.CreateICmpNE(NewAnd, llvm::ConstantInt::get(X1->getType(), 0));
+          if (OnlyBr)
+            OnlyBr->swapSuccessors();
           Or->replaceAllUsesWith(NewIC);
           Or->eraseFromParent();
           if (IC1->use_empty()) IC1->eraseFromParent();
