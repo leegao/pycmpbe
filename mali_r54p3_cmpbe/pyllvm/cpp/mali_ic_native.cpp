@@ -92,7 +92,7 @@ static bool fold_phi_arg_bitcast(llvm::Function &F, const llvm::DataLayout &DL) 
 
     llvm::Type *SrcTy = nullptr;
     bool all_ok = true;
-    bool any_one_use_bc = false;
+    bool all_one_use_bc = true;
     std::vector<llvm::BitCastInst *> incoming_bcs;
 
     for (unsigned i = 0; i < PN->getNumIncomingValues(); ++i) {
@@ -105,8 +105,8 @@ static bool fold_phi_arg_bitcast(llvm::Function &F, const llvm::DataLayout &DL) 
           all_ok = false;
           break;
         }
-        if (BC->hasOneUse())
-          any_one_use_bc = true;
+        if (!BC->hasOneUse())
+          all_one_use_bc = false;
         incoming_bcs.push_back(BC);
       } else if (auto *C = llvm::dyn_cast<llvm::Constant>(InV)) {
         (void)C;
@@ -133,7 +133,7 @@ static bool fold_phi_arg_bitcast(llvm::Function &F, const llvm::DataLayout &DL) 
         break;
       }
     }
-    if (!any_one_use_bc && !all_users_reverse_bc)
+    if (!all_one_use_bc && !all_users_reverse_bc)
       continue;
     if (incoming_bcs.size() == 1 && !all_users_reverse_bc)
       continue;
@@ -918,9 +918,13 @@ static bool fold_fneg_select_of_fneg(llvm::Function &F) {
                                 : nullptr);
       if (!NegArm || NegArm->hasAllowContract())
         continue;
-      llvm::IRBuilder<> Builder(Sel);
+      llvm::Value *PosArm = (NegArm == TV) ? FV : TV;
+      llvm::IRBuilder<> Builder(UO);
+      llvm::Value *NewNeg = Builder.CreateFNegFMF(PosArm, UO);
+      llvm::Value *NewTV = (NegArm == TV) ? PosArm : NewNeg;
+      llvm::Value *NewFV = (NegArm == TV) ? NewNeg : PosArm;
       auto *NewSel = llvm::cast<llvm::SelectInst>(
-          Builder.CreateSelect(Sel->getCondition(), FV, TV));
+          Builder.CreateSelect(Sel->getCondition(), NewTV, NewFV));
       if (UO->hasNoNaNs())
         NewSel->setHasNoNaNs(true);
       if (NegArm->hasAllowContract())
@@ -3614,6 +3618,79 @@ bool run_mali_ic_pre(llvm::Function &F) {
       }
     }
   }
+  /* InstCombinerImpl::visitSelectInst -> foldSelectIntoPhi:
+   * In a 2-predecessor triangle merge M (PredBB -> br Cond, MidBB, M; MidBB -> br M),
+   * a multi-use select on Cond (or !Cond) whose arms are defined outside M and MidBB
+   * folds into a PHINode at the start of M before select-arm binop equivalence runs. */
+  for (auto &BB : F) {
+    if (BB.empty() || !llvm::isa<llvm::PHINode>(&*BB.begin()))
+      continue;
+    llvm::BasicBlock *P0 = nullptr, *P1 = nullptr;
+    unsigned np = 0;
+    for (llvm::BasicBlock *P : llvm::predecessors(&BB)) {
+      if (np == 0) P0 = P;
+      else if (np == 1) P1 = P;
+      ++np;
+    }
+    if (np != 2 || !P0 || !P1)
+      continue;
+    llvm::BasicBlock *MidBB = nullptr, *PredBB = nullptr;
+    if (P0->getSinglePredecessor() == P1 && &*P0->begin() == P0->getTerminator()) {
+      MidBB = P0; PredBB = P1;
+    } else if (P1->getSinglePredecessor() == P0 && &*P1->begin() == P1->getTerminator()) {
+      MidBB = P1; PredBB = P0;
+    } else {
+      continue;
+    }
+    auto *BI = llvm::dyn_cast<llvm::BranchInst>(PredBB->getTerminator());
+    if (!BI || !BI->isConditional())
+      continue;
+    llvm::BasicBlock *TrueEdge = nullptr;
+    if (BI->getSuccessor(0) == MidBB && BI->getSuccessor(1) == &BB) {
+      TrueEdge = MidBB;
+    } else if (BI->getSuccessor(1) == MidBB && BI->getSuccessor(0) == &BB) {
+      TrueEdge = PredBB;
+    } else {
+      continue;
+    }
+    llvm::Value *BrCond = BI->getCondition();
+    /* Preserve incoming edge order of any existing PHI in BB (else PredBB, MidBB). */
+    llvm::BasicBlock *FirstEdge = PredBB, *SecondEdge = MidBB;
+    if (auto *FirstPN = llvm::dyn_cast<llvm::PHINode>(&*BB.begin());
+        FirstPN && FirstPN->getNumIncomingValues() == 2) {
+      FirstEdge = FirstPN->getIncomingBlock(0);
+      SecondEdge = FirstPN->getIncomingBlock(1);
+    }
+    for (auto It = BB.begin(); It != BB.end();) {
+      auto *SI = llvm::dyn_cast<llvm::SelectInst>(&*It++);
+      if (!SI || SI->hasOneUse())
+        continue;
+      llvm::Value *Cond = SI->getCondition();
+      llvm::Value *TV = SI->getTrueValue();
+      llvm::Value *FV = SI->getFalseValue();
+      bool matched = false;
+      if (Cond == BrCond) {
+        matched = true;
+      } else if (llvm::Value *NotC = match_not_i1(Cond); NotC == BrCond) {
+        std::swap(TV, FV);
+        matched = true;
+      }
+      if (!matched)
+        continue;
+      auto outside_m = [&](llvm::Value *V) {
+        auto *Inst = llvm::dyn_cast<llvm::Instruction>(V);
+        return !Inst || (Inst->getParent() != &BB && Inst->getParent() != MidBB);
+      };
+      if (!outside_m(TV) || !outside_m(FV))
+        continue;
+      auto *NewPN = llvm::PHINode::Create(SI->getType(), 2, "", &*BB.begin());
+      NewPN->addIncoming(FirstEdge == TrueEdge ? TV : FV, FirstEdge);
+      NewPN->addIncoming(SecondEdge == TrueEdge ? TV : FV, SecondEdge);
+      SI->replaceAllUsesWith(NewPN);
+      SI->eraseFromParent();
+      changed = true;
+    }
+  }
   changed |= fold_select_arm_binop_equivalence(F);
   /* Before simplify_complementary_selects drops a second use of LSel, check
    * `fmul (bitcast (multi-use select)), (bitcast (single-use select))`: in
@@ -3628,7 +3705,22 @@ bool run_mali_ic_pre(llvm::Function &F) {
       if (!LBC)
         continue;
       auto *LSel = llvm::dyn_cast<llvm::SelectInst>(LBC->getOperand(0));
-      if (!LSel || LSel->hasOneUse())
+      if (!LSel)
+        continue;
+      auto arm_is_same_block_phi = [&](llvm::Value *V) {
+        auto *PN = llvm::dyn_cast<llvm::PHINode>(V);
+        return PN && PN->getParent() == LSel->getParent();
+      };
+      bool lsel_defers_fold =
+          !LSel->hasOneUse() ||
+          (LBC->getParent() != LSel->getParent() &&
+           !llvm::isa<llvm::BitCastInst>(LSel->getTrueValue()) &&
+           !llvm::isa<llvm::Constant>(LSel->getTrueValue()) &&
+           !llvm::isa<llvm::BitCastInst>(LSel->getFalseValue()) &&
+           !llvm::isa<llvm::Constant>(LSel->getFalseValue()) &&
+           !arm_is_same_block_phi(LSel->getTrueValue()) &&
+           !arm_is_same_block_phi(LSel->getFalseValue()));
+      if (!lsel_defers_fold)
         continue;
       /* If BO feeds `select C, (bitcast BO), LSel` with the same condition as LSel,
        * simplify_complementary_selects + select-arm equivalence replaces LSel with
@@ -6471,7 +6563,34 @@ static bool fold_select_of_triangle_phis(llvm::Function &F) {
         changed = true;
         continue;
       }
-      if (true) {
+      /* Do not hoist a new PHI into an outer triangle merge M when SI's own block
+       * is itself a distinct triangle merge on the same condition (LLVM 15 keeps
+       * the select local to SI's merge rather than hoisting a new PHI into M). */
+      bool si_in_other_same_cond_triangle = false;
+      if (SI->getParent() != M) {
+        llvm::BasicBlock *SB = SI->getParent();
+        llvm::BasicBlock *SP0 = nullptr, *SP1 = nullptr;
+        unsigned np = 0;
+        for (llvm::BasicBlock *P : llvm::predecessors(SB)) {
+          if (np == 0) SP0 = P;
+          else if (np == 1) SP1 = P;
+          ++np;
+        }
+        if (np == 2 && SP0 && SP1) {
+          llvm::BasicBlock *SPred = nullptr, *SMid = nullptr;
+          if (SP0->getSinglePredecessor() == SP1) { SMid = SP0; SPred = SP1; }
+          else if (SP1->getSinglePredecessor() == SP0) { SMid = SP1; SPred = SP0; }
+          if (SPred) {
+            if (auto *SBI = llvm::dyn_cast<llvm::BranchInst>(SPred->getTerminator());
+                SBI && SBI->isConditional() && SBI->getCondition() == SI->getCondition() &&
+                ((SBI->getSuccessor(0) == SMid && SBI->getSuccessor(1) == SB) ||
+                 (SBI->getSuccessor(1) == SMid && SBI->getSuccessor(0) == SB))) {
+              si_in_other_same_cond_triangle = true;
+            }
+          }
+        }
+      }
+      if (!si_in_other_same_cond_triangle) {
         auto *NewPN = llvm::PHINode::Create(SI->getType(), 2, "", &*M->begin());
         NewPN->addIncoming(PT->getIncomingBlock(0) == TrueEdge ? VT : VF, PT->getIncomingBlock(0));
         NewPN->addIncoming(PT->getIncomingBlock(1) == TrueEdge ? VT : VF, PT->getIncomingBlock(1));
@@ -6793,6 +6912,34 @@ bool run_mali_ic_native(llvm::Function &F, llvm::DominatorTree &DT, bool after_p
     c |= fold_icmp_of_const_triangle_phi(F);
     c |= fold_select_of_triangle_phis(F);
     c |= fold_icmp_zext_sext_bool(F);
+    /* InstCombinerImpl::visitTrunc: trunc (zext SrcTy X to MidTy) to DstTy */
+    for (auto &BB : F) {
+      for (auto It = BB.begin(); It != BB.end();) {
+        auto *TI = llvm::dyn_cast<llvm::TruncInst>(&*It++);
+        if (!TI)
+          continue;
+        auto *ZE = llvm::dyn_cast<llvm::ZExtInst>(TI->getOperand(0));
+        if (!ZE || !ZE->getType()->isIntegerTy() || !TI->getType()->isIntegerTy())
+          continue;
+        unsigned SrcBits = ZE->getSrcTy()->getIntegerBitWidth();
+        unsigned DstBits = TI->getType()->getIntegerBitWidth();
+        llvm::Value *X = ZE->getOperand(0);
+        llvm::IRBuilder<> B(TI);
+        llvm::Value *Repl = nullptr;
+        if (DstBits == SrcBits) {
+          Repl = X;
+        } else if (DstBits > SrcBits) {
+          Repl = B.CreateZExt(X, TI->getType());
+        } else {
+          Repl = B.CreateTrunc(X, TI->getType());
+        }
+        TI->replaceAllUsesWith(Repl);
+        TI->eraseFromParent();
+        if (ZE->use_empty())
+          ZE->eraseFromParent();
+        c = true;
+      }
+    }
     c |= simplify_and_sweep_dead(F, SQ);
     if (!c)
       break;
