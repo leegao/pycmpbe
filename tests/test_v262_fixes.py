@@ -17,7 +17,7 @@ define i32 @test_pow2_bit_extract(i32 %x) {
 }
 """
         out, _ = run_mali_ic(ir)
-        self.assertIn("shl i32", out)
+        self.assertRegex(out, r"shl(?:\s+nuw)?\s+i32")
         self.assertIn("ashr exact i32", out)
         self.assertNotIn("sext i1", out)
 
