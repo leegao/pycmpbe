@@ -3184,7 +3184,7 @@ class Lir2LlvmLowerer:
                     gep = self._alloc()
                     lines.append(f"  {gep} = getelementptr inbounds <2 x i16>, <2 x i16> addrspace(1)* {arr}, i32 {msk}")
                     ld = self._alloc()
-                    lines.append(f"  {ld} = load <2 x i16>, <2 x i16> addrspace(1)* {gep}, align 4")
+                    lines.append(f"  {ld} = load <2 x i16>, <2 x i16> addrspace(1)* {gep}, align 4, !invariant.load !0")
                     fp = self._alloc()
                     lines.append(f"  {fp} = sitofp <2 x i16> {ld} to <2 x float>")
                     sc = self._alloc()

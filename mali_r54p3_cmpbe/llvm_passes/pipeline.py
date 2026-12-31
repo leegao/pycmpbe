@@ -25,6 +25,7 @@ from mali_r54p3_cmpbe.pyllvm.ffi import (
     PYLLVM_NEWPM_LOOP_DELETION,
     PYLLVM_NEWPM_LOOP_UNROLL,
     PYLLVM_NEWPM_LOOP_STRENGTH_REDUCE,
+    PYLLVM_NEWPM_MALI_INDVAR_SIMPLIFY,
     PYLLVM_NEWPM_MALI_FIND_BEST_BLOCK,
     PYLLVM_NEWPM_MALI_FIND_BEST_BLOCK_FRAGMENT,
 )
@@ -555,10 +556,10 @@ def _run_loop_unroll_dispatch(ir_text: str) -> tuple[str, bool]:
     return run_loop_unroll_and_indvars(ir_text, mode="unroll")
 
 
-def _run_loop_strength_reduce_dispatch(ir_text: str) -> tuple[str, bool]:
-    """Run upstream LLVM 15 LoopStrengthReducePass (unhooked before MaliTripcountTracking)."""
+def _run_mali_indvar_simplify_dispatch(ir_text: str) -> tuple[str, bool]:
+    """Run Mali::MaliIndVarSimplify (0x02464910, unhooked before MaliTripcountTracking)."""
     if _use_pyllvm_newpm():
-        return run_newpm_pass_llvm15(ir_text, PYLLVM_NEWPM_LOOP_STRENGTH_REDUCE)
+        return run_newpm_pass_llvm15(ir_text, PYLLVM_NEWPM_MALI_INDVAR_SIMPLIFY)
     return ir_text, False
 
 
@@ -678,7 +679,7 @@ NEWPM_PASS_REGISTRY: dict[str, NewPMPassFn] = {
     "LICMPass": _run_licm_dispatch,
     "LoopDeletionPass": _run_loop_deletion_dispatch,
     "LoopUnrollPass": _run_loop_unroll_dispatch,
-    "MaliTripcountTracking": _run_loop_strength_reduce_dispatch,
+    "MaliTripcountTracking": _run_mali_indvar_simplify_dispatch,
     "SimplifyCFGPass": _run_simplifycfg_std_dispatch,
     "MaliRangeOptimize": run_mali_range_optimize,
     "MaliPilotShader": run_mali_pilot_shader,

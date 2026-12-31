@@ -396,7 +396,7 @@ std::string build_parseable_module(const std::string &func_ir_nnan,
         callee.rfind("@llvm.bifrost.ld.attr.", 0) == 0 ||
         callee.rfind("@llvm.bifrost.lea.attr.", 0) == 0 ||
         callee.rfind("@llvm.bifrost.allocate.fau.", 0) == 0 ||
-        callee.rfind("@llvm.bifrost.cubemap.", 0) == 0 ||
+        callee.rfind("@llvm.bifrost.cubemap", 0) == 0 ||
         callee.rfind("@llvm.bifrost.delta.", 0) == 0 ||
         callee.rfind("@llvm.bifrost.viewport.transform", 0) == 0 ||
         callee.rfind("@llvm.bifrost.ld.sysval.", 0) == 0 ||

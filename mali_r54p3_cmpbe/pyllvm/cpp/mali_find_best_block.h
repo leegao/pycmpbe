@@ -291,8 +291,20 @@ static inline bool maliMayAlias(const Instruction *I1, const Instruction *I2,
   if (isNoAliasBifrostIntrinsic(Op1) || isNoAliasBifrostIntrinsic(Op2))
     return false;
 
-  if (I1->getMetadata(LLVMContext::MD_invariant_load) ||
-      I2->getMetadata(LLVMContext::MD_invariant_load))
+  auto isInvariantSamplePosLoad = [](const Instruction *I) -> bool {
+    if (I->getMetadata(LLVMContext::MD_invariant_load))
+      return true;
+    auto *LI = dyn_cast<LoadInst>(I);
+    if (!LI)
+      return false;
+    const Value *P = LI->getPointerOperand()->stripPointerCasts();
+    if (auto *GEP = dyn_cast<GEPOperator>(P))
+      P = GEP->getPointerOperand()->stripPointerCasts();
+    if (auto *Inst = dyn_cast<Instruction>(P))
+      return classifyBifrostCall(Inst) == BifrostOp::GetSamplePosArray;
+    return false;
+  };
+  if (isInvariantSamplePosLoad(I1) || isInvariantSamplePosLoad(I2))
     return false;
 
   // Special case for atest/discard vs calling-conv 200/201 calls.

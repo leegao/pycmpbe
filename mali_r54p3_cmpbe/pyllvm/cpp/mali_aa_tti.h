@@ -224,6 +224,25 @@ public:
     return UOff <= 0xfffdULL;
   }
 
+  /* TargetLoweringBase::getScalingFactorCost (0x01ec0820): must dispatch to
+   * MaliTTIImpl::isLegalAddressingMode rather than TargetTransformInfoImplBase's
+   * non-virtual default. */
+  llvm::InstructionCost getScalingFactorCost(
+      llvm::Type *Ty, llvm::GlobalValue *BaseGV, int64_t BaseOffset,
+      bool HasBaseReg, int64_t Scale, unsigned AddrSpace = 0) const {
+    if (isLegalAddressingMode(Ty, BaseGV, BaseOffset, HasBaseReg, Scale,
+                              AddrSpace))
+      return 0;
+    return -1;
+  }
+
+  /* ValhallTTIImpl::getRegisterBitWidth (0x01f68260). */
+  llvm::TypeSize getRegisterBitWidth(
+      llvm::TargetTransformInfo::RegisterKind K) const {
+    return llvm::TypeSize::getFixed(
+        K == llvm::TargetTransformInfo::RGK_Scalar ? 32u : 128u);
+  }
+
   void getUnrollingPreferences(llvm::Loop *L, llvm::ScalarEvolution &SE,
                                llvm::TargetTransformInfo::UnrollingPreferences &UP,
                                llvm::OptimizationRemarkEmitter *ORE) const {
