@@ -367,8 +367,7 @@ std::string build_parseable_module(const std::string &func_ir_nnan,
      * varying/attr/sysval/push-const/math intrinsics, readonly for general
      * memory/texture loads). */
     std::string attr = "#3";
-    if (callee == "@llvm.bifrost.get.cumulative.coverage" ||
-        callee == "@llvm.bifrost.get.attribute.index") {
+    if (callee == "@llvm.bifrost.get.attribute.index") {
       attr = "#3"; /* side-effecting / coverage-dependent: never readnone/DCE */
     } else if (callee == "@llvm.bifrost.default.uniform.buffer" ||
         callee.rfind("@llvm.bifrost.ld.uniform.", 0) == 0 ||
@@ -395,6 +394,11 @@ std::string build_parseable_module(const std::string &func_ir_nnan,
     } else if (callee.rfind("@llvm.bifrost.get.", 0) == 0 ||
         callee.rfind("@llvm.bifrost.ld.var.", 0) == 0 ||
         callee.rfind("@llvm.bifrost.ld.attr.", 0) == 0 ||
+        callee.rfind("@llvm.bifrost.lea.attr.", 0) == 0 ||
+        callee.rfind("@llvm.bifrost.allocate.fau.", 0) == 0 ||
+        callee.rfind("@llvm.bifrost.cubemap.", 0) == 0 ||
+        callee.rfind("@llvm.bifrost.delta.", 0) == 0 ||
+        callee.rfind("@llvm.bifrost.viewport.transform", 0) == 0 ||
         callee.rfind("@llvm.bifrost.ld.sysval.", 0) == 0 ||
         callee.rfind("@llvm.bifrost.ld.push.const.", 0) == 0 ||
         callee.rfind("@llvm.bifrost.ld.shader.arg.", 0) == 0 ||

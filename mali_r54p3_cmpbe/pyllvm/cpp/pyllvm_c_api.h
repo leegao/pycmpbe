@@ -370,6 +370,8 @@ typedef enum PyLLVMNewPMPass {
   PYLLVM_NEWPM_LOOP_DELETION   = 19, /* llvm::LoopDeletionPass */
   PYLLVM_NEWPM_LOOP_UNROLL     = 20, /* llvm::LoopUnrollPass */
   PYLLVM_NEWPM_LOOP_STRENGTH_REDUCE = 21, /* llvm::LoopStrengthReducePass */
+  PYLLVM_NEWPM_MALI_FIND_BEST_BLOCK = 22, /* Mali::MaliFindBestBlock (0x244fbc0) */
+  PYLLVM_NEWPM_MALI_FIND_BEST_BLOCK_FRAGMENT = 23, /* Mali::MaliFindBestBlockFragment (0x244fe60) */
 } PyLLVMNewPMPass;
 
 /* Run an LLVM 15 NewPM IR pass on `ir_text` (module or bare function).

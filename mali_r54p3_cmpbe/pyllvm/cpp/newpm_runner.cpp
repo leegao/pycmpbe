@@ -12,6 +12,7 @@
 #include "newpm_internal.h"
 #include "mali_aa_tti.h"
 #include "mali_licm.h"
+#include "mali_find_best_block.h"
 
 #include "llvm/Analysis/LoopAnalysisManager.h"
 #include "llvm/AsmParser/Parser.h"
@@ -390,6 +391,12 @@ extern "C" int pyllvm_run_newpm_loop_pass(const char *ir_text,
       case PYLLVM_NEWPM_LOOP_STRENGTH_REDUCE:
         FPM.addPass(llvm::createFunctionToLoopPassAdaptor(
             llvm::LoopStrengthReducePass()));
+        break;
+      case PYLLVM_NEWPM_MALI_FIND_BEST_BLOCK:
+        FPM.addPass(pyllvm_mali::MaliFindBestBlockPass(/*IsFragment=*/false));
+        break;
+      case PYLLVM_NEWPM_MALI_FIND_BEST_BLOCK_FRAGMENT:
+        FPM.addPass(pyllvm_mali::MaliFindBestBlockPass(/*IsFragment=*/true));
         break;
       case PYLLVM_NEWPM_LICM:
         FPM.addPass(llvm::createFunctionToLoopPassAdaptor(

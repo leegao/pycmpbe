@@ -24,7 +24,9 @@ from mali_r54p3_cmpbe.pyllvm.ffi import (
     PYLLVM_NEWPM_LOOP_SIMPLIFY_LCSSA,
     PYLLVM_NEWPM_LOOP_DELETION,
     PYLLVM_NEWPM_LOOP_UNROLL,
-        PYLLVM_NEWPM_LOOP_STRENGTH_REDUCE,
+    PYLLVM_NEWPM_LOOP_STRENGTH_REDUCE,
+    PYLLVM_NEWPM_MALI_FIND_BEST_BLOCK,
+    PYLLVM_NEWPM_MALI_FIND_BEST_BLOCK_FRAGMENT,
 )
 from mali_r54p3_cmpbe.pyllvm.passes import run_newpm_pass_llvm15
 from mali_r54p3_cmpbe.llvm_passes.index_alloc import run_mali_index_allocation
@@ -637,8 +639,17 @@ def _run_gvn_dispatch(ir_text: str, *, run_pre: bool = True) -> tuple[str, bool]
     return run_gvn_pass(ir_text, run_pre=run_pre)
 
 
+def _run_mali_find_best_block_dispatch(ir_text: str) -> tuple[str, bool]:
+    """Run Mali::MaliFindBestBlock via C++ LLVM 15 NewPM, with Python fallback."""
+    if _use_pyllvm_newpm():
+        return run_newpm_pass_llvm15(ir_text, PYLLVM_NEWPM_MALI_FIND_BEST_BLOCK)
+    return run_mali_find_best_block(ir_text)
+
+
 def _run_mali_find_best_block_fragment(ir_text: str) -> tuple[str, bool]:
-    """Run MaliFindBestBlockFragment: pre-UA best-block placement + atest/pure-arith hoisting."""
+    """Run Mali::MaliFindBestBlockFragment via C++ LLVM 15 NewPM, with Python fallback."""
+    if _use_pyllvm_newpm():
+        return run_newpm_pass_llvm15(ir_text, PYLLVM_NEWPM_MALI_FIND_BEST_BLOCK_FRAGMENT)
     ir1, ch1 = run_mali_find_best_block(ir_text)
     ir2, ch2 = run_mali_hoist_atest(ir1)
     return ir2, (ch1 or ch2)
@@ -677,7 +688,7 @@ NEWPM_PASS_REGISTRY: dict[str, NewPMPassFn] = {
     "MaliIndexAllocation": run_mali_index_allocation,
     "mali-sink-eos-intrinsics": _run_mali_sink_eos_intrinsics,
     "mali-expand-lib-calls": _noop_pass,
-    "MaliFindBestBlock": run_mali_find_best_block,
+    "MaliFindBestBlock": _run_mali_find_best_block_dispatch,
     "MaliFindBestBlockFragment": _run_mali_find_best_block_fragment,
     "DSEPass": _run_dse_dispatch,
     "MaliUniformAllocation": run_mali_uniform_allocation,
