@@ -4102,6 +4102,46 @@ static bool is_foldable_triangle_phi_select(llvm::SelectInst *SI) {
 }
 
 bool run_mali_ic_pre(llvm::Function &F) {
+  /* Snapshot BitCastInsts that start multi-use before pre-passes eliminate
+   * later selects (e.g. %35 used by both %190 and %339 in forward RPO), along
+   * with each instruction's original IR position so we can distinguish an
+   * earlier user that already folded before SelectInst (single-use at visit)
+   * from a later user that was still live when SelectInst was visited. */
+  llvm::SmallPtrSet<const llvm::BitCastInst *, 32> multi_use_bc_before_pre;
+  llvm::SmallPtrSet<const llvm::SelectInst *, 32> multi_use_sel_before_pre;
+  llvm::DenseMap<const llvm::Instruction *, uint32_t> orig_inst_order;
+  uint32_t orig_ord = 0;
+  for (auto &BB : F) {
+    for (auto &I : BB) {
+      orig_inst_order[&I] = orig_ord++;
+      if (auto *BC = llvm::dyn_cast<llvm::BitCastInst>(&I); BC && !BC->hasOneUse()) {
+        llvm::User *FirstU = nullptr;
+        for (llvm::User *U : BC->users()) {
+          if (!FirstU) {
+            FirstU = U;
+          } else if (U != FirstU) {
+            multi_use_bc_before_pre.insert(BC);
+            break;
+          }
+        }
+      }
+      if (auto *SI = llvm::dyn_cast<llvm::SelectInst>(&I); SI && !SI->hasOneUse())
+        multi_use_sel_before_pre.insert(SI);
+    }
+  }
+  llvm::DenseMap<const llvm::BitCastInst *, uint32_t> bc_max_user_order_before_pre;
+  for (const llvm::BitCastInst *BC : multi_use_bc_before_pre) {
+    uint32_t max_u = 0;
+    for (const llvm::User *U : BC->users()) {
+      if (auto *UI = llvm::dyn_cast<llvm::Instruction>(U)) {
+        auto It = orig_inst_order.find(UI);
+        max_u = std::max(max_u, It != orig_inst_order.end() ? It->second : UINT32_MAX);
+      } else {
+        max_u = UINT32_MAX;
+      }
+    }
+    bc_max_user_order_before_pre[BC] = max_u;
+  }
   bool changed = fold_fmul_select_one_zero(F);
   changed |= fold_icmp_pow2_and_freely_invert_not(F);
   /* Fold `select i1 C, iN -1, iN 0` -> `sext i1 C to iN` before complexity swaps
@@ -4425,6 +4465,29 @@ bool run_mali_ic_pre(llvm::Function &F) {
       if (llvm::isa<llvm::BitCastInst>(LSel->getTrueValue()) &&
           llvm::isa<llvm::BitCastInst>(LSel->getFalseValue()))
         continue;
+      /* Complementary-select identity: `select !C, X, (select C, X, Y) -> X`
+       * (and symmetric forms) simplifies LSel to X before BO is visited; if X
+       * is a BitCastInst from LBC's DestTy, LBC cancels to X's source value. */
+      {
+        auto is_inv_cond = [](llvm::Value *A, llvm::Value *B) -> bool {
+          return match_not_i1(A) == B || match_not_i1(B) == A;
+        };
+        llvm::Value *SimpVal = nullptr;
+        llvm::Value *LC = LSel->getCondition();
+        llvm::Value *LT = LSel->getTrueValue();
+        llvm::Value *LF = LSel->getFalseValue();
+        if (auto *FS = llvm::dyn_cast<llvm::SelectInst>(LF);
+            FS && is_inv_cond(LC, FS->getCondition()) && FS->getTrueValue() == LT) {
+          SimpVal = LT;
+        } else if (auto *TS = llvm::dyn_cast<llvm::SelectInst>(LT);
+                   TS && is_inv_cond(LC, TS->getCondition()) && TS->getFalseValue() == LF) {
+          SimpVal = LF;
+        }
+        if (auto *SBC = llvm::dyn_cast_or_null<llvm::BitCastInst>(SimpVal);
+            SBC && SBC->getSrcTy() == LBC->getDestTy()) {
+          continue;
+        }
+      }
       llvm::Value *Op1 = BO->getOperand(1);
       if (auto *RBC = llvm::dyn_cast<llvm::BitCastInst>(Op1)) {
         auto *RSel = llvm::dyn_cast<llvm::SelectInst>(RBC->getOperand(0));
@@ -4727,7 +4790,80 @@ bool run_mali_ic_pre(llvm::Function &F) {
       }
     }
   }
-    llvm::SmallPtrSet<const llvm::SelectInst *, 32> comp_rewritten_selects;
+    /* Forward-RPO select-value-equivalence for `select C, (1-use BO), ConstFP`:
+   * If an operand of BO is `bitcast(1-use select C, bitcast(InnerBO), Other)`
+   * where InnerBO uses `bitcast(InnerSel)` with InnerSel in multi_use_before_comp_sel,
+   * in LLVM forward RPO InnerSel is still multi-use when the middle select is visited,
+   * so the middle select is eliminated by the outer select without folding InnerBO. */
+  for (auto &BB : F) {
+    for (auto &I : BB) {
+      auto *OuterSel = llvm::dyn_cast<llvm::SelectInst>(&I);
+      if (!OuterSel || !OuterSel->getType()->isFloatingPointTy())
+        continue;
+      llvm::Value *C = OuterSel->getCondition();
+      for (int arm = 0; arm < 2; ++arm) {
+        llvm::Value *OtherArm = arm == 0 ? OuterSel->getFalseValue() : OuterSel->getTrueValue();
+        if (!llvm::isa<llvm::ConstantFP>(OtherArm))
+          continue;
+        auto *BO = llvm::dyn_cast<llvm::BinaryOperator>(
+            arm == 0 ? OuterSel->getTrueValue() : OuterSel->getFalseValue());
+        if (!BO || !BO->hasOneUse() || BO->getParent() != &BB)
+          continue;
+        for (unsigned oi = 0; oi < 2; ++oi) {
+          auto *OpBC = llvm::dyn_cast<llvm::BitCastInst>(BO->getOperand(oi));
+          if (!OpBC || !OpBC->hasOneUse())
+            continue;
+          auto *MidSel = llvm::dyn_cast<llvm::SelectInst>(OpBC->getOperand(0));
+          if (!MidSel || !MidSel->hasOneUse() || MidSel->getCondition() != C)
+            continue;
+          auto *ArmBC = llvm::dyn_cast<llvm::BitCastInst>(
+              arm == 0 ? MidSel->getTrueValue() : MidSel->getFalseValue());
+          if (!ArmBC || !ArmBC->hasOneUse() || ArmBC->getSrcTy() != OpBC->getDestTy())
+            continue;
+          auto *InnerBO = llvm::dyn_cast<llvm::BinaryOperator>(ArmBC->getOperand(0));
+          if (!InnerBO || !InnerBO->hasOneUse())
+            continue;
+          bool uses_multiuse_sel = false;
+          for (unsigned ioi = 0; ioi < 2; ++ioi) {
+            if (auto *IBC = llvm::dyn_cast<llvm::BitCastInst>(InnerBO->getOperand(ioi))) {
+              auto is_bc_or_all_bc_phi = [&](auto &self, llvm::Value *Arm, unsigned depth) -> bool {
+                if (auto *ABC = llvm::dyn_cast<llvm::BitCastInst>(Arm))
+                  return depth == 0 || !multi_use_bc_before_pre.count(ABC);
+                if (depth < 2) {
+                  if (auto *PN = llvm::dyn_cast<llvm::PHINode>(Arm);
+                      PN && PN->hasOneUse() && PN->getNumIncomingValues() > 0) {
+                    for (unsigned pi = 0, pe = PN->getNumIncomingValues(); pi != pe; ++pi) {
+                      if (!self(self, PN->getIncomingValue(pi), depth + 1))
+                        return false;
+                    }
+                    return true;
+                  }
+                }
+                return false;
+              };
+              if (auto *ISel = llvm::dyn_cast<llvm::SelectInst>(IBC->getOperand(0));
+                  ISel && ISel->getCondition() == C &&
+                      !(is_bc_or_all_bc_phi(is_bc_or_all_bc_phi, ISel->getTrueValue(), 0) &&
+                        is_bc_or_all_bc_phi(is_bc_or_all_bc_phi, ISel->getFalseValue(), 0)) &&
+                      (multi_use_before_comp_sel.count(ISel) ||
+                       multi_use_sel_before_pre.count(ISel))) {
+                uses_multiuse_sel = true;
+                break;
+              }
+            }
+          }
+          if (!uses_multiuse_sel)
+            continue;
+          BO->setOperand(oi, InnerBO);
+          OpBC->eraseFromParent();
+          MidSel->eraseFromParent();
+          ArmBC->eraseFromParent();
+          changed = true;
+        }
+      }
+    }
+  }
+  llvm::SmallPtrSet<const llvm::SelectInst *, 32> comp_rewritten_selects;
   changed |= simplify_complementary_selects(F, &comp_rewritten_selects);
   changed |= fold_bitcast_select_both_free(F);
   changed |= fold_multiuse_pow2_sext_abs(F);
@@ -4760,10 +4896,25 @@ bool run_mali_ic_pre(llvm::Function &F) {
   }
   if (fold_select_of_select_native(F))
     changed = true;
+  std::unordered_map<const llvm::BasicBlock *, unsigned> bb_order;
+  {
+    unsigned idx = 0;
+    for (const auto &BB : F)
+      bb_order[&BB] = idx++;
+  }
+  auto precedes_in_func = [&](const llvm::Instruction *A,
+                              const llvm::Instruction *B) -> bool {
+    unsigned ia = bb_order[A->getParent()];
+    unsigned ib = bb_order[B->getParent()];
+    if (ia != ib)
+      return ia < ib;
+    return A->comesBefore(B);
+  };
   for (auto &BB : F) {
     for (auto &I : BB) {
       auto *BO = llvm::dyn_cast<llvm::BinaryOperator>(&I);
-      if (!BO || BO->getOpcode() != llvm::Instruction::FMul)
+      if (!BO || (BO->getOpcode() != llvm::Instruction::FMul &&
+                  BO->getOpcode() != llvm::Instruction::FAdd))
         continue;
       llvm::Value *L = BO->getOperand(0);
       llvm::Value *R = BO->getOperand(1);
@@ -4872,6 +5023,8 @@ bool run_mali_ic_pre(llvm::Function &F) {
                 continue;
             } else if (auto *USel = llvm::dyn_cast<llvm::SelectInst>(U);
                        USel && USel->hasOneUse() &&
+                       !(USel->getParent() == BO->getParent() &&
+                         BO->comesBefore(USel)) &&
                        !multi_use_before_comp_sel.count(USel)) {
               auto *USelBC = llvm::dyn_cast<llvm::BitCastInst>(*USel->user_begin());
               if (USelBC && USelBC->getDestTy() == DestTy) {
@@ -4903,22 +5056,145 @@ bool run_mali_ic_pre(llvm::Function &F) {
          * of a multi-use LPhi to be BitCast(DestTy) (or web PHIs); if LPhi has any
          * other user (e.g. a SelectInst), LBC stays BitCastInst (complexity 2) on
          * first visit and swaps past complexity-3 RHS (Select/Call/Load). */
+        /* RE: InstCombinerImpl::optimizeBitCastFromPhi (0x022b8340) collects
+         * OldPhiNodes by walking BACKWARD through incoming values of LPhi, then
+         * requires every user of every PHI in OldPhiNodes to be either a
+         * BitCastInst(DestTy) or a PHINode ALREADY in OldPhiNodes. Any downstream
+         * PHINode user not in OldPhiNodes causes optimizeBitCastFromPhi to fail. */
+        auto bc_still_multi_use_at = [&](const llvm::BitCastInst *BC,
+                                         const llvm::Instruction *At) -> bool {
+          if (!multi_use_bc_before_pre.count(BC))
+            return false;
+          auto ItMax = bc_max_user_order_before_pre.find(BC);
+          auto ItAt = orig_inst_order.find(At);
+          if (ItMax == bc_max_user_order_before_pre.end() ||
+              ItAt == orig_inst_order.end() ||
+              ItMax->second > ItAt->second)
+            return true;
+          /* All original users of BC were at or before At. Check whether every
+           * remaining user U != At is an earlier foldable select(bc, bc) that
+           * InstCombine eliminates before reaching At in IR order. */
+          for (const llvm::User *U : BC->users()) {
+            if (U == At)
+              continue;
+            auto *OtherSel = llvm::dyn_cast<llvm::SelectInst>(U);
+            if (!OtherSel)
+              return true;
+            auto ItOther = orig_inst_order.find(OtherSel);
+            if (ItOther == orig_inst_order.end() || ItOther->second >= ItAt->second)
+              return true;
+            auto *OT = llvm::dyn_cast<llvm::BitCastInst>(OtherSel->getTrueValue());
+            auto *OF = llvm::dyn_cast<llvm::BitCastInst>(OtherSel->getFalseValue());
+            if (!OT || !OF || OT->getSrcTy() != DestTy || OF->getSrcTy() != DestTy)
+              return true;
+            bool other_folds =
+                (OT != BC && OT->hasOneUse()) || (OF != BC && OF->hasOneUse());
+            if (!other_folds)
+              return true;
+          }
+          return false;
+        };
+                auto can_opt_bc_from_phi = [&](const llvm::PHINode *RootPhi) -> bool {
+          std::unordered_set<const llvm::PHINode *> old_phis;
+          std::vector<const llvm::PHINode *> phi_wl = {RootPhi};
+          old_phis.insert(RootPhi);
+          while (!phi_wl.empty()) {
+            const llvm::PHINode *CurP = phi_wl.back();
+            phi_wl.pop_back();
+            for (unsigned pi = 0, pe = CurP->getNumIncomingValues(); pi != pe; ++pi) {
+              if (auto *InP = llvm::dyn_cast<llvm::PHINode>(CurP->getIncomingValue(pi))) {
+                if (old_phis.insert(InP).second)
+                  phi_wl.push_back(InP);
+              }
+            }
+          }
+          for (const llvm::PHINode *CurP : old_phis) {
+            for (unsigned pi = 0, pe = CurP->getNumIncomingValues(); pi != pe; ++pi) {
+              llvm::Value *InV = CurP->getIncomingValue(pi);
+              if (llvm::isa<llvm::PHINode>(InV) || llvm::isa<llvm::Constant>(InV))
+                continue;
+              if (auto *InBC = llvm::dyn_cast<llvm::BitCastInst>(InV);
+                  InBC && InBC->getSrcTy() == DestTy) {
+                if (auto *SrcPhi = llvm::dyn_cast<llvm::PHINode>(InBC->getOperand(0));
+                    SrcPhi && SrcPhi->getParent() == InBC->getParent()) {
+                  bool has_const_arm = false;
+                  for (unsigned si = 0, se = SrcPhi->getNumIncomingValues(); si != se; ++si) {
+                    if (llvm::isa<llvm::Constant>(SrcPhi->getIncomingValue(si))) {
+                      has_const_arm = true;
+                      break;
+                    }
+                  }
+                  if (has_const_arm) {
+                    for (const llvm::User *IU : InBC->users()) {
+                      if (auto *IUPN = llvm::dyn_cast<llvm::PHINode>(IU)) {
+                        if (!old_phis.count(IUPN))
+                          return false;
+                      } else if (auto *IUBC = llvm::dyn_cast<llvm::BitCastInst>(IU)) {
+                        if (IUBC->getDestTy() != DestTy)
+                          return false;
+                      } else {
+                        return false;
+                      }
+                    }
+                  }
+                }
+                continue;
+              }
+              if (auto *InSel = llvm::dyn_cast<llvm::SelectInst>(InV)) {
+                auto *TBC = llvm::dyn_cast<llvm::BitCastInst>(InSel->getTrueValue());
+                auto *FBC = llvm::dyn_cast<llvm::BitCastInst>(InSel->getFalseValue());
+                if (TBC && FBC && TBC->getSrcTy() == DestTy && FBC->getSrcTy() == DestTy &&
+                    !bc_still_multi_use_at(TBC, InSel) &&
+                    !bc_still_multi_use_at(FBC, InSel))
+                  continue;
+              }
+              return false;
+            }
+            for (const llvm::User *U : CurP->users()) {
+              if (auto *UBC = llvm::dyn_cast<llvm::BitCastInst>(U)) {
+                if (UBC->getDestTy() != DestTy)
+                  return false;
+              } else if (auto *UPN = llvm::dyn_cast<llvm::PHINode>(U)) {
+                if (!old_phis.count(UPN))
+                  return false;
+              } else {
+                return false;
+              }
+            }
+          }
+          return true;
+        };
         bool all_users_bc = true;
         if (!LPhi->hasOneUse()) {
-          for (llvm::User *U : LPhi->users()) {
-            if (auto *UBC = llvm::dyn_cast<llvm::BitCastInst>(U)) {
-              if (UBC->getDestTy() != DestTy) {
-                all_users_bc = false;
-                break;
+          all_users_bc = can_opt_bc_from_phi(LPhi);
+          /* Even if optimizeBitCastFromPhi(LBC) fails due to a downstream PHI
+           * user, a downstream BitCast(DPhi) visited BEFORE BO will fold the
+           * whole backward-reachable PHI web (including LPhi) before BO runs. */
+          if (!all_users_bc) {
+            std::unordered_set<const llvm::PHINode *> fwd_visited;
+            std::vector<const llvm::PHINode *> fwd_wl = {LPhi};
+            fwd_visited.insert(LPhi);
+            while (!fwd_wl.empty() && !all_users_bc) {
+              const llvm::PHINode *CurP = fwd_wl.back();
+              fwd_wl.pop_back();
+              for (const llvm::User *U : CurP->users()) {
+                if (auto *DPhi = llvm::dyn_cast<llvm::PHINode>(U)) {
+                  if (!fwd_visited.insert(DPhi).second)
+                    continue;
+                  fwd_wl.push_back(DPhi);
+                  for (const llvm::User *DU : DPhi->users()) {
+                    if (auto *DBC = llvm::dyn_cast<llvm::BitCastInst>(DU);
+                        DBC && DBC->getDestTy() == DestTy &&
+                        precedes_in_func(DBC, BO) &&
+                        can_opt_bc_from_phi(DPhi)) {
+                      all_users_bc = true;
+                      break;
+                    }
+                  }
+                  if (all_users_bc)
+                    break;
+                }
               }
-            } else if (auto *UPN = llvm::dyn_cast<llvm::PHINode>(U)) {
-              if (UPN->getType() != LPhi->getType()) {
-                all_users_bc = false;
-                break;
-              }
-            } else {
-              all_users_bc = false;
-              break;
             }
           }
         }
@@ -4941,7 +5217,7 @@ bool run_mali_ic_pre(llvm::Function &F) {
           if (depth > 3)
             return false;
           if (auto *IBC = llvm::dyn_cast<llvm::BitCastInst>(V)) {
-            if (IBC->getSrcTy() != DestTy)
+            if (IBC->getSrcTy() != DestTy || multi_use_bc_before_pre.count(IBC))
               return false;
             for (llvm::User *IU : IBC->users()) {
               if (IU != OnlyUser)
@@ -4952,19 +5228,27 @@ bool run_mali_ic_pre(llvm::Function &F) {
           if (auto *ISI = llvm::dyn_cast<llvm::SelectInst>(V)) {
             if (OnlyUser == LPhi) {
               for (llvm::User *IU : ISI->users()) {
-                if (IU != OnlyUser)
-                  return false;
+                if (IU == OnlyUser)
+                  continue;
+                if (auto *IUBC = llvm::dyn_cast<llvm::BitCastInst>(IU);
+                    IUBC && IUBC->getDestTy() == DestTy)
+                  continue;
+                return false;
               }
             }
             auto *TBC = llvm::dyn_cast<llvm::BitCastInst>(ISI->getTrueValue());
             auto *FBC = llvm::dyn_cast<llvm::BitCastInst>(ISI->getFalseValue());
             if (TBC && FBC && TBC->getSrcTy() == DestTy && FBC->getSrcTy() == DestTy &&
-                TBC->hasOneUse() && FBC->hasOneUse())
+                TBC->hasOneUse() && FBC->hasOneUse() &&
+                !bc_still_multi_use_at(TBC, ISI) &&
+                !bc_still_multi_use_at(FBC, ISI))
               return true;
             if (TBC && TBC->getSrcTy() == DestTy && TBC->hasOneUse() &&
+                !bc_still_multi_use_at(TBC, ISI) &&
                 is_pred_single_use_bc(ISI->getFalseValue(), ISI, depth + 1))
               return true;
             if (FBC && FBC->getSrcTy() == DestTy && FBC->hasOneUse() &&
+                !bc_still_multi_use_at(FBC, ISI) &&
                 is_pred_single_use_bc(ISI->getTrueValue(), ISI, depth + 1))
               return true;
           }
@@ -5033,10 +5317,11 @@ bool run_mali_ic_pre(llvm::Function &F) {
             !self_loop_multiuse_phi_web &&
             (promoted_by_earlier_select ||
              (LPhi->getParent() == LBC->getParent() &&
-              (LPhi->hasOneUse() ? (num_simplifies > 0) : multi_use_folds) &&
-              (num_hard_non_simple == 0 ||
-               (num_non_simple == 1 && !has_hard_select_of_phi &&
-                !has_multiuse_bc_select_arm))));
+              (all_incoming_single_use_bc ||
+               ((LPhi->hasOneUse() ? (num_simplifies > 0) : multi_use_folds) &&
+                (num_hard_non_simple == 0 ||
+                 (num_non_simple == 1 && !has_hard_select_of_phi &&
+                  !has_multiuse_bc_select_arm))))));
         bool r_is_load = llvm::isa<llvm::LoadInst>(R);
         if (!r_is_load) {
           if (auto *RBC = llvm::dyn_cast<llvm::BitCastInst>(R)) {
@@ -5100,6 +5385,29 @@ bool run_mali_ic_pre(llvm::Function &F) {
       if (!LSel || is_foldable_triangle_phi_select(LSel))
         continue;
       llvm::Type *DestTy = LBC->getDestTy();
+      /* Complementary-select identity: `select !C, X, (select C, X, Y) -> X`
+       * (and symmetric forms) simplifies LSel to X before BO is visited; if X
+       * is a BitCastInst from DestTy, LBC cancels to X's source value. */
+      {
+        auto is_inv_cond = [](llvm::Value *A, llvm::Value *B) -> bool {
+          return match_not_i1(A) == B || match_not_i1(B) == A;
+        };
+        llvm::Value *SimpVal = nullptr;
+        llvm::Value *LC = LSel->getCondition();
+        llvm::Value *LT = LSel->getTrueValue();
+        llvm::Value *LF = LSel->getFalseValue();
+        if (auto *FS = llvm::dyn_cast<llvm::SelectInst>(LF);
+            FS && is_inv_cond(LC, FS->getCondition()) && FS->getTrueValue() == LT) {
+          SimpVal = LT;
+        } else if (auto *TS = llvm::dyn_cast<llvm::SelectInst>(LT);
+                   TS && is_inv_cond(LC, TS->getCondition()) && TS->getFalseValue() == LF) {
+          SimpVal = LF;
+        }
+        if (auto *SBC = llvm::dyn_cast_or_null<llvm::BitCastInst>(SimpVal);
+            SBC && SBC->getSrcTy() == DestTy) {
+          continue;
+        }
+      }
       std::unordered_set<const llvm::Value *> seen_phi;
       auto arm_is_bc_or_const = [&](auto &self, llvm::Value *V, unsigned d) -> bool {
         if (d > 4)
