@@ -1,0 +1,101 @@
+name: PyCMPBE Sweep-1000 Collate History
+
+on:
+  workflow_run:
+    workflows: ["PyCMPBE Sweep-1000 Sharded Waterfall Audit"]
+    types: [completed]
+    branches:
+      - main
+  workflow_dispatch:
+    inputs:
+      count:
+        description: "Number of most recent successful collated reports to fetch"
+        required: false
+        default: "50"
+        type: string
+      mode:
+        description: "2D stacked plot style (bar or area)"
+        required: false
+        default: "bar"
+        type: choice
+        options:
+          - bar
+          - area
+      normalize:
+        description: "Normalize each commit to percentage share (0-100%)"
+        required: false
+        default: false
+        type: boolean
+      release_tag:
+        description: "Release tag to upload sweep_1000_reports.zip and progress chart to"
+        required: false
+        default: "ddk-r54p3-compiler-x86-64"
+        type: string
+
+permissions:
+  actions: read
+  contents: write
+
+concurrency:
+  group: sweep-1000-collate-history
+  cancel-in-progress: false
+
+jobs:
+  fetch-and-publish:
+    name: Fetch collated reports, zip & plot history
+    runs-on: ubuntu-24.04
+    if: github.event_name == 'workflow_dispatch' || github.event.workflow_run.conclusion == 'success'
+    steps:
+      - name: Checkout repository (full history for main commit numbering)
+        uses: actions/checkout@v4
+        with:
+          ref: main
+          fetch-depth: 0
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install plotting dependencies
+        run: pip install matplotlib numpy pyelftools capstone
+
+      - name: Fetch collated reports, create zip, and render chart
+        env:
+          GH_TOKEN: ${{ github.token }}
+          INPUT_COUNT: ${{ inputs.count || '50' }}
+          INPUT_MODE: ${{ inputs.mode || 'bar' }}
+          INPUT_NORMALIZE: ${{ inputs.normalize || 'false' }}
+        run: |
+          ARGS=(
+            --repo "${GITHUB_REPOSITORY}"
+            --workflow "ci-audit-sweep-1000.yml"
+            --count "${INPUT_COUNT}"
+            --main-ref main
+            --mode "${INPUT_MODE}"
+            --out-zip sweep_1000_reports.zip
+            --out-png sweep_1000_progress_history.png
+          )
+          if [ "${INPUT_NORMALIZE}" = "true" ]; then
+            ARGS+=(--normalize)
+          fi
+          python3 -m mali_r54p3_cmpbe.tools.fetch_sweep_history "${ARGS[@]}"
+          ls -lh sweep_1000_reports.zip sweep_1000_progress_history.png
+
+      - name: Upload zip and chart to GitHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ inputs.release_tag || 'ddk-r54p3-compiler-x86-64' }}
+        run: |
+          gh release upload "${RELEASE_TAG}" \
+            sweep_1000_reports.zip \
+            sweep_1000_progress_history.png \
+            --clobber
+
+      - name: Upload workflow artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: sweep-1000-collate-history
+          path: |
+            sweep_1000_reports.zip
+            sweep_1000_progress_history.png
