@@ -3316,6 +3316,8 @@ def _run_mali_ic_once(ir_text: str, allow_bc_commute: bool = True, after_pilot: 
                 [(v.strip(), b) for v, b in re.findall(r"\[\s*([^,\]]+?)\s*,\s*%(\d+)\s*\]", _mp.group(3))],
             )
 
+    _orig_def_idx_g: dict[str, int] = {}
+    _freed_by_phi_bc_orig_idx: dict[str, int] = {}
     _cur_blk_g = "0"
     for idx_g in range(len(new_work)):
         sg = new_work[idx_g].strip()
@@ -3323,6 +3325,9 @@ def _run_mali_ic_once(ir_text: str, allow_bc_commute: bool = True, after_pilot: 
         if _mbg:
             _cur_blk_g = _mbg.group(1)
             continue
+        _mdef_g = re.match(r"^(%[a-zA-Z0-9_.]+)\s*=", sg)
+        if _mdef_g:
+            _orig_def_idx_g[_mdef_g.group(1)] = idx_g
         # 1. Chained bitcast & bitcast(select(bitcast, bitcast))
         mbc = re.match(
             r"^(%[a-zA-Z0-9_.]+)\s*=\s*bitcast\s+(.+?)\s+(%[a-zA-Z0-9_.]+)\s+to\s+(.+)$",
@@ -3527,6 +3532,11 @@ def _run_mali_ic_once(ir_text: str, allow_bc_commute: bool = True, after_pilot: 
                         new_work[idx_g] = ""
                         # Upstream InstCombinerImpl::foldOpIntoPhi inserts NewPN in-place at PN's position
                         new_work[p_idx] = f"  {bdst} = phi float {p_str}"
+                        for _pv_f, _ in p_pairs:
+                            if _pv_f.startswith("%"):
+                                _freed_by_phi_bc_orig_idx[_pv_f] = min(
+                                    _freed_by_phi_bc_orig_idx.get(_pv_f, idx_g), idx_g
+                                )
                         changed = True
                         continue
             bc_defs[bdst] = (bsty, bsrc, bdty)
@@ -4997,8 +5007,21 @@ def _run_mali_ic_once(ir_text: str, allow_bc_commute: bool = True, after_pilot: 
                     return True
             _a_const = _sa in ("undef", "poison") or _is_non_subnormal_i32(_sa)
             _b_const = _sb in ("undef", "poison") or _is_non_subnormal_i32(_sb)
-            _a_1bc = _sa in _bc_f2i_2h and _use_2h.get(_sa, 0) == 1
-            _b_1bc = _sb in _bc_f2i_2h and _use_2h.get(_sb, 0) == 1
+            # Forward-RPO InstCombine: if an arm's bitcast was only freed to 1 use
+            # by a later `bitcast (phi i32) to float` at `idx_g` in this same iteration,
+            # any earlier `bitcast (select ...) to float` (`orig_idx < idx_g`) was
+            # already visited before `idx_g` and must wait for the next iteration.
+            _bd_orig_idx_2h = _orig_def_idx_g.get(_bd, 10**9)
+            _a_1bc = (
+                _sa in _bc_f2i_2h
+                and _use_2h.get(_sa, 0) == 1
+                and _bd_orig_idx_2h >= _freed_by_phi_bc_orig_idx.get(_sa, -1)
+            )
+            _b_1bc = (
+                _sb in _bc_f2i_2h
+                and _use_2h.get(_sb, 0) == 1
+                and _bd_orig_idx_2h >= _freed_by_phi_bc_orig_idx.get(_sb, -1)
+            )
             _a_phi = _sa in _phi_i32_2e and _use_2h.get(_sa, 0) == 1
             _b_phi = _sb in _phi_i32_2e and _use_2h.get(_sb, 0) == 1
             _cross_blk_rpo_defer = (
