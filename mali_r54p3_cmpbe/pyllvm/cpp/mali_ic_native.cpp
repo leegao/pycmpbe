@@ -833,6 +833,63 @@ static bool fold_select_under_same_cond(llvm::Function &F) {
       }
     }
   }
+  /* InstCombinerImpl::foldSelectValueEquivalence (backward walk from LeafSel):
+   * For `LeafSel = select C, RootBO, ConstantFP`, walk backward through pure
+   * single-use FP `fmul` chains (depth <= 2) in the non-constant arm and
+   * replace any operand `select C, A, B` (with distinct operands) with `A`/`B`. */
+  for (auto &BB : F) {
+    for (auto &Inst : BB) {
+      auto *LeafSel = llvm::dyn_cast<llvm::SelectInst>(&Inst);
+      if (!LeafSel || !LeafSel->getType()->isFloatingPointTy())
+        continue;
+      llvm::Value *Cond = LeafSel->getCondition();
+      for (int arm = 0; arm < 2; ++arm) {
+        llvm::Value *OtherArm = arm == 0 ? LeafSel->getFalseValue()
+                                         : LeafSel->getTrueValue();
+        if (!llvm::isa<llvm::ConstantFP>(OtherArm))
+          continue;
+        llvm::Value *Root = arm == 0 ? LeafSel->getTrueValue()
+                                     : LeafSel->getFalseValue();
+        auto *RootBO = llvm::dyn_cast<llvm::BinaryOperator>(Root);
+        if (!RootBO || RootBO->getOpcode() != llvm::Instruction::FMul ||
+            !RootBO->hasOneUse() || RootBO->getParent() != &BB)
+          continue;
+        llvm::SmallVector<std::pair<llvm::BinaryOperator *, unsigned>, 4> Work;
+        Work.push_back({RootBO, 0});
+        while (!Work.empty()) {
+          auto [CurBO, depth] = Work.pop_back_val();
+          if (depth >= 2)
+            continue;
+          if (CurBO->getOperand(0) == CurBO->getOperand(1))
+            continue;
+          for (unsigned oi = 0, oe = CurBO->getNumOperands(); oi != oe; ++oi) {
+            llvm::Value *Op = CurBO->getOperand(oi);
+            if (auto *InnerSel = llvm::dyn_cast<llvm::SelectInst>(Op);
+                InnerSel && InnerSel->getCondition() == Cond) {
+              llvm::Value *Repl = arm == 0 ? InnerSel->getTrueValue()
+                                           : InnerSel->getFalseValue();
+              CurBO->setOperand(oi, Repl);
+              changed = true;
+              if (InnerSel->use_empty()) {
+                llvm::Instruction *DeadOther = llvm::dyn_cast<llvm::Instruction>(
+                    arm == 0 ? InnerSel->getFalseValue()
+                             : InnerSel->getTrueValue());
+                InnerSel->eraseFromParent();
+                if (DeadOther && DeadOther->use_empty() &&
+                    !DeadOther->mayHaveSideEffects() &&
+                    !DeadOther->isTerminator())
+                  DeadOther->eraseFromParent();
+              }
+            } else if (auto *SubBO = llvm::dyn_cast<llvm::BinaryOperator>(Op);
+                       SubBO && SubBO->getOpcode() == llvm::Instruction::FMul &&
+                       SubBO->hasOneUse() && SubBO->getParent() == &BB) {
+              Work.push_back({SubBO, depth + 1});
+            }
+          }
+        }
+      }
+    }
+  }
   return changed;
 }
 
@@ -3045,6 +3102,44 @@ static bool fold_icmp_neg_sext_i1(llvm::Function &F) {
       llvm::BinaryOperator *LSub = nullptr, *RSub = nullptr;
       llvm::Value *LA = match_neg_sext_i1(IC->getOperand(0), LSext, LSub);
       llvm::Value *RB = match_neg_sext_i1(IC->getOperand(1), RSext, RSub);
+      if (LA && !RB) {
+        if (auto *CI = llvm::dyn_cast<llvm::ConstantInt>(IC->getOperand(1));
+            CI && (CI->isZero() || CI->isOne())) {
+          bool want_true = (IC->getPredicate() == llvm::ICmpInst::ICMP_EQ)
+                               ? CI->isOne()
+                               : CI->isZero();
+          llvm::Value *Res = nullptr;
+          if (want_true) {
+            Res = LA;
+          } else if (auto *FC = llvm::dyn_cast<llvm::FCmpInst>(LA);
+                     FC && FC->hasOneUse() && LSub->hasOneUse() &&
+                     LSext->hasOneUse()) {
+            FC->setPredicate(FC->getInversePredicate());
+            Res = FC;
+          } else if (auto *LIC = llvm::dyn_cast<llvm::ICmpInst>(LA);
+                     LIC && LIC->hasOneUse() && LSub->hasOneUse() &&
+                     LSext->hasOneUse()) {
+            LIC->setPredicate(LIC->getInversePredicate());
+            Res = LIC;
+          } else {
+            Res = llvm::BinaryOperator::CreateXor(
+                LA, llvm::ConstantInt::getTrue(F.getContext()), "", IC);
+          }
+          IC->replaceAllUsesWith(Res);
+          IC->eraseFromParent();
+          auto erase_safe = [&](llvm::Instruction *Dead) {
+            if (Dead && Dead->use_empty()) {
+              if (It != BB.end() && &*It == Dead)
+                ++It;
+              Dead->eraseFromParent();
+            }
+          };
+          erase_safe(LSub);
+          erase_safe(LSext);
+          changed = true;
+          continue;
+        }
+      }
       if (!LA || !RB)
         continue;
       llvm::Value *Res = nullptr;
@@ -3102,7 +3197,7 @@ static bool fold_fmul_select_one_zero(llvm::Function &F) {
         SI = S;
         Other = BO->getOperand(1);
       }
-      if (!SI || !SI->hasOneUse() || SI->getParent() != &BB)
+      if (!SI || !SI->hasOneUse())
         continue;
       if (!((llvm::isa<llvm::BinaryOperator>(Other) && Other->hasOneUse()) ||
             llvm::isa<llvm::ExtractElementInst>(Other)))
@@ -3526,10 +3621,40 @@ static bool fold_forward_demorgan_pre(llvm::Function &F) {
   using namespace llvm::PatternMatch;
   bool changed = false;
 
-  auto is_single_use_inv_cmp = [](llvm::Value *V) -> llvm::CmpInst * {
+  auto is_single_use_inv_cmp = [](llvm::Value *V,
+                                  llvm::Instruction *AtNot = nullptr) -> llvm::CmpInst * {
     auto *CI = llvm::dyn_cast<llvm::CmpInst>(V);
-    if (!CI || !CI->hasOneUse())
+    if (!CI)
       return nullptr;
+    if (!CI->hasOneUse()) {
+      if (!AtNot)
+        return nullptr;
+      /* In forward InstCombine order, dead pure users of CI that appear
+       * earlier in the same BB than AtNot have already been erased before
+       * visitXor(AtNot) runs; dead users AFTER AtNot are still present. */
+      std::function<bool(llvm::Instruction *, int)> is_dead_pure_before =
+          [&](llvm::Instruction *UI, int depth) -> bool {
+        if (!UI || UI == AtNot || depth > 8 || UI->mayHaveSideEffects() ||
+            UI->isTerminator() || UI->getParent() != AtNot->getParent() ||
+            !UI->comesBefore(AtNot))
+          return false;
+        for (llvm::User *UU : UI->users()) {
+          auto *UUI = llvm::dyn_cast<llvm::Instruction>(UU);
+          if (!is_dead_pure_before(UUI, depth + 1))
+            return false;
+        }
+        return true;
+      };
+      unsigned live_at_not = 0;
+      for (llvm::User *U : CI->users()) {
+        auto *UI = llvm::dyn_cast<llvm::Instruction>(U);
+        if (is_dead_pure_before(UI, 0))
+          continue;
+        ++live_at_not;
+      }
+      if (live_at_not != 1)
+        return nullptr;
+    }
     if (llvm::isa<llvm::ICmpInst>(CI))
       return CI;
     if (auto *FC = llvm::dyn_cast<llvm::FCmpInst>(CI)) {
@@ -3552,35 +3677,137 @@ static bool fold_forward_demorgan_pre(llvm::Function &F) {
       llvm::Value *A = nullptr, *B = nullptr;
       auto *L = llvm::dyn_cast<llvm::Instruction>(BO->getOperand(0));
       auto *R = llvm::dyn_cast<llvm::Instruction>(BO->getOperand(1));
-      if (!L || !R || !L->hasOneUse() || !R->hasOneUse())
+      if (!L || !R)
         continue;
       if (!match(L, m_Not(m_Value(A))) || !match(R, m_Not(m_Value(B))))
         continue;
-      if (is_single_use_inv_cmp(A) || is_single_use_inv_cmp(B))
-        continue;
-      llvm::IRBuilder<> Bld(BO);
-      llvm::Value *Inner = (BO->getOpcode() == llvm::Instruction::Or)
-                               ? Bld.CreateAnd(A, B)
-                               : Bld.CreateOr(A, B);
-      llvm::Value *NotInner = Bld.CreateNot(Inner);
-      /* Simplify any `xor i1 BO, true` users directly to Inner. */
+      /* Check whether all live users of BO are `xor i1 BO, true` (ignoring
+       * dead pure users such as unused `select i1 %bo, -1, 0`). When true,
+       * De Morgan (`visitXor` / `foldNot`) replaces `not(or/and (not A), (not B))`
+       * with `and/or A, B` directly — eliminating both BO and the outer `not`
+       * even when L or R has other uses or A/B is a single-use invertible cmp. */
       llvm::SmallVector<llvm::Instruction *, 4> DoubleNots;
+      llvm::SmallVector<llvm::Instruction *, 4> DeadPureUsers;
+      bool has_other_live_user = false;
       for (llvm::User *U : BO->users()) {
         if (auto *UI = llvm::dyn_cast<llvm::Instruction>(U)) {
           llvm::Value *Dummy = nullptr;
-          if (match(UI, m_Not(m_Value(Dummy))))
+          if (match(UI, m_Not(m_Value(Dummy)))) {
             DoubleNots.push_back(UI);
+            continue;
+          }
+          if (UI->use_empty() && !UI->mayHaveSideEffects() &&
+              !UI->isTerminator()) {
+            DeadPureUsers.push_back(UI);
+            continue;
+          }
         }
+        has_other_live_user = true;
       }
-      BO->replaceAllUsesWith(NotInner);
-      BO->eraseFromParent();
-      if (L->use_empty()) L->eraseFromParent();
-      if (R->use_empty()) R->eraseFromParent();
+      bool all_live_are_not = (DoubleNots.size() == 1) && !has_other_live_user;
+      if (!all_live_are_not && (!L->hasOneUse() || !R->hasOneUse()))
+        continue;
+      bool a_inv = is_single_use_inv_cmp(A, L) != nullptr;
+      bool b_inv = is_single_use_inv_cmp(B, R) != nullptr;
+      if (!all_live_are_not && (a_inv || b_inv))
+        continue;
+      /* In upstream LLVM InstCombine forward worklist order, if A is a
+       * single-use invertible CmpInst, `L = not(A)` folds into A and A
+       * inherits L's uses; A is then `isFreeToInvert` iff `L->hasOneUse()`.
+       * If A is NOT a single-use invertible CmpInst, `L = not(A)` stays a
+       * `xor` which is always `isFreeToInvert` even with multiple uses. */
+      if (all_live_are_not && ((a_inv && !L->hasOneUse()) ||
+                               (b_inv && !R->hasOneUse())))
+        continue;
+      /* When one side is a single-use invertible cmp (folds to cmp, complexity
+       * 2) and the other is not (stays `xor`, complexity 3), upstream LLVM
+       * InstCombine commutes `or/and` by complexity so the non-invertible side
+       * comes first before `not(BO)` folds by De Morgan. */
+      if (all_live_are_not && a_inv && !b_inv) {
+        /* Swap (A, B) unless every other user of B before R is killed by a
+         * single-predecessor dominating branch select (`sext -> bitcast ->
+         * select(PredBrCond, ...)`), in which case B has only 1 use at R. */
+        bool b_has_live_other = false;
+        for (llvm::User *U : B->users()) {
+          if (U == R)
+            continue;
+          auto *UI = llvm::dyn_cast<llvm::Instruction>(U);
+          if (UI && UI->getParent() == R->getParent() && UI->comesBefore(R)) {
+            if (UI->use_empty() && !UI->mayHaveSideEffects() && !UI->isTerminator())
+              continue;
+            if (UI->hasOneUse()) {
+              if (auto *BC = llvm::dyn_cast<llvm::BitCastInst>(*UI->user_begin());
+                  BC && BC->hasOneUse()) {
+                if (auto *Sel = llvm::dyn_cast<llvm::SelectInst>(*BC->user_begin());
+                    Sel && Sel->getFalseValue() == BC &&
+                    Sel->getParent() == R->getParent() && Sel->comesBefore(R)) {
+                  llvm::Value *SCond = Sel->getCondition();
+                  std::function<bool(llvm::Instruction *, int)> only_used_when_cond_true =
+                      [&](llvm::Instruction *I, int depth) -> bool {
+                    if (!I || depth > 6 || I->mayHaveSideEffects() ||
+                        llvm::isa<llvm::CallBase>(I) || I->isTerminator() ||
+                        I->getParent() != R->getParent() || !I->comesBefore(R))
+                      return false;
+                    for (llvm::Use &U : I->uses()) {
+                      auto *UInst = llvm::dyn_cast<llvm::Instruction>(U.getUser());
+                      if (!UInst)
+                        return false;
+                      if (auto *S2 = llvm::dyn_cast<llvm::SelectInst>(UInst)) {
+                        if (S2->getCondition() != SCond)
+                          return false;
+                        if (U.getOperandNo() == 1)
+                          continue;
+                        if (U.getOperandNo() == 2) {
+                          if (!only_used_when_cond_true(S2, depth + 1))
+                            return false;
+                          continue;
+                        }
+                        return false;
+                      }
+                      if (llvm::isa<llvm::CastInst>(UInst) ||
+                          llvm::isa<llvm::BinaryOperator>(UInst)) {
+                        if (!only_used_when_cond_true(UInst, depth + 1))
+                          return false;
+                        continue;
+                      }
+                      return false;
+                    }
+                    return true;
+                  };
+                  if (only_used_when_cond_true(Sel, 0))
+                    continue;
+                }
+              }
+            }
+          }
+          b_has_live_other = true;
+          break;
+        }
+        if (b_has_live_other)
+          std::swap(A, B);
+      }
+      llvm::Instruction *InsertPt =
+          (all_live_are_not && a_inv && b_inv) ? DoubleNots[0] : BO;
+      llvm::IRBuilder<> Bld(InsertPt);
+      llvm::Value *Inner = (BO->getOpcode() == llvm::Instruction::Or)
+                               ? Bld.CreateAnd(A, B)
+                               : Bld.CreateOr(A, B);
+      llvm::Value *NotInner = all_live_are_not ? nullptr : Bld.CreateNot(Inner);
+      for (llvm::Instruction *DU : DeadPureUsers) {
+        if (DU == &*It) ++It;
+        DU->eraseFromParent();
+      }
       for (llvm::Instruction *DN : DoubleNots) {
         if (DN == &*It) ++It;
         DN->replaceAllUsesWith(Inner);
         DN->eraseFromParent();
       }
+      if (NotInner)
+        BO->replaceAllUsesWith(NotInner);
+      if (BO->use_empty())
+        BO->eraseFromParent();
+      if (L->use_empty()) L->eraseFromParent();
+      if (R->use_empty()) R->eraseFromParent();
       changed = true;
     }
 
@@ -6680,6 +6907,32 @@ static bool fold_zext16_and_shift_identities(llvm::Function &F) {
 
 /* InstCombinerImpl::foldOpIntoSelect(FMul) post-pass:
  * fmul nsz nnan/malinnan X, (single-use select C, 1.0, 0.0) -> select [FMF] C, X, 0.0 */
+/* InstCombinerImpl::visitExtractElementInst / visitInsertElementInst:
+ * Canonicalize constant integer lane indices (`i32 K` -> `i64 K`) to match
+ * DataLayout pointer/index bitwidth (64-bit) directly in native C++ MaliIC. */
+static bool canonicalize_vec_index_i64(llvm::Function &F) {
+  bool changed = false;
+  llvm::Type *I64Ty = llvm::Type::getInt64Ty(F.getContext());
+  for (auto &BB : F) {
+    for (auto &I : BB) {
+      if (auto *EE = llvm::dyn_cast<llvm::ExtractElementInst>(&I)) {
+        if (auto *CI = llvm::dyn_cast<llvm::ConstantInt>(EE->getIndexOperand());
+            CI && CI->getBitWidth() != 64 && !CI->isNegative()) {
+          EE->setOperand(1, llvm::ConstantInt::get(I64Ty, CI->getZExtValue()));
+          changed = true;
+        }
+      } else if (auto *IE = llvm::dyn_cast<llvm::InsertElementInst>(&I)) {
+        if (auto *CI = llvm::dyn_cast<llvm::ConstantInt>(IE->getOperand(2));
+            CI && CI->getBitWidth() != 64 && !CI->isNegative()) {
+          IE->setOperand(2, llvm::ConstantInt::get(I64Ty, CI->getZExtValue()));
+          changed = true;
+        }
+      }
+    }
+  }
+  return changed;
+}
+
 static bool fold_fmul_select_one_zero_post(llvm::Function &F) {
   bool changed = false;
   for (auto &BB : F) {
@@ -6698,7 +6951,7 @@ static bool fold_fmul_select_one_zero_post(llvm::Function &F) {
         SI = S;
         Other = BO->getOperand(1);
       }
-      if (!SI || !SI->hasOneUse() || SI->getParent() != &BB)
+      if (!SI || !SI->hasOneUse())
         continue;
       if (llvm::isa<llvm::SelectInst>(Other))
         continue;
@@ -8190,6 +8443,7 @@ bool run_mali_ic_native(llvm::Function &F, llvm::DominatorTree &DT, bool after_p
     c |= fold_trunc_narrow_binop(F);
     c |= fold_and_signmask_ashr_to_select(F);
     c |= fold_zext16_and_shift_identities(F);
+    c |= canonicalize_vec_index_i64(F);
     c |= fold_fmul_select_one_zero_post(F);
     c |= fold_zext_and1_and_or_icmps(F);
     c |= simplify_complementary_selects(F);
