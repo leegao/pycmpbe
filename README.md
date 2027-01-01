@@ -6,9 +6,15 @@ Python reimplementation of the r54p3 cmpbe compiler
 
 ![Sweep 1000 Current Status](https://github.com/leegao/pycmpbe/releases/download/ddk-r54p3-compiler-x86-64/sweep_1000_progress.png)
 
-![Sweep 100 history 3D](https://github.com/leegao/pycmpbe/releases/download/ddk-r54p3-compiler-x86-64/sweep_1000_history_3d.png)
+![Sweep 1000 last 50](https://github.com/leegao/pycmpbe/releases/download/ddk-r54p3-compiler-x86-64/sweep_1000_progress_history.png)
 
-![Sweep 100 history 2D](https://github.com/leegao/pycmpbe/releases/download/ddk-r54p3-compiler-x86-64/sweep_1000_history_2d.png)
+_Reports_: latest 50 [sweep_1000_reports.zip](https://github.com/leegao/pycmpbe/releases/download/ddk-r54p3-compiler-x86-64/sweep_1000_reports.zip)
+
+---
+
+![Sweep 300 history 3D](https://github.com/leegao/pycmpbe/releases/download/ddk-r54p3-compiler-x86-64/sweep_1000_history_3d.png)
+
+![Sweep 300 history 2D](https://github.com/leegao/pycmpbe/releases/download/ddk-r54p3-compiler-x86-64/sweep_1000_history_2d.png)
 
 ## Quick Start
 
