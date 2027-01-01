@@ -369,8 +369,9 @@ std::string build_parseable_module(const std::string &func_ir_nnan,
     std::string attr = "#3";
     if (callee == "@llvm.bifrost.get.attribute.index") {
       attr = "#3"; /* side-effecting: never readnone/DCE */
-    } else if (callee == "@llvm.bifrost.get.cumulative.coverage") {
-      attr = "#1"; /* Oracle: attributes #2 = { nounwind readnone } (no speculatable) */
+    } else if (callee == "@llvm.bifrost.get.cumulative.coverage" ||
+               callee == "@llvm.bifrost.get.buffer.of") {
+      attr = "#1"; /* Oracle: nounwind readnone (get.buffer.of is readnone speculatable) */
     } else if (callee == "@llvm.bifrost.default.uniform.buffer" ||
         callee.rfind("@llvm.bifrost.ld.uniform.", 0) == 0 ||
         callee.rfind("@llvm.bifrost.isnan.", 0) == 0 ||

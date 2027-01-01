@@ -38,6 +38,7 @@
 #include "llvm/IR/Module.h"
 #include "llvm/IR/PassManager.h"
 #include "llvm/Passes/PassBuilder.h"
+#include "llvm/Support/CommandLine.h"
 #include "llvm/Support/SourceMgr.h"
 #include "llvm/Support/raw_ostream.h"
 #include "llvm/Transforms/InstCombine/InstCombine.h"
@@ -61,6 +62,7 @@
 #include "llvm/Transforms/Utils/LoopSimplify.h"
 
 #include <cstdlib>
+#include <mutex>
 #include <cstring>
 #include <set>
 #include <string>
@@ -368,9 +370,17 @@ extern "C" int pyllvm_run_newpm_loop_pass(const char *ir_text,
                                           char **out_ir_text,
                                           uint32_t *out_changed,
                                           char **err_out) {
-  /* libGLES_mali.so (_GLOBAL__sub_I_SimplifyCFG.cpp @ 0x02a6c340) uses
-   * -phi-node-folding-threshold=2 and -two-entry-phi-node-folding-threshold=4
-   * (matching LLVM 15 defaults); FP op cost=2 in MaliTTIImpl handles the rest. */
+  /* ARM DDK driver init (libGLES_mali.so @ 0x01c7c31c..0x01c7c324) overrides
+   * global PHINodeFoldingThreshold (*0x3187a80, default 2) to 10 (0xa) via
+   * `mov w8, 0xa; adrp x9, 0x3187000; str w8, [x9, 0xa80]`. Apply once. */
+  static std::once_flag mali_cl_init_once;
+  std::call_once(mali_cl_init_once, []() {
+    auto &Opts = llvm::cl::getRegisteredOptions();
+    auto It = Opts.find("phi-node-folding-threshold");
+    if (It != Opts.end() && It->second) {
+      It->second->addOccurrence(0, "phi-node-folding-threshold", "10", false);
+    }
+  });
 
   if (!ir_text || !out_ir_text) {
     set_err(err_out, "pyllvm_run_newpm_pass: null ir_text or out_ir_text");

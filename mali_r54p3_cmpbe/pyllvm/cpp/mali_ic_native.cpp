@@ -8314,20 +8314,33 @@ bool run_mali_ic_native(llvm::Function &F, llvm::DominatorTree &DT, bool after_p
       }
     }
     c |= combine_store_of_bitcast(F);
-    /* InstCombinerImpl::visitStoreInst: getOrEnforceKnownAlignment for vector stores */
+    /* InstCombinerImpl::visitStoreInst / visitLoadInst: getOrEnforceKnownAlignment for vector accesses */
     for (auto &BB : F) {
       for (auto &I : BB) {
-        auto *SI = llvm::dyn_cast<llvm::StoreInst>(&I);
-        if (!SI || !SI->isSimple()) continue;
-        llvm::Type *ValTy = SI->getValueOperand()->getType();
-        if (!ValTy->isVectorTy()) continue;
-        llvm::Align PrefAlign = DL.getABITypeAlign(ValTy);
-        if (SI->getAlign() >= PrefAlign) continue;
-        llvm::Align KnownAlign = llvm::getOrEnforceKnownAlignment(
-            SI->getPointerOperand(), PrefAlign, DL, SI, nullptr, &DT);
-        if (KnownAlign > SI->getAlign()) {
-          SI->setAlignment(KnownAlign);
-          c = true;
+        if (auto *SI = llvm::dyn_cast<llvm::StoreInst>(&I)) {
+          if (!SI->isSimple()) continue;
+          llvm::Type *ValTy = SI->getValueOperand()->getType();
+          if (!ValTy->isVectorTy()) continue;
+          llvm::Align PrefAlign = DL.getABITypeAlign(ValTy);
+          if (SI->getAlign() >= PrefAlign) continue;
+          llvm::Align KnownAlign = llvm::getOrEnforceKnownAlignment(
+              SI->getPointerOperand(), PrefAlign, DL, SI, nullptr, &DT);
+          if (KnownAlign > SI->getAlign()) {
+            SI->setAlignment(KnownAlign);
+            c = true;
+          }
+        } else if (auto *LI = llvm::dyn_cast<llvm::LoadInst>(&I)) {
+          if (!LI->isSimple()) continue;
+          llvm::Type *ValTy = LI->getType();
+          if (!ValTy->isVectorTy()) continue;
+          llvm::Align PrefAlign = DL.getABITypeAlign(ValTy);
+          if (LI->getAlign() >= PrefAlign) continue;
+          llvm::Align KnownAlign = llvm::getOrEnforceKnownAlignment(
+              LI->getPointerOperand(), PrefAlign, DL, LI, nullptr, &DT);
+          if (KnownAlign > LI->getAlign()) {
+            LI->setAlignment(KnownAlign);
+            c = true;
+          }
         }
       }
     }

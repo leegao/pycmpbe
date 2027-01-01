@@ -1372,32 +1372,8 @@ def _sink_single_bb_uses(
                 return None
             tgt_bid = blocks[tgt_bi][0]
             if single_pred.get(tgt_bid) != bid:
-                # Mirror LLVM 15 TryToSinkInstruction: pure fneg dominated by bid
-                # can sink directly to a non-loop single-pred target block when its
-                # sole consumer already sank there in the same worklist wave.
-                _sp_cur = tgt_bid
-                _sp_chain_to_bid = False
-                _sp_seen = set()
-                while _sp_cur in single_pred and _sp_cur not in _sp_seen:
-                    _sp_seen.add(_sp_cur)
-                    _sp_cur = single_pred[_sp_cur]
-                    if _sp_cur == bid:
-                        _sp_chain_to_bid = True
-                        break
-                if not (
-                    rhs.startswith("fneg ")
-                    and _sp_chain_to_bid
-                    ):
-                    return None
-            _is_multi_bc_sel = (
-                rhs.startswith("bitcast i32 ")
-                and rhs.endswith(" to float")
-                and reg not in phi_used_regs
-                and tgt_bid not in loop_blks
-                and len(user_locs.get(reg, ())) >= 2
-                and all(" = select " in blocks[ubi][2][uli] for ubi, uli in user_locs.get(reg, ()))
-            )
-            is_pure = ((rhs.startswith(sinkable_pure) or rhs.startswith("extractelement ")) and len(user_locs.get(reg, ())) == 1) or _is_multi_bc_sel or (cross_bb_une_regs is not None and reg in cross_bb_une_regs)
+                return None
+            is_pure = ((rhs.startswith(sinkable_pure) or rhs.startswith("extractelement ")) and len(user_locs.get(reg, ())) == 1) or (cross_bb_une_regs is not None and reg in cross_bb_une_regs)
             is_pure_call = rhs.startswith("call ") and any(k in rhs for k in _sinkable_calls) and "@llvm.bifrost.texture.conv." not in rhs and len(user_locs.get(reg, ())) == 1
             is_load = rhs.startswith("load ") and reg not in phi_used_regs and len(user_locs.get(reg, ())) == 1
             if not (is_pure or is_load or is_pure_call):

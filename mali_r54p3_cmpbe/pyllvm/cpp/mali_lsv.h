@@ -562,7 +562,10 @@ struct MaliLoadStoreVectorizerPass
 
   static bool vectorizeStores(llvm::BasicBlock &BB, const llvm::DataLayout &DL,
                               unsigned TargetAS) {
-    using Key = std::tuple<llvm::Value *, llvm::Type *, bool>;
+    // Group 32-bit float and i32 stores together on (Base, IsConstGlobal) so
+    // mixed float/i32 chains vectorize as <N x i32> + bitcast (matching
+    // MaliLoadStoreVectorizer / LLVM LoadStoreVectorizer::vectorizeStoreChain).
+    using Key = std::pair<llvm::Value *, bool>;
     struct StoreRec {
       int Pos;
       llvm::StoreInst *SI;
@@ -582,7 +585,7 @@ struct MaliLoadStoreVectorizerPass
               goto next_inst;
             if (TargetAS == 0 && !llvm::isa<llvm::AllocaInst>(PI.Base))
               goto next_inst;
-            Groups[{PI.Base, VTy, PI.IsConstGlobal}]
+            Groups[{PI.Base, PI.IsConstGlobal}]
                   [PI.Offset]
                       .push_back({Pos, SI, PI});
           }
@@ -600,10 +603,11 @@ struct MaliLoadStoreVectorizerPass
     llvm::LLVMContext &Ctx = BB.getContext();
     llvm::Type *I8 = llvm::Type::getInt8Ty(Ctx);
     llvm::Type *I32 = llvm::Type::getInt32Ty(Ctx);
+    llvm::Type *F32 = llvm::Type::getFloatTy(Ctx);
     llvm::Type *I64 = llvm::Type::getInt64Ty(Ctx);
 
     for (auto &[K, OffMap] : Groups) {
-      auto [Base, ElemTy, IsConstGlobal] = K;
+      auto [Base, IsConstGlobal] = K;
       std::vector<int64_t> SortedOffs;
       for (auto &[Off, Recs] : OffMap) {
         if (Recs.size() == 1)
@@ -666,17 +670,30 @@ struct MaliLoadStoreVectorizerPass
           }
 
           int64_t BaseOff = Run[Idx];
+          bool HasI32 = false;
+          for (size_t lane = 0; lane < ChunkLen; ++lane) {
+            if (OffMap[BaseOff + lane * 4][0].SI->getValueOperand()->getType()->isIntegerTy(32))
+              HasI32 = true;
+          }
+          llvm::Type *ElemTy = HasI32 ? I32 : F32;
           auto *VecTy = llvm::FixedVectorType::get(ElemTy, ChunkLen);
           auto *VecPtrTy = llvm::PointerType::get(VecTy, TargetAS);
 
           llvm::IRBuilder<> B(LatestSI);
+          std::vector<llvm::Value *> LaneVals(ChunkLen, nullptr);
+          for (size_t lane = 0; lane < ChunkLen; ++lane) {
+            llvm::Value *V = OffMap[BaseOff + lane * 4][0].SI->getValueOperand();
+            if (V->getType() != ElemTy)
+              V = B.CreateBitCast(V, ElemTy);
+            LaneVals[lane] = V;
+          }
           llvm::Value *CurVec = llvm::UndefValue::get(VecTy);
           std::vector<llvm::StoreInst *> ToErase;
           std::vector<llvm::Instruction *> MaybeDead;
           for (size_t lane = 0; lane < ChunkLen; ++lane) {
             auto &R = OffMap[BaseOff + lane * 4][0];
             CurVec = B.CreateInsertElement(
-                CurVec, R.SI->getValueOperand(),
+                CurVec, LaneVals[lane],
                 llvm::ConstantInt::get(I32, lane));
             ToErase.push_back(R.SI);
             if (R.PI.BC)
@@ -726,6 +743,138 @@ struct MaliLoadStoreVectorizerPass
     return Changed;
   }
 
+  static bool vectorizeConstGlobalLoads(llvm::BasicBlock &BB,
+                                        const llvm::DataLayout &DL,
+                                        unsigned TargetAS) {
+    // Contiguous addrspace(3) constant-global load float/i32 chains
+    // (mirrors vectorizeAS1Loads + vectorizeStores constant-expr GEP/bitcast).
+    using Key = std::pair<llvm::Value *, uint64_t>;
+    struct LoadRec {
+      int Pos;
+      llvm::LoadInst *LI;
+      PtrInfo PI;
+    };
+    std::map<Key, std::map<int64_t, std::vector<LoadRec>>> Groups;
+    std::vector<int> Barriers;
+    int Pos = 0;
+    for (auto &I : BB) {
+      if (auto *LI = llvm::dyn_cast<llvm::LoadInst>(&I)) {
+        if (LI->isSimple() && LI->getPointerAddressSpace() == TargetAS &&
+            (LI->getType()->isFloatTy() || LI->getType()->isIntegerTy(32))) {
+          PtrInfo PI;
+          if (decomposePtr(LI->getPointerOperand(), DL, PI) && PI.IsConstGlobal) {
+            Groups[{PI.Base, LI->getAlign().value()}][PI.Offset]
+                .push_back({Pos, LI, PI});
+          }
+        }
+      } else if (isBarrierOrAliasMem(I, TargetAS, /*IsLoadChain=*/true)) {
+        Barriers.push_back(Pos);
+      }
+      ++Pos;
+    }
+    if (Groups.empty())
+      return false;
+
+    bool Changed = false;
+    llvm::LLVMContext &Ctx = BB.getContext();
+    llvm::Type *I32 = llvm::Type::getInt32Ty(Ctx);
+    llvm::Type *F32 = llvm::Type::getFloatTy(Ctx);
+    llvm::Type *I64 = llvm::Type::getInt64Ty(Ctx);
+
+    for (auto &[K, OffMap] : Groups) {
+      auto [Base, AlignVal] = K;
+      auto *GV = llvm::cast<llvm::GlobalVariable>(Base);
+      std::vector<int64_t> SortedOffs;
+      for (auto &[Off, _] : OffMap)
+        SortedOffs.push_back(Off);
+
+      std::vector<std::vector<int64_t>> Runs;
+      for (int64_t Off : SortedOffs) {
+        if (!Runs.empty() && Off == Runs.back().back() + 4)
+          Runs.back().push_back(Off);
+        else
+          Runs.push_back({Off});
+      }
+
+      for (const auto &Run : Runs) {
+        size_t Idx = 0;
+        while (Idx < Run.size()) {
+          size_t Rem = Run.size() - Idx;
+          size_t ChunkLen = (Rem >= 4) ? 4 : Rem;
+          if (ChunkLen < 2) {
+            Idx += ChunkLen;
+            continue;
+          }
+          int EarliestPos = 1 << 30, LatestPos = -1;
+          llvm::LoadInst *EarliestLI = nullptr;
+          bool HasI32 = false;
+          for (size_t lane = 0; lane < ChunkLen; ++lane) {
+            for (auto &R : OffMap[Run[Idx + lane]]) {
+              if (R.Pos < EarliestPos) {
+                EarliestPos = R.Pos;
+                EarliestLI = R.LI;
+              }
+              if (R.Pos > LatestPos)
+                LatestPos = R.Pos;
+              if (R.LI->getType()->isIntegerTy(32))
+                HasI32 = true;
+            }
+          }
+          bool Blocked = false;
+          for (int B : Barriers) {
+            if (EarliestPos < B && B < LatestPos) {
+              Blocked = true;
+              break;
+            }
+          }
+          if (Blocked) {
+            Idx += ChunkLen;
+            continue;
+          }
+
+          int64_t BaseOff = Run[Idx];
+          llvm::Type *ElemTy = HasI32 ? I32 : F32;
+          auto *VecTy = llvm::FixedVectorType::get(ElemTy, ChunkLen);
+          auto *VecPtrTy = llvm::PointerType::get(VecTy, TargetAS);
+
+          llvm::Constant *SrcPtr = nullptr;
+          if (BaseOff == 0) {
+            SrcPtr = llvm::ConstantExpr::getBitCast(GV, VecPtrTy);
+          } else {
+            llvm::Constant *Indices[] = {
+                llvm::ConstantInt::get(I32, 0),
+                llvm::ConstantInt::get(I64, BaseOff)};
+            auto *GEP = llvm::ConstantExpr::getInBoundsGetElementPtr(
+                GV->getValueType(), GV, Indices);
+            SrcPtr = llvm::ConstantExpr::getBitCast(GEP, VecPtrTy);
+          }
+
+          llvm::IRBuilder<> B(EarliestLI);
+          auto *VecLoad = B.CreateAlignedLoad(VecTy, SrcPtr, llvm::Align(AlignVal));
+
+          std::vector<llvm::LoadInst *> ToErase;
+          for (int lane = static_cast<int>(ChunkLen) - 1; lane >= 0; --lane) {
+            auto &Recs = OffMap[BaseOff + lane * 4];
+            for (auto it = Recs.rbegin(); it != Recs.rend(); ++it) {
+              llvm::Value *Val = B.CreateExtractElement(
+                  VecLoad, llvm::ConstantInt::get(I64, lane));
+              if (Val->getType() != it->LI->getType())
+                Val = B.CreateBitCast(Val, it->LI->getType());
+              it->LI->replaceAllUsesWith(Val);
+              ToErase.push_back(it->LI);
+            }
+          }
+          propagateLoadMetadata(VecLoad, ToErase);
+          for (auto *LI : ToErase)
+            LI->eraseFromParent();
+          Changed = true;
+          Idx += ChunkLen;
+        }
+      }
+    }
+    return Changed;
+  }
+
   llvm::PreservedAnalyses run(llvm::Function &F,
                               llvm::FunctionAnalysisManager &) {
     llvm::Module &M = *F.getParent();
@@ -736,6 +885,7 @@ struct MaliLoadStoreVectorizerPass
       Changed |= vectorizeAS1Loads(BB, DL);
       Changed |= vectorizeStores(BB, DL, /*TargetAS=*/0);
       Changed |= vectorizeStores(BB, DL, /*TargetAS=*/3);
+      Changed |= vectorizeConstGlobalLoads(BB, DL, /*TargetAS=*/3);
       Changed |= vectorizeOverlappingV2I16(BB, M);
     }
     return Changed ? llvm::PreservedAnalyses::none()
