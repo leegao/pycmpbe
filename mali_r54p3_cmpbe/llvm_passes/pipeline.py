@@ -757,6 +757,34 @@ def _run_mali_find_best_block_fragment(ir_text: str) -> tuple[str, bool]:
     return ir2, (ch1 or ch2)
 
 
+def _run_mali_pre_dispatch(ir_text: str) -> tuple[str, bool]:
+    """Dispatch MaliPRE to native C++ pyllvm MaliPREPass."""
+    from mali_r54p3_cmpbe.pyllvm.ffi import PYLLVM_NEWPM_MALI_PRE
+    from mali_r54p3_cmpbe.pyllvm.passes import run_newpm_pass_llvm15
+    return run_newpm_pass_llvm15(ir_text, PYLLVM_NEWPM_MALI_PRE)
+
+
+def _run_mali_index_allocation_dispatch(ir_text: str) -> tuple[str, bool]:
+    """Dispatch MaliIndexAllocation to native C++ pyllvm MaliIndexAllocationPass."""
+    from mali_r54p3_cmpbe.pyllvm.ffi import PYLLVM_NEWPM_MALI_INDEX_ALLOCATION
+    from mali_r54p3_cmpbe.pyllvm.passes import run_newpm_pass_llvm15
+    return run_newpm_pass_llvm15(ir_text, PYLLVM_NEWPM_MALI_INDEX_ALLOCATION)
+
+
+def _run_mali_per_fragment_dispatch(ir_text: str) -> tuple[str, bool]:
+    """Dispatch MaliPerFragment to native C++ pyllvm MaliPerFragmentPass."""
+    from mali_r54p3_cmpbe.pyllvm.ffi import PYLLVM_NEWPM_MALI_PER_FRAGMENT
+    from mali_r54p3_cmpbe.pyllvm.passes import run_newpm_pass_llvm15
+    return run_newpm_pass_llvm15(ir_text, PYLLVM_NEWPM_MALI_PER_FRAGMENT)
+
+
+def _run_mali_alpha_info_dispatch(ir_text: str) -> tuple[str, bool]:
+    """Dispatch MaliAlphaInfo to native C++ pyllvm MaliAlphaInfoPass."""
+    from mali_r54p3_cmpbe.pyllvm.ffi import PYLLVM_NEWPM_MALI_ALPHA_INFO
+    from mali_r54p3_cmpbe.pyllvm.passes import run_newpm_pass_llvm15
+    return run_newpm_pass_llvm15(ir_text, PYLLVM_NEWPM_MALI_ALPHA_INFO)
+
+
 NEWPM_PASS_REGISTRY: dict[str, NewPMPassFn] = {
     "MaliExpandLibCallsEarly": _noop_pass,
     "MaliMemDeps": _noop_pass,
@@ -765,7 +793,7 @@ NEWPM_PASS_REGISTRY: dict[str, NewPMPassFn] = {
     "MaliScalarizer": _run_mali_scalarizer_dispatch,
     "DCEPass": _run_dce_dispatch,
     "ADCEPass": _run_adce_dispatch,
-    "MaliPRE": run_mali_pre,
+    "MaliPRE": _run_mali_pre_dispatch,
     "GVNPass": _run_gvn_dispatch,
     "EarlyCSEPass": _run_early_cse_dispatch,
     "MaliInvariantContract": _run_mali_invariant_contract_dispatch,
@@ -787,7 +815,7 @@ NEWPM_PASS_REGISTRY: dict[str, NewPMPassFn] = {
     "MaliIDVSVariants": _noop_pass,
     "MaliDeadVectorElementRemoval": _noop_pass,
     "SROAPass": _run_sroa_dispatch,
-    "MaliIndexAllocation": run_mali_index_allocation,
+    "MaliIndexAllocation": _run_mali_index_allocation_dispatch,
     "mali-sink-eos-intrinsics": _run_mali_sink_eos_dispatch,
     "mali-expand-lib-calls": _noop_pass,
     "MaliFindBestBlock": _run_mali_find_best_block_dispatch,
@@ -802,9 +830,9 @@ NEWPM_PASS_REGISTRY: dict[str, NewPMPassFn] = {
     "MaliSplitSelects": _noop_pass,
     "SLPVectorizerPass": _noop_pass,
     "SinkingPass": _run_sinking_dispatch,
-    "MaliPerFragment": run_mali_per_fragment,
+    "MaliPerFragment": _run_mali_per_fragment_dispatch,
     "ValhallPromotePrecision": _run_valhall_promote_precision_dispatch,
-    "MaliAlphaInfo": run_mali_alpha_info,
+    "MaliAlphaInfo": _run_mali_alpha_info_dispatch,
 }
 
 

@@ -388,6 +388,10 @@ typedef enum PyLLVMNewPMPass {
   PYLLVM_NEWPM_MALI_OPTIMIZE_BARRIER = 37, /* Mali::MaliOptimizeBarrier (0x024880f0) */
   PYLLVM_NEWPM_MALI_UNIFORM_ALLOCATION = 38, /* Mali::MaliUniformAllocation (0x02f737d0) */
   PYLLVM_NEWPM_MALI_SCALARIZER = 39, /* Mali::MaliScalarizer (0x024ae970) */
+  PYLLVM_NEWPM_MALI_PRE = 40, /* Mali::MaliPRE (0x01f62700) */
+  PYLLVM_NEWPM_MALI_INDEX_ALLOCATION = 41, /* Mali::MaliIndexAllocation (0x024673c0) */
+  PYLLVM_NEWPM_MALI_PER_FRAGMENT = 42, /* Mali::MaliPerFragment (0x024904d0) */
+  PYLLVM_NEWPM_MALI_ALPHA_INFO = 43, /* Mali::MaliAlphaInfo (0x02430850) */
 } PyLLVMNewPMPass;
 
 /* Run an LLVM 15 NewPM IR pass on `ir_text` (module or bare function).

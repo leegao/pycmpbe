@@ -844,3 +844,14 @@ def run_newpm_pass_llvm15(ir_text: str, pass_id: int, loop_index: int = -1) -> t
             lib.pyllvm_free_string(out_ptr)
     out_str = _preserve_newpm_preds_order(ir_text, out_str)
     return out_str, bool(changed.value)
+
+
+def run_newpm_pass(ir_text: str, pass_id: int, loop_index: int = -1) -> str:
+    """Run a NewPM pass via libpyllvm15.so and return the transformed IR text."""
+    return run_newpm_pass_llvm15(ir_text, pass_id, loop_index=loop_index)[0]
+
+
+def run_newpm_find_best_block_fragment(ir_text: str) -> str:
+    """Run MaliFindBestBlockFragment via libpyllvm15.so and return the transformed IR text."""
+    from mali_r54p3_cmpbe.pyllvm.ffi import PYLLVM_NEWPM_MALI_FIND_BEST_BLOCK_FRAGMENT
+    return run_newpm_pass_llvm15(ir_text, PYLLVM_NEWPM_MALI_FIND_BEST_BLOCK_FRAGMENT)[0]

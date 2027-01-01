@@ -24,6 +24,10 @@
 #include "valhall_simd_conv.h"
 #include "mali_uniform_allocation.h"
 #include "mali_scalarizer.h"
+#include "mali_pre.h"
+#include "mali_index_allocation.h"
+#include "mali_per_fragment.h"
+#include "mali_alpha_info.h"
 #include "llvm/Transforms/Scalar/Sink.h"
 
 #include "llvm/Analysis/LoopAnalysisManager.h"
@@ -418,7 +422,7 @@ extern "C" int pyllvm_run_newpm_loop_pass(const char *ir_text,
         FPM.addPass(llvm::SROAPass());
         break;
       case PYLLVM_NEWPM_JUMP_THREADING:
-        FPM.addPass(MaliJumpThreadingWrapperPass(/*T=*/-1));  // libGLES_mali.so @ 0x1f5f4a0 passes w2=-1 (default 6)
+        FPM.addPass(MaliJumpThreadingWrapperPass(/*T=*/1));  // libGLES_mali.so driver init @ 0x1c7c2dc sets *0x3181040 = 1
         break;
       case PYLLVM_NEWPM_INDVAR_SIMPLIFY:
         FPM.addPass(llvm::createFunctionToLoopPassAdaptor(
@@ -528,6 +532,18 @@ extern "C" int pyllvm_run_newpm_loop_pass(const char *ir_text,
         break;
       case PYLLVM_NEWPM_MALI_SCALARIZER:
         FPM.addPass(pyllvm_mali::MaliScalarizerPass());
+        break;
+      case PYLLVM_NEWPM_MALI_PRE:
+        FPM.addPass(pyllvm_mali::MaliPREPass());
+        break;
+      case PYLLVM_NEWPM_MALI_INDEX_ALLOCATION:
+        FPM.addPass(pyllvm_mali::MaliIndexAllocationPass());
+        break;
+      case PYLLVM_NEWPM_MALI_PER_FRAGMENT:
+        FPM.addPass(pyllvm_mali::MaliPerFragmentPass());
+        break;
+      case PYLLVM_NEWPM_MALI_ALPHA_INFO:
+        FPM.addPass(pyllvm_mali::MaliAlphaInfoPass());
         break;
       case PYLLVM_NEWPM_LICM:
         FPM.addPass(llvm::createFunctionToLoopPassAdaptor(

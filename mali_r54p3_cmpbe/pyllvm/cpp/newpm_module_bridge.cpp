@@ -625,6 +625,122 @@ std::string build_parseable_module(const std::string &func_ir_nnan,
       oss << "!" << id << " = !{!\"__pyllvm_md_" << id << "\"}\n";
     }
   }
+
+  /* Parse !symb.sinp / !symb.sout metadata (compact or YAML) so MaliIndexAllocationPass
+   * can allocate exact attribute/varying slots inside llvm::Module. */
+  {
+    struct SymbRow {
+      std::string kind;
+      int md_id;
+      int slots;
+      int ord;
+      int fixed_loc;
+    };
+    std::vector<SymbRow> symb_rows;
+    {
+      std::istringstream siss(orig_ir);
+      std::string sline;
+      while (std::getline(siss, sline)) {
+        std::string st = trim_str(sline);
+        if (st.size() < 16 || st[0] != '!' || !std::isdigit(static_cast<unsigned char>(st[1])))
+          continue;
+        size_t eq = st.find(" = !{!\"");
+        if (eq == std::string::npos) continue;
+        int md_id = std::stoi(st.substr(1, eq - 1));
+        size_t ks = eq + 7;
+        std::string kind;
+        if (st.compare(ks, 5, "sinp\"") == 0) kind = "sinp";
+        else if (st.compare(ks, 5, "sout\"") == 0) kind = "sout";
+        else continue;
+        /* Parse remaining `i32 <val>` operands: slots, ord[, fixed_loc] */
+        std::vector<int> vals;
+        size_t cur = ks + 5;
+        while (cur < st.size()) {
+          size_t ip = st.find("i32 ", cur);
+          if (ip == std::string::npos) break;
+          size_t ns = ip + 4;
+          size_t ne = ns;
+          if (ne < st.size() && st[ne] == '-') ++ne;
+          while (ne < st.size() && std::isdigit(static_cast<unsigned char>(st[ne]))) ++ne;
+          if (ne > ns) vals.push_back(std::stoi(st.substr(ns, ne - ns)));
+          cur = ne;
+        }
+        if (vals.size() >= 2) {
+          symb_rows.push_back({kind, md_id, vals[0], vals[1],
+                               vals.size() >= 3 ? vals[2] : -1});
+        }
+      }
+    }
+    if (symb_rows.empty() && orig_ir.find("!!*\"---") != std::string::npos) {
+      std::map<int, std::pair<std::string, int>> md_kind_ord;
+      std::istringstream liss(orig_ir);
+      std::string lline;
+      while (std::getline(liss, lline)) {
+        std::string kind;
+        if (lline.rfind("!symb.sinp = !{", 0) == 0) kind = "sinp";
+        else if (lline.rfind("!symb.sout = !{", 0) == 0) kind = "sout";
+        else continue;
+        int ord = 0;
+        size_t p_idx = lline.find('{');
+        while (p_idx != std::string::npos && p_idx < lline.size()) {
+          size_t bang = lline.find('!', p_idx);
+          if (bang == std::string::npos) break;
+          size_t ns = bang + 1, ne = ns;
+          while (ne < lline.size() && std::isdigit(static_cast<unsigned char>(lline[ne]))) ++ne;
+          if (ne > ns) {
+            md_kind_ord[std::stoi(lline.substr(ns, ne - ns))] = {kind, ord++};
+          }
+          p_idx = ne;
+        }
+      }
+      size_t pos = 0;
+      while ((pos = orig_ir.find(" = !{!!*\"---\n", pos)) != std::string::npos) {
+        size_t ls = orig_ir.rfind('\n', pos);
+        ls = (ls == std::string::npos) ? 0 : ls + 1;
+        if (ls < pos && orig_ir[ls] == '!') {
+          int mid = std::stoi(orig_ir.substr(ls + 1, pos - (ls + 1)));
+          auto it = md_kind_ord.find(mid);
+          size_t end_y = orig_ir.find("\n...\n\"}", pos);
+          if (it != md_kind_ord.end() && end_y != std::string::npos) {
+            std::string body = orig_ir.substr(pos + 13, end_y - (pos + 13));
+            int slots = 1, fixed_loc = -1;
+            std::istringstream biss(body);
+            std::string bl;
+            while (std::getline(biss, bl)) {
+              if (bl.rfind("296: ", 0) == 0) {
+                int lv = std::stoi(trim_str(bl.substr(5)));
+                if (lv < 65535) fixed_loc = lv;
+              } else {
+                std::string tr = trim_str(bl);
+                if (tr.rfind("370: ", 0) == 0) {
+                  slots = std::stoi(trim_str(tr.substr(5)));
+                }
+              }
+            }
+            symb_rows.push_back({it->second.first, mid, slots, it->second.second, fixed_loc});
+          }
+          pos = (end_y != std::string::npos) ? end_y + 7 : pos + 13;
+        } else {
+          pos += 13;
+        }
+      }
+    }
+    if (!symb_rows.empty()) {
+      int next_symb_id = all_md_ids.empty() ? 100000 : (*all_md_ids.rbegin() + 1000);
+      oss << "!__pyllvm_symb_slots = !{";
+      for (size_t i = 0; i < symb_rows.size(); ++i) {
+        if (i > 0) oss << ", ";
+        oss << "!" << (next_symb_id + static_cast<int>(i));
+      }
+      oss << "}\n";
+      for (size_t i = 0; i < symb_rows.size(); ++i) {
+        oss << "!" << (next_symb_id + static_cast<int>(i))
+            << " = !{!\"" << symb_rows[i].kind << "\", i32 " << symb_rows[i].md_id
+            << ", i32 " << symb_rows[i].slots << ", i32 " << symb_rows[i].ord
+            << ", i32 " << symb_rows[i].fixed_loc << "}\n";
+      }
+    }
+  }
   return oss.str();
 }
 

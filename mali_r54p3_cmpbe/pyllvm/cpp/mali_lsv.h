@@ -38,7 +38,40 @@ struct MaliLoadStoreVectorizerPass
     llvm::LLVMContext &Ctx = M.getContext();
     llvm::Type *I32 = llvm::Type::getInt32Ty(Ctx);
     auto *FTy = llvm::FunctionType::get(RetTy, {I32, I32, I32}, false);
-    return M.getOrInsertFunction(Name, FTy);
+    auto Callee = M.getOrInsertFunction(Name, FTy);
+    if (auto *Fn = llvm::dyn_cast<llvm::Function>(Callee.getCallee())) {
+      Fn->setDoesNotAccessMemory();
+      Fn->setDoesNotThrow();
+      Fn->setWillReturn();
+    }
+    return Callee;
+  }
+
+  static void propagateLoadMetadata(llvm::LoadInst *VecLoad,
+                                    const std::vector<llvm::LoadInst *> &Srcs) {
+    if (Srcs.empty())
+      return;
+    llvm::LoadInst *First = Srcs[0];
+    static const unsigned kMDKinds[] = {
+        llvm::LLVMContext::MD_invariant_load,
+        llvm::LLVMContext::MD_alias_scope,
+        llvm::LLVMContext::MD_noalias,
+        llvm::LLVMContext::MD_tbaa,
+    };
+    for (unsigned Kind : kMDKinds) {
+      llvm::MDNode *MD = First->getMetadata(Kind);
+      if (!MD)
+        continue;
+      bool AllMatch = true;
+      for (size_t i = 1; i < Srcs.size(); ++i) {
+        if (Srcs[i]->getMetadata(Kind) != MD) {
+          AllMatch = false;
+          break;
+        }
+      }
+      if (AllMatch)
+        VecLoad->setMetadata(Kind, MD);
+    }
   }
 
   static bool isBarrierOrAliasMem(const llvm::Instruction &I, unsigned AS,
@@ -421,6 +454,7 @@ struct MaliLoadStoreVectorizerPass
                 MaybeDead.push_back(it->PI.GEP);
             }
           }
+          propagateLoadMetadata(VecLoad, ToErase);
           for (auto *LI : ToErase)
             LI->eraseFromParent();
           for (auto *I : MaybeDead) {
@@ -511,6 +545,7 @@ struct MaliLoadStoreVectorizerPass
               MaybeDead.push_back(it->PI.GEP);
           }
         }
+        propagateLoadMetadata(VecLoad, ToErase);
         for (auto *LI : ToErase)
           LI->eraseFromParent();
         for (auto *I : MaybeDead) {

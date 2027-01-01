@@ -45,6 +45,7 @@ enum class BifrostOp {
   None,
   Atest,                  // 0x9a9 llvm.bifrost.atest
   Discard,                // 0x9cc llvm.bifrost.discard
+  GetCumulativeCoverage,  // llvm.bifrost.get.cumulative.coverage
   GetFragmentXY,          // 0xa02 llvm.bifrost.get.fragment.xy
   GetSamplePosArray,      // 0xa14 llvm.bifrost.get.sample.position.array
   LdAttr,                 // 0xa35 llvm.bifrost.ld.attr
@@ -95,6 +96,8 @@ static inline BifrostOp classifyBifrostCall(const Instruction *I) {
     return BifrostOp::Atest;
   if (matchPrefix(N, "llvm.bifrost.discard"))
     return BifrostOp::Discard;
+  if (matchPrefix(N, "llvm.bifrost.get.cumulative.coverage"))
+    return BifrostOp::GetCumulativeCoverage;
   if (matchPrefix(N, "llvm.bifrost.get.fragment.xy"))
     return BifrostOp::GetFragmentXY;
   if (matchPrefix(N, "llvm.bifrost.get.sample.position.array"))
@@ -178,7 +181,17 @@ static inline bool maliMayReadFromMemory(const Instruction *I) {
   if (!I->mayReadFromMemory())
     return false;
   BifrostOp Op = classifyBifrostCall(I);
-  if (Op == BifrostOp::Texture || Op == BifrostOp::VarTex)
+  if (Op == BifrostOp::Texture || Op == BifrostOp::VarTex ||
+      Op == BifrostOp::GetCumulativeCoverage)
+    return false;
+  return true;
+}
+
+static inline bool maliMayWriteToMemory(const Instruction *I) {
+  if (!I->mayWriteToMemory())
+    return false;
+  BifrostOp Op = classifyBifrostCall(I);
+  if (Op == BifrostOp::GetCumulativeCoverage)
     return false;
   return true;
 }
@@ -279,11 +292,11 @@ static inline bool isValidAAInst(const Instruction *I) {
 // Mirror Mali::MaliMemory::mayAlias (0x02487a40).
 static inline bool maliMayAlias(const Instruction *I1, const Instruction *I2,
                                 AAResults &AA) {
-  if (!I1->mayReadFromMemory() && !I1->mayWriteToMemory())
+  if (!maliMayReadFromMemory(I1) && !maliMayWriteToMemory(I1))
     return false;
-  if (!I2->mayReadFromMemory() && !I2->mayWriteToMemory())
+  if (!maliMayReadFromMemory(I2) && !maliMayWriteToMemory(I2))
     return false;
-  if (!I1->mayWriteToMemory() && !I2->mayWriteToMemory())
+  if (!maliMayWriteToMemory(I1) && !maliMayWriteToMemory(I2))
     return false;
 
   BifrostOp Op1 = classifyBifrostCall(I1);
@@ -437,7 +450,7 @@ public:
   void gatherInstructions() {
     for (BasicBlock &BB : F) {
       for (Instruction &I : BB) {
-        if (I.mayReadFromMemory() || I.mayWriteToMemory()) {
+        if (maliMayReadFromMemory(&I) || maliMayWriteToMemory(&I)) {
           Gathered[&BB].push_back(&I);
         } else {
           BifrostOp Op = classifyBifrostCall(&I);
@@ -539,7 +552,7 @@ public:
           if (CB->isConvergent() && LI.getLoopFor(OpI->getParent()) != nullptr)
             return false;
         }
-        if (maliMayReadFromMemory(OpI) || OpI->mayWriteToMemory())
+        if (maliMayReadFromMemory(OpI) || maliMayWriteToMemory(OpI))
           return false;
         if (!hoistOperands(OpI, TargetBB, Worklist, AllowPhi,
                            BehindPhi || isa<PHINode>(OpI), Depth + 1))
@@ -636,7 +649,7 @@ public:
           continue;
         if (UI->getParent() == BB) {
           if (isa<PHINode>(UI) || UI->isTerminator() ||
-              maliMayReadFromMemory(UI) || UI->mayWriteToMemory())
+              maliMayReadFromMemory(UI) || maliMayWriteToMemory(UI))
             return false;
           if (Visited.find(UI) == Visited.end())
             Worklist.push_back(UI);
@@ -743,7 +756,7 @@ public:
       Instruction *I = &*It++;
       if (I->isTerminator() || isa<AllocaInst>(I) || isa<PHINode>(I))
         continue;
-      if (maliMayReadFromMemory(I) || I->mayWriteToMemory())
+      if (maliMayReadFromMemory(I) || maliMayWriteToMemory(I))
         continue;
 
       bool CanSink = true;
@@ -809,7 +822,7 @@ public:
       Instruction *I = &*It++;
       if (isa<PHINode>(I) || I->isTerminator())
         continue;
-      if (maliMayReadFromMemory(I) || I->mayWriteToMemory())
+      if (maliMayReadFromMemory(I) || maliMayWriteToMemory(I))
         continue;
       bool UsedInBB0 = false;
       for (User *U : I->users()) {
@@ -835,7 +848,7 @@ public:
       Instruction *I = &*It++;
       if (isa<PHINode>(I) || I->isTerminator())
         continue;
-      if (maliMayReadFromMemory(I) || I->mayWriteToMemory())
+      if (maliMayReadFromMemory(I) || maliMayWriteToMemory(I))
         continue;
       auto Pos = std::find(TermWorklist.begin(), TermWorklist.end(), I);
       if (Pos == TermWorklist.end())
@@ -923,7 +936,7 @@ public:
           Candidates.push_back(I);
           continue;
         }
-        if (I->mayWriteToMemory() && Op != BifrostOp::None) {
+        if (maliMayWriteToMemory(I) && Op != BifrostOp::None) {
           if (Op == BifrostOp::SEmit || Op == BifrostOp::StCvt ||
               Op == BifrostOp::ZEmit || Op == BifrostOp::ZSEmit ||
               Op == BifrostOp::Discard) {
@@ -949,7 +962,7 @@ public:
       SmallVector<Instruction *, 16> Candidates;
       auto &BBVec = Gathered[BB];
       for (Instruction *I : BBVec) {
-        if (I->mayWriteToMemory())
+        if (maliMayWriteToMemory(I))
           continue;
         if (isa<CallInst>(I)) {
           BifrostOp Op = classifyBifrostCall(I);
