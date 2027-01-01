@@ -33,6 +33,16 @@ from mali_r54p3_cmpbe.pyllvm.ffi import (
     PYLLVM_NEWPM_SEPARATE_CONST_OFFSET_FROM_GEP,
     PYLLVM_NEWPM_MALI_SINK_EOS_INTRINSICS,
     PYLLVM_NEWPM_MALI_INVARIANT_CONTRACT,
+    PYLLVM_NEWPM_MALI_OPTIMIZE_NODE,
+    PYLLVM_NEWPM_MALI_RANGE_OPTIMIZE,
+    PYLLVM_NEWPM_MALI_PILOT_SHADER,
+    PYLLVM_NEWPM_MALI_INCREASE_ALIGNMENT,
+    PYLLVM_NEWPM_VALHALL_PROMOTE_PRECISION,
+    PYLLVM_NEWPM_SINKING,
+    PYLLVM_NEWPM_VALHALL_SIMD_CONV,
+    PYLLVM_NEWPM_MALI_OPTIMIZE_BARRIER,
+    PYLLVM_NEWPM_MALI_UNIFORM_ALLOCATION,
+    PYLLVM_NEWPM_MALI_SCALARIZER,
 )
 from mali_r54p3_cmpbe.pyllvm.passes import run_newpm_pass_llvm15
 from mali_r54p3_cmpbe.llvm_passes.index_alloc import run_mali_index_allocation
@@ -663,6 +673,74 @@ def _run_mali_invariant_contract_dispatch(ir_text: str) -> tuple[str, bool]:
         return run_newpm_pass_llvm15(ir_text, PYLLVM_NEWPM_MALI_INVARIANT_CONTRACT)
     return run_mali_invariant_contract(ir_text)
 
+def _run_mali_optimize_node_dispatch(ir_text: str) -> tuple[str, bool]:
+    if _use_pyllvm_newpm():
+        return run_newpm_pass_llvm15(ir_text, PYLLVM_NEWPM_MALI_OPTIMIZE_NODE)
+    return run_mali_optimize_node(ir_text)
+
+
+def _run_mali_range_optimize_dispatch(ir_text: str) -> tuple[str, bool]:
+    if _use_pyllvm_newpm():
+        return run_newpm_pass_llvm15(ir_text, PYLLVM_NEWPM_MALI_RANGE_OPTIMIZE)
+    return run_mali_range_optimize(ir_text)
+
+
+def _run_mali_pilot_shader_dispatch(ir_text: str, *, bundled: bool = True) -> tuple[str, bool]:
+    if _use_pyllvm_newpm():
+        changed = False
+        if bundled:
+            ir_text, ch_ro = run_newpm_pass_llvm15(ir_text, PYLLVM_NEWPM_MALI_RANGE_OPTIMIZE)
+            changed = changed or ch_ro
+        ir_text, ch_ps = run_newpm_pass_llvm15(ir_text, PYLLVM_NEWPM_MALI_PILOT_SHADER)
+        return ir_text, changed or ch_ps
+    return run_mali_pilot_shader(ir_text, bundled=bundled)
+
+
+def _run_mali_increase_alignment_dispatch(ir_text: str) -> tuple[str, bool]:
+    if _use_pyllvm_newpm():
+        return run_newpm_pass_llvm15(ir_text, PYLLVM_NEWPM_MALI_INCREASE_ALIGNMENT)
+    return run_mali_increase_alignment(ir_text)
+
+
+def _run_valhall_promote_precision_dispatch(ir_text: str) -> tuple[str, bool]:
+    if _use_pyllvm_newpm():
+        return run_newpm_pass_llvm15(ir_text, PYLLVM_NEWPM_VALHALL_PROMOTE_PRECISION)
+    return run_valhall_promote_precision(ir_text)
+
+
+def _run_sinking_dispatch(ir_text: str) -> tuple[str, bool]:
+    if _use_pyllvm_newpm():
+        return run_newpm_pass_llvm15(ir_text, PYLLVM_NEWPM_SINKING)
+    return run_loop_unroll_and_indvars(ir_text, mode="sink")
+
+
+def _run_valhall_simd_conv_dispatch(ir_text: str) -> tuple[str, bool]:
+    if _use_pyllvm_newpm():
+        return run_newpm_pass_llvm15(ir_text, PYLLVM_NEWPM_VALHALL_SIMD_CONV)
+    return run_valhall_simd_conv(ir_text)
+
+
+def _run_mali_optimize_barrier_dispatch(ir_text: str) -> tuple[str, bool]:
+    if _use_pyllvm_newpm():
+        return run_newpm_pass_llvm15(ir_text, PYLLVM_NEWPM_MALI_OPTIMIZE_BARRIER)
+    return run_mali_optimize_barrier(ir_text)
+
+
+def _run_mali_uniform_allocation_dispatch(ir_text: str, *, bundled: bool = True) -> tuple[str, bool]:
+    if _use_pyllvm_newpm():
+        if bundled:
+            ir_text, fbb_ch = _run_mali_find_best_block_dispatch(ir_text)
+            ir_text, ua_ch = run_newpm_pass_llvm15(ir_text, PYLLVM_NEWPM_MALI_UNIFORM_ALLOCATION)
+            return ir_text, (fbb_ch or ua_ch)
+        return run_newpm_pass_llvm15(ir_text, PYLLVM_NEWPM_MALI_UNIFORM_ALLOCATION)
+    return run_mali_uniform_allocation(ir_text, bundled=bundled)
+
+
+def _run_mali_scalarizer_dispatch(ir_text: str) -> tuple[str, bool]:
+    if _use_pyllvm_newpm():
+        return run_newpm_pass_llvm15(ir_text, PYLLVM_NEWPM_MALI_SCALARIZER)
+    return run_mali_scalarizer(ir_text)
+
 
 def _run_mali_sink_eos_dispatch(ir_text: str) -> tuple[str, bool]:
     if _use_pyllvm_newpm():
@@ -684,7 +762,7 @@ NEWPM_PASS_REGISTRY: dict[str, NewPMPassFn] = {
     "MaliMemDeps": _noop_pass,
     "mali-simplifycfg": _run_mali_simplifycfg_dispatch,
     "mali-latesimplifycfg": _run_mali_late_simplifycfg_dispatch,
-    "MaliScalarizer": run_mali_scalarizer,
+    "MaliScalarizer": _run_mali_scalarizer_dispatch,
     "DCEPass": _run_dce_dispatch,
     "ADCEPass": _run_adce_dispatch,
     "MaliPRE": run_mali_pre,
@@ -693,7 +771,7 @@ NEWPM_PASS_REGISTRY: dict[str, NewPMPassFn] = {
     "MaliInvariantContract": _run_mali_invariant_contract_dispatch,
     "MaliRemoveFastMathFlags": _noop_pass,
     "MaliTexGatherOptimize": _noop_pass,
-    "MaliOptimizeNode": run_mali_optimize_node,
+    "MaliOptimizeNode": _run_mali_optimize_node_dispatch,
     "MaliIC": run_mali_ic,
     "SeparateConstOffsetFromGEPPass": _noop_pass,
     "MaliOptimizeDiscard": _run_mali_optimize_discard_dispatch,
@@ -704,8 +782,8 @@ NEWPM_PASS_REGISTRY: dict[str, NewPMPassFn] = {
     "LoopUnrollPass": _run_loop_unroll_dispatch,
     "MaliTripcountTracking": _run_mali_indvar_simplify_dispatch,
     "SimplifyCFGPass": _run_simplifycfg_std_dispatch,
-    "MaliRangeOptimize": run_mali_range_optimize,
-    "MaliPilotShader": run_mali_pilot_shader,
+    "MaliRangeOptimize": _run_mali_range_optimize_dispatch,
+    "MaliPilotShader": _run_mali_pilot_shader_dispatch,
     "MaliIDVSVariants": _noop_pass,
     "MaliDeadVectorElementRemoval": _noop_pass,
     "SROAPass": _run_sroa_dispatch,
@@ -715,17 +793,17 @@ NEWPM_PASS_REGISTRY: dict[str, NewPMPassFn] = {
     "MaliFindBestBlock": _run_mali_find_best_block_dispatch,
     "MaliFindBestBlockFragment": _run_mali_find_best_block_fragment,
     "DSEPass": _run_dse_dispatch,
-    "MaliUniformAllocation": run_mali_uniform_allocation,
+    "MaliUniformAllocation": _run_mali_uniform_allocation_dispatch,
     "MaliLoadStoreVectorizer": _run_mali_load_store_vectorizer_dispatch,
-    "MaliIncreaseAlignment": run_mali_increase_alignment,
+    "MaliIncreaseAlignment": _run_mali_increase_alignment_dispatch,
     "JumpThreadingPass": _run_jump_threading_dispatch,
-    "MaliOptimizeBarrier": run_mali_optimize_barrier,
-    "ValhallSIMDConv": run_valhall_simd_conv,
+    "MaliOptimizeBarrier": _run_mali_optimize_barrier_dispatch,
+    "ValhallSIMDConv": _run_valhall_simd_conv_dispatch,
     "MaliSplitSelects": _noop_pass,
     "SLPVectorizerPass": _noop_pass,
-    "SinkingPass": lambda ir: run_loop_unroll_and_indvars(ir, mode="sink"),
+    "SinkingPass": _run_sinking_dispatch,
     "MaliPerFragment": run_mali_per_fragment,
-    "ValhallPromotePrecision": run_valhall_promote_precision,
+    "ValhallPromotePrecision": _run_valhall_promote_precision_dispatch,
     "MaliAlphaInfo": run_mali_alpha_info,
 }
 
@@ -829,9 +907,9 @@ def run_newpm_pipeline(
                 cur_ir, ch_m = run_mali_indvar_simplify(cur_ir)
                 changed = ch_u or ch_m
         elif pname == "MaliPilotShader" and has_range_opt:
-            cur_ir, changed = run_mali_pilot_shader(cur_ir, bundled=False)
+            cur_ir, changed = _run_mali_pilot_shader_dispatch(cur_ir, bundled=False)
         elif pname == "MaliUniformAllocation" and has_fbb:
-            cur_ir, changed = run_mali_uniform_allocation(cur_ir, bundled=False)
+            cur_ir, changed = _run_mali_uniform_allocation_dispatch(cur_ir, bundled=False)
         elif pname == "GVNPass" and has_mali_pre:
             cur_ir, changed = _run_gvn_dispatch(cur_ir, run_pre=False)
         else:

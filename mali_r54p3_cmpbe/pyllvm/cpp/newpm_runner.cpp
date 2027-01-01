@@ -17,6 +17,14 @@
 #include "mali_store_load_forwarding.h"
 #include "mali_lsv.h"
 #include "mali_invariant_contract.h"
+#include "mali_optimize_node.h"
+#include "mali_range_pilot.h"
+#include "mali_increase_alignment.h"
+#include "valhall_promote_precision.h"
+#include "valhall_simd_conv.h"
+#include "mali_uniform_allocation.h"
+#include "mali_scalarizer.h"
+#include "llvm/Transforms/Scalar/Sink.h"
 
 #include "llvm/Analysis/LoopAnalysisManager.h"
 #include "llvm/AsmParser/Parser.h"
@@ -490,6 +498,36 @@ extern "C" int pyllvm_run_newpm_loop_pass(const char *ir_text,
         break;
       case PYLLVM_NEWPM_MALI_INVARIANT_CONTRACT:
         FPM.addPass(pyllvm_mali::MaliInvariantContractPass());
+        break;
+      case PYLLVM_NEWPM_MALI_OPTIMIZE_NODE:
+        FPM.addPass(pyllvm_mali::MaliOptimizeNodePass());
+        break;
+      case PYLLVM_NEWPM_MALI_RANGE_OPTIMIZE:
+        FPM.addPass(pyllvm_mali::MaliRangeOptimizePass());
+        break;
+      case PYLLVM_NEWPM_MALI_PILOT_SHADER:
+        FPM.addPass(pyllvm_mali::MaliPilotShaderPass());
+        break;
+      case PYLLVM_NEWPM_MALI_INCREASE_ALIGNMENT:
+        FPM.addPass(pyllvm_mali::MaliIncreaseAlignmentPass());
+        break;
+      case PYLLVM_NEWPM_VALHALL_PROMOTE_PRECISION:
+        FPM.addPass(pyllvm_mali::ValhallPromotePrecisionPass());
+        break;
+      case PYLLVM_NEWPM_SINKING:
+        FPM.addPass(llvm::SinkingPass());
+        break;
+      case PYLLVM_NEWPM_VALHALL_SIMD_CONV:
+        FPM.addPass(pyllvm_mali::ValhallSIMDConvPass());
+        break;
+      case PYLLVM_NEWPM_MALI_OPTIMIZE_BARRIER:
+        FPM.addPass(pyllvm_mali::MaliOptimizeBarrierPass());
+        break;
+      case PYLLVM_NEWPM_MALI_UNIFORM_ALLOCATION:
+        FPM.addPass(pyllvm_mali::MaliUniformAllocationPass());
+        break;
+      case PYLLVM_NEWPM_MALI_SCALARIZER:
+        FPM.addPass(pyllvm_mali::MaliScalarizerPass());
         break;
       case PYLLVM_NEWPM_LICM:
         FPM.addPass(llvm::createFunctionToLoopPassAdaptor(
