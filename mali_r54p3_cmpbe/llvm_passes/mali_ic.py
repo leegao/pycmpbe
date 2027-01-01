@@ -634,7 +634,6 @@ def _fold_dom_branch_selects(work: list[str], *, skip_binop_bc_arms: bool = Fals
         _def_bid, _c_reg, _tv, _fv = sels[_sreg]
         _pick = 1 if _chosen == _tv else 2  # 1 = true arm, 2 = false arm
         if _chosen in _binop_dom:
-            _bi, _li, _op, _fmf, _ty, _oa, _ob = _binop_dom[_chosen]
             def _pick_b(_opv: str) -> str:
                 if _opv in sels:
                     _, _ic, _itv, _ifv = sels[_opv]
@@ -643,13 +642,31 @@ def _fold_dom_branch_selects(work: list[str], *, skip_binop_bc_arms: bool = Fals
                     if _not_dom.get(_c_reg) == _ic or _not_dom.get(_ic) == _c_reg:
                         return _ifv if _pick == 1 else _itv
                 return _opv
-            _noa, _nob = _pick_b(_oa), _pick_b(_ob)
-            if _noa != _oa or _nob != _ob:
-                blocks[_bi][2][_li] = f"  {_chosen} = {_op}{_fmf} {_ty} {_noa}, {_nob}"
-                if _noa != _oa and _oa != _nob:
-                    _removed_use_insts[_oa] = _removed_use_insts.get(_oa, 0) + 1
-                if _nob != _ob and _ob != _oa and _ob != _noa:
-                    _removed_use_insts[_ob] = _removed_use_insts.get(_ob, 0) + 1
+            _bwork = [_chosen]
+            _bseen = {_chosen}
+            while _bwork:
+                _cur_b = _bwork.pop()
+                _bi, _li, _op, _fmf, _ty, _oa, _ob = _binop_dom[_cur_b]
+                _noa, _nob = _pick_b(_oa), _pick_b(_ob)
+                if _noa != _oa or _nob != _ob:
+                    blocks[_bi][2][_li] = f"  {_cur_b} = {_op}{_fmf} {_ty} {_noa}, {_nob}"
+                    _binop_dom[_cur_b] = (_bi, _li, _op, _fmf, _ty, _noa, _nob)
+                    if _noa != _oa and _oa != _nob:
+                        _removed_use_insts[_oa] = _removed_use_insts.get(_oa, 0) + 1
+                    if _nob != _ob and _ob != _oa and _ob != _noa:
+                        _removed_use_insts[_ob] = _removed_use_insts.get(_ob, 0) + 1
+                for _nxt in (_noa, _nob):
+                    if _nxt in _binop_dom and _nxt not in _bseen:
+                        _n_live = 0
+                        for _ubid2, _uli2 in user_insts.get(_nxt, ()):
+                            _uln2 = next((b[_uli2] for bid2, _, b in blocks if bid2 == _ubid2), "").strip()
+                            _md3 = re.match(r"^(%[a-zA-Z0-9_.]+)\s*=", _uln2)
+                            if _md3 and _md3.group(1) in _bc_dom_live:
+                                continue
+                            _n_live += 1
+                        if _n_live <= 1:
+                            _bseen.add(_nxt)
+                            _bwork.append(_nxt)
         else:
             _fma_cands.append((_sreg, _chosen, _c_reg, _pick))
     for _sreg, _chosen, _c_reg, _pick in _fma_cands:

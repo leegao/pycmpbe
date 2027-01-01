@@ -222,10 +222,76 @@ extern "C"
  * across a conditional branch (`0/102` oracle JumpThreadingPass dumps contain
  * `freeze`). Strip any `FreezeInst` newly introduced by LLVM 15.0.7's
  * JumpThreadingPass while preserving any pre-existing `freeze`. */
+/* Oracle getJumpThreadDuplicationCost (libGLES_mali.so @ 0x02959ef8):
+ *   - PHINode / DbgInfo / terminator: +0
+ *   - Constant-index ExtractElement / InsertElement: +0
+ *   - Intrinsic (@llvm.*) CallBase: +1 if vector return type, +2 if scalar
+ *   - Non-intrinsic CallBase: +4 (or ~0U if noduplicate)
+ *   - All other instructions: +1
+ * Upstream LLVM 15 treats @llvm.bifrost.* as non-intrinsic CallInst (+4) and
+ * constant-index ExtractElement/InsertElement as +1. When any block has
+ * oracleCost <= BBDupThreshold while llvm15Cost > BBDupThreshold, temporarily
+ * guard blocks with oracleCost > BBDupThreshold via a `noduplicate` marker
+ * call and invoke JumpThreadingPass with the raised threshold so upstream
+ * JumpThreading threads exactly the Oracle-eligible blocks. */
+inline unsigned oracleJumpThreadDupCost(const llvm::BasicBlock &BB) {
+  unsigned Cost = 0;
+  const llvm::Instruction *Term = BB.getTerminator();
+  for (const auto &I : BB) {
+    if (&I == Term || llvm::isa<llvm::PHINode>(&I) ||
+        llvm::isa<llvm::DbgInfoIntrinsic>(&I))
+      continue;
+    if (const auto *EE = llvm::dyn_cast<llvm::ExtractElementInst>(&I)) {
+      if (llvm::isa<llvm::ConstantInt>(EE->getIndexOperand()))
+        continue;
+      Cost += 1;
+      continue;
+    }
+    if (const auto *IE = llvm::dyn_cast<llvm::InsertElementInst>(&I)) {
+      if (llvm::isa<llvm::ConstantInt>(IE->getOperand(2)))
+        continue;
+      Cost += 1;
+      continue;
+    }
+    if (const auto *CB = llvm::dyn_cast<llvm::CallBase>(&I)) {
+      if (CB->cannotDuplicate())
+        return ~0u;
+      const llvm::Function *Callee = CB->getCalledFunction();
+      if (Callee && Callee->getName().startswith("llvm.")) {
+        Cost += I.getType()->isVectorTy() ? 1u : 2u;
+      } else {
+        Cost += 4u;
+      }
+      continue;
+    }
+    Cost += 1;
+  }
+  return Cost;
+}
+
+inline unsigned llvm15JumpThreadDupCost(const llvm::BasicBlock &BB) {
+  unsigned Cost = 0;
+  const llvm::Instruction *Term = BB.getTerminator();
+  for (const auto &I : BB) {
+    if (&I == Term || llvm::isa<llvm::PHINode>(&I) ||
+        llvm::isa<llvm::DbgInfoIntrinsic>(&I))
+      continue;
+    if (const auto *CB = llvm::dyn_cast<llvm::CallBase>(&I)) {
+      if (CB->cannotDuplicate())
+        return ~0u;
+      Cost += llvm::isa<llvm::IntrinsicInst>(CB) ? 1u : 4u;
+      continue;
+    }
+    Cost += 1;
+  }
+  return Cost;
+}
+
 struct MaliJumpThreadingWrapperPass
     : public llvm::PassInfoMixin<MaliJumpThreadingWrapperPass> {
+  int Threshold;
   llvm::JumpThreadingPass Inner;
-  explicit MaliJumpThreadingWrapperPass(int T) : Inner(T) {}
+  explicit MaliJumpThreadingWrapperPass(int T) : Threshold(T), Inner(T) {}
   llvm::PreservedAnalyses run(llvm::Function &F,
                               llvm::FunctionAnalysisManager &FAM) {
     llvm::SmallPtrSet<llvm::Instruction *, 8> ExistingFreezes;
@@ -235,7 +301,45 @@ struct MaliJumpThreadingWrapperPass
           ExistingFreezes.insert(&I);
       }
     }
-    auto PA = Inner.run(F, FAM);
+    unsigned MaxNeeded = 0;
+    for (auto &BB : F) {
+      if (&BB == &F.getEntryBlock())
+        continue;
+      unsigned OCost = oracleJumpThreadDupCost(BB);
+      if (OCost <= static_cast<unsigned>(Threshold)) {
+        unsigned LCost = llvm15JumpThreadDupCost(BB);
+        if (LCost > static_cast<unsigned>(Threshold) && LCost > MaxNeeded)
+          MaxNeeded = LCost;
+      }
+    }
+    llvm::PreservedAnalyses PA = llvm::PreservedAnalyses::all();
+    if (MaxNeeded == 0) {
+      PA = Inner.run(F, FAM);
+    } else {
+      llvm::Module *M = F.getParent();
+      auto *FTy = llvm::FunctionType::get(llvm::Type::getVoidTy(M->getContext()), false);
+      llvm::Function *NoDupFn = llvm::Function::Create(
+          FTy, llvm::Function::ExternalLinkage, "__pyllvm_jt_nodup", M);
+      NoDupFn->addFnAttr(llvm::Attribute::NoDuplicate);
+      NoDupFn->addFnAttr(llvm::Attribute::NoUnwind);
+      for (auto &BB : F) {
+        if (&BB == &F.getEntryBlock())
+          continue;
+        if (oracleJumpThreadDupCost(BB) > static_cast<unsigned>(Threshold)) {
+          llvm::CallInst::Create(NoDupFn, "", BB.getTerminator());
+        }
+      }
+      llvm::JumpThreadingPass RaisedJT(static_cast<int>(MaxNeeded + 4));
+      PA = RaisedJT.run(F, FAM);
+      for (auto &BB : F) {
+        for (auto It = BB.begin(); It != BB.end();) {
+          auto *CI = llvm::dyn_cast<llvm::CallInst>(&*It++);
+          if (CI && CI->getCalledFunction() == NoDupFn)
+            CI->eraseFromParent();
+        }
+      }
+      NoDupFn->eraseFromParent();
+    }
     for (auto &BB : F) {
       for (auto It = BB.begin(); It != BB.end();) {
         auto *FI = llvm::dyn_cast<llvm::FreezeInst>(&*It++);

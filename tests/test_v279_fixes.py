@@ -18,7 +18,7 @@ class TestV279Fixes(unittest.TestCase):
             "define void @__start(i32 %n) {\n"
             "  %cov = call i16 @llvm.bifrost.get.cumulative.coverage()\n"
             "  br label %1\n"
-            "1:\n"
+            "1: ; preds = %0\n"
             "  %i = phi i32 [ 0, %0 ], [ %ni, %1 ]\n"
             "  %ni = add nuw nsw i32 %i, 1\n"
             "  %c = icmp slt i32 %ni, %n\n"
@@ -88,16 +88,19 @@ class TestV279Fixes(unittest.TestCase):
         """@llvm.bifrost.texture.* is not aliased by @llvm.bifrost.st.cvt.* and sinks
         to its sole-use single-predecessor successor block."""
         ir = (
-            "define void @__start(float %u, float %v, i1 %cond, <4 x float> %col, <4 x float> addrspace(9)* %p) {\n"
+            "define void @__start() {\n"
+            "  %u = call float @llvm.bifrost.ld.uniform.f32(i32 0, i32 0, i32 4)\n"
+            "  %v = call float @llvm.bifrost.ld.uniform.f32(i32 0, i32 4, i32 4)\n"
+            "  %cond = fcmp ogt float %u, 0.000000e+00\n"
             "  %t = call <4 x float> (float, float, i64, i32, i32, ...) @llvm.bifrost.texture.v4f32.f32(float %u, float %v, i64 73953536, i32 5, i32 1)\n"
             "  %e = extractelement <4 x float> %t, i64 3\n"
-            "  call void @llvm.bifrost.st.cvt.v4f32.p9v4f32(<4 x float> %col, <4 x float> addrspace(9)* %p, i32 0)\n"
+            "  call void @llvm.bifrost.st.cvt.v4f32.p9v4f32(<4 x float> zeroinitializer, <4 x float> addrspace(9)* null, i32 0)\n"
             "  br i1 %cond, label %1, label %2\n"
-            "1:\n"
+            "1: ; preds = %0\n"
             "  %r = fadd float %e, 1.000000e+00\n"
             "  store float %r, float addrspace(1)* null, align 4\n"
             "  br label %2\n"
-            "2:\n"
+            "2: ; preds = %1, %0\n"
             "  ret void\n"
             "}\n"
         )
@@ -107,7 +110,6 @@ class TestV279Fixes(unittest.TestCase):
         self.assertIsNotNone(m)
         tex_pos = out.index("@llvm.bifrost.texture.v4f32.f32")
         self.assertGreater(tex_pos, m.start())
-
 
 if __name__ == "__main__":
     unittest.main()
