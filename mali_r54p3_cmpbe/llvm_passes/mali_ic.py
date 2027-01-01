@@ -466,7 +466,7 @@ def _fold_select_value_equivalence(work: list[str]) -> tuple[list[str], bool]:
     return new_work, changed
 
 
-def _fold_dom_branch_selects(work: list[str], *, skip_binop_bc_arms: bool = False) -> tuple[list[str], bool]:
+def _fold_dom_branch_selects(work: list[str], *, skip_binop_bc_arms: bool = False, requeued_sels: Optional[set[str]] = None) -> tuple[list[str], bool]:
     """Simplify select i1 %C, TV, FV defined in B when B ends with `br i1 %C, T, F`
     and all uses of the select lie in a single-predecessor target T (or F).
 
@@ -539,7 +539,7 @@ def _fold_dom_branch_selects(work: list[str], *, skip_binop_bc_arms: bool = Fals
             continue
         if (tv, fv) in (("0", "1"), ("1", "0")):
             continue
-        if len(user_insts.get(sreg, ())) != 1 and not (
+        if len(user_insts.get(sreg, ())) != 1 and not (requeued_sels and sreg in requeued_sels) and not (
             def_blks.get(c_reg) == def_bid
             and sel_line.get(sreg, -99) == br_line.get(def_bid, -1) - 1
             and next_blk.get(def_bid) in (br_conds[def_bid][1], br_conds[def_bid][2])
@@ -3317,6 +3317,7 @@ def _run_mali_ic_once(ir_text: str, allow_bc_commute: bool = True, after_pilot: 
             )
 
     _orig_def_idx_g: dict[str, int] = {}
+    _requeued_dom_sels: set[str] = set()
     _freed_by_phi_bc_orig_idx: dict[str, int] = {}
     _cur_blk_g = "0"
     for idx_g in range(len(new_work)):
@@ -3339,6 +3340,8 @@ def _run_mali_ic_once(ir_text: str, allow_bc_commute: bool = True, after_pilot: 
                 orig_ty, orig_r, mid_ty = bc_defs[bsrc]
                 if mid_ty == bsty:
                     if orig_ty == bdty:
+                        if orig_r in sel_defs:
+                            _requeued_dom_sels.add(orig_r)
                         new_work = _replace_ssa(new_work, bdst, orig_r)
                         new_work[idx_g] = ""
                         changed = True
@@ -4714,7 +4717,7 @@ def _run_mali_ic_once(ir_text: str, allow_bc_commute: bool = True, after_pilot: 
         new_work = [sub for ln in new_work for sub in ln.split("\n") if sub]
 
     if not single_bb:
-        new_work, _pre2h_dom = _fold_dom_branch_selects(new_work, skip_binop_bc_arms=True)
+        new_work, _pre2h_dom = _fold_dom_branch_selects(new_work, skip_binop_bc_arms=True, requeued_sels=_requeued_dom_sels)
         if _pre2h_dom:
             new_work = _sweep_newly_dead(new_work, _initially_live)
             changed = True
@@ -8848,7 +8851,7 @@ def _run_mali_ic_once(ir_text: str, allow_bc_commute: bool = True, after_pilot: 
         new_work, bool_id_chg = _simplify_bool_identities(new_work)
         if bool_id_chg:
             changed = True
-        new_work, dom_sel_chg = _fold_dom_branch_selects(new_work)
+        new_work, dom_sel_chg = _fold_dom_branch_selects(new_work, requeued_sels=_requeued_dom_sels)
         new_work = _sweep_newly_dead(new_work, _initially_live)
         if dom_sel_chg:
             changed = True

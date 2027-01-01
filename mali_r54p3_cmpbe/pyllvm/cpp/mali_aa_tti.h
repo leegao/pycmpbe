@@ -129,11 +129,18 @@ public:
       llvm::ArrayRef<const llvm::Value *> Args = llvm::None,
       const llvm::Instruction *CxtI = nullptr) const {
     /* MaliTTIImpl::getArithmeticInstrCost (0x0242b2f0):
-     * FP scalar/vector arithmetic has base cost 2 (vs 1 for integer),
-     * multiplied by vector element count and doubled for 64-bit scalars. */
+     * - FP scalar/vector arithmetic has base cost 2 (vs 1 for integer).
+     * - ValhallTargetLowering (0x01eab830) marks ISD::AND (0xa5) as Custom (4)
+     *   for MVT::i16/i32/i64/i128 (offsets 0x142f/0x159f/0x170f/0x187f);
+     *   since i1 promotes to MVT::i16 and OpAction == Custom (> 1, != Expand),
+     *   0x0242b2f0 doubles the cost for Instruction::And on integer types
+     *   (And(i1) = 2, Or(i1) = 1, Xor(i1) = 1 -> And+Xor = 3 > threshold 2).
+     * - Multiplied by vector element count and doubled for 64-bit scalars. */
     if (Ty) {
       llvm::Type *ScalarTy = Ty->getScalarType();
       unsigned BaseCost = ScalarTy->isFloatingPointTy() ? 2u : 1u;
+      if (Opcode == llvm::Instruction::And && ScalarTy->isIntegerTy())
+        BaseCost *= 2u;
       if (ScalarTy->getScalarSizeInBits() == 64)
         BaseCost *= 2u;
       if (auto *FVTy = llvm::dyn_cast<llvm::FixedVectorType>(Ty))
