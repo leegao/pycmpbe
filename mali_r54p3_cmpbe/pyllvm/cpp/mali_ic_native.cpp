@@ -656,21 +656,44 @@ static bool fold_select_value_equiv_binop(llvm::Function &F) {
         int common_arm = -1;
         bool all_ok = true;
         auto *TermBr = llvm::dyn_cast<llvm::BranchInst>(BB.getTerminator());
+        auto is_not_pair = [](llvm::Value *A, llvm::Value *B) -> bool {
+          auto check_xor = [](llvm::Value *X, llvm::Value *Y) -> bool {
+            auto *XO = llvm::dyn_cast<llvm::BinaryOperator>(X);
+            if (!XO || XO->getOpcode() != llvm::Instruction::Xor)
+              return false;
+            auto is_true = [](llvm::Value *V) {
+              auto *CI = llvm::dyn_cast<llvm::ConstantInt>(V);
+              return CI && CI->isOne();
+            };
+            return (XO->getOperand(0) == Y && is_true(XO->getOperand(1))) ||
+                   (XO->getOperand(1) == Y && is_true(XO->getOperand(0)));
+          };
+          return check_xor(A, B) || check_xor(B, A);
+        };
         auto check_sel_use = [&](const llvm::Use &U) -> bool {
           auto *Outer = llvm::dyn_cast<llvm::SelectInst>(U.getUser());
-          if (!Outer || Outer->getParent() != &BB || Outer->getCondition() != Cond)
+          if (!Outer || Outer->getParent() != &BB)
             return false;
-          int arm = -1;
-          if (U.getOperandNo() == 1) arm = 0;
-          else if (U.getOperandNo() == 2) arm = 1;
+          llvm::Value *OuterCond = Outer->getCondition();
+          bool inverted = false;
+          if (OuterCond != Cond) {
+            if (is_not_pair(OuterCond, Cond))
+              inverted = true;
+            else
+              return false;
+          }
+          int outer_arm = -1;
+          if (U.getOperandNo() == 1) outer_arm = 0;
+          else if (U.getOperandNo() == 2) outer_arm = 1;
           else return false;
-          /* If BB ends with `br i1 Cond, T, F` and Outer is used exclusively in
-           * the single-predecessor successor for `arm`, dominating-branch select
-           * elimination replaces Outer with BO before foldSelectValueEquivalence
-           * would fire, so BO must keep its original Inner operand (d0625ed6). */
-          if (TermBr && TermBr->isConditional() && TermBr->getCondition() == Cond &&
+          /* If BB ends with `br i1 OuterCond, T, F` and Outer is used exclusively in
+           * the single-predecessor successor for `outer_arm` (no same-block user like
+           * a bitcast), LLVM 15 TryToSinkInstruction sinks Outer into Succ and
+           * dominating-branch select elimination replaces Outer with BO before
+           * visitSelectInst/foldSelectValueEquivalence runs (4ad31901, d0625ed6). */
+          if (TermBr && TermBr->isConditional() && TermBr->getCondition() == OuterCond &&
               TermBr->getSuccessor(0) != TermBr->getSuccessor(1) && !Outer->use_empty()) {
-            llvm::BasicBlock *Succ = TermBr->getSuccessor(arm);
+            llvm::BasicBlock *Succ = TermBr->getSuccessor(outer_arm);
             if (Succ->getSinglePredecessor() == &BB) {
               bool all_in_succ = true;
               for (const llvm::User *OU : Outer->users()) {
@@ -684,26 +707,47 @@ static bool fold_select_value_equiv_binop(llvm::Function &F) {
                 return false;
             }
           }
+          int arm = inverted ? (1 - outer_arm) : outer_arm;
           if (common_arm == -1) common_arm = arm;
           else if (common_arm != arm) return false;
           return true;
         };
-        bool has_direct_sel = false;
+        bool has_sel = false;
         for (const llvm::Use &U : BO->uses()) {
           if (auto *BC = llvm::dyn_cast<llvm::BitCastInst>(U.getUser());
               BC && BC->hasOneUse() && BC->getParent() == &BB) {
-            if (!check_sel_use(*BC->use_begin())) {
+            const llvm::Use &BCU = *BC->use_begin();
+            if (!check_sel_use(BCU)) {
               all_ok = false;
               break;
             }
+            /* Only treat BO -> BC -> Outer as a direct select equivalence if Outer
+             * itself has a same-block BitCastInst back to BO's type (which turns
+             * Outer into a direct select on BO in-place before sinking), and Outer's
+             * other arm is not a bitcast of Inner itself (otherwise dropping Inner to
+             * 1-use prematurely pushes that bitcast into Inner, 8a59cf49/ac60bcce). */
+            if (auto *Outer = llvm::dyn_cast<llvm::SelectInst>(BCU.getUser())) {
+              llvm::Value *OtherArm = Outer->getOperand(3 - BCU.getOperandNo());
+              bool other_is_bc_inner = false;
+              if (auto *OtherBC = llvm::dyn_cast<llvm::BitCastInst>(OtherArm)) {
+                if (OtherBC->getOperand(0) == Inner)
+                  other_is_bc_inner = true;
+              }
+              if (!other_is_bc_inner && Outer->hasOneUse()) {
+                if (auto *OBC = llvm::dyn_cast<llvm::BitCastInst>(*Outer->user_begin());
+                    OBC && OBC->getParent() == &BB && OBC->getType() == BO->getType()) {
+                  has_sel = true;
+                }
+              }
+            }
           } else if (check_sel_use(U)) {
-            has_direct_sel = true;
+            has_sel = true;
           } else {
             all_ok = false;
             break;
           }
         }
-        if (all_ok && has_direct_sel && common_arm != -1) {
+        if (all_ok && has_sel && common_arm != -1) {
           BO->setOperand(k, (common_arm == 0) ? Inner->getTrueValue() : Inner->getFalseValue());
           changed = true;
         }
@@ -3990,6 +4034,7 @@ bool run_mali_ic_pre(llvm::Function &F) {
   changed |= fold_phi_bitcast_f2i_pre(F);
   changed |= fold_icmp_of_const_triangle_phi(F);
   changed |= fold_select_bitcast_binop_equiv_pre(F);
+  changed |= fold_select_value_equiv_binop(F);
   changed |= fold_const_phi_icmp_select(F);
   changed |= fold_dominating_cond_const_phi(F);
   changed |= fold_xor_select_into_phi(F);

@@ -618,6 +618,27 @@ def _fold_dom_branch_selects(work: list[str], *, skip_binop_bc_arms: bool = Fals
             if _mbc and len(user_insts.get(_mbc.group(1), ())) == 0:
                 _bc_dom_live.add(_mbc.group(1))
     _removed_use_insts: dict[str, int] = {}
+    _repl_key_locs = {
+        (sels[_sr2][0], sel_line[_sr2])
+        for _sr2 in repl_map
+        if _sr2 in sels and _sr2 in sel_line
+    }
+    for _sr2, _ch2 in repl_map.items():
+        if _sr2 in sels:
+            _, _, _stv2, _sfv2 = sels[_sr2]
+            _unchosen2 = _sfv2 if _ch2 == _stv2 else _stv2
+            if _unchosen2.startswith("%"):
+                _removed_use_insts[_unchosen2] = _removed_use_insts.get(_unchosen2, 0) + 1
+    _bc_src_re = re.compile(r"^(%[a-zA-Z0-9_.]+)\s*=\s*bitcast\s+\S+\s+(%[a-zA-Z0-9_.]+)\s+to\s+")
+    for _bi, (_bid, _, _body) in enumerate(blocks):
+        for _li, _ln in enumerate(_body):
+            _mbs = _bc_src_re.match(_ln.strip())
+            if _mbs:
+                _bcreg, _bcsrc = _mbs.group(1), _mbs.group(2)
+                _bcu = user_insts.get(_bcreg, ())
+                if ((not _bcu) or all(_loc in _repl_key_locs for _loc in _bcu)) and _bcreg not in repl_map.values():
+                    _removed_use_insts[_bcsrc] = _removed_use_insts.get(_bcsrc, 0) + 1
+                    _repl_key_locs.add((_bid, _li))
     _fma_cands: list[tuple[str, str, str, int]] = []
     for _sreg, _chosen in repl_map.items():
         if _chosen not in _binop_dom and _chosen not in _fma_dom:
@@ -634,8 +655,19 @@ def _fold_dom_branch_selects(work: list[str], *, skip_binop_bc_arms: bool = Fals
         _def_bid, _c_reg, _tv, _fv = sels[_sreg]
         _pick = 1 if _chosen == _tv else 2  # 1 = true arm, 2 = false arm
         if _chosen in _binop_dom:
+            _repl_def_locs = set(_repl_key_locs)
+            for _sr2, _ch2 in repl_map.items():
+                if _sr2 in sels and _sr2 in sel_line:
+                    _repl_def_locs.add((sels[_sr2][0], sel_line[_sr2]))
+                if _ch2 in _binop_dom:
+                    _repl_def_locs.add((blocks[_binop_dom[_ch2][0]][0], _binop_dom[_ch2][1]))
+                elif _ch2 in _fma_dom:
+                    _repl_def_locs.add((blocks[_fma_dom[_ch2][0]][0], _fma_dom[_ch2][1]))
             def _pick_b(_opv: str) -> str:
-                if _opv in sels:
+                _rem = len(user_insts.get(_opv, ())) - _removed_use_insts.get(_opv, 0)
+                _u_opv = user_insts.get(_opv, ())
+                _all_in_repl = bool(_u_opv) and all(loc in _repl_def_locs for loc in _u_opv)
+                if _opv in sels and (_rem <= 1 or _all_in_repl):
                     _, _ic, _itv, _ifv = sels[_opv]
                     if _ic == _c_reg:
                         return _itv if _pick == 1 else _ifv
