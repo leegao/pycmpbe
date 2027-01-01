@@ -374,6 +374,10 @@ typedef enum PyLLVMNewPMPass {
   PYLLVM_NEWPM_MALI_FIND_BEST_BLOCK_FRAGMENT = 23, /* Mali::MaliFindBestBlockFragment (0x244fe60) */
   PYLLVM_NEWPM_MALI_INDVAR_SIMPLIFY = 24, /* Mali::MaliIndVarSimplify (0x02464910) */
   PYLLVM_NEWPM_MALI_STORE_LOAD_FORWARDING = 25, /* Mali::MaliStoreLoadForwarding (0x024bb7d0) */
+  PYLLVM_NEWPM_LOAD_STORE_VECTORIZER = 26, /* llvm::LoadStoreVectorizerPass (Mali::MaliLoadStoreVectorizer 0x02472b90) */
+  PYLLVM_NEWPM_SEPARATE_CONST_OFFSET_FROM_GEP = 27, /* llvm::SeparateConstOffsetFromGEPPass */
+  PYLLVM_NEWPM_MALI_SINK_EOS_INTRINSICS = 28, /* Mali::MaliSinkEOSIntrinsics (0x01f64fe0) */
+  PYLLVM_NEWPM_MALI_INVARIANT_CONTRACT = 29, /* Mali::MaliInvariantContractPass (0x01f627c0) */
 } PyLLVMNewPMPass;
 
 /* Run an LLVM 15 NewPM IR pass on `ir_text` (module or bare function).

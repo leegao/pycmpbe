@@ -208,6 +208,28 @@ public:
 
   /* ValhallTargetLowering vtable 0x02f70948 (+0x420/+0x430/+0x438/+0x470/+0x490)
    * & ValhallTTIImpl::getUnrollingPreferences (0x01f66ea0). */
+  /* MaliTTIImpl LoadStoreVectorizer hooks (Valhall 128-bit LS bus, supports
+   * 32/64/96/128-bit chains including <3 x float> on addrspace 0/1/3/4/5). */
+  unsigned getLoadStoreVecRegBitWidth(unsigned /*AddrSpace*/) const {
+    return 128;
+  }
+  bool isLegalToVectorizeLoadChain(unsigned ChainSizeInBytes,
+                                   llvm::Align Alignment,
+                                   unsigned /*AddrSpace*/) const {
+    return ChainSizeInBytes <= 16 && Alignment >= llvm::Align(4);
+  }
+  bool isLegalToVectorizeStoreChain(unsigned ChainSizeInBytes,
+                                    llvm::Align Alignment,
+                                    unsigned /*AddrSpace*/) const {
+    return ChainSizeInBytes <= 16 && Alignment >= llvm::Align(4);
+  }
+  bool isLegalToVectorizeLoad(llvm::LoadInst *LI) const {
+    return LI && LI->isSimple();
+  }
+  bool isLegalToVectorizeStore(llvm::StoreInst *SI) const {
+    return SI && SI->isSimple();
+  }
+
   bool isLegalAddImmediate(int64_t) const { return true; }
   bool isLegalICmpImmediate(int64_t) const { return true; }
   bool isProfitableToHoist(llvm::Instruction *) const { return true; }

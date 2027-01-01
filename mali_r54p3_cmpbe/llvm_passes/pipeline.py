@@ -29,6 +29,10 @@ from mali_r54p3_cmpbe.pyllvm.ffi import (
     PYLLVM_NEWPM_MALI_STORE_LOAD_FORWARDING,
     PYLLVM_NEWPM_MALI_FIND_BEST_BLOCK,
     PYLLVM_NEWPM_MALI_FIND_BEST_BLOCK_FRAGMENT,
+    PYLLVM_NEWPM_LOAD_STORE_VECTORIZER,
+    PYLLVM_NEWPM_SEPARATE_CONST_OFFSET_FROM_GEP,
+    PYLLVM_NEWPM_MALI_SINK_EOS_INTRINSICS,
+    PYLLVM_NEWPM_MALI_INVARIANT_CONTRACT,
 )
 from mali_r54p3_cmpbe.pyllvm.passes import run_newpm_pass_llvm15
 from mali_r54p3_cmpbe.llvm_passes.index_alloc import run_mali_index_allocation
@@ -648,6 +652,24 @@ def _run_mali_find_best_block_dispatch(ir_text: str) -> tuple[str, bool]:
     return run_mali_find_best_block(ir_text)
 
 
+def _run_mali_load_store_vectorizer_dispatch(ir_text: str) -> tuple[str, bool]:
+    if _use_pyllvm_newpm():
+        return run_newpm_pass_llvm15(ir_text, PYLLVM_NEWPM_LOAD_STORE_VECTORIZER)
+    return run_mali_load_store_vectorizer(ir_text)
+
+
+def _run_mali_invariant_contract_dispatch(ir_text: str) -> tuple[str, bool]:
+    if _use_pyllvm_newpm():
+        return run_newpm_pass_llvm15(ir_text, PYLLVM_NEWPM_MALI_INVARIANT_CONTRACT)
+    return run_mali_invariant_contract(ir_text)
+
+
+def _run_mali_sink_eos_dispatch(ir_text: str) -> tuple[str, bool]:
+    if _use_pyllvm_newpm():
+        return run_newpm_pass_llvm15(ir_text, PYLLVM_NEWPM_MALI_SINK_EOS_INTRINSICS)
+    return _run_mali_sink_eos_intrinsics(ir_text)
+
+
 def _run_mali_find_best_block_fragment(ir_text: str) -> tuple[str, bool]:
     """Run Mali::MaliFindBestBlockFragment via C++ LLVM 15 NewPM, with Python fallback."""
     if _use_pyllvm_newpm():
@@ -668,7 +690,7 @@ NEWPM_PASS_REGISTRY: dict[str, NewPMPassFn] = {
     "MaliPRE": run_mali_pre,
     "GVNPass": _run_gvn_dispatch,
     "EarlyCSEPass": _run_early_cse_dispatch,
-    "MaliInvariantContract": run_mali_invariant_contract,
+    "MaliInvariantContract": _run_mali_invariant_contract_dispatch,
     "MaliRemoveFastMathFlags": _noop_pass,
     "MaliTexGatherOptimize": _noop_pass,
     "MaliOptimizeNode": run_mali_optimize_node,
@@ -688,13 +710,13 @@ NEWPM_PASS_REGISTRY: dict[str, NewPMPassFn] = {
     "MaliDeadVectorElementRemoval": _noop_pass,
     "SROAPass": _run_sroa_dispatch,
     "MaliIndexAllocation": run_mali_index_allocation,
-    "mali-sink-eos-intrinsics": _run_mali_sink_eos_intrinsics,
+    "mali-sink-eos-intrinsics": _run_mali_sink_eos_dispatch,
     "mali-expand-lib-calls": _noop_pass,
     "MaliFindBestBlock": _run_mali_find_best_block_dispatch,
     "MaliFindBestBlockFragment": _run_mali_find_best_block_fragment,
     "DSEPass": _run_dse_dispatch,
     "MaliUniformAllocation": run_mali_uniform_allocation,
-    "MaliLoadStoreVectorizer": run_mali_load_store_vectorizer,
+    "MaliLoadStoreVectorizer": _run_mali_load_store_vectorizer_dispatch,
     "MaliIncreaseAlignment": run_mali_increase_alignment,
     "JumpThreadingPass": _run_jump_threading_dispatch,
     "MaliOptimizeBarrier": run_mali_optimize_barrier,

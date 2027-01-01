@@ -2491,25 +2491,151 @@ static bool combine_store_of_bitcast(llvm::Function &F) {
       auto *SI = llvm::dyn_cast<llvm::StoreInst>(&*It++);
       if (!SI || SI->isAtomic() || SI->isVolatile()) continue;
       auto *ValBC = llvm::dyn_cast<llvm::BitCastInst>(SI->getValueOperand());
+      if (!ValBC) continue;
       auto *PtrBC = llvm::dyn_cast<llvm::BitCastInst>(SI->getPointerOperand());
-      if (!ValBC || !PtrBC || !PtrBC->hasOneUse()) continue;
+      auto *PtrCE = llvm::dyn_cast<llvm::ConstantExpr>(SI->getPointerOperand());
+      bool isCEBitCast = (PtrCE && PtrCE->getOpcode() == llvm::Instruction::BitCast);
+      if (!PtrBC && !isCEBitCast) continue;
+      if (PtrBC && !PtrBC->hasOneUse()) continue;
       llvm::Type *SrcTy = ValBC->getSrcTy();
       llvm::Type *DstTy = ValBC->getDestTy();
       if (!SrcTy || !DstTy || SrcTy == DstTy) continue;
       if (SrcTy->isPointerTy() || DstTy->isPointerTy()) continue;
       if (!SrcTy->isIntOrIntVectorTy() && !SrcTy->isFPOrFPVectorTy()) continue;
       if (SrcTy->isVectorTy() != DstTy->isVectorTy()) continue;
-      auto *PtrTy = llvm::dyn_cast<llvm::PointerType>(PtrBC->getType());
+      auto *PtrTy = llvm::dyn_cast<llvm::PointerType>(SI->getPointerOperand()->getType());
       if (!PtrTy) continue;
       llvm::PointerType *NewPtrTy = llvm::PointerType::get(SrcTy, PtrTy->getAddressSpace());
-      llvm::IRBuilder<> B(PtrBC);
-      llvm::Value *NewPtr = B.CreateBitCast(PtrBC->getOperand(0), NewPtrTy);
+      llvm::Value *NewPtr = nullptr;
+      if (PtrBC) {
+        llvm::IRBuilder<> B(PtrBC);
+        NewPtr = B.CreateBitCast(PtrBC->getOperand(0), NewPtrTy);
+      } else {
+        NewPtr = llvm::ConstantExpr::getBitCast(PtrCE->getOperand(0), NewPtrTy);
+      }
       auto *NewSI = new llvm::StoreInst(ValBC->getOperand(0), NewPtr, false,
                                         SI->getAlign(), SI);
       NewSI->copyMetadata(*SI);
       SI->eraseFromParent();
-      if (PtrBC->use_empty()) PtrBC->eraseFromParent();
+      if (PtrBC && PtrBC->use_empty()) PtrBC->eraseFromParent();
       if (ValBC->use_empty()) ValBC->eraseFromParent();
+      changed = true;
+    }
+  }
+  return changed;
+}
+
+
+// Upstream LLVM 15 InstCombinerImpl::SimplifyDemandedUseBits for LShr(Xor(A, B), C):
+// If computeKnownBits shows all demanded bits [C, BW-1] of A are known zero,
+// LShr(Xor(A, B), C) -> LShr(B, C) (and symmetrically for B).
+static bool simplify_lshr_xor_known_zero(llvm::Function &F) {
+  const llvm::DataLayout &DL = F.getParent()->getDataLayout();
+  bool changed = false;
+  for (auto &BB : F) {
+    for (auto It = BB.begin(), End = BB.end(); It != End;) {
+      auto *LShr = llvm::dyn_cast<llvm::BinaryOperator>(&*It++);
+      if (!LShr || LShr->getOpcode() != llvm::Instruction::LShr ||
+          !LShr->getType()->isIntegerTy())
+        continue;
+      auto *ShCI = llvm::dyn_cast<llvm::ConstantInt>(LShr->getOperand(1));
+      auto *XorI = llvm::dyn_cast<llvm::BinaryOperator>(LShr->getOperand(0));
+      if (!ShCI || !XorI || XorI->getOpcode() != llvm::Instruction::Xor)
+        continue;
+      unsigned BW = LShr->getType()->getIntegerBitWidth();
+      unsigned Sh = ShCI->getZExtValue();
+      if (Sh == 0 || Sh >= BW)
+        continue;
+      llvm::APInt Demanded = llvm::APInt::getHighBitsSet(BW, BW - Sh);
+      llvm::KnownBits K0 = llvm::computeKnownBits(XorI->getOperand(0), DL, 0, nullptr, LShr);
+      if (Demanded.isSubsetOf(K0.Zero)) {
+        LShr->setOperand(0, XorI->getOperand(1));
+        if (XorI->use_empty()) XorI->eraseFromParent();
+        changed = true;
+        continue;
+      }
+      llvm::KnownBits K1 = llvm::computeKnownBits(XorI->getOperand(1), DL, 0, nullptr, LShr);
+      if (Demanded.isSubsetOf(K1.Zero)) {
+        LShr->setOperand(0, XorI->getOperand(0));
+        if (XorI->use_empty()) XorI->eraseFromParent();
+        changed = true;
+      }
+    }
+  }
+  return changed;
+}
+
+// Upstream LLVM 15 InstCombinerImpl::visitFPExt -> foldOpIntoPhi:
+// Single-use `fpext half (phi [C0, bb0], [sel, bb1], ...) to float` where every
+// incoming value is either ConstantFP or a select of ConstantFPs whose only uses
+// are this PHI -> widen the select(s) and PHI to float and eliminate fpext.
+static bool fold_fpext_into_phi_const_select(llvm::Function &F) {
+  bool changed = false;
+  for (auto &BB : F) {
+    for (auto It = BB.begin(), End = BB.end(); It != End;) {
+      auto *FPE = llvm::dyn_cast<llvm::FPExtInst>(&*It++);
+      if (!FPE || !FPE->getSrcTy()->isHalfTy() || !FPE->getDestTy()->isFloatTy())
+        continue;
+      auto *PN = llvm::dyn_cast<llvm::PHINode>(FPE->getOperand(0));
+      if (!PN || !PN->hasOneUse())
+        continue;
+      llvm::Type *DstTy = FPE->getDestTy();
+      llvm::SmallPtrSet<llvm::SelectInst *, 4> SelsToWiden;
+      bool Ok = true;
+      for (unsigned i = 0, e = PN->getNumIncomingValues(); i < e; ++i) {
+        llvm::Value *IV = PN->getIncomingValue(i);
+        if (llvm::isa<llvm::ConstantFP>(IV))
+          continue;
+        if (auto *SI = llvm::dyn_cast<llvm::SelectInst>(IV)) {
+          if (llvm::isa<llvm::ConstantFP>(SI->getTrueValue()) &&
+              llvm::isa<llvm::ConstantFP>(SI->getFalseValue())) {
+            bool OnlyUsedByPN = true;
+            for (const llvm::User *U : SI->users()) {
+              if (U != PN) {
+                OnlyUsedByPN = false;
+                break;
+              }
+            }
+            if (OnlyUsedByPN) {
+              SelsToWiden.insert(SI);
+              continue;
+            }
+          }
+        }
+        Ok = false;
+        break;
+      }
+      if (!Ok || SelsToWiden.empty())
+        continue;
+      llvm::DenseMap<llvm::SelectInst *, llvm::SelectInst *> WidenedSels;
+      for (auto *SI : SelsToWiden) {
+        llvm::IRBuilder<> SB(SI);
+        auto *CT = llvm::ConstantExpr::getFPExtend(
+            llvm::cast<llvm::ConstantFP>(SI->getTrueValue()), DstTy);
+        auto *CF = llvm::ConstantExpr::getFPExtend(
+            llvm::cast<llvm::ConstantFP>(SI->getFalseValue()), DstTy);
+        auto *NewSI = llvm::cast<llvm::SelectInst>(
+            SB.CreateSelect(SI->getCondition(), CT, CF));
+        NewSI->copyFastMathFlags(SI);
+        WidenedSels[SI] = NewSI;
+      }
+      auto *NewPN = llvm::PHINode::Create(DstTy, PN->getNumIncomingValues(), "", PN);
+      for (unsigned i = 0, e = PN->getNumIncomingValues(); i < e; ++i) {
+        llvm::Value *IV = PN->getIncomingValue(i);
+        llvm::BasicBlock *IBB = PN->getIncomingBlock(i);
+        if (auto *CFP = llvm::dyn_cast<llvm::ConstantFP>(IV)) {
+          NewPN->addIncoming(llvm::ConstantExpr::getFPExtend(CFP, DstTy), IBB);
+        } else {
+          NewPN->addIncoming(WidenedSels[llvm::cast<llvm::SelectInst>(IV)], IBB);
+        }
+      }
+      FPE->replaceAllUsesWith(NewPN);
+      FPE->eraseFromParent();
+      PN->eraseFromParent();
+      for (auto *SI : SelsToWiden) {
+        if (SI->use_empty())
+          SI->eraseFromParent();
+      }
       changed = true;
     }
   }
@@ -8188,6 +8314,25 @@ bool run_mali_ic_native(llvm::Function &F, llvm::DominatorTree &DT, bool after_p
       }
     }
     c |= combine_store_of_bitcast(F);
+    /* InstCombinerImpl::visitStoreInst: getOrEnforceKnownAlignment for vector stores */
+    for (auto &BB : F) {
+      for (auto &I : BB) {
+        auto *SI = llvm::dyn_cast<llvm::StoreInst>(&I);
+        if (!SI || !SI->isSimple()) continue;
+        llvm::Type *ValTy = SI->getValueOperand()->getType();
+        if (!ValTy->isVectorTy()) continue;
+        llvm::Align PrefAlign = DL.getABITypeAlign(ValTy);
+        if (SI->getAlign() >= PrefAlign) continue;
+        llvm::Align KnownAlign = llvm::getOrEnforceKnownAlignment(
+            SI->getPointerOperand(), PrefAlign, DL, SI, nullptr, &DT);
+        if (KnownAlign > SI->getAlign()) {
+          SI->setAlignment(KnownAlign);
+          c = true;
+        }
+      }
+    }
+    c |= simplify_lshr_xor_known_zero(F);
+    if (after_pilot) c |= fold_fpext_into_phi_const_select(F);
     c |= optimize_and_boolean_fcmp(F);
     c |= fold_fadd_fmul_fneg(F);
     c |= fold_icmp_add_overflow(F);

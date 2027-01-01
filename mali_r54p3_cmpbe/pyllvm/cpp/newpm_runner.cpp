@@ -15,6 +15,8 @@
 #include "mali_find_best_block.h"
 #include "mali_indvar_simplify.h"
 #include "mali_store_load_forwarding.h"
+#include "mali_lsv.h"
+#include "mali_invariant_contract.h"
 
 #include "llvm/Analysis/LoopAnalysisManager.h"
 #include "llvm/AsmParser/Parser.h"
@@ -41,6 +43,8 @@
 #include "llvm/Transforms/Scalar/LoopStrengthReduce.h"
 #include "llvm/Transforms/Scalar/LoopUnrollPass.h"
 #include "llvm/Transforms/Scalar/SimplifyCFG.h"
+#include "llvm/Transforms/Scalar/SeparateConstOffsetFromGEP.h"
+#include "llvm/Transforms/Vectorize/LoadStoreVectorizer.h"
 #include "llvm/Transforms/Utils/LCSSA.h"
 #include "llvm/Transforms/Utils/LoopSimplify.h"
 
@@ -162,6 +166,41 @@ struct SingleLoopFilterPass
     if (TargetLoopIdx >= 0 && Idx != TargetLoopIdx)
       return llvm::PreservedAnalyses::all();
     return Inner.run(L, AM, AR, U);
+  }
+};
+
+/* Mali::MaliSinkEOSIntrinsics (0x01f64fe0):
+ * Sink end-of-shader `@llvm.bifrost.blend.*` calls adjacent to `ret void`
+ * in every exit block while preserving relative order among blend calls. */
+struct MaliSinkEOSIntrinsicsPass
+    : public llvm::PassInfoMixin<MaliSinkEOSIntrinsicsPass> {
+  llvm::PreservedAnalyses run(llvm::Function &F,
+                              llvm::FunctionAnalysisManager &) {
+    bool Changed = false;
+    for (auto &BB : F) {
+      auto *RI = llvm::dyn_cast<llvm::ReturnInst>(BB.getTerminator());
+      if (!RI)
+        continue;
+      llvm::SmallVector<llvm::Instruction *, 8> Blends;
+      for (auto &I : BB) {
+        if (auto *CI = llvm::dyn_cast<llvm::CallInst>(&I)) {
+          if (auto *Callee = CI->getCalledFunction()) {
+            if (Callee->getName().startswith("llvm.bifrost.blend."))
+              Blends.push_back(CI);
+          }
+        }
+      }
+      if (Blends.empty())
+        continue;
+      for (auto *B : Blends) {
+        if (B->getNextNode() != RI) {
+          B->moveBefore(RI);
+          Changed = true;
+        }
+      }
+    }
+    return Changed ? llvm::PreservedAnalyses::none()
+                   : llvm::PreservedAnalyses::all();
   }
 };
 
@@ -371,7 +410,7 @@ extern "C" int pyllvm_run_newpm_loop_pass(const char *ir_text,
         FPM.addPass(llvm::SROAPass());
         break;
       case PYLLVM_NEWPM_JUMP_THREADING:
-        FPM.addPass(MaliJumpThreadingWrapperPass(/*T=*/1));  // libGLES_mali.so @ 0x1c7c2dc sets BBDupThreshold = 1
+        FPM.addPass(MaliJumpThreadingWrapperPass(/*T=*/-1));  // libGLES_mali.so @ 0x1f5f4a0 passes w2=-1 (default 6)
         break;
       case PYLLVM_NEWPM_INDVAR_SIMPLIFY:
         FPM.addPass(llvm::createFunctionToLoopPassAdaptor(
@@ -439,6 +478,18 @@ extern "C" int pyllvm_run_newpm_loop_pass(const char *ir_text,
         break;
       case PYLLVM_NEWPM_MALI_STORE_LOAD_FORWARDING:
         FPM.addPass(pyllvm_mali::MaliStoreLoadForwardingPass());
+        break;
+      case PYLLVM_NEWPM_LOAD_STORE_VECTORIZER:
+        FPM.addPass(pyllvm_mali::MaliLoadStoreVectorizerPass());
+        break;
+      case PYLLVM_NEWPM_SEPARATE_CONST_OFFSET_FROM_GEP:
+        FPM.addPass(llvm::SeparateConstOffsetFromGEPPass());
+        break;
+      case PYLLVM_NEWPM_MALI_SINK_EOS_INTRINSICS:
+        FPM.addPass(MaliSinkEOSIntrinsicsPass());
+        break;
+      case PYLLVM_NEWPM_MALI_INVARIANT_CONTRACT:
+        FPM.addPass(pyllvm_mali::MaliInvariantContractPass());
         break;
       case PYLLVM_NEWPM_LICM:
         FPM.addPass(llvm::createFunctionToLoopPassAdaptor(

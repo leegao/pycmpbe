@@ -367,7 +367,8 @@ std::string build_parseable_module(const std::string &func_ir_nnan,
      * varying/attr/sysval/push-const/math intrinsics, readonly for general
      * memory/texture loads). */
     std::string attr = "#3";
-    if (callee == "@llvm.bifrost.get.attribute.index") {
+    if (callee == "@llvm.bifrost.get.attribute.index" ||
+        callee == "@llvm.bifrost.get.cumulative.coverage") {
       attr = "#3"; /* side-effecting / coverage-dependent: never readnone/DCE */
     } else if (callee == "@llvm.bifrost.default.uniform.buffer" ||
         callee.rfind("@llvm.bifrost.ld.uniform.", 0) == 0 ||
