@@ -54,7 +54,8 @@ class TestV240Fixes(unittest.TestCase):
             "}\n"
         )
         out, _ = run_newpm_pass_llvm15(ir, PYLLVM_NEWPM_GVN)
-        self.assertEqual(out.count("@llvm.bifrost.get.cumulative.coverage()"), 2)
+        # Oracle declares get.cumulative.coverage as `nounwind readnone` (no speculatable), so GVN CSEs duplicates
+        self.assertEqual(out.count("@llvm.bifrost.get.cumulative.coverage()"), 1)
         self.assertIn("@llvm.bifrost.get.attribute.index(i32 0)", out)
 
     def test_pyllvm_dse_and_sroa(self) -> None:

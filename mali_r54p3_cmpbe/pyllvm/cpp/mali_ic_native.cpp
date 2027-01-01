@@ -8332,7 +8332,7 @@ bool run_mali_ic_native(llvm::Function &F, llvm::DominatorTree &DT, bool after_p
       }
     }
     c |= simplify_lshr_xor_known_zero(F);
-    if (after_pilot) c |= fold_fpext_into_phi_const_select(F);
+    c |= fold_fpext_into_phi_const_select(F);
     c |= optimize_and_boolean_fcmp(F);
     c |= fold_fadd_fmul_fneg(F);
     c |= fold_icmp_add_overflow(F);

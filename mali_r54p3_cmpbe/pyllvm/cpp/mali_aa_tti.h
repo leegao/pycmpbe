@@ -168,16 +168,6 @@ public:
         }
       }
     }
-    /* MaliTTIImpl::getArithmeticInstrCost (0x0242b2f0): FP arithmetic ops
-     * (fadd, fsub, fmul, fdiv, frem, fneg) cost 2 per element under TCK_SizeAndLatency. */
-    if (const auto *I = llvm::dyn_cast<llvm::Instruction>(U)) {
-      unsigned Opc = I->getOpcode();
-      if (Opc == llvm::Instruction::FAdd || Opc == llvm::Instruction::FSub ||
-          Opc == llvm::Instruction::FMul || Opc == llvm::Instruction::FDiv ||
-          Opc == llvm::Instruction::FRem || Opc == llvm::Instruction::FNeg) {
-        return getArithmeticInstrCost(Opc, I->getType(), CostKind);
-      }
-    }
     /* BasicTTIImplBase<MaliTTIImpl>::getCastInstrCost (0x01f6aef0):
      * Non-pointer bitcasts (e.g. float <-> i32) cost TCC_Basic (1) under
      * TCK_SizeAndLatency rather than TCC_Free (0), matching Mali's
@@ -192,15 +182,13 @@ public:
     if (llvm::isa<llvm::ExtractElementInst>(U)) {
       if (!Operands.empty() &&
           (llvm::isa<llvm::InsertElementInst>(Operands[0]) ||
-           llvm::isa<llvm::PHINode>(Operands[0]) ||
-           llvm::isa<llvm::SelectInst>(Operands[0])))
+           llvm::isa<llvm::PHINode>(Operands[0])))
         return llvm::TargetTransformInfo::TCC_Free;
     }
     if (llvm::isa<llvm::InsertElementInst>(U)) {
       if (Operands.size() >= 2 &&
           (llvm::isa<llvm::ExtractElementInst>(Operands[1]) ||
-           llvm::isa<llvm::PHINode>(Operands[1]) ||
-           llvm::isa<llvm::SelectInst>(Operands[1])))
+           llvm::isa<llvm::PHINode>(Operands[1])))
         return llvm::TargetTransformInfo::TCC_Free;
     }
     return BaseT::getUserCost(U, Operands, CostKind);

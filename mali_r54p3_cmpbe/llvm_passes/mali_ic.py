@@ -1370,13 +1370,13 @@ def _sink_single_bb_uses(
                 if not (
                     rhs.startswith("fneg ")
                     and _sp_chain_to_bid
-                    and tgt_bid not in loop_blks
-                ):
+                    ):
                     return None
             _is_multi_bc_sel = (
                 rhs.startswith("bitcast i32 ")
                 and rhs.endswith(" to float")
                 and reg not in phi_used_regs
+                and tgt_bid not in loop_blks
                 and len(user_locs.get(reg, ())) >= 2
                 and all(" = select " in blocks[ubi][2][uli] for ubi, uli in user_locs.get(reg, ()))
             )
@@ -1385,9 +1385,17 @@ def _sink_single_bb_uses(
             is_load = rhs.startswith("load ") and reg not in phi_used_regs and len(user_locs.get(reg, ())) == 1
             if not (is_pure or is_load or is_pure_call):
                 return None
-            if is_load or (is_pure_call and "@llvm.bifrost.texture." in rhs):
+            if is_load:
                 later = body[li + 1 :]
                 if any(x.strip().startswith("store ") or "call void " in x for x in later):
+                    return None
+            elif is_pure_call and "@llvm.bifrost.texture." in rhs:
+                later = body[li + 1 :]
+                if any(
+                    x.strip().startswith("store ")
+                    or ("call void " in x and "@llvm.bifrost.st.cvt." not in x)
+                    for x in later
+                ):
                     return None
             line_to_move = body.pop(li)
             tgt_body = blocks[tgt_bi][2]
@@ -7090,7 +7098,7 @@ def _run_mali_ic_once(ir_text: str, allow_bc_commute: bool = True, after_pilot: 
                     _uses_h1b[_xsrc] = _u_cnt_1b - 1 + len(_xdst_sel_users)
                     changed = True
                     continue
-                if True:
+                if _ipred in ("ne", "sle", "sge", "ule", "uge"):
                     _inv_users: list[tuple[int, str]] = []
                     _all_free = True
                     _xpat = re.compile(rf"{re.escape(_xsrc)}(?![a-zA-Z0-9_.])")
