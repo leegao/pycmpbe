@@ -4163,6 +4163,17 @@ static bool is_foldable_triangle_phi_select(llvm::SelectInst *SI) {
   return true;
 }
 
+static bool canonicalize_vec_index_i64(llvm::Function &F);
+static bool fold_pow2_mul_and_add_and_nsw(llvm::Function &F, const llvm::DataLayout &DL);
+static bool fold_lshr_of_shl_nuw(llvm::Function &F);
+static bool fold_nested_zext(llvm::Function &F);
+static bool combine_load_to_new_type(llvm::Function &F);
+static bool fold_fneg_fadd_fsub_and_select_bool(llvm::Function &F);
+static bool fold_shuf_and_shift_reassoc(llvm::Function &F, const llvm::DataLayout &DL);
+static bool fold_shuf4_and_broadcast_hoist(llvm::Function &F);
+static bool fold_gep_bitcast_and_narrow_load(llvm::Function &F);
+static bool fold_add_nuw_nsw_and_minmax(llvm::Function &F);
+
 bool run_mali_ic_pre(llvm::Function &F) {
   /* Snapshot BitCastInsts that start multi-use before pre-passes eliminate
    * later selects (e.g. %35 used by both %190 and %339 in forward RPO), along
@@ -6177,6 +6188,20 @@ bool run_mali_ic_pre(llvm::Function &F) {
   }
   changed |= fold_fneg_select_of_fneg(F);
   changed |= optimize_bitcast_from_phi(F);
+  {
+    const llvm::DataLayout &DL = F.getParent()->getDataLayout();
+    changed |= canonicalize_vec_index_i64(F);
+    changed |= fold_pow2_mul_and_add_and_nsw(F, DL);
+    changed |= fold_lshr_of_shl_nuw(F);
+    changed |= fold_nested_zext(F);
+    changed |= combine_load_to_new_type(F);
+    changed |= fold_fneg_fadd_fsub_and_select_bool(F);
+    changed |= fold_shuf_and_shift_reassoc(F, DL);
+    changed |= fold_shuf4_and_broadcast_hoist(F);
+    changed |= fold_gep_bitcast_and_narrow_load(F);
+    changed |= fold_nested_zext(F);
+    changed |= fold_add_nuw_nsw_and_minmax(F);
+  }
   return changed;
 }
 
@@ -9182,6 +9207,1313 @@ static bool shrink_demanded_and_masks(llvm::Function &F,
   return changed;
 }
 
+
+/* InstCombinerImpl::visitMul / visitAdd (Phase 4B Batch 2, ported from mali_ic.py):
+ * - mul iN X, 2^k (k > 0) -> shl [nuw] [nsw] iN X, k using KnownBits leading zeros.
+ * - add i32 (and i32 X, M), C (0 <= M, C <= 0xFFFF, (M & C) != 0) -> add nuw nsw.
+ */
+static bool fold_pow2_mul_and_add_and_nsw(llvm::Function &F,
+                                          const llvm::DataLayout &DL) {
+  bool changed = false;
+  for (auto &BB : F) {
+    for (auto It = BB.begin(); It != BB.end();) {
+      auto *BO = llvm::dyn_cast<llvm::BinaryOperator>(&*It++);
+      if (!BO || !BO->getType()->isIntegerTy())
+        continue;
+      if (BO->getOpcode() == llvm::Instruction::Mul) {
+        llvm::Value *LHS = BO->getOperand(0);
+        llvm::Value *RHS = BO->getOperand(1);
+        auto *CI = llvm::dyn_cast<llvm::ConstantInt>(RHS);
+        if (!CI) {
+          CI = llvm::dyn_cast<llvm::ConstantInt>(LHS);
+          if (CI) std::swap(LHS, RHS);
+        }
+        if (!CI) continue;
+        const llvm::APInt &Val = CI->getValue();
+        if (!Val.isPowerOf2()) continue;
+        unsigned ShAmt = Val.exactLogBase2();
+        if (ShAmt == 0 || ShAmt >= BO->getType()->getIntegerBitWidth())
+          continue;
+        llvm::KnownBits KB = llvm::computeKnownBits(LHS, DL, 0);
+        unsigned LZ = KB.countMinLeadingZeros();
+        bool NUW = (LZ >= ShAmt) || BO->hasNoUnsignedWrap();
+        bool NSW = (LZ > ShAmt) || BO->hasNoSignedWrap();
+        llvm::IRBuilder<> B(BO);
+        llvm::Value *Shl = B.CreateShl(
+            LHS, llvm::ConstantInt::get(BO->getType(), ShAmt), "", NUW, NSW);
+        BO->replaceAllUsesWith(Shl);
+        BO->eraseFromParent();
+        changed = true;
+      } else if (BO->getOpcode() == llvm::Instruction::Add &&
+                 BO->getType()->isIntegerTy(32)) {
+        llvm::Value *LHS = BO->getOperand(0);
+        llvm::Value *RHS = BO->getOperand(1);
+        auto *CI = llvm::dyn_cast<llvm::ConstantInt>(RHS);
+        bool swapped = false;
+        if (!CI) {
+          CI = llvm::dyn_cast<llvm::ConstantInt>(LHS);
+          if (CI) {
+            std::swap(LHS, RHS);
+            swapped = true;
+          }
+        }
+        if (!CI) continue;
+        if (swapped) {
+          BO->setOperand(0, LHS);
+          BO->setOperand(1, RHS);
+          changed = true;
+        }
+        if (BO->hasNoUnsignedWrap() && BO->hasNoSignedWrap()) continue;
+        int64_t Imm = CI->getSExtValue();
+        if (Imm < 0 || Imm > 0xFFFF) continue;
+        auto *AndOp = llvm::dyn_cast<llvm::BinaryOperator>(LHS);
+        if (!AndOp || AndOp->getOpcode() != llvm::Instruction::And) continue;
+        auto *MaskC = llvm::dyn_cast<llvm::ConstantInt>(AndOp->getOperand(1));
+        if (!MaskC) continue;
+        uint64_t Mask = MaskC->getZExtValue();
+        if (Mask <= 0xFFFF && (Mask & static_cast<uint64_t>(Imm)) != 0) {
+          BO->setHasNoUnsignedWrap(true);
+          BO->setHasNoSignedWrap(true);
+          changed = true;
+        }
+      }
+    }
+  }
+  return changed;
+}
+
+/* InstCombinerImpl::visitLShr / SimplifyDemandedBits (Phase 4B Batch 2):
+ * - lshr (shl nuw [nsw] X, C1), C2 (C1 > C2 > 0) -> shl nuw [nsw] X, (C1 - C2)
+ * - lshr (add (shl nuw [nsw] X, S), K), S (0 <= K < (1 << S)) -> X
+ */
+static bool fold_lshr_of_shl_nuw(llvm::Function &F) {
+  bool changed = false;
+  llvm::SmallPtrSet<llvm::Value *, 8> shl_from_lshr;
+  for (auto &BB : F) {
+    for (auto It = BB.begin(); It != BB.end();) {
+      auto *LShr = llvm::dyn_cast<llvm::BinaryOperator>(&*It++);
+      if (!LShr || LShr->getOpcode() != llvm::Instruction::LShr ||
+          !LShr->getType()->isIntegerTy())
+        continue;
+      auto *Sh2C = llvm::dyn_cast<llvm::ConstantInt>(LShr->getOperand(1));
+      if (!Sh2C || Sh2C->isZero()) continue;
+      unsigned BW = LShr->getType()->getIntegerBitWidth();
+      uint64_t C2 = Sh2C->getZExtValue();
+      if (C2 == 0 || C2 >= BW) continue;
+
+      llvm::Value *Src = LShr->getOperand(0);
+      if (auto *Shl = llvm::dyn_cast<llvm::BinaryOperator>(Src);
+          Shl && Shl->getOpcode() == llvm::Instruction::Shl &&
+          Shl->hasNoUnsignedWrap()) {
+        auto *Sh1C = llvm::dyn_cast<llvm::ConstantInt>(Shl->getOperand(1));
+        if (Sh1C) {
+          uint64_t C1 = Sh1C->getZExtValue();
+          if (C1 > C2 && C1 < BW) {
+            llvm::IRBuilder<> B(LShr);
+            llvm::Value *NewShl = B.CreateShl(
+                Shl->getOperand(0),
+                llvm::ConstantInt::get(LShr->getType(), C1 - C2), "",
+                /*HasNUW=*/true, /*HasNSW=*/Shl->hasNoSignedWrap());
+            shl_from_lshr.insert(NewShl);
+            LShr->replaceAllUsesWith(NewShl);
+            LShr->eraseFromParent();
+            if (Shl->use_empty()) Shl->eraseFromParent();
+            changed = true;
+            continue;
+          }
+        }
+      }
+      if (auto *Add = llvm::dyn_cast<llvm::BinaryOperator>(Src);
+          Add && Add->getOpcode() == llvm::Instruction::Add) {
+        auto *KC = llvm::dyn_cast<llvm::ConstantInt>(Add->getOperand(1));
+        auto *Shl = llvm::dyn_cast<llvm::BinaryOperator>(Add->getOperand(0));
+        if (KC && Shl && Shl->getOpcode() == llvm::Instruction::Shl &&
+            Shl->hasNoUnsignedWrap() &&
+            (Add->hasNoUnsignedWrap() || shl_from_lshr.count(Shl))) {
+          auto *Sh1C = llvm::dyn_cast<llvm::ConstantInt>(Shl->getOperand(1));
+          if (Sh1C && Sh1C->getZExtValue() == C2 && C2 < 64) {
+            const llvm::APInt &KVal = KC->getValue();
+            if (!KVal.isNegative() && KVal.ult(llvm::APInt(BW, 1ULL << C2))) {
+              LShr->replaceAllUsesWith(Shl->getOperand(0));
+              LShr->eraseFromParent();
+              if (Add->use_empty()) Add->eraseFromParent();
+              if (Shl->use_empty()) Shl->eraseFromParent();
+              changed = true;
+              continue;
+            }
+          }
+        }
+      }
+    }
+  }
+  return changed;
+}
+
+/* InstCombinerImpl::visitZExt (Phase 4B Batch 2):
+ * zext (zext X to MidTy) to DstTy -> zext X to DstTy
+ */
+static bool fold_nested_zext(llvm::Function &F) {
+  bool changed = false;
+  for (auto &BB : F) {
+    for (auto It = BB.begin(); It != BB.end();) {
+      auto *ZE = llvm::dyn_cast<llvm::ZExtInst>(&*It++);
+      if (!ZE || !ZE->getType()->isIntegerTy()) continue;
+      auto *Inner = llvm::dyn_cast<llvm::ZExtInst>(ZE->getOperand(0));
+      if (!Inner || !Inner->getSrcTy()->isIntegerTy()) continue;
+      llvm::IRBuilder<> B(ZE);
+      llvm::Value *NewZE = B.CreateZExt(Inner->getOperand(0), ZE->getType());
+      ZE->replaceAllUsesWith(NewZE);
+      ZE->eraseFromParent();
+      if (Inner->use_empty()) Inner->eraseFromParent();
+      changed = true;
+    }
+  }
+  return changed;
+}
+
+static bool is_32bit_load_bitcast_ty(llvm::Type *Ty) {
+  if (Ty->isIntegerTy(32) || Ty->isFloatTy())
+    return true;
+  if (auto *VTy = llvm::dyn_cast<llvm::FixedVectorType>(Ty)) {
+    unsigned N = VTy->getNumElements();
+    llvm::Type *ETy = VTy->getElementType();
+    if (N == 4 && ETy->isIntegerTy(8)) return true;
+    if (N == 2 && (ETy->isIntegerTy(16) || ETy->isHalfTy())) return true;
+  }
+  return false;
+}
+
+/* InstCombinerImpl::visitBitCast / combineLoadToNewType (Phase 4B Batch 2):
+ * - Fold bitcast (single-use load T1, (bitcast ptr to T1*)) to T2
+ *   for equal-width 32-bit scalar/packed-vector types.
+ * - Canonicalize ConstantExpr GEP first index `i32 0` -> `i64 0` on addrspace(3) globals.
+ */
+static bool combine_load_to_new_type(llvm::Function &F) {
+  bool changed = false;
+  llvm::Type *I64Ty = llvm::Type::getInt64Ty(F.getContext());
+  for (auto &BB : F) {
+    for (auto It = BB.begin(); It != BB.end();) {
+      llvm::Instruction *Inst = &*It++;
+      if (auto *BC = llvm::dyn_cast<llvm::BitCastInst>(Inst)) {
+        llvm::Type *SrcTy = BC->getSrcTy();
+        llvm::Type *DstTy = BC->getDestTy();
+        if (SrcTy == DstTy || !is_32bit_load_bitcast_ty(SrcTy) ||
+            !is_32bit_load_bitcast_ty(DstTy))
+          continue;
+        auto *LI = llvm::dyn_cast<llvm::LoadInst>(BC->getOperand(0));
+        if (!LI || !LI->hasOneUse() || !LI->isSimple() || LI->getType() != SrcTy)
+          continue;
+        unsigned AS = LI->getPointerAddressSpace();
+        llvm::PointerType *NewPtrTy = llvm::PointerType::get(DstTy, AS);
+        llvm::Value *Ptr = LI->getPointerOperand();
+        if (auto *PBC = llvm::dyn_cast<llvm::BitCastInst>(Ptr)) {
+          if (PBC->getSrcTy()->getPointerAddressSpace() != AS) continue;
+          llvm::IRBuilder<> B(static_cast<llvm::Instruction *>(LI));
+          llvm::Value *NewPtr = B.CreateBitCast(PBC->getOperand(0), NewPtrTy);
+          llvm::IRBuilder<> BL(LI);
+          llvm::LoadInst *NewLI = BL.CreateAlignedLoad(DstTy, NewPtr, LI->getAlign());
+          NewLI->copyMetadata(*LI);
+          BC->replaceAllUsesWith(NewLI);
+          BC->eraseFromParent();
+          LI->eraseFromParent();
+          if (PBC->use_empty()) PBC->eraseFromParent();
+          changed = true;
+          continue;
+        }
+        if (auto *PCE = llvm::dyn_cast<llvm::ConstantExpr>(Ptr);
+            PCE && PCE->getOpcode() == llvm::Instruction::BitCast) {
+          if (PCE->getOperand(0)->getType()->getPointerAddressSpace() != AS) continue;
+          llvm::Constant *NewPtr =
+              llvm::ConstantExpr::getBitCast(PCE->getOperand(0), NewPtrTy);
+          llvm::IRBuilder<> BL(LI);
+          llvm::LoadInst *NewLI = BL.CreateAlignedLoad(DstTy, NewPtr, LI->getAlign());
+          NewLI->copyMetadata(*LI);
+          BC->replaceAllUsesWith(NewLI);
+          BC->eraseFromParent();
+          LI->eraseFromParent();
+          changed = true;
+          continue;
+        }
+      }
+      /* Canonicalize constant GEP first index `i32 0` -> `i64 0` on addrspace(3) globals,
+       * including GEPs nested inside ConstantExpr::BitCast. */
+      auto canon_ce = [&](auto &self, llvm::Constant *C) -> llvm::Constant * {
+        auto *CE = llvm::dyn_cast<llvm::ConstantExpr>(C);
+        if (!CE) return C;
+        if (CE->getOpcode() == llvm::Instruction::BitCast) {
+          llvm::Constant *Inner = self(self, CE->getOperand(0));
+          if (Inner != CE->getOperand(0))
+            return llvm::ConstantExpr::getBitCast(Inner, CE->getType());
+          return C;
+        }
+        if (CE->getOpcode() == llvm::Instruction::GetElementPtr && CE->getNumOperands() >= 3) {
+          auto *BaseGV = llvm::dyn_cast<llvm::GlobalValue>(CE->getOperand(0));
+          if (BaseGV && BaseGV->getAddressSpace() == 3) {
+            auto *Idx0 = llvm::dyn_cast<llvm::ConstantInt>(CE->getOperand(1));
+            auto *Idx1 = llvm::dyn_cast<llvm::ConstantInt>(CE->getOperand(2));
+            if (Idx0 && Idx1 && Idx0->getType()->isIntegerTy(32) && Idx0->isZero() &&
+                Idx1->getType()->isIntegerTy(64)) {
+              auto *GEPOp = llvm::cast<llvm::GEPOperator>(CE);
+              llvm::SmallVector<llvm::Constant *, 4> Idxs;
+              Idxs.push_back(llvm::ConstantInt::get(I64Ty, 0));
+              for (unsigned k = 2; k < CE->getNumOperands(); ++k)
+                Idxs.push_back(llvm::cast<llvm::Constant>(CE->getOperand(k)));
+              return llvm::ConstantExpr::getGetElementPtr(
+                  GEPOp->getSourceElementType(), CE->getOperand(0), Idxs,
+                  GEPOp->isInBounds());
+            }
+          }
+        }
+        return C;
+      };
+      for (unsigned oi = 0, oe = Inst->getNumOperands(); oi < oe; ++oi) {
+        if (auto *C = llvm::dyn_cast<llvm::Constant>(Inst->getOperand(oi))) {
+          llvm::Constant *NewC = canon_ce(canon_ce, C);
+          if (NewC != C) {
+            Inst->setOperand(oi, NewC);
+            changed = true;
+          }
+        }
+      }
+    }
+  }
+  return changed;
+}
+
+/* InstCombinerImpl::visitSelectInst / visitFNeg / visitFAdd / visitFSub /
+ * visitSub / visitExtractElementInst / visitShuffleVectorInst / visitOr
+ * (Phase 4B Batch 2, ported from mali_ic.py Pass 6).
+ */
+static bool fold_fneg_fadd_fsub_and_select_bool(llvm::Function &F) {
+  bool changed = false;
+  bool single_bb = (F.size() == 1);
+  llvm::Type *I64Ty = llvm::Type::getInt64Ty(F.getContext());
+  llvm::StringMap<llvm::CallInst *> seen_pure_calls;
+
+  for (auto &BB : F) {
+    for (auto It = BB.begin(); It != BB.end();) {
+      llvm::Instruction *Inst = &*It++;
+
+      /* Pure zero-arg Bifrost intrinsic CSE in single-BB functions */
+      if (single_bb) {
+        if (auto *CI = llvm::dyn_cast<llvm::CallInst>(Inst);
+            CI && CI->arg_size() == 0 && CI->getCalledFunction()) {
+          llvm::StringRef Name = CI->getCalledFunction()->getName();
+          if (Name == "llvm.bifrost.get.sample.centroid.id" ||
+              Name == "llvm.bifrost.get.cumulative.coverage" ||
+              Name == "llvm.bifrost.get.vertex.index" ||
+              Name == "llvm.bifrost.get.instance.index") {
+            auto [EntryIt, Inserted] = seen_pure_calls.try_emplace(Name, CI);
+            if (!Inserted) {
+              CI->replaceAllUsesWith(EntryIt->second);
+              CI->eraseFromParent();
+              changed = true;
+              continue;
+            }
+          }
+        }
+      }
+
+      /* visitSub: sub C, ctlz/cttz/ctpop -> sub nsw C, ... */
+      if (auto *Sub = llvm::dyn_cast<llvm::BinaryOperator>(Inst);
+          Sub && Sub->getOpcode() == llvm::Instruction::Sub &&
+          !Sub->hasNoSignedWrap() && Sub->getType()->isIntegerTy()) {
+        auto *LC = llvm::dyn_cast<llvm::ConstantInt>(Sub->getOperand(0));
+        auto *CI = llvm::dyn_cast<llvm::CallInst>(Sub->getOperand(1));
+        if (LC && CI) {
+          auto IID = CI->getIntrinsicID();
+          if (IID == llvm::Intrinsic::ctlz || IID == llvm::Intrinsic::cttz ||
+              IID == llvm::Intrinsic::ctpop) {
+            unsigned W = Sub->getType()->getIntegerBitWidth();
+            if (W <= 64) {
+              int64_t C = LC->getSExtValue();
+              int64_t Lo = -(int64_t(1) << (W - 1));
+              int64_t Hi = (int64_t(1) << (W - 1)) - 1;
+              if (C <= Hi && (C - static_cast<int64_t>(W)) >= Lo) {
+                Sub->setHasNoSignedWrap(true);
+                changed = true;
+                continue;
+              }
+            }
+          }
+        }
+      }
+
+      /* visitSelectInst: select i1 C, iN 1, iN 0 -> zext;
+       * select i1 (single-use fcmp), iN 0, iN 1 -> invert fcmp + zext */
+      if (auto *SI = llvm::dyn_cast<llvm::SelectInst>(Inst);
+          SI && SI->getType()->isIntegerTy() &&
+          SI->getCondition()->getType()->isIntegerTy(1)) {
+        auto *CT = llvm::dyn_cast<llvm::ConstantInt>(SI->getTrueValue());
+        auto *CF = llvm::dyn_cast<llvm::ConstantInt>(SI->getFalseValue());
+        if (CT && CF && CT->isOne() && CF->isZero()) {
+          llvm::IRBuilder<> B(SI);
+          llvm::Value *ZE = B.CreateZExt(SI->getCondition(), SI->getType());
+          SI->replaceAllUsesWith(ZE);
+          SI->eraseFromParent();
+          changed = true;
+          continue;
+        }
+        if (CT && CF && CT->isZero() && CF->isOne()) {
+          if (auto *FC = llvm::dyn_cast<llvm::FCmpInst>(SI->getCondition());
+              FC && FC->hasOneUse()) {
+            auto InvP = llvm::FCmpInst::getInversePredicate(FC->getPredicate());
+            if (InvP != llvm::CmpInst::BAD_FCMP_PREDICATE) {
+              FC->setPredicate(InvP);
+              llvm::IRBuilder<> B(SI);
+              llvm::Value *ZE = B.CreateZExt(FC, SI->getType());
+              SI->replaceAllUsesWith(ZE);
+              SI->eraseFromParent();
+              changed = true;
+              continue;
+            }
+          }
+        }
+      }
+
+      /* visitFNeg: fneg(fneg X), fneg nsz (fsub nsz A, B), fneg(fadd X, C) */
+      if (auto *FN = llvm::dyn_cast<llvm::UnaryOperator>(Inst);
+          FN && FN->getOpcode() == llvm::Instruction::FNeg) {
+        llvm::Value *Op = FN->getOperand(0);
+        if (auto *InnerFN = llvm::dyn_cast<llvm::UnaryOperator>(Op);
+            InnerFN && InnerFN->getOpcode() == llvm::Instruction::FNeg) {
+          FN->replaceAllUsesWith(InnerFN->getOperand(0));
+          FN->eraseFromParent();
+          if (InnerFN->use_empty()) InnerFN->eraseFromParent();
+          changed = true;
+          continue;
+        }
+        if (auto *FS = llvm::dyn_cast<llvm::BinaryOperator>(Op);
+            FS && FS->getOpcode() == llvm::Instruction::FSub &&
+            FS->hasOneUse() && FS->hasNoSignedZeros() && FN->hasNoSignedZeros()) {
+          llvm::IRBuilder<> B(FN);
+          B.setFastMathFlags(FN->getFastMathFlags());
+          llvm::Value *NewFS = B.CreateFSub(FS->getOperand(1), FS->getOperand(0));
+          FN->replaceAllUsesWith(NewFS);
+          FN->eraseFromParent();
+          FS->eraseFromParent();
+          changed = true;
+          continue;
+        }
+        if (auto *FA = llvm::dyn_cast<llvm::BinaryOperator>(Op);
+            FA && FA->getOpcode() == llvm::Instruction::FAdd &&
+            FA->hasOneUse() && (FA->hasNoSignedZeros() || FN->hasNoSignedZeros())) {
+          if (auto *CFP = llvm::dyn_cast<llvm::ConstantFP>(FA->getOperand(1))) {
+            llvm::Constant *NegC = llvm::ConstantExpr::getFNeg(CFP);
+            llvm::IRBuilder<> B(FN);
+            B.setFastMathFlags(FN->getFastMathFlags());
+            llvm::Value *NewFS = B.CreateFSub(NegC, FA->getOperand(0));
+            FN->replaceAllUsesWith(NewFS);
+            FN->eraseFromParent();
+            FA->eraseFromParent();
+            changed = true;
+            continue;
+          }
+        }
+      }
+
+      /* visitFAdd: fadd (fneg A), (fneg B) / fadd (fneg A), B / fadd A, (fneg B) */
+      if (auto *FA = llvm::dyn_cast<llvm::BinaryOperator>(Inst);
+          FA && FA->getOpcode() == llvm::Instruction::FAdd) {
+        auto *FNA = llvm::dyn_cast<llvm::UnaryOperator>(FA->getOperand(0));
+        auto *FNB = llvm::dyn_cast<llvm::UnaryOperator>(FA->getOperand(1));
+        bool isFNA = FNA && FNA->getOpcode() == llvm::Instruction::FNeg;
+        bool isFNB = FNB && FNB->getOpcode() == llvm::Instruction::FNeg;
+        if (isFNA && isFNB && (FNA->hasOneUse() || FNB->hasOneUse())) {
+          llvm::IRBuilder<> B(FA);
+          B.setFastMathFlags(FA->getFastMathFlags());
+          llvm::Value *Sum = B.CreateFAdd(FNB->getOperand(0), FNA->getOperand(0));
+          llvm::Value *Neg = B.CreateFNeg(Sum);
+          FA->replaceAllUsesWith(Neg);
+          FA->eraseFromParent();
+          if (FNA->use_empty()) FNA->eraseFromParent();
+          if (FNB->use_empty()) FNB->eraseFromParent();
+          changed = true;
+          continue;
+        }
+        if (isFNA) {
+          llvm::IRBuilder<> B(FA);
+          B.setFastMathFlags(FA->getFastMathFlags());
+          llvm::Value *Sub = B.CreateFSub(FA->getOperand(1), FNA->getOperand(0));
+          FA->replaceAllUsesWith(Sub);
+          FA->eraseFromParent();
+          if (FNA->use_empty()) FNA->eraseFromParent();
+          changed = true;
+          continue;
+        }
+        if (isFNB) {
+          llvm::IRBuilder<> B(FA);
+          B.setFastMathFlags(FA->getFastMathFlags());
+          llvm::Value *Sub = B.CreateFSub(FA->getOperand(0), FNB->getOperand(0));
+          FA->replaceAllUsesWith(Sub);
+          FA->eraseFromParent();
+          if (FNB->use_empty()) FNB->eraseFromParent();
+          changed = true;
+          continue;
+        }
+      }
+
+      /* visitFSub: fsub A, (fneg B) / fsub (single-use fneg A), B /
+       * fsub nsz A, (single-use fsub nsz X, Y) */
+      if (auto *FS = llvm::dyn_cast<llvm::BinaryOperator>(Inst);
+          FS && FS->getOpcode() == llvm::Instruction::FSub) {
+        auto *FNA = llvm::dyn_cast<llvm::UnaryOperator>(FS->getOperand(0));
+        auto *FNB = llvm::dyn_cast<llvm::UnaryOperator>(FS->getOperand(1));
+        bool isFNA = FNA && FNA->getOpcode() == llvm::Instruction::FNeg;
+        bool isFNB = FNB && FNB->getOpcode() == llvm::Instruction::FNeg;
+        if (isFNB) {
+          llvm::IRBuilder<> B(FS);
+          B.setFastMathFlags(FS->getFastMathFlags());
+          llvm::Value *Add = B.CreateFAdd(FS->getOperand(0), FNB->getOperand(0));
+          FS->replaceAllUsesWith(Add);
+          FS->eraseFromParent();
+          if (FNB->use_empty()) FNB->eraseFromParent();
+          changed = true;
+          continue;
+        }
+        if (isFNA && FNA->hasOneUse()) {
+          llvm::IRBuilder<> B(FS);
+          B.setFastMathFlags(FS->getFastMathFlags());
+          llvm::Value *Add = B.CreateFAdd(FNA->getOperand(0), FS->getOperand(1));
+          llvm::Value *Neg = B.CreateFNeg(Add);
+          FS->replaceAllUsesWith(Neg);
+          FS->eraseFromParent();
+          if (FNA->use_empty()) FNA->eraseFromParent();
+          changed = true;
+          continue;
+        }
+        if (auto *InnerFS = llvm::dyn_cast<llvm::BinaryOperator>(FS->getOperand(1));
+            InnerFS && InnerFS->getOpcode() == llvm::Instruction::FSub &&
+            InnerFS->hasOneUse() && FS->hasNoSignedZeros() &&
+            InnerFS->hasNoSignedZeros()) {
+          llvm::Value *X = InnerFS->getOperand(0);
+          llvm::Value *Y = InnerFS->getOperand(1);
+          InnerFS->setOperand(0, Y);
+          InnerFS->setOperand(1, X);
+          llvm::IRBuilder<> B(FS);
+          B.setFastMathFlags(FS->getFastMathFlags());
+          llvm::Value *Add = B.CreateFAdd(FS->getOperand(0), InnerFS);
+          FS->replaceAllUsesWith(Add);
+          FS->eraseFromParent();
+          changed = true;
+          continue;
+        }
+      }
+
+      /* visitExtractElementInst: extract-of-insert forwarding */
+      if (auto *EE = llvm::dyn_cast<llvm::ExtractElementInst>(Inst)) {
+        auto *IdxC = llvm::dyn_cast<llvm::ConstantInt>(EE->getIndexOperand());
+        if (IdxC) {
+          uint64_t Lane = IdxC->getZExtValue();
+          llvm::Value *Cur = EE->getVectorOperand();
+          llvm::Value *Forwarded = nullptr;
+          while (auto *IE = llvm::dyn_cast<llvm::InsertElementInst>(Cur)) {
+            auto *InsIdx = llvm::dyn_cast<llvm::ConstantInt>(IE->getOperand(2));
+            if (!InsIdx) break;
+            if (InsIdx->getZExtValue() == Lane) {
+              Forwarded = IE->getOperand(1);
+              break;
+            }
+            Cur = IE->getOperand(0);
+          }
+          if (Forwarded) {
+            EE->replaceAllUsesWith(Forwarded);
+            EE->eraseFromParent();
+            changed = true;
+            continue;
+          }
+          if (Cur != EE->getVectorOperand() && !llvm::isa<llvm::UndefValue>(Cur)) {
+            EE->setOperand(0, Cur);
+            changed = true;
+            continue;
+          }
+        }
+      }
+
+      /* visitShuffleVectorInst: unary 2-lane shufflevector <N x T> %v, undef, <k0, k1>
+       * -> extractelement + insertelement pair (canonical i64 indices) */
+      if (auto *SV = llvm::dyn_cast<llvm::ShuffleVectorInst>(Inst)) {
+        auto *RetVTy = llvm::dyn_cast<llvm::FixedVectorType>(SV->getType());
+        if (RetVTy && RetVTy->getNumElements() == 2 &&
+            llvm::isa<llvm::UndefValue>(SV->getOperand(1)) &&
+            !llvm::isa<llvm::Constant>(SV->getOperand(0))) {
+          auto Mask = SV->getShuffleMask();
+          if (Mask.size() == 2 && Mask[0] >= 0 && Mask[1] >= 0) {
+            auto *InVTy = llvm::cast<llvm::FixedVectorType>(SV->getOperand(0)->getType());
+            int InN = static_cast<int>(InVTy->getNumElements());
+            if (Mask[0] < InN && Mask[1] < InN) {
+              llvm::IRBuilder<> B(SV);
+              llvm::Value *E0 = B.CreateExtractElement(
+                  SV->getOperand(0), llvm::ConstantInt::get(I64Ty, Mask[0]));
+              llvm::Value *I0 = B.CreateInsertElement(
+                  llvm::UndefValue::get(RetVTy), E0, llvm::ConstantInt::get(I64Ty, 0));
+              llvm::Value *E1 = B.CreateExtractElement(
+                  SV->getOperand(0), llvm::ConstantInt::get(I64Ty, Mask[1]));
+              llvm::Value *I1 = B.CreateInsertElement(
+                  I0, E1, llvm::ConstantInt::get(I64Ty, 1));
+              SV->replaceAllUsesWith(I1);
+              SV->eraseFromParent();
+              changed = true;
+              continue;
+            }
+          }
+        }
+      }
+
+      /* Funnel-shift left (rotate): or i32 (shl X, k), (lshr X, 32-k) -> @llvm.fshl.i32 */
+      if (auto *Or = llvm::dyn_cast<llvm::BinaryOperator>(Inst);
+          Or && Or->getOpcode() == llvm::Instruction::Or &&
+          Or->getType()->isIntegerTy(32)) {
+        auto *Op0 = llvm::dyn_cast<llvm::BinaryOperator>(Or->getOperand(0));
+        auto *Op1 = llvm::dyn_cast<llvm::BinaryOperator>(Or->getOperand(1));
+        if (Op0 && Op1) {
+          llvm::BinaryOperator *Shl = nullptr, *LShr = nullptr;
+          if (Op0->getOpcode() == llvm::Instruction::Shl &&
+              Op1->getOpcode() == llvm::Instruction::LShr) {
+            Shl = Op0; LShr = Op1;
+          } else if (Op1->getOpcode() == llvm::Instruction::Shl &&
+                     Op0->getOpcode() == llvm::Instruction::LShr) {
+            Shl = Op1; LShr = Op0;
+          }
+          if (Shl && LShr && Shl->getOperand(0) == LShr->getOperand(0)) {
+            auto *K1 = llvm::dyn_cast<llvm::ConstantInt>(Shl->getOperand(1));
+            auto *K2 = llvm::dyn_cast<llvm::ConstantInt>(LShr->getOperand(1));
+            if (K1 && K2 && K1->getZExtValue() > 0 && K2->getZExtValue() > 0 &&
+                K1->getZExtValue() + K2->getZExtValue() == 32) {
+              llvm::Value *X = Shl->getOperand(0);
+              llvm::Function *FshlFn = llvm::Intrinsic::getDeclaration(
+                  F.getParent(), llvm::Intrinsic::fshl, {Or->getType()});
+              llvm::IRBuilder<> B(Or);
+              llvm::Value *Call = B.CreateCall(FshlFn, {X, X, K1});
+              Or->replaceAllUsesWith(Call);
+              Or->eraseFromParent();
+              if (Shl->use_empty()) Shl->eraseFromParent();
+              if (LShr->use_empty()) LShr->eraseFromParent();
+              changed = true;
+              continue;
+            }
+          }
+        }
+      }
+    }
+  }
+  return changed;
+}
+
+/* InstCombinerImpl Pass 7(a), (b), (b1), (b2), (b3) (Phase 4B Batch 2):
+ * - (a) <1 x T> insertelement + <2 x i32> shufflevector pair -> 2x insertelement <2 x T>,
+ *       and shufflevector <2 x T> <C0, undef>, %v, <0, 3> -> extract + insert.
+ * - (b) and (xor X, -1), C -> xor (and X, C), C (scalar or splat vector).
+ * - (b1) add C, X -> add X, C; single-use shl (add i32 X, C1), k -> add (shl X, k), C1<<k.
+ * - (b2) single-use shl (and i32 X, C1), k -> and (shl [nuw] [nsw] X, k), C1<<k.
+ * - (b3) single-use add (add i32 X, C1), C2 -> add [nuw] [nsw] X, C1+C2.
+ */
+static bool fold_shuf_and_shift_reassoc(llvm::Function &F,
+                                        const llvm::DataLayout &DL) {
+  bool changed = false;
+  llvm::Type *I64Ty = llvm::Type::getInt64Ty(F.getContext());
+
+  for (auto &BB : F) {
+    for (auto It = BB.begin(); It != BB.end();) {
+      llvm::Instruction *Inst = &*It++;
+
+      /* (a) <1 x T> insert + shufflevector pair -> 2x insertelement <2 x T>;
+       *     and shufflevector <2 x T> <C0, undef>, %v, <0, 3> -> extract + insert */
+      if (auto *SV = llvm::dyn_cast<llvm::ShuffleVectorInst>(Inst)) {
+        auto *VTy = llvm::dyn_cast<llvm::FixedVectorType>(SV->getType());
+        auto Mask = SV->getShuffleMask();
+        if (VTy && VTy->getNumElements() == 2 && Mask.size() == 2 &&
+            Mask[0] == 0 && Mask[1] == 3) {
+          /* Subcase 1: both operands are shufflevector <1 x T> (insertelement undef, x, 0) */
+          auto extract_s12 = [](llvm::Value *V, int want_lane) -> llvm::Value * {
+            auto *S = llvm::dyn_cast<llvm::ShuffleVectorInst>(V);
+            if (!S || !llvm::isa<llvm::UndefValue>(S->getOperand(1))) return nullptr;
+            auto *InTy = llvm::dyn_cast<llvm::FixedVectorType>(S->getOperand(0)->getType());
+            if (!InTy || InTy->getNumElements() != 1) return nullptr;
+            auto M = S->getShuffleMask();
+            if (M.size() != 2) return nullptr;
+            if (want_lane == 0 && !(M[0] == 0 && M[1] < 0)) return nullptr;
+            if (want_lane == 1 && !(M[0] < 0 && M[1] == 0)) return nullptr;
+            auto *IE = llvm::dyn_cast<llvm::InsertElementInst>(S->getOperand(0));
+            if (!IE || !llvm::isa<llvm::UndefValue>(IE->getOperand(0))) return nullptr;
+            auto *IC = llvm::dyn_cast<llvm::ConstantInt>(IE->getOperand(2));
+            if (!IC || !IC->isZero()) return nullptr;
+            return IE->getOperand(1);
+          };
+          llvm::Value *V0 = extract_s12(SV->getOperand(0), 0);
+          llvm::Value *V1 = extract_s12(SV->getOperand(1), 1);
+          if (V0 && V1) {
+            llvm::IRBuilder<> B(SV);
+            llvm::Value *I0 = B.CreateInsertElement(
+                llvm::UndefValue::get(VTy), V0, llvm::ConstantInt::get(I64Ty, 0));
+            llvm::Value *I1 = B.CreateInsertElement(
+                I0, V1, llvm::ConstantInt::get(I64Ty, 1));
+            SV->replaceAllUsesWith(I1);
+            SV->eraseFromParent();
+            changed = true;
+            continue;
+          }
+          /* Subcase 2: shufflevector <2 x T> <C0, ?>, %v, <0, 3> */
+          if (auto *CV = llvm::dyn_cast<llvm::Constant>(SV->getOperand(0));
+              CV && !llvm::isa<llvm::UndefValue>(CV) &&
+              !llvm::isa<llvm::Constant>(SV->getOperand(1))) {
+            llvm::Constant *C0 = CV->getAggregateElement(0U);
+            if (C0) {
+              llvm::Constant *BaseVec = llvm::ConstantVector::get(
+                  {C0, llvm::UndefValue::get(VTy->getElementType())});
+              llvm::IRBuilder<> B(SV);
+              llvm::Value *E1 = B.CreateExtractElement(
+                  SV->getOperand(1), llvm::ConstantInt::get(I64Ty, 1));
+              llvm::Value *I1 = B.CreateInsertElement(
+                  BaseVec, E1, llvm::ConstantInt::get(I64Ty, 1));
+              SV->replaceAllUsesWith(I1);
+              SV->eraseFromParent();
+              changed = true;
+              continue;
+            }
+          }
+        }
+      }
+
+      /* (b) and (xor X, -1), Y -> xor (and X, Y), Y (scalar or <4 x i8> splat) */
+      if (auto *And = llvm::dyn_cast<llvm::BinaryOperator>(Inst);
+          And && And->getOpcode() == llvm::Instruction::And &&
+          !And->getType()->isIntegerTy(1)) {
+        llvm::Value *Y = And->getOperand(1);
+        auto *Xor = llvm::dyn_cast<llvm::BinaryOperator>(And->getOperand(0));
+        if (Xor && Xor->getOpcode() == llvm::Instruction::Xor) {
+          auto *AllOnes = llvm::dyn_cast<llvm::Constant>(Xor->getOperand(1));
+          if (AllOnes && AllOnes->isAllOnesValue()) {
+            llvm::IRBuilder<> B(And);
+            llvm::Value *NewAnd = B.CreateAnd(Xor->getOperand(0), Y);
+            llvm::Value *NewXor = B.CreateXor(NewAnd, Y);
+            And->replaceAllUsesWith(NewXor);
+            And->eraseFromParent();
+            if (Xor->use_empty()) Xor->eraseFromParent();
+            changed = true;
+            continue;
+          }
+        }
+      }
+
+      /* (b1) / (b2) shl (single-use add/and i32 X, C1), k */
+      if (auto *Shl = llvm::dyn_cast<llvm::BinaryOperator>(Inst);
+          Shl && Shl->getOpcode() == llvm::Instruction::Shl &&
+          Shl->getType()->isIntegerTy(32)) {
+        auto *KC = llvm::dyn_cast<llvm::ConstantInt>(Shl->getOperand(1));
+        auto *Inner = llvm::dyn_cast<llvm::BinaryOperator>(Shl->getOperand(0));
+        if (KC && Inner && Inner->hasOneUse()) {
+          uint64_t K = KC->getZExtValue();
+          if (K > 0 && K < 32) {
+            if (Inner->getOpcode() == llvm::Instruction::Add) {
+              if (auto *C1 = llvm::dyn_cast<llvm::ConstantInt>(Inner->getOperand(1))) {
+                llvm::IRBuilder<> B(Shl);
+                llvm::Value *NewShl = B.CreateShl(Inner->getOperand(0), KC);
+                uint32_t ShiftedC = static_cast<uint32_t>(C1->getZExtValue() << K);
+                llvm::Value *NewAdd = B.CreateAdd(
+                    NewShl, llvm::ConstantInt::get(Shl->getType(), ShiftedC));
+                Shl->replaceAllUsesWith(NewAdd);
+                Shl->eraseFromParent();
+                Inner->eraseFromParent();
+                changed = true;
+                continue;
+              }
+            } else if (Inner->getOpcode() == llvm::Instruction::And) {
+              if (auto *C1 = llvm::dyn_cast<llvm::ConstantInt>(Inner->getOperand(1))) {
+                llvm::Value *BaseX = Inner->getOperand(0);
+                llvm::KnownBits KB = llvm::computeKnownBits(BaseX, DL, 0);
+                unsigned LZ = KB.countMinLeadingZeros();
+                bool NUW = LZ >= K;
+                bool NSW = LZ > K;
+                llvm::IRBuilder<> B(Shl);
+                llvm::Value *NewShl = B.CreateShl(BaseX, KC, "", NUW, NSW);
+                uint32_t ShiftedM = static_cast<uint32_t>(C1->getZExtValue() << K);
+                llvm::Value *NewAnd = B.CreateAnd(
+                    NewShl, llvm::ConstantInt::get(Shl->getType(), ShiftedM));
+                Shl->replaceAllUsesWith(NewAnd);
+                Shl->eraseFromParent();
+                Inner->eraseFromParent();
+                changed = true;
+                continue;
+              }
+            }
+          }
+        }
+      }
+
+      /* (b3) single-use add (add i32 X, C1), C2 -> add [nuw] [nsw] i32 X, C1+C2 */
+      if (auto *Add = llvm::dyn_cast<llvm::BinaryOperator>(Inst);
+          Add && Add->getOpcode() == llvm::Instruction::Add &&
+          Add->getType()->isIntegerTy(32)) {
+        auto *C2 = llvm::dyn_cast<llvm::ConstantInt>(Add->getOperand(1));
+        auto *Inner = llvm::dyn_cast<llvm::BinaryOperator>(Add->getOperand(0));
+        if (C2 && Inner && Inner->getOpcode() == llvm::Instruction::Add &&
+            Inner->hasOneUse()) {
+          auto *C1 = llvm::dyn_cast<llvm::ConstantInt>(Inner->getOperand(1));
+          if (C1) {
+            llvm::Value *OrigX = Inner->getOperand(0);
+            uint32_t Tot = static_cast<uint32_t>(C1->getZExtValue() + C2->getZExtValue());
+            llvm::KnownBits KB = llvm::computeKnownBits(OrigX, DL, 0);
+            unsigned XLZ = KB.countMinLeadingZeros();
+            uint64_t MaxX = (XLZ > 0 && XLZ <= 32)
+                ? ((XLZ == 32) ? 0ULL : ((1ULL << (32 - XLZ)) - 1ULL))
+                : 0xFFFFFFFFULL;
+            bool NUW = (MaxX + static_cast<uint64_t>(Tot)) <= 0xFFFFFFFFULL;
+            bool NSW = (XLZ > 0 && (MaxX + static_cast<uint64_t>(Tot)) <= 0x7FFFFFFFULL);
+            llvm::IRBuilder<> B(Add);
+            llvm::Value *NewAdd = B.CreateAdd(
+                OrigX, llvm::ConstantInt::get(Add->getType(), Tot), "", NUW, NSW);
+            Add->replaceAllUsesWith(NewAdd);
+            Add->eraseFromParent();
+            Inner->eraseFromParent();
+            changed = true;
+            continue;
+          }
+        }
+      }
+    }
+  }
+  return changed;
+}
+
+
+/* MaliInstCombiner::visitShuffleVectorInst & broadcast hoist (Phase 4B Batch 3):
+ * - (b4) Scalarize 4-lane combine of two unary <4 x T> shuffles (extract placed after
+ *        source def, deduplicated) and direct 2-source <4 x T> shufflevector.
+ * - (c)  Hoist constant addition out of @llvm.bifrost.subgroup.broadcast.any.i32.
+ */
+static bool fold_shuf4_and_broadcast_hoist(llvm::Function &F) {
+  bool changed = false;
+  llvm::Type *I64Ty = llvm::Type::getInt64Ty(F.getContext());
+
+  auto is_unary_shuf4 = [](llvm::Value *V) -> llvm::ShuffleVectorInst * {
+    auto *SV = llvm::dyn_cast<llvm::ShuffleVectorInst>(V);
+    if (!SV || !llvm::isa<llvm::UndefValue>(SV->getOperand(1)) ||
+        llvm::isa<llvm::Constant>(SV->getOperand(0)))
+      return nullptr;
+    auto *VTy = llvm::dyn_cast<llvm::FixedVectorType>(SV->getType());
+    auto *InTy = llvm::dyn_cast<llvm::FixedVectorType>(SV->getOperand(0)->getType());
+    if (!VTy || !InTy || VTy->getNumElements() != 4 || InTy->getNumElements() != 4)
+      return nullptr;
+    return SV;
+  };
+
+  llvm::DenseMap<std::pair<llvm::Value *, int>, llvm::Value *> ext_cache;
+  for (auto &BB : F) {
+    for (auto It = BB.begin(); It != BB.end();) {
+      llvm::Instruction *Inst = &*It++;
+
+      if (auto *SV = llvm::dyn_cast<llvm::ShuffleVectorInst>(Inst)) {
+        auto *VTy = llvm::dyn_cast<llvm::FixedVectorType>(SV->getType());
+        if (!VTy || VTy->getNumElements() != 4 ||
+            llvm::isa<llvm::Constant>(SV->getOperand(0)) ||
+            llvm::isa<llvm::Constant>(SV->getOperand(1)))
+          continue;
+        auto *Op0Ty = llvm::dyn_cast<llvm::FixedVectorType>(SV->getOperand(0)->getType());
+        auto *Op1Ty = llvm::dyn_cast<llvm::FixedVectorType>(SV->getOperand(1)->getType());
+        if (!Op0Ty || !Op1Ty || Op0Ty->getNumElements() != 4 || Op1Ty->getNumElements() != 4)
+          continue;
+        auto Mask = SV->getShuffleMask();
+        if (Mask.size() != 4) continue;
+        bool all_valid = true;
+        for (int mv : Mask) {
+          if (mv < 0 || mv >= 8) { all_valid = false; break; }
+        }
+        if (!all_valid) continue;
+
+        auto *U0 = is_unary_shuf4(SV->getOperand(0));
+        auto *U1 = is_unary_shuf4(SV->getOperand(1));
+        if (U0 && U1) {
+          auto M0 = U0->getShuffleMask();
+          auto M1 = U1->getShuffleMask();
+          if (M0.size() != 4 || M1.size() != 4) continue;
+          llvm::SmallVector<std::pair<llvm::Value *, int>, 4> Resolved;
+          bool ok = true;
+          for (int mv : Mask) {
+            if (mv < 4 && M0[mv] >= 0 && M0[mv] < 4) {
+              Resolved.push_back({U0->getOperand(0), M0[mv]});
+            } else if (mv >= 4 && M1[mv - 4] >= 0 && M1[mv - 4] < 4) {
+              Resolved.push_back({U1->getOperand(0), M1[mv - 4]});
+            } else {
+              ok = false;
+              break;
+            }
+          }
+          if (!ok) continue;
+          llvm::SmallVector<llvm::Value *, 4> LaneVals;
+          for (auto [SrcV, SrcLane] : Resolved) {
+            auto Key = std::make_pair(SrcV, SrcLane);
+            auto Found = ext_cache.find(Key);
+            if (Found != ext_cache.end()) {
+              LaneVals.push_back(Found->second);
+            } else {
+              llvm::Instruction *InsPt = SV;
+              if (auto *SrcI = llvm::dyn_cast<llvm::Instruction>(SrcV)) {
+                if (SrcI->getNextNode())
+                  InsPt = SrcI->getNextNode();
+              }
+              llvm::IRBuilder<> BE(InsPt);
+              llvm::Value *EV = BE.CreateExtractElement(
+                  SrcV, llvm::ConstantInt::get(I64Ty, SrcLane));
+              ext_cache[Key] = EV;
+              LaneVals.push_back(EV);
+            }
+          }
+          llvm::IRBuilder<> BI(SV);
+          llvm::Value *Cur = llvm::UndefValue::get(VTy);
+          for (unsigned li = 0; li < 4; ++li) {
+            Cur = BI.CreateInsertElement(Cur, LaneVals[li], llvm::ConstantInt::get(I64Ty, li));
+          }
+          SV->replaceAllUsesWith(Cur);
+          SV->eraseFromParent();
+          if (U0->use_empty()) U0->eraseFromParent();
+          if (U1->use_empty()) U1->eraseFromParent();
+          changed = true;
+          continue;
+        } else if (!U0 && !U1) {
+          llvm::IRBuilder<> B(SV);
+          llvm::Value *Cur = llvm::UndefValue::get(VTy);
+          for (unsigned li = 0; li < 4; ++li) {
+            int mv = Mask[li];
+            llvm::Value *SrcV = (mv < 4) ? SV->getOperand(0) : SV->getOperand(1);
+            int SrcLane = (mv < 4) ? mv : (mv - 4);
+            llvm::Value *EV = B.CreateExtractElement(
+                SrcV, llvm::ConstantInt::get(I64Ty, SrcLane));
+            Cur = B.CreateInsertElement(Cur, EV, llvm::ConstantInt::get(I64Ty, li));
+          }
+          SV->replaceAllUsesWith(Cur);
+          SV->eraseFromParent();
+          changed = true;
+          continue;
+        }
+      }
+
+      /* (c) Hoist constant addition out of @llvm.bifrost.subgroup.broadcast.any.i32 */
+      if (auto *CI = llvm::dyn_cast<llvm::CallInst>(Inst);
+          CI && CI->arg_size() == 1 && CI->getCalledFunction() &&
+          CI->getCalledFunction()->getName() == "llvm.bifrost.subgroup.broadcast.any.i32") {
+        auto *Add = llvm::dyn_cast<llvm::BinaryOperator>(CI->getArgOperand(0));
+        if (Add && Add->getOpcode() == llvm::Instruction::Add &&
+            Add->getType()->isIntegerTy(32)) {
+          llvm::Value *BaseX = nullptr;
+          llvm::ConstantInt *CVal = nullptr;
+          if (auto *C1 = llvm::dyn_cast<llvm::ConstantInt>(Add->getOperand(1))) {
+            BaseX = Add->getOperand(0);
+            CVal = C1;
+          } else if (auto *C0 = llvm::dyn_cast<llvm::ConstantInt>(Add->getOperand(0))) {
+            BaseX = Add->getOperand(1);
+            CVal = C0;
+          }
+          if (BaseX && CVal && !CVal->isNegative()) {
+            llvm::IRBuilder<> B(CI);
+            llvm::Value *NewCall = B.CreateCall(CI->getCalledFunction(), {BaseX});
+            llvm::Value *NewAdd = B.CreateAdd(NewCall, CVal);
+            CI->replaceAllUsesWith(NewAdd);
+            CI->eraseFromParent();
+            if (Add->use_empty()) Add->eraseFromParent();
+            changed = true;
+            continue;
+          }
+        }
+      }
+    }
+  }
+  return changed;
+}
+
+/* InstCombinerImpl / MaliInstCombiner Pass 7(d), (e), (f) (Phase 4B Batch 3):
+ * - (d) Fold bitcast/GEP through `bitcast [N x i8]* %a to i8*`, fold GEP-of-const-array-GEP,
+ *       and widen single-index i32 GEP indices to i64.
+ * - (e) Narrow load i32 -> load i16 + zext when used only by `and i32 %ld, C` (0 < C <= 0xffff).
+ * - (f) Canonicalize `fcmp (olt|ogt|ole|oge) %bitcast, %load` and `fadd %uitofp, %fmul`.
+ */
+static bool fold_gep_bitcast_and_narrow_load(llvm::Function &F) {
+  bool changed = false;
+  llvm::Type *I64Ty = llvm::Type::getInt64Ty(F.getContext());
+  llvm::Type *I16Ty = llvm::Type::getInt16Ty(F.getContext());
+  llvm::Type *I32Ty = llvm::Type::getInt32Ty(F.getContext());
+
+  for (auto &BB : F) {
+    for (auto It = BB.begin(); It != BB.end();) {
+      llvm::Instruction *Inst = &*It++;
+
+      /* (d1) bitcast i8* (bitcast [N x i8]* %a to i8*) to T* */
+      if (auto *BC = llvm::dyn_cast<llvm::BitCastInst>(Inst)) {
+        if (auto *SrcBC = llvm::dyn_cast<llvm::BitCastInst>(BC->getOperand(0))) {
+          auto *SrcPTy = llvm::dyn_cast<llvm::PointerType>(SrcBC->getSrcTy());
+          auto *MidPTy = llvm::dyn_cast<llvm::PointerType>(SrcBC->getDestTy());
+          auto *DstPTy = llvm::dyn_cast<llvm::PointerType>(BC->getDestTy());
+          if (SrcPTy && MidPTy && DstPTy &&
+              SrcPTy->getAddressSpace() == 0 && MidPTy->getAddressSpace() == 0 &&
+              DstPTy->getAddressSpace() == 0 &&
+              MidPTy->getNonOpaquePointerElementType()->isIntegerTy(8)) {
+            if (auto *ATy = llvm::dyn_cast<llvm::ArrayType>(SrcPTy->getNonOpaquePointerElementType());
+                ATy && ATy->getElementType()->isIntegerTy(8)) {
+              if (SrcPTy == DstPTy) {
+                BC->replaceAllUsesWith(SrcBC->getOperand(0));
+                BC->eraseFromParent();
+              } else {
+                BC->setOperand(0, SrcBC->getOperand(0));
+              }
+              if (SrcBC->use_empty()) SrcBC->eraseFromParent();
+              changed = true;
+              continue;
+            }
+          }
+        }
+      }
+
+      /* (d2)/(d3)/(d4) GetElementPtrInst canonicalizations */
+      if (auto *GEP = llvm::dyn_cast<llvm::GetElementPtrInst>(Inst)) {
+        /* (d2) gep [inbounds] i8, (bitcast [N x i8]* %a to i8*), i64 idx */
+        if (GEP->getNumIndices() == 1 && GEP->getSourceElementType()->isIntegerTy(8) &&
+            GEP->getPointerAddressSpace() == 0 &&
+            GEP->getOperand(1)->getType()->isIntegerTy(64)) {
+          if (auto *SrcBC = llvm::dyn_cast<llvm::BitCastInst>(GEP->getPointerOperand())) {
+            auto *SrcPTy = llvm::dyn_cast<llvm::PointerType>(SrcBC->getSrcTy());
+            if (SrcPTy && SrcPTy->getAddressSpace() == 0) {
+              if (auto *ATy = llvm::dyn_cast<llvm::ArrayType>(SrcPTy->getNonOpaquePointerElementType());
+                  ATy && ATy->getElementType()->isIntegerTy(8)) {
+                bool InB = GEP->isInBounds();
+                if (!InB) {
+                  if (auto *CI = llvm::dyn_cast<llvm::ConstantInt>(GEP->getOperand(1))) {
+                    int64_t IdxV = CI->getSExtValue();
+                    if (IdxV >= 0 && static_cast<uint64_t>(IdxV) <= ATy->getNumElements())
+                      InB = true;
+                  }
+                }
+                llvm::IRBuilder<> B(GEP);
+                llvm::Value *Idxs[2] = {llvm::ConstantInt::get(I64Ty, 0), GEP->getOperand(1)};
+                llvm::Value *NewGEP = InB
+                    ? B.CreateInBoundsGEP(ATy, SrcBC->getOperand(0), Idxs)
+                    : B.CreateGEP(ATy, SrcBC->getOperand(0), Idxs);
+                GEP->replaceAllUsesWith(NewGEP);
+                GEP->eraseFromParent();
+                if (SrcBC->use_empty()) SrcBC->eraseFromParent();
+                changed = true;
+                continue;
+              }
+            }
+          }
+        }
+        /* (d3) gep inbounds i8, (CE gep inbounds [N x i8], @g, 0, 0), i64 idx */
+        if (GEP->isInBounds() && GEP->getNumIndices() == 1 &&
+            GEP->getSourceElementType()->isIntegerTy(8) &&
+            GEP->getOperand(1)->getType()->isIntegerTy(64)) {
+          if (auto *CE = llvm::dyn_cast<llvm::ConstantExpr>(GEP->getPointerOperand());
+              CE && CE->getOpcode() == llvm::Instruction::GetElementPtr &&
+              CE->getNumOperands() == 3) {
+            auto *GEPOp = llvm::cast<llvm::GEPOperator>(CE);
+            auto *ATy = llvm::dyn_cast<llvm::ArrayType>(GEPOp->getSourceElementType());
+            auto *I0 = llvm::dyn_cast<llvm::ConstantInt>(CE->getOperand(1));
+            auto *I1 = llvm::dyn_cast<llvm::ConstantInt>(CE->getOperand(2));
+            if (GEPOp->isInBounds() && ATy && ATy->getElementType()->isIntegerTy(8) &&
+                I0 && I0->isZero() && I1 && I1->isZero()) {
+              llvm::IRBuilder<> B(GEP);
+              llvm::Value *Idxs[2] = {llvm::ConstantInt::get(I64Ty, 0), GEP->getOperand(1)};
+              llvm::Value *NewGEP = B.CreateInBoundsGEP(ATy, CE->getOperand(0), Idxs);
+              GEP->replaceAllUsesWith(NewGEP);
+              GEP->eraseFromParent();
+              changed = true;
+              continue;
+            }
+          }
+        }
+        /* (d4) gep inbounds ..., i32 %idx -> zext i32 %idx to i64 + gep */
+        if (GEP->isInBounds() && GEP->getNumIndices() == 1 &&
+            GEP->getOperand(1)->getType()->isIntegerTy(32) &&
+            !llvm::isa<llvm::Constant>(GEP->getOperand(1))) {
+          llvm::IRBuilder<> B(GEP);
+          llvm::Value *Ext = B.CreateZExt(GEP->getOperand(1), I64Ty);
+          GEP->setOperand(1, Ext);
+          changed = true;
+          continue;
+        }
+      }
+
+      /* (e) Narrow load i32 -> load i16 when all users are `and i32 %ld, C` (0 < C <= 0xffff) */
+      if (auto *LI = llvm::dyn_cast<llvm::LoadInst>(Inst);
+          LI && LI->isSimple() && LI->getType()->isIntegerTy(32) &&
+          LI->getAlign() == llvm::Align(4) && LI->getPointerAddressSpace() != 0 &&
+          !LI->use_empty()) {
+        auto *PBC = llvm::dyn_cast<llvm::BitCastInst>(LI->getPointerOperand());
+        if (PBC && PBC->hasOneUse()) {
+          auto *SrcPTy = llvm::dyn_cast<llvm::PointerType>(PBC->getSrcTy());
+          if (SrcPTy && SrcPTy->getNonOpaquePointerElementType()->isIntegerTy(8) &&
+              SrcPTy->getAddressSpace() == LI->getPointerAddressSpace()) {
+            bool all_and16 = true;
+            unsigned user_cnt = 0;
+            llvm::BinaryOperator *SingleAnd = nullptr;
+            uint16_t SingleMask = 0;
+            for (llvm::User *U : LI->users()) {
+              auto *And = llvm::dyn_cast<llvm::BinaryOperator>(U);
+              if (!And || And->getOpcode() != llvm::Instruction::And ||
+                  And->getOperand(0) != LI) {
+                all_and16 = false;
+                break;
+              }
+              auto *MC = llvm::dyn_cast<llvm::ConstantInt>(And->getOperand(1));
+              if (!MC || MC->isZero() || MC->getZExtValue() > 0xFFFF) {
+                all_and16 = false;
+                break;
+              }
+              SingleAnd = And;
+              SingleMask = static_cast<uint16_t>(MC->getZExtValue());
+              user_cnt++;
+            }
+            if (all_and16 && user_cnt >= 1) {
+              unsigned AS = LI->getPointerAddressSpace();
+              llvm::PointerType *I16PtrTy = llvm::PointerType::get(I16Ty, AS);
+              llvm::IRBuilder<> BP(PBC);
+              llvm::Value *NewPtr = BP.CreateBitCast(PBC->getOperand(0), I16PtrTy);
+              llvm::IRBuilder<> BL(LI);
+              llvm::LoadInst *NewLI = BL.CreateAlignedLoad(I16Ty, NewPtr, llvm::Align(2));
+              NewLI->copyMetadata(*LI);
+              if (user_cnt == 1) {
+                llvm::IRBuilder<> BA(SingleAnd);
+                llvm::Value *And16 = BA.CreateAnd(NewLI, llvm::ConstantInt::get(I16Ty, SingleMask));
+                llvm::Value *ZE = BA.CreateZExt(And16, I32Ty);
+                SingleAnd->replaceAllUsesWith(ZE);
+                if (It != BB.end() && &*It == SingleAnd) ++It;
+                SingleAnd->eraseFromParent();
+                LI->eraseFromParent();
+                PBC->eraseFromParent();
+              } else {
+                llvm::Value *ZE = BL.CreateZExt(NewLI, I32Ty);
+                LI->replaceAllUsesWith(ZE);
+                LI->eraseFromParent();
+                PBC->eraseFromParent();
+              }
+              changed = true;
+              continue;
+            }
+          }
+        }
+      }
+
+      /* (f) Operand complexity canonicalization */
+      if (auto *FC = llvm::dyn_cast<llvm::FCmpInst>(Inst)) {
+        auto P = FC->getPredicate();
+        if (P == llvm::CmpInst::FCMP_OLT || P == llvm::CmpInst::FCMP_OGT ||
+            P == llvm::CmpInst::FCMP_OLE || P == llvm::CmpInst::FCMP_OGE) {
+          if (llvm::isa<llvm::BitCastInst>(FC->getOperand(0)) &&
+              llvm::isa<llvm::LoadInst>(FC->getOperand(1))) {
+            FC->swapOperands();
+            changed = true;
+            continue;
+          }
+        }
+      }
+      if (auto *FA = llvm::dyn_cast<llvm::BinaryOperator>(Inst);
+          FA && FA->getOpcode() == llvm::Instruction::FAdd) {
+        if (llvm::isa<llvm::UIToFPInst>(FA->getOperand(0))) {
+          if (auto *FM = llvm::dyn_cast<llvm::BinaryOperator>(FA->getOperand(1));
+              FM && FM->getOpcode() == llvm::Instruction::FMul) {
+            FA->swapOperands();
+            changed = true;
+            continue;
+          }
+        }
+      }
+    }
+  }
+  return changed;
+}
+
+/* InstCombinerImpl: add nuw/nsw on smax(X, >=0), moveAddAfterMinMax (0x22c5c80),
+ * foldSPFofSPF (0x22c12d0), and FoldOpIntoSelect(add) (Phase 4B Batch 3).
+ */
+static bool fold_add_nuw_nsw_and_minmax(llvm::Function &F) {
+  enum class SPFKind { None, SMax, SMin, UMax, UMin };
+  struct SPFInfo {
+    SPFKind kind = SPFKind::None;
+    llvm::Value *x = nullptr;
+    int64_t c = 0;
+    llvm::ICmpInst *cmp = nullptr;
+  };
+  auto classify_spf = [](llvm::SelectInst *SI) -> SPFInfo {
+    SPFInfo res;
+    if (!SI || !SI->getType()->isIntegerTy(32)) return res;
+    auto *IC = llvm::dyn_cast<llvm::ICmpInst>(SI->getCondition());
+    if (!IC || !IC->getOperand(0)->getType()->isIntegerTy(32)) return res;
+    auto *C = llvm::dyn_cast<llvm::ConstantInt>(IC->getOperand(1));
+    if (!C) return res;
+    llvm::Value *X = IC->getOperand(0);
+    int64_t CV = C->getSExtValue();
+    auto P = IC->getPredicate();
+    llvm::Value *TV = SI->getTrueValue();
+    llvm::Value *FV = SI->getFalseValue();
+    auto *CT = llvm::dyn_cast<llvm::ConstantInt>(TV);
+    auto *CF = llvm::dyn_cast<llvm::ConstantInt>(FV);
+    if (TV == X && CF && CF->getSExtValue() == CV) {
+      if (P == llvm::CmpInst::ICMP_SGT || P == llvm::CmpInst::ICMP_SGE) res.kind = SPFKind::SMax;
+      else if (P == llvm::CmpInst::ICMP_SLT || P == llvm::CmpInst::ICMP_SLE) res.kind = SPFKind::SMin;
+      else if (P == llvm::CmpInst::ICMP_UGT || P == llvm::CmpInst::ICMP_UGE) res.kind = SPFKind::UMax;
+      else if (P == llvm::CmpInst::ICMP_ULT || P == llvm::CmpInst::ICMP_ULE) res.kind = SPFKind::UMin;
+    } else if (FV == X && CT && CT->getSExtValue() == CV) {
+      if (P == llvm::CmpInst::ICMP_SLT || P == llvm::CmpInst::ICMP_SLE) res.kind = SPFKind::SMax;
+      else if (P == llvm::CmpInst::ICMP_SGT || P == llvm::CmpInst::ICMP_SGE) res.kind = SPFKind::SMin;
+      else if (P == llvm::CmpInst::ICMP_ULT || P == llvm::CmpInst::ICMP_ULE) res.kind = SPFKind::UMax;
+      else if (P == llvm::CmpInst::ICMP_UGT || P == llvm::CmpInst::ICMP_UGE) res.kind = SPFKind::UMin;
+    }
+    if (res.kind != SPFKind::None) {
+      res.x = X;
+      res.c = CV;
+      res.cmp = IC;
+    }
+    return res;
+  };
+
+  bool changed = false;
+  llvm::Type *I32Ty = llvm::Type::getInt32Ty(F.getContext());
+
+  /* Step 1: Infer nuw/nsw on add i32 smax(X, >=0), C */
+  for (auto &BB : F) {
+    for (auto &Inst : BB) {
+      auto *Add = llvm::dyn_cast<llvm::BinaryOperator>(&Inst);
+      if (!Add || Add->getOpcode() != llvm::Instruction::Add ||
+          !Add->getType()->isIntegerTy(32))
+        continue;
+      auto *CI = llvm::dyn_cast<llvm::ConstantInt>(Add->getOperand(1));
+      auto *SI = llvm::dyn_cast<llvm::SelectInst>(Add->getOperand(0));
+      if (!CI || !SI) continue;
+      SPFInfo info = classify_spf(SI);
+      if (info.kind == SPFKind::SMax && info.c >= 0) {
+        int64_t AC = CI->getSExtValue();
+        if (!Add->hasNoUnsignedWrap() && AC > 0 && AC <= 0x7FFFFFFFLL) {
+          Add->setHasNoUnsignedWrap(true);
+          changed = true;
+        }
+        if (!Add->hasNoSignedWrap() && AC < 0 && AC >= -0x80000000LL) {
+          Add->setHasNoSignedWrap(true);
+          changed = true;
+        }
+      }
+    }
+  }
+
+  /* Step 2: moveAddAfterMinMax (0x22c5c80) */
+  for (auto &BB : F) {
+    for (auto It = BB.begin(); It != BB.end();) {
+      auto *SI = llvm::dyn_cast<llvm::SelectInst>(&*It++);
+      SPFInfo info = classify_spf(SI);
+      if (info.kind == SPFKind::None || !info.cmp->hasOneUse()) continue;
+      auto *Add = llvm::dyn_cast<llvm::BinaryOperator>(info.x);
+      if (!Add || Add->getOpcode() != llvm::Instruction::Add ||
+          !Add->getType()->isIntegerTy(32))
+        continue;
+      if (Add->getNumUses() != 2) continue;
+      auto *C1 = llvm::dyn_cast<llvm::ConstantInt>(Add->getOperand(1));
+      if (!C1) continue;
+      int64_t c1 = C1->getSExtValue();
+      int64_t c2 = info.c;
+      int64_t diff = 0;
+      bool is_signed = (info.kind == SPFKind::SMax || info.kind == SPFKind::SMin);
+      if (is_signed) {
+        if (!Add->hasNoSignedWrap()) continue;
+        diff = c2 - c1;
+        if (diff < -0x80000000LL || diff > 0x7FFFFFFFLL) continue;
+      } else {
+        if (!Add->hasNoUnsignedWrap()) continue;
+        uint32_t u1 = static_cast<uint32_t>(c1), u2 = static_cast<uint32_t>(c2);
+        if (u2 < u1) continue;
+        diff = static_cast<int32_t>(u2 - u1);
+      }
+      llvm::CmpInst::Predicate NewP =
+          (info.kind == SPFKind::SMax) ? llvm::CmpInst::ICMP_SGT :
+          (info.kind == SPFKind::SMin) ? llvm::CmpInst::ICMP_SLT :
+          (info.kind == SPFKind::UMax) ? llvm::CmpInst::ICMP_UGT :
+                                         llvm::CmpInst::ICMP_ULT;
+      llvm::IRBuilder<> B(SI);
+      llvm::Value *DiffC = llvm::ConstantInt::get(I32Ty, static_cast<uint32_t>(diff));
+      llvm::Value *NewCmp = B.CreateICmp(NewP, Add->getOperand(0), DiffC);
+      llvm::Value *NewSel = B.CreateSelect(NewCmp, Add->getOperand(0), DiffC);
+      llvm::Value *NewAdd = B.CreateAdd(
+          NewSel, C1, "", /*HasNUW=*/!is_signed, /*HasNSW=*/is_signed);
+      SI->replaceAllUsesWith(NewAdd);
+      SI->eraseFromParent();
+      if (info.cmp->use_empty()) info.cmp->eraseFromParent();
+      if (Add->use_empty()) Add->eraseFromParent();
+      changed = true;
+    }
+  }
+  if (changed) return true;
+
+  /* Step 3: foldSPFofSPF (0x22c12d0) */
+  for (auto &BB : F) {
+    for (auto &Inst : BB) {
+      auto *SI = llvm::dyn_cast<llvm::SelectInst>(&Inst);
+      SPFInfo out_spf = classify_spf(SI);
+      if (out_spf.kind == SPFKind::None) continue;
+      auto *InnerSI = llvm::dyn_cast<llvm::SelectInst>(out_spf.x);
+      SPFInfo in_spf = classify_spf(InnerSI);
+      if (in_spf.kind != out_spf.kind) continue;
+      bool can_fold = false;
+      if (out_spf.kind == SPFKind::SMax && out_spf.c > in_spf.c) can_fold = true;
+      else if (out_spf.kind == SPFKind::SMin && out_spf.c < in_spf.c) can_fold = true;
+      else if (out_spf.kind == SPFKind::UMax &&
+               static_cast<uint32_t>(out_spf.c) > static_cast<uint32_t>(in_spf.c)) can_fold = true;
+      else if (out_spf.kind == SPFKind::UMin &&
+               static_cast<uint32_t>(out_spf.c) < static_cast<uint32_t>(in_spf.c)) can_fold = true;
+      if (can_fold) {
+        if (SI->getTrueValue() == InnerSI) SI->setTrueValue(in_spf.x);
+        if (SI->getFalseValue() == InnerSI) SI->setFalseValue(in_spf.x);
+        changed = true;
+      }
+    }
+  }
+  if (changed) return true;
+
+  /* Step 4: FoldOpIntoSelect(add) */
+  for (auto &BB : F) {
+    for (auto It = BB.begin(); It != BB.end();) {
+      auto *Add = llvm::dyn_cast<llvm::BinaryOperator>(&*It++);
+      if (!Add || Add->getOpcode() != llvm::Instruction::Add ||
+          !Add->getType()->isIntegerTy(32))
+        continue;
+      auto *C1 = llvm::dyn_cast<llvm::ConstantInt>(Add->getOperand(1));
+      auto *SI = llvm::dyn_cast<llvm::SelectInst>(Add->getOperand(0));
+      if (!C1 || !SI || !SI->hasOneUse()) continue;
+      int64_t c1 = C1->getSExtValue();
+      llvm::Value *TV = SI->getTrueValue();
+      llvm::Value *FV = SI->getFalseValue();
+      auto *CT = llvm::dyn_cast<llvm::ConstantInt>(TV);
+      auto *CF = llvm::dyn_cast<llvm::ConstantInt>(FV);
+      if (!CT && CF) {
+        int64_t c_new = CF->getSExtValue() + c1;
+        if (c_new >= -0x80000000LL && c_new <= 0x7FFFFFFFLL) {
+          llvm::IRBuilder<> B(Add);
+          llvm::Value *NewAdd = B.CreateAdd(
+              TV, C1, "", Add->hasNoUnsignedWrap(), Add->hasNoSignedWrap());
+          llvm::Value *NewSel = B.CreateSelect(
+              SI->getCondition(), NewAdd,
+              llvm::ConstantInt::get(I32Ty, static_cast<uint32_t>(c_new)));
+          Add->replaceAllUsesWith(NewSel);
+          Add->eraseFromParent();
+          SI->eraseFromParent();
+          changed = true;
+        }
+      } else if (CT && !CF) {
+        int64_t c_new = CT->getSExtValue() + c1;
+        if (c_new >= -0x80000000LL && c_new <= 0x7FFFFFFFLL) {
+          llvm::IRBuilder<> B(Add);
+          llvm::Value *NewAdd = B.CreateAdd(
+              FV, C1, "", Add->hasNoUnsignedWrap(), Add->hasNoSignedWrap());
+          llvm::Value *NewSel = B.CreateSelect(
+              SI->getCondition(),
+              llvm::ConstantInt::get(I32Ty, static_cast<uint32_t>(c_new)),
+              NewAdd);
+          Add->replaceAllUsesWith(NewSel);
+          Add->eraseFromParent();
+          SI->eraseFromParent();
+          changed = true;
+        }
+      }
+    }
+  }
+  return changed;
+}
+
 bool run_mali_ic_native(llvm::Function &F, llvm::DominatorTree &DT, bool after_pilot) {
   const llvm::DataLayout &DL = F.getParent()->getDataLayout();
   llvm::SimplifyQuery SQ(DL, /*TLI=*/nullptr, &DT);
@@ -9196,6 +10528,15 @@ bool run_mali_ic_native(llvm::Function &F, llvm::DominatorTree &DT, bool after_p
     c |= fold_binop_of_two_phis(F, DL);
     c |= fold_sub_and_neg_mul(F);
     c |= fold_phi_arg_const_binop(F);
+    c |= fold_pow2_mul_and_add_and_nsw(F, DL);
+    c |= fold_lshr_of_shl_nuw(F);
+    c |= fold_nested_zext(F);
+    c |= combine_load_to_new_type(F);
+    c |= fold_fneg_fadd_fsub_and_select_bool(F);
+    c |= fold_shuf_and_shift_reassoc(F, DL);
+    c |= fold_shuf4_and_broadcast_hoist(F);
+    c |= fold_gep_bitcast_and_narrow_load(F);
+    c |= fold_add_nuw_nsw_and_minmax(F);
     /* InstCombinerImpl::visitTrunc: trunc (sext i1 X to iN) to iM -> sext i1 X to iM */
     for (auto &BB : F) {
       for (auto It = BB.begin(); It != BB.end();) {
