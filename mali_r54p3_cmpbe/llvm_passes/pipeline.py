@@ -878,6 +878,7 @@ def run_newpm_pipeline(
     has_range_opt = "MaliRangeOptimize" in seq
     has_fbb = ("MaliFindBestBlock" in seq) or ("MaliFindBestBlockFragment" in seq)
     has_mali_pre = "MaliPRE" in seq
+    has_vpp = "ValhallPromotePrecision" in seq
 
     for pname in seq:
         occ = occ_counts.get(pname, 0) + 1
@@ -895,8 +896,13 @@ def run_newpm_pipeline(
                 cur_ir, _jt_ch = run_eliminate_dead_stores(cur_ir)
             else:
                 _jt_ch = False
-        elif pname == "MaliIC" and occ == 2 and not has_scfg:
-            cur_ir, _jt_ch = run_mali_simplifycfg(cur_ir)
+        elif pname == "MaliIC" and occ == 2:
+            _jt_ch = False
+            if not has_scfg:
+                cur_ir, _jt_ch = run_mali_simplifycfg(cur_ir)
+            if not has_vpp:
+                cur_ir, _vpp_ch = _run_valhall_promote_precision_dispatch(cur_ir)
+                _jt_ch = _jt_ch or _vpp_ch
         elif pname == "MaliPilotShader" and occ == 1 and occ_counts.get("LoopUnrollPass", 0) >= 1 and occ_counts.get("MaliIC", 0) < 2 and not has_scfg:
             cur_ir, _jt_ch = run_mali_simplifycfg(cur_ir, allow_hoist=False)
         elif pname == "MaliUniformAllocation" and not has_fbb:

@@ -1733,185 +1733,6 @@ def _fold_add_nuw_nsw_and_minmax(lines: list[str]) -> tuple[list[str], bool]:
     return out, changed
 
 
-def _fold_sub_and_neg_mul(lines: list[str]) -> tuple[list[str], bool]:
-    """InstCombinerImpl::visitSub / visitMul / visitAdd negation & sub-of-sub folds:
-    1. `mul iN %x, (sub iN 0, %y)` (single-use neg) -> `mul iN %x, %y` + `sub iN 0, %mul`
-    2. `add iN (sub iN 0, %a), (sub iN C, %b)` (single-use subs) -> `add iN %b, %a` + `sub iN C, %add`
-    3. `sub iN (sub iN C, %x), %y` (single-use inner sub) -> `add iN %x, %y` + `sub iN C, %add`
-    """
-    sub_c_re = re.compile(r"^(%[a-zA-Z0-9_.]+)\s*=\s*sub(?:\s+(?:nuw|nsw))*\s+(i\d+)\s+(-?\d+),\s*(%[a-zA-Z0-9_.]+)$")
-    sub_r_re = re.compile(r"^(%[a-zA-Z0-9_.]+)\s*=\s*sub(?:\s+(?:nuw|nsw))*\s+(i\d+)\s+(%[a-zA-Z0-9_.]+),\s*(%[a-zA-Z0-9_.]+)$")
-    mul_r_re = re.compile(r"^(%[a-zA-Z0-9_.]+)\s*=\s*mul(?:\s+(?:nuw|nsw))*\s+(i\d+)\s+(%[a-zA-Z0-9_.]+),\s*(%[a-zA-Z0-9_.]+)$")
-    add_r_re = re.compile(r"^(%[a-zA-Z0-9_.]+)\s*=\s*add(?:\s+(?:nuw|nsw))*\s+(i\d+)\s+(%[a-zA-Z0-9_.]+),\s*(%[a-zA-Z0-9_.]+)$")
-
-    out = list(lines)
-    uses = _count_uses(out)
-    sub_c: dict[str, tuple[int, str, int, str]] = {}
-    changed = False
-
-    for idx, ln in enumerate(out):
-        s = ln.strip()
-        msc = sub_c_re.match(s)
-        if msc:
-            sub_c[msc.group(1)] = (idx, msc.group(2), int(msc.group(3)), msc.group(4))
-            continue
-        mm = mul_r_re.match(s)
-        if mm:
-            mdst, mty, ma, mb = mm.groups()
-            if mb in sub_c and sub_c[mb][2] == 0 and sub_c[mb][1] == mty and uses.get(mb, 0) == 1:
-                sidx, _, _, y = sub_c[mb]
-                tmp = f"%_nmul_{idx}"
-                out[sidx] = ""
-                out[idx] = f"  {tmp} = mul {mty} {ma}, {y}\n  {mdst} = sub {mty} 0, {tmp}"
-                changed = True
-                continue
-            if ma in sub_c and sub_c[ma][2] == 0 and sub_c[ma][1] == mty and uses.get(ma, 0) == 1:
-                sidx, _, _, x = sub_c[ma]
-                tmp = f"%_nmul_{idx}"
-                out[sidx] = ""
-                out[idx] = f"  {tmp} = mul {mty} {x}, {mb}\n  {mdst} = sub {mty} 0, {tmp}"
-                changed = True
-                continue
-        mad = add_r_re.match(s)
-        if mad:
-            adst, aty, aa, ab = mad.groups()
-            if aa in sub_c and ab in sub_c and uses.get(aa, 0) == 1 and uses.get(ab, 0) == 1:
-                ia, tya, ca, xa = sub_c[aa]
-                ib, tyb, cb, xb = sub_c[ab]
-                if tya == aty and tyb == aty and (ca == 0 or cb == 0) and (ca != 0 or cb != 0):
-                    if ca == 0:
-                        c_val, first, second = cb, xb, xa
-                    else:
-                        c_val, first, second = ca, xa, xb
-                    tmp = f"%_asub_{idx}"
-                    out[ia] = ""
-                    out[ib] = ""
-                    out[idx] = f"  {tmp} = add {aty} {first}, {second}\n  {adst} = sub {aty} {c_val}, {tmp}"
-                    changed = True
-                    continue
-        msr = sub_r_re.match(s)
-        if msr:
-            sdst, sty, sa, sb = msr.groups()
-            if sa in sub_c and uses.get(sa, 0) == 1:
-                ia, tya, ca, xa = sub_c[sa]
-                if tya == sty:
-                    tmp = f"%_ssub_{idx}"
-                    out[ia] = ""
-                    out[idx] = f"  {tmp} = add {sty} {xa}, {sb}\n  {sdst} = sub {sty} {ca}, {tmp}"
-                    changed = True
-                    continue
-
-    if changed:
-        out = [sub for ln in out for sub in ln.split("\n") if sub]
-    return out, changed
-
-
-def _shrink_demanded_and_masks(ir_text: str) -> tuple[str, bool]:
-    """Mirror InstCombinerImpl::ShrinkDemandedConstant (0x22931d0) on `and i32 %x, -M`
-    using LLVM's exact depth-6 recursive computeKnownBits + KnownBits::computeForAddCarry.
-    Runs post-fixed-point so in-place constant narrowing does not spuriously re-trigger
-    nuw/nsw inference on downstream `add` users.
-    """
-    if " = and i32 " not in ir_text:
-        return ir_text, False
-    lines = ir_text.splitlines()
-    _M32 = 0xFFFFFFFF
-    kb_defs: dict[str, tuple] = {}
-
-    def _kb_add(kz_a: int, ko_a: int, kz_b: int, ko_b: int) -> tuple[int, int]:
-        max_a = (~kz_a) & _M32
-        max_b = (~kz_b) & _M32
-        min_a = ko_a & _M32
-        min_b = ko_b & _M32
-        carry_max = ((max_a + max_b) ^ max_a ^ max_b) & _M32
-        carry_min = ((min_a + min_b) ^ min_a ^ min_b) & _M32
-        ckz = (~carry_max) & _M32
-        cko = carry_min & _M32
-        kz = ((kz_a & kz_b & ckz) | (ko_a & ko_b & ckz) | (kz_a & ko_b & cko) | (ko_a & kz_b & cko)) & _M32
-        ko = ((ko_a & kz_b & ckz) | (kz_a & ko_b & ckz) | (kz_a & kz_b & cko) | (ko_a & ko_b & cko)) & _M32
-        return kz, ko
-
-    def _compute_kb(reg: str, depth: int = 0) -> tuple[int, int]:
-        if depth >= 6:
-            return 0, 0
-        info = kb_defs.get(reg)
-        if info is None:
-            return 0, 0
-        kind = info[0]
-        if kind == "zext":
-            w = info[1]
-            return (~((1 << w) - 1)) & _M32, 0
-        if kind == "shl":
-            _, sx, sk = info
-            kzx, kox = _compute_kb(sx, depth + 1)
-            if sk == 0:
-                return kzx, kox
-            return (((kzx << sk) | ((1 << sk) - 1)) & _M32), ((kox << sk) & _M32)
-        if kind == "lshr":
-            _, sx, sk = info
-            kzx, kox = _compute_kb(sx, depth + 1)
-            if sk == 0:
-                return kzx, kox
-            top = (~((1 << (32 - sk)) - 1)) & _M32
-            return ((kzx >> sk) | top) & _M32, (kox >> sk) & _M32
-        if kind == "add_c":
-            _, sx, c = info
-            kzx, kox = _compute_kb(sx, depth + 1)
-            return _kb_add(kzx, kox, (~c) & _M32, c)
-        if kind == "add_r":
-            _, sa, sb = info
-            kza, koa = _compute_kb(sa, depth + 1)
-            kzb, kob = _compute_kb(sb, depth + 1)
-            return _kb_add(kza, koa, kzb, kob)
-        if kind == "and_c":
-            _, sx, m = info
-            kzx, kox = _compute_kb(sx, depth + 1)
-            return (kzx | ((~m) & _M32)) & _M32, (kox & m) & _M32
-        return 0, 0
-
-    changed = False
-    for idx, ln in enumerate(lines):
-        s = ln.strip()
-        mz = re.match(r"^(%[a-zA-Z0-9_.]+)\s*=\s*zext\s+i(1|8|16)\s+(%[a-zA-Z0-9_.]+)\s+to\s+i32$", s)
-        if mz:
-            kb_defs[mz.group(1)] = ("zext", int(mz.group(2)))
-            continue
-        mls = re.match(r"^(%[a-zA-Z0-9_.]+)\s*=\s*lshr(?:\s+exact)?\s+i32\s+(%[a-zA-Z0-9_.]+),\s*(\d+)$", s)
-        if mls and 0 <= int(mls.group(3)) < 32:
-            kb_defs[mls.group(1)] = ("lshr", mls.group(2), int(mls.group(3)))
-            continue
-        mar = re.match(r"^(%[a-zA-Z0-9_.]+)\s*=\s*add(?:\s+(?:nuw|nsw))*\s+i32\s+(%[a-zA-Z0-9_.]+),\s*(%[a-zA-Z0-9_.]+)$", s)
-        if mar:
-            kb_defs[mar.group(1)] = ("add_r", mar.group(2), mar.group(3))
-            continue
-        msh = re.match(r"^(%[a-zA-Z0-9_.]+)\s*=\s*shl(?:\s+(?:nuw|nsw))*\s+i32\s+(%[a-zA-Z0-9_.]+),\s*(\d+)$", s)
-        if msh and 0 <= int(msh.group(3)) < 32:
-            kb_defs[msh.group(1)] = ("shl", msh.group(2), int(msh.group(3)))
-            continue
-        mad = re.match(r"^(%[a-zA-Z0-9_.]+)\s*=\s*add(?:\s+(?:nuw|nsw))*\s+i32\s+(%[a-zA-Z0-9_.]+),\s*(\d+)$", s)
-        if mad:
-            kb_defs[mad.group(1)] = ("add_c", mad.group(2), int(mad.group(3)) & _M32)
-            continue
-        man = re.match(r"^(%[a-zA-Z0-9_.]+)\s*=\s*and\s+i32\s+(%[a-zA-Z0-9_.]+),\s*(-?\d+)$", s)
-        if man:
-            nd, nx, nm = man.group(1), man.group(2), int(man.group(3))
-            um = nm & _M32
-            kb_defs[nd] = ("and_c", nx, um)
-            if nm < 0:
-                kzx, _ = _compute_kb(nx, 1)
-                if kzx:
-                    new_u = um & (~kzx) & _M32
-                    if new_u != um:
-                        new_s = new_u - 0x100000000 if new_u >= 0x80000000 else new_u
-                        lines[idx] = f"  {nd} = and i32 {nx}, {new_s}"
-                        kb_defs[nd] = ("and_c", nx, new_u)
-                        changed = True
-            continue
-    if not changed:
-        return ir_text, False
-    return "\n".join(lines) + ("\n" if ir_text.endswith("\n") else ""), True
-
-
 def run_mali_ic(ir_text: str, *, after_pilot: bool = False) -> tuple[str, bool]:
     """Run MaliIC instruction-combining rules on @__start to fixed point (InstCombinerImpl::run)."""
     any_changed = False
@@ -1945,9 +1766,6 @@ def run_mali_ic(ir_text: str, *, after_pilot: bool = False) -> tuple[str, bool]:
             break
         cur = nxt
         any_changed = True
-    cur, shrunk = _shrink_demanded_and_masks(cur)
-    if shrunk:
-        any_changed = True
     try:
         from mali_r54p3_cmpbe.pyllvm.ffi import (
             PYLLVM_NEWPM_MALI_IC,
@@ -1974,9 +1792,6 @@ def run_mali_ic(ir_text: str, *, after_pilot: bool = False) -> tuple[str, bool]:
                     break
                 cur = nxt_p
                 any_changed = True
-                cur, shrunk_p = _shrink_demanded_and_masks(cur)
-                if shrunk_p:
-                    any_changed = True
                 native_out2, native_changed2 = run_newpm_pass_llvm15(cur, native_pass_id)
                 if native_changed2:
                     cur = native_out2
@@ -1993,9 +1808,6 @@ def run_mali_ic(ir_text: str, *, after_pilot: bool = False) -> tuple[str, bool]:
                 cur = nxt_p
                 any_changed = True
                 for _post_iter in range(5):
-                    cur, shrunk_p = _shrink_demanded_and_masks(cur)
-                    if shrunk_p:
-                        any_changed = True
                     native_out2, native_changed2 = run_newpm_pass_llvm15(cur, native_pass_id)
                     if native_changed2:
                         cur = native_out2
@@ -3221,9 +3033,6 @@ def _run_mali_ic_once(ir_text: str, allow_bc_commute: bool = True, after_pilot: 
     #   1. Chained bitcast: bitcast T2 (bitcast T1 %x to T2) to T3 -> bitcast T1 %x to T3
     new_work, _c_mm = _fold_add_nuw_nsw_and_minmax(new_work)
     if _c_mm:
-        changed = True
-    new_work, _c_snm = _fold_sub_and_neg_mul(new_work)
-    if _c_snm:
         changed = True
     #   2. bitcast(select(c, bitcast(a), bitcast(b))) -> select(c, a, b)
     #   3. fptoui/fptosi.tz(fround.even(%x)) -> fptoui/fptosi.te(%x), and fptosi/fptoui.tz(trunc(%x)) -> %x
@@ -9005,154 +8814,6 @@ def _run_mali_ic_once(ir_text: str, allow_bc_commute: bool = True, after_pilot: 
                         _sink_rel_pos[_dmd.group(1)] = max(_sink_rel_pos.get(_dmd.group(1), -1), deferred_sink_rel_in[_dkey])
         new_work, sank = _sink_single_bb_uses(new_work, orig_pos=_sink_orig_pos, release_pos=_sink_rel_pos, cross_bb_une_regs=_cross_bb_une_regs, deferred_out=deferred_sink_rel_out)
         if sank:
-            changed = True
-
-    # InstCombinerImpl::foldPHIArgBinOpIntoPHI (InstCombinePHI.cpp):
-    # When every incoming value of a `phi T` is a single-use identical binary op
-    # (same opcode, flags, type, and identical constant RHS, e.g., `fmul nsz malinnan float %X, C`),
-    # sink the binary op immediately after the block's PHIs and feed the LHS values into the PHI.
-    _uses_fpb = _count_uses(new_work)
-    _binop_const_fpb: dict[str, tuple[int, str, str, str, str, str]] = {}
-    for _ifb, _lfb in enumerate(new_work):
-        _sfb = _lfb.strip()
-        _mfb = re.match(
-            r"^(%[a-zA-Z0-9_.]+)\s*=\s*(fmul|fadd|fsub|add|sub|mul|shl|lshr|ashr|and|or|xor)((?:\s+(?:nsz|contract|malinnan|nnan|ninf|arcp|afn|reassoc|fast|nuw|nsw|exact))*)\s+(float|half|double|i\d+)\s+(%[a-zA-Z0-9_.]+),\s*([^%\s][^,]*)$",
-            _sfb,
-        )
-        if _mfb:
-            _binop_const_fpb[_mfb.group(1)] = (
-                _ifb,
-                _mfb.group(2),
-                _mfb.group(3),
-                _mfb.group(4),
-                _mfb.group(5),
-                _mfb.group(6).strip(),
-            )
-    _fpb_after_phi: dict[int, list[str]] = {}
-    _ifb = 0
-    while _ifb < len(new_work):
-        _sfb = new_work[_ifb].strip()
-        if re.match(r"^\d+:", _sfb):
-            # Find end of PHI block
-            _phi_start = _ifb + 1
-            _phi_end = _phi_start
-            while _phi_end < len(new_work) and "= phi " in new_work[_phi_end]:
-                _phi_end += 1
-            for _pi in range(_phi_start, _phi_end):
-                _mpf = re.match(r"^(%[a-zA-Z0-9_.]+)\s*=\s*phi\s+(\S+)\s+(.+)$", new_work[_pi].strip())
-                if not _mpf:
-                    continue
-                _pdst, _pty, _pbody = _mpf.group(1), _mpf.group(2), _mpf.group(3)
-                _pairs = [(v.strip(), b) for v, b in re.findall(r"\[\s*([^,\]]+?)\s*,\s*(%\d+)\s*\]", _pbody)]
-                if len(_pairs) < 2:
-                    continue
-                _infos = [_binop_const_fpb.get(v) for v, _ in _pairs]
-                if any(x is None for x in _infos):
-                    continue
-                # Every incoming op must be single-use and share (op, flags, ty, const_rhs)
-                if any(_uses_fpb.get(v, 0) != 1 for v, _ in _pairs):
-                    continue
-                _sig0 = (_infos[0][1], _infos[0][2], _infos[0][3], _infos[0][5])
-                if _sig0[2] != _pty or any((x[1], x[2], x[3], x[5]) != _sig0 for x in _infos):
-                    continue
-                # Sink the common binop after all PHIs in this block
-                _new_phi_reg = f"%_phibop_{_pi}"
-                _new_pairs = ", ".join(f"[ {inf[4]}, {b} ]" for inf, (_, b) in zip(_infos, _pairs))
-                new_work[_pi] = f"  {_new_phi_reg} = phi {_pty} {_new_pairs}"
-                for inf in _infos:
-                    new_work[inf[0]] = ""
-                _fpb_after_phi.setdefault(_phi_end - 1, []).append(
-                    f"  {_pdst} = {_sig0[0]}{_sig0[1]} {_sig0[2]} {_new_phi_reg}, {_sig0[3]}"
-                )
-                changed = True
-            _ifb = _phi_end
-            continue
-        _ifb += 1
-    if _fpb_after_phi:
-        _rebuilt_fpb: list[str] = []
-        for _k, _ln in enumerate(new_work):
-            if _ln:
-                _rebuilt_fpb.append(_ln)
-            if _k in _fpb_after_phi:
-                _rebuilt_fpb.extend(_fpb_after_phi[_k])
-        new_work = _rebuilt_fpb
-
-    # InstCombinerImpl::visitLoadInst / visitStoreInst -> getOrEnforceKnownAlignment:
-    # Propagate known alignment from alloca through GEP (constant or known-trailing-zero offsets)
-    # and pointer bitcasts onto load/store instructions when known_align > current align.
-    _ptr_align: dict[str, int] = {}
-    _tz_align: dict[str, int] = {}
-    for _ia, _la in enumerate(new_work):
-        _sa = _la.strip()
-        if not _sa:
-            continue
-        _mal = re.match(r"^(%[a-zA-Z0-9_.]+)\s*=\s*alloca\s+.+,\s*align\s+(\d+)$", _sa)
-        if _mal:
-            _ptr_align[_mal.group(1)] = int(_mal.group(2))
-            continue
-        _msh_a = re.match(r"^(%[a-zA-Z0-9_.]+)\s*=\s*shl(?:\s+(?:nuw|nsw))*\s+i\d+\s+(?:%[a-zA-Z0-9_.]+),\s*(\d+)$", _sa)
-        if _msh_a:
-            _tz_align[_msh_a.group(1)] = 1 << min(int(_msh_a.group(2)), 10)
-            continue
-        _mao_a = re.match(r"^(%[a-zA-Z0-9_.]+)\s*=\s*(?:add|or)(?:\s+(?:nuw|nsw))*\s+i\d+\s+(%[a-zA-Z0-9_.]+),\s*(-?\d+)$", _sa)
-        if _mao_a and _mao_a.group(2) in _tz_align:
-            _cv_a = abs(int(_mao_a.group(3)))
-            _tz_align[_mao_a.group(1)] = min(_tz_align[_mao_a.group(2)], (_cv_a & -_cv_a) if _cv_a else _tz_align[_mao_a.group(2)])
-            continue
-        _mzx_a = re.match(r"^(%[a-zA-Z0-9_.]+)\s*=\s*zext\s+i\d+\s+(%[a-zA-Z0-9_.]+)\s+to\s+i64$", _sa)
-        if _mzx_a and _mzx_a.group(2) in _tz_align:
-            _tz_align[_mzx_a.group(1)] = _tz_align[_mzx_a.group(2)]
-            continue
-        _mgep_a = re.match(
-            r"^(%[a-zA-Z0-9_.]+)\s*=\s*getelementptr(?:\s+inbounds)?\s+(?:i8,\s*i8\*|\[\d+\s+x\s+i8\],\s*\[\d+\s+x\s+i8\]\*)\s+(%[a-zA-Z0-9_.]+),(?:\s*i\d+\s+0,)?\s*i\d+\s+(-?\d+|%[a-zA-Z0-9_.]+)$",
-            _sa,
-        )
-        if _mgep_a and _mgep_a.group(2) in _ptr_align:
-            _ba = _ptr_align[_mgep_a.group(2)]
-            _off_tok = _mgep_a.group(3)
-            if _off_tok.startswith("%"):
-                _oa = _tz_align.get(_off_tok, 1)
-            else:
-                _ov = abs(int(_off_tok))
-                _oa = (_ov & -_ov) if _ov != 0 else _ba
-            _ptr_align[_mgep_a.group(1)] = min(_ba, _oa)
-            continue
-        _mpbc_a = re.match(r"^(%[a-zA-Z0-9_.]+)\s*=\s*bitcast\s+[^*]+\*\s+(%[a-zA-Z0-9_.]+)\s+to\s+[^*]+\*$", _sa)
-        if _mpbc_a and _mpbc_a.group(2) in _ptr_align:
-            _ptr_align[_mpbc_a.group(1)] = _ptr_align[_mpbc_a.group(2)]
-            continue
-        _mls_a = re.match(r"^((?:%[a-zA-Z0-9_.]+\s*=\s*load\s+[^,]+,\s*[^*]+\*|store\s+[^,]+,\s*[^*]+\*)\s+(%[a-zA-Z0-9_.]+),\s*align\s+)(\d+)(.*)$", _sa)
-        if _mls_a:
-            _pref_a, _pr_a, _cur_al, _tail_a = _mls_a.group(1), _mls_a.group(2), int(_mls_a.group(3)), _mls_a.group(4)
-            _ka = _ptr_align.get(_pr_a, 0)
-            if _ka > _cur_al:
-                new_work[_ia] = f"  {_pref_a}{_ka}{_tail_a}"
-                changed = True
-
-    # InstCombinerImpl::visitPHINode (0x231b7f0): canonicalize incoming block order of every
-    # PHINode in a BasicBlock to match the first PHINode in that block.
-    _first_phi_order: Optional[list[str]] = None
-    for _ip, _lp in enumerate(new_work):
-        _sp = _lp.strip()
-        if not _sp:
-            continue
-        if re.match(r"^\d+:", _sp):
-            _first_phi_order = None
-            continue
-        _mp = re.match(r"^(%[a-zA-Z0-9_.]+\s*=\s*phi\s+\S+)\s+(.+)$", _sp)
-        if not _mp:
-            continue
-        _ppref, _pbody = _mp.group(1), _mp.group(2)
-        _pairs = [(v.strip(), b) for v, b in re.findall(r"\[\s*([^,\]]+?)\s*,\s*(%\d+)\s*\]", _pbody)]
-        if len(_pairs) < 2:
-            continue
-        _blks = [b for _, b in _pairs]
-        if _first_phi_order is None:
-            _first_phi_order = _blks
-        elif _blks != _first_phi_order and len(_blks) == len(_first_phi_order) and len(set(_blks)) == len(_blks) and set(_blks) == set(_first_phi_order):
-            _b2v = {b: v for v, b in _pairs}
-            _reordered = ", ".join(f"[ {_b2v[b]}, {b} ]" for b in _first_phi_order)
-            new_work[_ip] = f"  {_ppref} {_reordered}"
             changed = True
 
     if not changed:
