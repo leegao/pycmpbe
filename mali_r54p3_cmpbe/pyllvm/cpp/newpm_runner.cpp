@@ -448,6 +448,13 @@ extern "C" int pyllvm_run_newpm_loop_pass(const char *ir_text,
       if (run_mali_ic_pre(F))
         changed = true;
     }
+  } else if (pass_id == PYLLVM_NEWPM_MALI_IC_MID) {
+    for (auto &F : *M) {
+      if (F.isDeclaration())
+        continue;
+      if (run_mali_ic_mid(F, /*allow_bc_commute=*/false))
+        changed = true;
+    }
   } else if (pass_id == PYLLVM_NEWPM_MALI_OPTIMIZE_DISCARD) {
     for (auto &F : *M) {
       if (F.isDeclaration())

@@ -37,6 +37,7 @@ std::string restore_input_preds_order(const std::string &orig_fn,
 
 /* Native C++ MaliIC engine (mali_ic_native.cpp). */
 bool run_mali_ic_pre(llvm::Function &F);
+bool run_mali_ic_mid(llvm::Function &F, bool allow_bc_commute = false);
 bool run_mali_ic_native(llvm::Function &F, llvm::DominatorTree &DT,
                         bool after_pilot);
 

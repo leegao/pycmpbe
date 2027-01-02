@@ -883,11 +883,11 @@ def run_newpm_pass_llvm15(ir_text: str, pass_id: int, loop_index: int = -1) -> t
     finally:
         if out_ptr.value:
             lib.pyllvm_free_string(out_ptr)
-    from .ffi import PYLLVM_NEWPM_MALI_IC, PYLLVM_NEWPM_MALI_IC_POST_PILOT, PYLLVM_NEWPM_MALI_IC_PRE
+    from .ffi import PYLLVM_NEWPM_MALI_IC, PYLLVM_NEWPM_MALI_IC_MID, PYLLVM_NEWPM_MALI_IC_POST_PILOT, PYLLVM_NEWPM_MALI_IC_PRE
     out_str = _preserve_newpm_preds_order(
         ir_text,
         out_str,
-        align_new_phis=pass_id in (PYLLVM_NEWPM_MALI_IC_PRE, PYLLVM_NEWPM_MALI_IC, PYLLVM_NEWPM_MALI_IC_POST_PILOT),
+        align_new_phis=pass_id in (PYLLVM_NEWPM_MALI_IC_PRE, PYLLVM_NEWPM_MALI_IC_MID, PYLLVM_NEWPM_MALI_IC, PYLLVM_NEWPM_MALI_IC_POST_PILOT),
     )
     return out_str, bool(changed.value)
 
