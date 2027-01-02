@@ -33,7 +33,7 @@ class TestV290MaliICBatch4And5(unittest.TestCase):
 """
         out, changed = _run_native(ir)
         self.assertTrue(changed)
-        self.assertIn("icmp sge i32 %0, 5", out)
+        self.assertIn("icmp sgt i32 %0, 4", out)
         self.assertNotIn("xor i1", out)
         self.assertIn("br i1 %3, label %5, label %4", out)
 
@@ -151,7 +151,7 @@ define float @f(float %0, float %1) {
 """
         out, changed = _run_native(ir)
         self.assertTrue(changed)
-        self.assertIn("icmp sge i32 %0, 5", out)
+        self.assertIn("icmp sgt i32 %0, 4", out)
         self.assertIn("icmp eq i32 %1, -1", out)
         self.assertIn("or i1", out)
 
