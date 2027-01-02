@@ -1,4 +1,6 @@
 #pragma once
+#include <llvm/ADT/DenseMap.h>
+#include <llvm/ADT/SmallVector.h>
 
 #if !defined(NDEBUG) || !defined(__GXX_RTTI)
 #error "pyllvm must be compiled with -DNDEBUG and RTTI enabled to match Debian libLLVM-15.so ABI"
@@ -10,6 +12,7 @@
 namespace llvm {
 class DominatorTree;
 class Function;
+class Instruction;
 }  // namespace llvm
 
 namespace pyllvm::newpm {
@@ -37,7 +40,11 @@ std::string restore_input_preds_order(const std::string &orig_fn,
 
 /* Native C++ MaliIC engine (mali_ic_native.cpp). */
 bool run_mali_ic_pre(llvm::Function &F);
-bool run_mali_ic_mid(llvm::Function &F, bool allow_bc_commute = false);
+using MaliICLineageMap =
+    llvm::DenseMap<llvm::Instruction *, llvm::SmallVector<llvm::Instruction *, 2>>;
+
+bool run_mali_ic_g_folds(llvm::Function &F, bool is_first_iter, bool allow_bc_commute,
+                         bool after_pilot, MaliICLineageMap *lineage = nullptr);
 bool run_mali_ic_native(llvm::Function &F, llvm::DominatorTree &DT,
                         bool after_pilot);
 

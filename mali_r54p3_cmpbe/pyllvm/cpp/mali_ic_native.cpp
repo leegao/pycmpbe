@@ -15829,12 +15829,29 @@ struct SinkSnapshot {
   }
 
   void compute_release_pos(llvm::Function &F,
-                           llvm::DenseMap<llvm::Instruction *, int> &release_pos) const {
+                           llvm::DenseMap<llvm::Instruction *, int> &release_pos,
+                           const MaliICLineageMap *lineage = nullptr) const {
     release_pos.clear();
     for (auto &BB : F) {
       for (auto &I : BB) {
-        auto OIt = orig_users.find(&I);
-        if (OIt == orig_users.end() || OIt->second.size() < 2)
+        llvm::SmallVector<llvm::Instruction *, 4> keys;
+        keys.push_back(&I);
+        if (lineage) {
+          auto LIt = lineage->find(&I);
+          if (LIt != lineage->end()) {
+            for (llvm::Instruction *Anc : LIt->second)
+              keys.push_back(Anc);
+          }
+        }
+        bool has_multi_orig = false;
+        for (llvm::Instruction *K : keys) {
+          auto OIt = orig_users.find(K);
+          if (OIt != orig_users.end() && OIt->second.size() >= 2) {
+            has_multi_orig = true;
+            break;
+          }
+        }
+        if (!has_multi_orig)
           continue;
         llvm::SmallPtrSet<llvm::Instruction *, 4> cur_users;
         for (llvm::User *U : I.users()) {
@@ -15845,49 +15862,75 @@ struct SinkSnapshot {
           continue;
         int max_drop = -1;
         int ob_len = orig_blk_len.lookup(&BB);
-        for (const auto &Snap : OIt->second) {
-          llvm::Instruction *U = llvm::dyn_cast_or_null<llvm::Instruction>(Snap.user_vh);
-          bool dropped = false;
-          if (!U || U->getParent() == nullptr) {
-            dropped = true;
-          } else {
-            bool still_uses = false;
-            for (llvm::Value *Op : U->operands()) {
-              if (Op == &I) {
-                still_uses = true;
+        for (llvm::Instruction *K : keys) {
+          auto OIt = orig_users.find(K);
+          if (OIt == orig_users.end() || OIt->second.size() < 2)
+            continue;
+          for (const auto &Snap : OIt->second) {
+            bool is_self_anc = false;
+            for (llvm::Instruction *AK : keys) {
+              if (AK == Snap.orig_ptr) {
+                is_self_anc = true;
                 break;
               }
             }
-            if (!still_uses)
+            if (is_self_anc)
+              continue;
+            llvm::Instruction *U = llvm::dyn_cast_or_null<llvm::Instruction>(Snap.user_vh);
+            bool dropped = false;
+            if (!U || U->getParent() == nullptr) {
               dropped = true;
-          }
-          if (!dropped)
-            continue;
-          llvm::BasicBlock *drop_bb = Snap.BB;
-          int drop_li = Snap.local_idx;
-          int drop_gi = Snap.global_idx;
-          if ((!U || U->getParent() == nullptr) && Snap.is_bitcast) {
-            auto BIt = orig_users.find(Snap.orig_ptr);
-            if (BIt != orig_users.end() && !BIt->second.empty()) {
-              const SinkUserSnap *last_u = &BIt->second[0];
-              for (const auto &BU : BIt->second) {
-                if (BU.global_idx > last_u->global_idx)
-                  last_u = &BU;
+            } else {
+              bool still_uses = false;
+              for (llvm::Value *Op : U->operands()) {
+                if (Op == &I || Op == K) {
+                  still_uses = true;
+                  break;
+                }
               }
-              if (last_u->BB == &BB || Snap.BB != &BB) {
-                drop_bb = last_u->BB;
-                drop_li = last_u->local_idx;
-                drop_gi = last_u->global_idx;
+              if (!still_uses)
+                dropped = true;
+            }
+            if (!dropped)
+              continue;
+            llvm::BasicBlock *drop_bb = Snap.BB;
+            int drop_li = Snap.local_idx;
+            int drop_gi = Snap.global_idx;
+            if ((!U || U->getParent() == nullptr) && Snap.is_bitcast) {
+              auto BIt = orig_users.find(Snap.orig_ptr);
+              if (BIt != orig_users.end() && !BIt->second.empty()) {
+                const SinkUserSnap *last_u = &BIt->second[0];
+                for (const auto &BU : BIt->second) {
+                  if (BU.global_idx > last_u->global_idx)
+                    last_u = &BU;
+                }
+                if (last_u->BB == &BB || Snap.BB != &BB) {
+                  drop_bb = last_u->BB;
+                  drop_li = last_u->local_idx;
+                  drop_gi = last_u->global_idx;
+                }
               }
             }
-          }
-          if (drop_bb == &BB) {
-            max_drop = std::max(max_drop, drop_li);
-          } else {
-            max_drop = std::max(max_drop, ob_len + 10000 + drop_gi);
+            if (drop_bb == &BB) {
+              max_drop = std::max(max_drop, drop_li);
+            } else {
+              max_drop = std::max(max_drop, ob_len + 10000 + drop_gi);
+            }
           }
         }
         int base_pos = orig_pos.lookup(&I);
+        if (!orig_pos.count(&I) && lineage) {
+          auto LIt = lineage->find(&I);
+          if (LIt != lineage->end()) {
+            for (llvm::Instruction *Anc : LIt->second) {
+              auto PIt = orig_pos.find(Anc);
+              if (PIt != orig_pos.end()) {
+                base_pos = PIt->second;
+                break;
+              }
+            }
+          }
+        }
         if (max_drop > base_pos)
           release_pos[&I] = max_drop;
       }
@@ -15969,20 +16012,47 @@ static bool is_sinkable_call_name(llvm::StringRef Name) {
 
 static bool sink_single_bb_uses_native(llvm::Function &F,
                                        const SinkSnapshot *Snap,
-                                       const llvm::SmallPtrSetImpl<llvm::Instruction *> *cross_bb_une = nullptr) {
+                                       const llvm::SmallPtrSetImpl<llvm::Instruction *> *cross_bb_une = nullptr,
+                                       const MaliICLineageMap *lineage = nullptr) {
   if (F.size() <= 1)
     return false;
 
   llvm::DenseMap<llvm::Instruction *, int> release_pos;
   if (Snap)
-    Snap->compute_release_pos(F, release_pos);
+    Snap->compute_release_pos(F, release_pos, lineage);
 
   auto eff_pos_of = [&](llvm::Instruction *I, int cur_li) -> int {
     int base = cur_li;
     if (Snap) {
       auto OIt = Snap->orig_pos.find(I);
-      if (OIt != Snap->orig_pos.end())
+      if (OIt != Snap->orig_pos.end()) {
         base = OIt->second;
+      } else {
+        bool found_anc = false;
+        if (lineage) {
+          auto LIt = lineage->find(I);
+          if (LIt != lineage->end()) {
+            for (llvm::Instruction *Anc : LIt->second) {
+              auto AIt = Snap->orig_pos.find(Anc);
+              if (AIt != Snap->orig_pos.end()) {
+                base = AIt->second;
+                found_anc = true;
+                break;
+              }
+            }
+          }
+        }
+        if (!found_anc)
+        // Newly created instruction (e.g. from (g) or (h) replacing an erased inst):
+        // map it into Snap->orig_pos coordinates using its nearest surviving predecessor.
+        for (llvm::Instruction *P = I->getPrevNode(); P; P = P->getPrevNode()) {
+          auto PIt = Snap->orig_pos.find(P);
+          if (PIt != Snap->orig_pos.end()) {
+            base = PIt->second;
+            break;
+          }
+        }
+      }
     }
     auto RIt = release_pos.find(I);
     if (RIt != release_pos.end() && RIt->second > base)
@@ -16246,12 +16316,10 @@ static bool sweep_trivially_dead_native(llvm::Function &F) {
   return any;
 }
 
-bool run_mali_ic_mid(llvm::Function &F, bool allow_bc_commute) {
+static bool run_mali_ic_mid_step(llvm::Function &F, bool allow_bc_commute,
+                                 const SinkSnapshot *snap,
+                                 const MaliICLineageMap *lineage = nullptr) {
   bool any_changed = false;
-  SinkSnapshot snap;
-  if (F.size() > 1)
-    snap.capture(F);
-
   any_changed |= fold_icmp_and_pow2_eq_to_ne_h(F);
   any_changed |= canonicalize_comm_and_complexity_h(F, allow_bc_commute);
   any_changed |= fold_bitcast_zext_fcmp_fp_identities_h(F);
@@ -16263,14 +16331,14 @@ bool run_mali_ic_mid(llvm::Function &F, bool allow_bc_commute) {
       /*fcmp_only=*/true, &cross_bb_une_set);
   any_changed |= fold_pre_sink_xor_br_sel(F);
   any_changed |= sweep_trivially_dead_native(F);
-  if (sink_single_bb_uses_native(F, (F.size() > 1) ? &snap : nullptr, &cross_bb_une_set)) {
+  if (sink_single_bb_uses_native(F, snap, &cross_bb_une_set, lineage)) {
     any_changed = true;
     any_changed |= fold_select_and_fmul_into_select_h(F, /*dom_only=*/true);
   }
   return any_changed;
 }
 
-bool run_mali_ic_native(llvm::Function &F, llvm::DominatorTree &DT, bool after_pilot) {
+static bool run_mali_ic_native_body(llvm::Function &F, llvm::DominatorTree &DT, bool after_pilot) {
   const llvm::DataLayout &DL = F.getParent()->getDataLayout();
   llvm::SimplifyQuery SQ(DL, /*TLI=*/nullptr, &DT);
   bool any_changed = false;
@@ -16680,6 +16748,60 @@ bool run_mali_ic_native(llvm::Function &F, llvm::DominatorTree &DT, bool after_p
   }
   any_changed |= canonicalize_phi_incoming_order(F);
   any_changed |= shrink_demanded_and_masks(F, DL);
+  return any_changed;
+}
+
+bool run_mali_ic_native(llvm::Function &F, llvm::DominatorTree &DT, bool after_pilot) {
+  bool any_changed = false;
+  if (run_mali_ic_pre(F))
+    any_changed = true;
+  for (int iter_idx = 0; iter_idx < 8; ++iter_idx) {
+    SinkSnapshot iter_snap;
+    MaliICLineageMap lineage;
+    if (F.size() > 1)
+      iter_snap.capture(F);
+    const SinkSnapshot *snap_ptr = (F.size() > 1) ? &iter_snap : nullptr;
+    bool ch = run_mali_ic_g_folds(
+        F, /*is_first_iter=*/(iter_idx == 0), /*allow_bc_commute=*/false, after_pilot,
+        (F.size() > 1) ? &lineage : nullptr);
+    if (ch)
+      any_changed = true;
+    bool mid_ch = run_mali_ic_mid_step(F, /*allow_bc_commute=*/false,
+                                       snap_ptr,
+                                       (F.size() > 1) ? &lineage : nullptr);
+    if (mid_ch)
+      any_changed = true;
+    if (!ch && !mid_ch)
+      break;
+  }
+  bool native_changed = run_mali_ic_native_body(F, DT, after_pilot);
+  if (native_changed) {
+    any_changed = true;
+    for (int post_iter = 0; post_iter < 6; ++post_iter) {
+      bool ch_p = run_mali_ic_g_folds(
+          F, /*is_first_iter=*/false, /*allow_bc_commute=*/true, after_pilot);
+      if (!ch_p)
+        break;
+      any_changed = true;
+      if (run_mali_ic_native_body(F, DT, after_pilot))
+        any_changed = true;
+    }
+  } else {
+    bool ch_p = run_mali_ic_g_folds(
+        F, /*is_first_iter=*/false, /*allow_bc_commute=*/true, after_pilot);
+    if (ch_p) {
+      any_changed = true;
+      for (int post_iter = 0; post_iter < 5; ++post_iter) {
+        if (run_mali_ic_native_body(F, DT, after_pilot))
+          any_changed = true;
+        bool ch_p2 = run_mali_ic_g_folds(
+            F, /*is_first_iter=*/false, /*allow_bc_commute=*/true, after_pilot);
+        if (!ch_p2)
+          break;
+        any_changed = true;
+      }
+    }
+  }
   return any_changed;
 }
 

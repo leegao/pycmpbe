@@ -10,15 +10,15 @@ class TestV287MaliICFixes(unittest.TestCase):
         the same select Value* appears on multiple incoming edges."""
         ir = """define float @__start(i1 %c, i1 %b1, i1 %b2) {
   %sel = select i1 %c, half 0xH3C00, half 0xH0000
-  br i1 %b1, label %4, label %1
+  br i1 %b1, label %3, label %1
 
 1:                                                ; preds = %0
-  br i1 %b2, label %2, label %4
+  br i1 %b2, label %2, label %3
 
 2:                                                ; preds = %1
-  br label %4
+  br label %3
 
-4:                                                ; preds = %2, %1, %0
+3:                                                ; preds = %2, %1, %0
   %p = phi half [ 0xH3C00, %0 ], [ %sel, %1 ], [ %sel, %2 ]
   %ext = fpext half %p to float
   %use = fadd float %ext, 1.000000e+00

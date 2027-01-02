@@ -77,6 +77,7 @@ add_library(pyllvm15 SHARED
     "${PYLLVM_CPP_DIR}/newpm_module_bridge.cpp"
     "${PYLLVM_CPP_DIR}/mali_aa_tti.cpp"
     "${PYLLVM_CPP_DIR}/mali_ic_native.cpp"
+    "${PYLLVM_CPP_DIR}/mali_ic_g_folds.cpp"
     "${PYLLVM_CPP_DIR}/newpm_runner.cpp"
     ${LLVM15_EXTRACTED_OBJS}
 )

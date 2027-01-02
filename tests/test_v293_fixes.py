@@ -4,7 +4,7 @@ import unittest
 
 from mali_r54p3_cmpbe.pyllvm.ffi import (
     PYLLVM_NEWPM_MALI_IC,
-    PYLLVM_NEWPM_MALI_IC_MID,
+    PYLLVM_NEWPM_MALI_IC,
 )
 from mali_r54p3_cmpbe.pyllvm.passes import run_newpm_pass_llvm15
 
@@ -13,8 +13,8 @@ def _run_native(ir_text: str) -> tuple[str, bool]:
     return run_newpm_pass_llvm15(ir_text, PYLLVM_NEWPM_MALI_IC)
 
 
-def _run_mid(ir_text: str) -> tuple[str, bool]:
-    return run_newpm_pass_llvm15(ir_text, PYLLVM_NEWPM_MALI_IC_MID)
+def _run_native(ir_text: str) -> tuple[str, bool]:
+    return run_newpm_pass_llvm15(ir_text, PYLLVM_NEWPM_MALI_IC)
 
 
 class TestV293MaliICBatch8(unittest.TestCase):
@@ -28,7 +28,7 @@ class TestV293MaliICBatch8(unittest.TestCase):
   ret i1 %3
 }
 """
-        out, changed = _run_mid(ir)
+        out, changed = _run_native(ir)
         self.assertTrue(changed)
         self.assertIn("icmp ne i32 %2, 0", out)
         self.assertNotIn("icmp eq i32 %2, 8", out)
@@ -40,7 +40,7 @@ class TestV293MaliICBatch8(unittest.TestCase):
   ret i32 %2
 }
 """
-        out, changed = _run_mid(ir)
+        out, changed = _run_native(ir)
         self.assertTrue(changed)
         self.assertIn("add i32 %0, 42", out)
 
@@ -52,7 +52,7 @@ class TestV293MaliICBatch8(unittest.TestCase):
   ret float %3
 }
 """
-        out, changed = _run_mid(ir)
+        out, changed = _run_native(ir)
         self.assertTrue(changed)
         self.assertIn("ret float %0", out)
         self.assertNotIn("fmul ", out)
@@ -66,7 +66,7 @@ class TestV293MaliICBatch8(unittest.TestCase):
   ret float %3
 }
 """
-        out, changed = _run_mid(ir)
+        out, changed = _run_native(ir)
         self.assertTrue(changed)
         self.assertIn("select i1 %0, float 6.000000e+00, float 1.200000e+01", out)
         self.assertNotIn("fmul ", out)
@@ -79,7 +79,7 @@ class TestV293MaliICBatch8(unittest.TestCase):
   ret i32 %3
 }
 """
-        out, changed = _run_mid(ir)
+        out, changed = _run_native(ir)
         self.assertTrue(changed)
         self.assertIn("ret i32 %2", out)
         self.assertNotIn("and i32", out)
@@ -98,7 +98,7 @@ class TestV293MaliICBatch8(unittest.TestCase):
   ret i32 %1
 }
 """
-        out, changed = _run_mid(ir)
+        out, changed = _run_native(ir)
         self.assertTrue(changed)
         idx_bb = out.index("4:")
         idx_add = out.index("add i32 %1, %2")
@@ -120,7 +120,7 @@ class TestV293MaliICBatch8(unittest.TestCase):
   ret i32 %2
 }
 """
-        out, _ = _run_mid(ir)
+        out, _ = _run_native(ir)
         idx_load = out.index("load i32")
         idx_store = out.index("store i32")
         self.assertLess(idx_load, idx_store)
@@ -140,7 +140,7 @@ class TestV293MaliICBatch8(unittest.TestCase):
   ret i32 %3
 }
 """
-        out, changed = _run_mid(ir)
+        out, changed = _run_native(ir)
         self.assertTrue(changed)
         self.assertIn("select i1 %1, i32 %3, i32 %2", out)
         self.assertIn("br i1 %0, label %", out)
@@ -161,7 +161,7 @@ class TestV293MaliICBatch8(unittest.TestCase):
   ret i32 %4
 }
 """
-        out, changed = _run_mid(ir)
+        out, changed = _run_native(ir)
         self.assertTrue(changed)
         self.assertIn("fcmp une float %1, %2", out)
         self.assertNotIn("xor i1", out)

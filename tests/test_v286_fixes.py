@@ -71,8 +71,8 @@ define float @f(i1 %0, float %1, float %2, float %3) {
         ir = """target datalayout = "e-m:e-p:32:32-i64:64-v128:64:128-a:0:32-n32-S64"
 declare float @llvm.bifrost.ld.uniform.f32(i32, i32, i32)
 
-define float @f(i1 %0, i1 %1, float %2, i32 %3) {
-  %5 = bitcast float %2 to i32
+define float @f(i1 %0, i1 %1, i32 %2, i32 %3) {
+  %5 = add i32 %2, 1
   br i1 %0, label %6, label %7
 
 6:                                                ; preds = %4
@@ -139,25 +139,25 @@ define float @f(i1 %0, i1 %1, float %2, float %3, float %4, float %5) {
   %11 = bitcast float %4 to i32
   %12 = select i1 %0, i32 %11, i32 %7
   %13 = bitcast i32 %12 to float
-  br i1 %1, label %14, label %19
+  br i1 %1, label %14, label %17
 
-14:                                               ; preds = %19, %6
-  %15 = phi i32 [ %12, %6 ], [ %23, %19 ]
+14:                                               ; preds = %17, %6
+  %15 = phi i32 [ %12, %6 ], [ %21, %17 ]
   %16 = bitcast i32 %15 to float
-  br label %19
+  br label %17
 
-19:                                               ; preds = %14, %6
-  %20 = phi i32 [ %15, %14 ], [ %12, %6 ]
-  %21 = bitcast i32 %20 to float
-  %22 = call nsz malinnan float @llvm.bifrost.exp2.fast.f32(float %5)
-  %23 = bitcast float %22 to i32
-  %24 = fmul nsz malinnan float %21, %22
-  %25 = fadd nsz malinnan float %24, %10
-  %26 = fadd nsz malinnan float %25, %13
-  br i1 %0, label %14, label %27
+17:                                               ; preds = %14, %6
+  %18 = phi i32 [ %15, %14 ], [ %12, %6 ]
+  %19 = bitcast i32 %18 to float
+  %20 = call nsz malinnan float @llvm.bifrost.exp2.fast.f32(float %5)
+  %21 = bitcast float %20 to i32
+  %22 = fmul nsz malinnan float %19, %20
+  %23 = fadd nsz malinnan float %22, %10
+  %24 = fadd nsz malinnan float %23, %13
+  br i1 %0, label %14, label %25
 
-27:                                               ; preds = %19
-  ret float %26
+25:                                               ; preds = %17
+  ret float %24
 }
 """
         out, _ = run_mali_ic(ir)
