@@ -751,7 +751,7 @@ def _trivial_uncond_br_dest(blk) -> str | None:
     return None
 
 
-def _preserve_newpm_preds_order(before_ir: str, after_ir: str) -> str:
+def _preserve_newpm_preds_order(before_ir: str, after_ir: str, align_new_phis: bool = False) -> str:
     """Restore LLVM BasicBlock predecessor comment order after parseAssemblyString.
 
     `parseAssemblyString` in libpyllvm15.so rebuilds each BasicBlock's use-list
@@ -761,7 +761,7 @@ def _preserve_newpm_preds_order(before_ir: str, after_ir: str) -> str:
     predecessor order forward, prepending any newly created split-edge block
     (matching LLVM's SplitCriticalEdge `addUse` prepend semantics).
     """
-    _, b_blks = _parse_llvm_blocks_for_preds(before_ir)
+    b_lines, b_blks = _parse_llvm_blocks_for_preds(before_ir)
     a_lines, a_blks = _parse_llvm_blocks_for_preds(after_ir)
     if not b_blks or not a_blks:
         return after_ir
@@ -798,7 +798,7 @@ def _preserve_newpm_preds_order(before_ir: str, after_ir: str) -> str:
         old_to_new[bl] = al
 
     changed = False
-    for (_, _, _, b_preds, _), (a_idx, a_lbl, sep, a_preds, _) in zip(b_blks, orig_a_blks):
+    for (b_idx, _, _, b_preds, _), (a_idx, a_lbl, sep, a_preds, _) in zip(b_blks, orig_a_blks):
         prepended = []
         rest = []
         for p in b_preds:
@@ -808,9 +808,50 @@ def _preserve_newpm_preds_order(before_ir: str, after_ir: str) -> str:
             else:
                 rest.append(np)
         mapped = prepended + rest
-        if len(mapped) == len(a_preds) and sorted(mapped) == sorted(a_preds) and mapped != a_preds:
-            a_lines[a_idx] = f"{a_lbl}:{sep}" + ", ".join(f"%{p}" for p in mapped)
-            changed = True
+        if len(mapped) == len(a_preds) and sorted(mapped) == sorted(a_preds):
+            if mapped != a_preds:
+                a_lines[a_idx] = f"{a_lbl}:{sep}" + ", ".join(f"%{p}" for p in mapped)
+                changed = True
+            # Align newly created (or LLParser-reordered) PHIs to `mapped` order when
+            # all pre-existing PHIs in `before_ir` already used `mapped` order, or for
+            # newly inserted leading PHIs (from C++ fold_select_to_phi).
+            b_phi_cnt = 0
+            b_all_mapped = True
+            for _bln in b_lines[b_idx + 1:]:
+                _bs = _bln.strip()
+                if not _bs:
+                    continue
+                if "= phi " not in _bs:
+                    break
+                b_phi_cnt += 1
+                _b_br = _bs.find("[", _bs.find("= phi "))
+                if _b_br != -1:
+                    _bp = [old_to_new.get(pb, pb) for _, pb in re.findall(r"\[\s*([^,\]]+?)\s*,\s*%(\d+)\s*\]", _bs[_b_br:])]
+                    if _bp != mapped:
+                        b_all_mapped = False
+            a_phi_idxs = []
+            for _ai in range(a_idx + 1, len(a_lines)):
+                _as = a_lines[_ai].strip()
+                if not _as:
+                    continue
+                if "= phi " in _as:
+                    a_phi_idxs.append(_ai)
+                else:
+                    break
+            target_phis = (a_phi_idxs if (b_phi_cnt == 0 or (len(a_phi_idxs) > b_phi_cnt and mapped and mapped[0].isdigit() and mapped[-1].isdigit() and a_lbl.isdigit() and int(mapped[0]) > int(a_lbl) and int(mapped[-1]) < int(a_lbl))) else []) if align_new_phis else []
+            for _ai in target_phis:
+                _ln = a_lines[_ai]
+                _eq_phi = _ln.find("= phi ")
+                _br_pos = _ln.find("[", _eq_phi)
+                if _br_pos == -1:
+                    continue
+                _pairs = re.findall(r"\[\s*([^,\]]+?)\s*,\s*%(\d+)\s*\]", _ln[_br_pos:])
+                _pblks = [pb for _, pb in _pairs]
+                if _pblks != mapped and sorted(_pblks) == sorted(mapped):
+                    _val_by_p = {pb: pv.strip() for pv, pb in _pairs}
+                    _new_tail = ", ".join(f"[ {_val_by_p[p]}, %{p} ]" for p in mapped)
+                    a_lines[_ai] = _ln[:_br_pos] + _new_tail
+                    changed = True
     if not changed:
         return after_ir
     return "\n".join(a_lines) + ("\n" if after_ir.endswith("\n") else "")
@@ -842,7 +883,12 @@ def run_newpm_pass_llvm15(ir_text: str, pass_id: int, loop_index: int = -1) -> t
     finally:
         if out_ptr.value:
             lib.pyllvm_free_string(out_ptr)
-    out_str = _preserve_newpm_preds_order(ir_text, out_str)
+    from .ffi import PYLLVM_NEWPM_MALI_IC, PYLLVM_NEWPM_MALI_IC_POST_PILOT, PYLLVM_NEWPM_MALI_IC_PRE
+    out_str = _preserve_newpm_preds_order(
+        ir_text,
+        out_str,
+        align_new_phis=pass_id in (PYLLVM_NEWPM_MALI_IC_PRE, PYLLVM_NEWPM_MALI_IC, PYLLVM_NEWPM_MALI_IC_POST_PILOT),
+    )
     return out_str, bool(changed.value)
 
 

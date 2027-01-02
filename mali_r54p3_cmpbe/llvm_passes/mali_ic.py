@@ -200,696 +200,8 @@ def _sweep_newly_dead(lines: list[str], initially_live: set[str]) -> list[str]:
         if not dropped:
             return lines
 
-def _simplify_bool_identities(work: list[str]) -> tuple[list[str], bool]:
-    """Mirror InstructionSimplify SimplifyOrInst / SimplifyAndInst / SimplifySelectInst
-    for universal boolean identities and complements:
-      - `or i1 %x, (xor i1 %x, true)` -> `true` (and commuted)
-      - `and i1 %x, (xor i1 %x, true)` -> `false` (and commuted)
-      - `or/and i1` with `true`/`false` constants
-      - `xor i1 true/false, true` -> `false`/`true`
-      - `select i1 %c, i1 true, i1 false` -> `%c`
-      - `select i1 %c, i1 false, i1 true` -> `xor i1 %c, true`
-      - `select i1 true/false, T %a, T %b` -> `%a`/`%b`
-    """
-    changed = False
-    cur = list(work)
-    for _ in range(8):
-        step = False
-        xor_not: dict[str, str] = {}
-        for idx in range(len(cur)):
-            s = cur[idx].strip()
-            if not s:
-                continue
-            mx = re.match(r"^(%[a-zA-Z0-9_.]+)\s*=\s*xor\s+i1\s+([^,]+),\s*(.+)$", s)
-            if mx:
-                d, a, b = mx.group(1), mx.group(2).strip(), mx.group(3).strip()
-                if b == "true":
-                    if a == "true":
-                        cur = _replace_ssa(cur, d, "false")
-                        cur[idx] = ""
-                        step = True
-                        continue
-                    if a == "false":
-                        cur = _replace_ssa(cur, d, "true")
-                        cur[idx] = ""
-                        step = True
-                        continue
-                    xor_not[d] = a
-                elif a == "true":
-                    if b == "false":
-                        cur = _replace_ssa(cur, d, "true")
-                        cur[idx] = ""
-                        step = True
-                        continue
-                    xor_not[d] = b
-                continue
-
-            mo = re.match(r"^(%[a-zA-Z0-9_.]+)\s*=\s*(or|and)\s+i1\s+([^,]+),\s*(.+)$", s)
-            if mo:
-                d, op, a, b = mo.group(1), mo.group(2), mo.group(3).strip(), mo.group(4).strip()
-                rep = None
-                if op == "or":
-                    if a == "true" or b == "true":
-                        rep = "true"
-                    elif a == "false":
-                        rep = b
-                    elif b == "false" or a == b:
-                        rep = a
-                    elif xor_not.get(a) == b or xor_not.get(b) == a:
-                        rep = "true"
-                else:
-                    if a == "false" or b == "false":
-                        rep = "false"
-                    elif a == "true":
-                        rep = b
-                    elif b == "true" or a == b:
-                        rep = a
-                    elif xor_not.get(a) == b or xor_not.get(b) == a:
-                        rep = "false"
-                if rep is not None:
-                    cur = _replace_ssa(cur, d, rep)
-                    cur[idx] = ""
-                    step = True
-                continue
-
-            ms = re.match(
-                r"^(%[a-zA-Z0-9_.]+)\s*=\s*select(?:\s+(?:nsz|contract|malinnan|nnan|ninf|arcp|afn|reassoc|fast))*\s+i1\s+([^,]+),\s*([a-z0-9_<> *]+?)\s+([^,]+),\s*([a-z0-9_<> *]+?)\s+(.+)$",
-                s,
-            )
-            if ms:
-                d, c, ty1, tv, ty2, fv = ms.groups()
-                c, ty1, tv, fv = c.strip(), ty1.strip(), tv.strip(), fv.strip()
-                if c == "true":
-                    cur = _replace_ssa(cur, d, tv)
-                    cur[idx] = ""
-                    step = True
-                elif c == "false":
-                    cur = _replace_ssa(cur, d, fv)
-                    cur[idx] = ""
-                    step = True
-                elif tv == fv:
-                    cur = _replace_ssa(cur, d, tv)
-                    cur[idx] = ""
-                    step = True
-                elif ty1 == "i1" and tv == "true" and fv == "false":
-                    cur = _replace_ssa(cur, d, c)
-                    cur[idx] = ""
-                    step = True
-                elif ty1 == "i1" and tv == "false" and fv == "true":
-                    cur[idx] = f"  {d} = xor i1 {c}, true"
-                    step = True
-                continue
-        if not step:
-            break
-        cur = _sweep_dead_arith([l for l in cur if l != ""])
-        changed = True
-    return cur, changed
-
-
-
-def _fold_select_value_equivalence(work: list[str]) -> tuple[list[str], bool]:
-    """InstCombinerImpl::foldSelectValueEquivalence (1-hop BinaryOperator, bitcast-transparent,
-    and m_Not(Cond) condition-inversion aware).
-
-    For %S = select i1 %C, %TV, %FV: if %TV is a single-use BinaryOperator (or only used in the
-    same arm of selects with condition %C) whose operand is %X = select i1 %C, %A, %B (or %X has
-    condition not(%C), or bitcast thereof), replace %X with %A (or %B for inverted cond) inside %TV.
-    """
-    new_work = list(work)
-    changed = False
-    _uses_sve = _count_uses(new_work)
-    _sel_sve: dict[str, tuple[str, str, str]] = {}
-    _sel_line_sve: dict[str, int] = {}
-    _binop_sve: dict[str, tuple[int, str, str, str, str, str]] = {}
-    _bc_sve: dict[str, tuple[str, str, str]] = {}  # dst -> (src_ty, src_val, dst_ty)
-    _not_sve: dict[str, str] = {}  # dst -> src for `xor i1 %src, true`
-    _binop_sve_re = re.compile(
-        r"^(%[a-zA-Z0-9_.]+)\s*=\s*(fmul|fadd|fsub|add|sub|mul|shl|lshr|ashr|and|or|xor)((?:\s+(?:nsz|contract|malinnan|nnan|ninf|arcp|afn|reassoc|fast|nuw|nsw|exact))*)\s+([a-z0-9_<> *]+?)\s+([^,]+),\s*(.+)$"
-    )
-    _sel_sve_re = re.compile(
-        r"^(%[a-zA-Z0-9_.]+)\s*=\s*select(?:\s+(?:nsz|contract|malinnan|nnan|ninf|arcp|afn|reassoc|fast))*\s+i1\s+(%[a-zA-Z0-9_.]+),\s*(?:[a-z0-9_<> *]+?)\s+([^,]+),\s*(?:[a-z0-9_<> *]+?)\s+(.+)$"
-    )
-    _bc_sve_re = re.compile(r"^(%[a-zA-Z0-9_.]+)\s*=\s*bitcast\s+([a-z0-9_<> *]+?)\s+(%[a-zA-Z0-9_.]+)\s+to\s+([a-z0-9_<> *]+?)$")
-    _not_sve_re = re.compile(r"^(%[a-zA-Z0-9_.]+)\s*=\s*xor\s+i1\s+(%[a-zA-Z0-9_.]+),\s*true$")
-    for _isv, _lsv in enumerate(new_work):
-        _ssv = _lsv.strip()
-        _msv = _sel_sve_re.match(_ssv)
-        if _msv:
-            _sel_sve[_msv.group(1)] = (_msv.group(2), _msv.group(3).strip(), _msv.group(4).strip())
-            _sel_line_sve[_msv.group(1)] = _isv
-            continue
-        _mnot = _not_sve_re.match(_ssv)
-        if _mnot:
-            _not_sve[_mnot.group(1)] = _mnot.group(2)
-        _mbv = _binop_sve_re.match(_ssv)
-        if _mbv:
-            _binop_sve[_mbv.group(1)] = (_isv, _mbv.group(2), _mbv.group(3), _mbv.group(4).strip(), _mbv.group(5).strip(), _mbv.group(6).strip())
-            continue
-        _mbc = _bc_sve_re.match(_ssv)
-        if _mbc:
-            _bc_sve[_mbc.group(1)] = (_mbc.group(2).strip(), _mbc.group(3).strip(), _mbc.group(4).strip())
-
-    def _match_cond(op_cond: str, outer_cond: str, pick_idx: int) -> int:
-        """Return effective pick_idx (1 or 2) if op_cond matches outer_cond or its negation, else 0."""
-        if op_cond == outer_cond:
-            return pick_idx
-        if _not_sve.get(outer_cond) == op_cond or _not_sve.get(op_cond) == outer_cond:
-            return 2 if pick_idx == 1 else 1
-        return 0
-
-    def _resolve_sel_op(op_reg: str, cond_reg: str, pick_idx: int, want_ty: str) -> str:
-        if op_reg in _sel_sve:
-            eff = _match_cond(_sel_sve[op_reg][0], cond_reg, pick_idx)
-            if eff:
-                return _sel_sve[op_reg][eff]
-        return op_reg
-
-    for _sreg_v, (_sc_v, _stv_v, _sfv_v) in _sel_sve.items():
-        if _uses_sve.get(_sreg_v, 0) == 0:
-            continue
-        for _arm_raw, _pick_idx in ((_stv_v, 1), (_sfv_v, 2)):
-            if (
-                _arm_raw in _bc_sve
-                and _bc_sve[_arm_raw][1] in _sel_sve
-                and _uses_sve.get(_bc_sve[_arm_raw][1], 0) == 1
-            ):
-                _eff_bc = _match_cond(_sel_sve[_bc_sve[_arm_raw][1]][0], _sc_v, _pick_idx)
-                if _eff_bc:
-                    _picked_arm = _sel_sve[_bc_sve[_arm_raw][1]][_eff_bc]
-                    _bc_dty = _bc_sve[_arm_raw][2]
-                    if _picked_arm in _bc_sve and _bc_sve[_picked_arm][0] == _bc_dty:
-                        _s_li_r = _sel_line_sve.get(_sreg_v, -1)
-                        if _s_li_r >= 0:
-                            _orig_line = new_work[_s_li_r]
-                            _ntv = _bc_sve[_picked_arm][1] if _pick_idx == 1 else _stv_v
-                            _nfv = _bc_sve[_picked_arm][1] if _pick_idx == 2 else _sfv_v
-                            _ms_rw = re.match(r"^(\s*%[a-zA-Z0-9_.]+\s*=\s*select(?:\s+(?:nsz|contract|malinnan|nnan|ninf|arcp|afn|reassoc|fast))*\s+i1\s+%[a-zA-Z0-9_.]+,\s*([a-z0-9_<> *]+?)\s+)[^,]+(,\s*[a-z0-9_<> *]+?\s+).+$", _orig_line)
-                            if _ms_rw:
-                                new_work[_s_li_r] = f"{_ms_rw.group(1)}{_ntv}{_ms_rw.group(3)}{_nfv}"
-                                _sel_sve[_sreg_v] = (_sc_v, _ntv, _nfv)
-                                changed = True
-                                continue
-            _arm_v = _arm_raw
-            _all_same_arm_sve = (
-                _arm_v in _binop_sve
-                and _uses_sve.get(_arm_v, 0) == 1
-            )
-            if _all_same_arm_sve:
-                _bi_v, _bop_v, _bfmf_v, _bty_v, _ba_v, _bb_v = _binop_sve[_arm_v]
-                _nba_v = _resolve_sel_op(_ba_v, _sc_v, _pick_idx, _bty_v)
-                _nbb_v = _resolve_sel_op(_bb_v, _sc_v, _pick_idx, _bty_v)
-                if _nba_v != _ba_v or _nbb_v != _bb_v:
-                    new_work[_bi_v] = f"  {_arm_v} = {_bop_v}{_bfmf_v} {_bty_v} {_nba_v}, {_nbb_v}"
-                    _binop_sve[_arm_v] = (_bi_v, _bop_v, _bfmf_v, _bty_v, _nba_v, _nbb_v)
-                    changed = True
-    return new_work, changed
-
-
-def _fold_dom_branch_selects(work: list[str], *, skip_binop_bc_arms: bool = False, requeued_sels: Optional[set[str]] = None) -> tuple[list[str], bool]:
-    """Simplify select i1 %C, TV, FV defined in B when B ends with `br i1 %C, T, F`
-    and all uses of the select lie in a single-predecessor target T (or F).
-
-    Mirrors InstCombinerImpl::replacedSelectWithOperand / TryToSinkInstruction
-    followed by SimplifySelectInst for same-block branch conditions.
-    """
-    blocks: list[tuple[str, Optional[str], list[str]]] = []
-    cur_bid, cur_hdr, cur_body = "0", None, []
-    for ln in work:
-        ml = re.match(r"^(\d+):(?:\s*;.*)?$", ln.strip())
-        if ml:
-            blocks.append((cur_bid, cur_hdr, cur_body))
-            cur_bid, cur_hdr, cur_body = ml.group(1), ln, []
-        else:
-            cur_body.append(ln)
-    blocks.append((cur_bid, cur_hdr, cur_body))
-    if len(blocks) < 2:
-        return work, False
-
-    preds: dict[str, list[str]] = {bid: [] for bid, _, _ in blocks}
-    br_conds: dict[str, tuple[str, str, str]] = {}
-    br_line: dict[str, int] = {}
-    next_blk: dict[str, str] = {blocks[i][0]: blocks[i + 1][0] for i in range(len(blocks) - 1)}
-    sels: dict[str, tuple[str, str, str, str]] = {}  # sel_reg -> (def_bid, cond, tv, fv)
-    sel_line: dict[str, int] = {}
-    def_blks: dict[str, str] = {}
-    use_blks: dict[str, set[str]] = {}
-    user_insts: dict[str, set[tuple[str, int]]] = {}
-    phi_used: set[str] = set()
-    for bid, _, body in blocks:
-        for li, ln in enumerate(body):
-            s = ln.strip()
-            md = re.match(r"^(%[a-zA-Z0-9_.]+)\s*=", s)
-            if md:
-                def_blks[md.group(1)] = bid
-            ms = re.match(
-                r"^(%[a-zA-Z0-9_.]+)\s*=\s*select\s+i1\s+(%[a-zA-Z0-9_.]+),\s*(?:[a-z0-9_<> *]+?)\s+([^,]+),\s*(?:[a-z0-9_<> *]+?)\s+(.+)$",
-                s,
-            )
-            if ms:
-                sels[ms.group(1)] = (bid, ms.group(2), ms.group(3).strip(), ms.group(4).strip())
-                sel_line[ms.group(1)] = li
-            eq_pos = s.find(" = ")
-            rhs = s[eq_pos + 3:] if eq_pos != -1 else s
-            if "= phi " in s:
-                for tok in _REG_RE.findall(rhs):
-                    phi_used.add(tok)
-                    use_blks.setdefault(tok, set()).add(bid)
-                    user_insts.setdefault(tok, set()).add((bid, li))
-            else:
-                for tok in _REG_RE.findall(rhs):
-                    use_blks.setdefault(tok, set()).add(bid)
-                    user_insts.setdefault(tok, set()).add((bid, li))
-        if body:
-            term = body[-1].strip()
-            for tgt in re.findall(r"label\s+%(\d+)", term):
-                if tgt in preds and bid not in preds[tgt]:
-                    preds[tgt].append(bid)
-            mc = re.match(r"^br\s+i1\s+(%[a-zA-Z0-9_.]+),\s*label\s+%(\d+),\s*label\s+%(\d+)$", term)
-            if mc and mc.group(2) != mc.group(3):
-                br_conds[bid] = (mc.group(1), mc.group(2), mc.group(3))
-                br_line[bid] = len(body) - 1
-
-    if not sels or not br_conds:
-        return work, False
-
-    repl_map: dict[str, str] = {}
-    for sreg, (def_bid, c_reg, tv, fv) in sels.items():
-        if sreg in phi_used or def_bid not in br_conds:
-            continue
-        if (tv, fv) in (("0", "1"), ("1", "0")):
-            continue
-        if len(user_insts.get(sreg, ())) != 1 and not (requeued_sels and sreg in requeued_sels) and not (
-            def_blks.get(c_reg) == def_bid
-            and sel_line.get(sreg, -99) == br_line.get(def_bid, -1) - 1
-            and next_blk.get(def_bid) in (br_conds[def_bid][1], br_conds[def_bid][2])
-            and next(iter(use_blks.get(sreg, ())), None) == next_blk.get(def_bid)
-            and any(
-                _osr != sreg and _ob == def_bid and _oc == c_reg and (_otv == tv or _ofv == fv)
-                for _osr, (_ob, _oc, _otv, _ofv) in sels.items()
-            )
-        ):
-            continue
-        bc, t_bid, f_bid = br_conds[def_bid]
-        if bc != c_reg:
-            continue
-        ub = use_blks.get(sreg, set())
-        if ub == {t_bid} and preds.get(t_bid) == [def_bid]:
-            repl_map[sreg] = tv
-        elif ub == {f_bid} and preds.get(f_bid) == [def_bid]:
-            repl_map[sreg] = fv
-
-    if not repl_map:
-        return work, False
-    if skip_binop_bc_arms:
-        _bc_regs_pre = set()
-        _binop_ops_pre: dict[str, tuple[str, str]] = {}
-        _binop_pre_re = re.compile(
-            r"^(%[a-zA-Z0-9_.]+)\s*=\s*(?:fmul|fadd|fsub|add|sub|mul|shl|lshr|ashr|and|or|xor)"
-            r"(?:\s+(?:nsz|contract|malinnan|nnan|ninf|arcp|afn|reassoc|fast|nuw|nsw|exact))*\s+"
-            r"(?:[a-z0-9_<> *]+?)\s+([^,]+),\s*(.+)$"
-        )
-        for _, _, _body in blocks:
-            for _ln in _body:
-                _s = _ln.strip()
-                _mbc = re.match(r"^(%[a-zA-Z0-9_.]+)\s*=\s*bitcast\s+", _s)
-                if _mbc:
-                    _bc_regs_pre.add(_mbc.group(1))
-                    continue
-                _mbp = _binop_pre_re.match(_s)
-                if _mbp:
-                    _binop_ops_pre[_mbp.group(1)] = (_mbp.group(2).strip(), _mbp.group(3).strip())
-        repl_map = {
-            k: v for k, v in repl_map.items()
-            if not (v in _binop_ops_pre and (_binop_ops_pre[v][0] in _bc_regs_pre or _binop_ops_pre[v][1] in _bc_regs_pre))
-        }
-        if not repl_map:
-            return work, False
-
-    # Before eliminating sreg in repl_map, apply 1-hop foldSelectValueEquivalence to its
-    # chosen_arm BinaryOperator (mirroring LLVM visitSelectInst running before TryToSinkInstruction).
-    _not_dom: dict[str, str] = {}
-    _binop_dom: dict[str, tuple[int, int, str, str, str, str, str]] = {}
-    _fma_dom: dict[str, tuple[int, int, str, str, str, str, str, str]] = {}
-    _fma_dom_re = re.compile(
-        r"^(%[a-zA-Z0-9_.]+)\s*=\s*call((?:\s+(?:nsz|contract|malinnan|nnan|ninf|arcp|afn|reassoc|fast))*)\s+(float|half)\s+(@llvm\.fma\.(?:f32|f16))\(\3\s+([^,]+),\s*\3\s+([^,]+),\s*\3\s+([^)]+)\)$"
-    )
-    _bc_dom_live: set[str] = set()
-    _bc_dom_re = re.compile(r"^(%[a-zA-Z0-9_.]+)\s*=\s*bitcast\s+")
-    _not_dom_re = re.compile(r"^(%[a-zA-Z0-9_.]+)\s*=\s*xor\s+i1\s+(%[a-zA-Z0-9_.]+),\s*true$")
-    _binop_dom_re = re.compile(
-        r"^(%[a-zA-Z0-9_.]+)\s*=\s*(fmul|fadd|fsub|add|sub|mul|shl|lshr|ashr|and|or|xor)"
-        r"((?:\s+(?:nsz|contract|malinnan|nnan|ninf|arcp|afn|reassoc|fast|nuw|nsw|exact))*)\s+"
-        r"([a-z0-9_<> *]+?)\s+([^,]+),\s*(.+)$"
-    )
-    for _bi, (_bid, _, _body) in enumerate(blocks):
-        for _li, _ln in enumerate(_body):
-            _s = _ln.strip()
-            _mn = _not_dom_re.match(_s)
-            if _mn:
-                _not_dom[_mn.group(1)] = _mn.group(2)
-            _mb = _binop_dom_re.match(_s)
-            if _mb:
-                _binop_dom[_mb.group(1)] = (_bi, _li, _mb.group(2), _mb.group(3), _mb.group(4).strip(), _mb.group(5).strip(), _mb.group(6).strip())
-            _mf = _fma_dom_re.match(_s)
-            if _mf:
-                _fma_dom[_mf.group(1)] = (_bi, _li, _mf.group(2), _mf.group(3), _mf.group(4), _mf.group(5).strip(), _mf.group(6).strip(), _mf.group(7).strip())
-            _mbc = _bc_dom_re.match(_s)
-            if _mbc and len(user_insts.get(_mbc.group(1), ())) == 0:
-                _bc_dom_live.add(_mbc.group(1))
-    _removed_use_insts: dict[str, int] = {}
-    _repl_key_locs = {
-        (sels[_sr2][0], sel_line[_sr2])
-        for _sr2 in repl_map
-        if _sr2 in sels and _sr2 in sel_line
-    }
-    for _sr2, _ch2 in repl_map.items():
-        if _sr2 in sels:
-            _, _, _stv2, _sfv2 = sels[_sr2]
-            _unchosen2 = _sfv2 if _ch2 == _stv2 else _stv2
-            if _unchosen2.startswith("%"):
-                _removed_use_insts[_unchosen2] = _removed_use_insts.get(_unchosen2, 0) + 1
-    _bc_src_re = re.compile(r"^(%[a-zA-Z0-9_.]+)\s*=\s*bitcast\s+\S+\s+(%[a-zA-Z0-9_.]+)\s+to\s+")
-    for _bi, (_bid, _, _body) in enumerate(blocks):
-        for _li, _ln in enumerate(_body):
-            _mbs = _bc_src_re.match(_ln.strip())
-            if _mbs:
-                _bcreg, _bcsrc = _mbs.group(1), _mbs.group(2)
-                _bcu = user_insts.get(_bcreg, ())
-                if ((not _bcu) or all(_loc in _repl_key_locs for _loc in _bcu)) and _bcreg not in repl_map.values():
-                    _removed_use_insts[_bcsrc] = _removed_use_insts.get(_bcsrc, 0) + 1
-                    _repl_key_locs.add((_bid, _li))
-    _fma_cands: list[tuple[str, str, str, int]] = []
-    for _sreg, _chosen in repl_map.items():
-        if _chosen not in _binop_dom and _chosen not in _fma_dom:
-            continue
-        _live_u = 0
-        for _ubid, _uli in user_insts.get(_chosen, ()):
-            _uln = next((b[_uli] for bid2, _, b in blocks if bid2 == _ubid), "").strip()
-            _md2 = re.match(r"^(%[a-zA-Z0-9_.]+)\s*=", _uln)
-            if _md2 and _md2.group(1) in _bc_dom_live:
-                continue
-            _live_u += 1
-        if _live_u != 1:
-            continue
-        _def_bid, _c_reg, _tv, _fv = sels[_sreg]
-        _pick = 1 if _chosen == _tv else 2  # 1 = true arm, 2 = false arm
-        if _chosen in _binop_dom:
-            _repl_def_locs = set(_repl_key_locs)
-            for _sr2, _ch2 in repl_map.items():
-                if _sr2 in sels and _sr2 in sel_line:
-                    _repl_def_locs.add((sels[_sr2][0], sel_line[_sr2]))
-                if _ch2 in _binop_dom:
-                    _repl_def_locs.add((blocks[_binop_dom[_ch2][0]][0], _binop_dom[_ch2][1]))
-                elif _ch2 in _fma_dom:
-                    _repl_def_locs.add((blocks[_fma_dom[_ch2][0]][0], _fma_dom[_ch2][1]))
-            def _pick_b(_opv: str) -> str:
-                _rem = len(user_insts.get(_opv, ())) - _removed_use_insts.get(_opv, 0)
-                _u_opv = user_insts.get(_opv, ())
-                _all_in_repl = bool(_u_opv) and all(loc in _repl_def_locs for loc in _u_opv)
-                if _opv in sels and (_rem <= 1 or _all_in_repl):
-                    _, _ic, _itv, _ifv = sels[_opv]
-                    if _ic == _c_reg:
-                        return _itv if _pick == 1 else _ifv
-                    if _not_dom.get(_c_reg) == _ic or _not_dom.get(_ic) == _c_reg:
-                        return _ifv if _pick == 1 else _itv
-                return _opv
-            _bwork = [_chosen]
-            _bseen = {_chosen}
-            while _bwork:
-                _cur_b = _bwork.pop()
-                _bi, _li, _op, _fmf, _ty, _oa, _ob = _binop_dom[_cur_b]
-                _noa, _nob = _pick_b(_oa), _pick_b(_ob)
-                if _noa != _oa or _nob != _ob:
-                    blocks[_bi][2][_li] = f"  {_cur_b} = {_op}{_fmf} {_ty} {_noa}, {_nob}"
-                    _binop_dom[_cur_b] = (_bi, _li, _op, _fmf, _ty, _noa, _nob)
-                    if _noa != _oa and _oa != _nob:
-                        _removed_use_insts[_oa] = _removed_use_insts.get(_oa, 0) + 1
-                    if _nob != _ob and _ob != _oa and _ob != _noa:
-                        _removed_use_insts[_ob] = _removed_use_insts.get(_ob, 0) + 1
-                for _nxt in (_noa, _nob):
-                    if _nxt in _binop_dom and _nxt not in _bseen:
-                        _n_live = 0
-                        for _ubid2, _uli2 in user_insts.get(_nxt, ()):
-                            _uln2 = next((b[_uli2] for bid2, _, b in blocks if bid2 == _ubid2), "").strip()
-                            _md3 = re.match(r"^(%[a-zA-Z0-9_.]+)\s*=", _uln2)
-                            if _md3 and _md3.group(1) in _bc_dom_live:
-                                continue
-                            _n_live += 1
-                        if _n_live <= 1:
-                            _bseen.add(_nxt)
-                            _bwork.append(_nxt)
-        else:
-            _fma_cands.append((_sreg, _chosen, _c_reg, _pick))
-    for _sreg, _chosen, _c_reg, _pick in _fma_cands:
-        _bi, _li, _ffmf, _fty, _ffn, _fa, _fb, _fc = _fma_dom[_chosen]
-        def _pick_f(_opv: str) -> str:
-            _rem = len(user_insts.get(_opv, ())) - _removed_use_insts.get(_opv, 0)
-            if _opv in sels and _rem <= 1:
-                _, _ic, _itv, _ifv = sels[_opv]
-                if _ic == _c_reg:
-                    return _itv if _pick == 1 else _ifv
-                if _not_dom.get(_c_reg) == _ic or _not_dom.get(_ic) == _c_reg:
-                    return _ifv if _pick == 1 else _itv
-            return _opv
-        _nfa, _nfb, _nfc = _pick_f(_fa), _pick_f(_fb), _pick_f(_fc)
-        if _nfa != _fa or _nfb != _fb or _nfc != _fc:
-            blocks[_bi][2][_li] = f"  {_chosen} = call{_ffmf} {_fty} {_ffn}({_fty} {_nfa}, {_fty} {_nfb}, {_fty} {_nfc})"
-
-    out: list[str] = []
-    for _, hdr, body in blocks:
-        if hdr is not None:
-            out.append(hdr)
-        for ln in body:
-            s = ln.strip()
-            md = re.match(r"^(%[a-zA-Z0-9_.]+)\s*=", s)
-            if md and md.group(1) in repl_map:
-                continue
-            eq_pos = ln.find(" = ")
-            lhs_p, rhs_p = (ln[:eq_pos + 3], ln[eq_pos + 3:]) if eq_pos != -1 else ("", ln)
-            new_rhs = rhs_p
-            for sreg, rep in repl_map.items():
-                if sreg in new_rhs:
-                    new_rhs = re.sub(re.escape(sreg) + r"(?![a-zA-Z0-9_.])", rep, new_rhs)
-            out.append(lhs_p + new_rhs)
-    return out, True
-
-
-def _fold_select_to_phi(work: list[str], defer_bc_phi_blocks: bool = False) -> tuple[list[str], bool]:
-    """Mirror InstCombinerImpl::foldSelectToPhi (0x22c7500) gated by
-    Mali::MaliInstCombiner::shouldFoldSelectToPhi (0x227cf30).
-
-    When `select i1 %C, T %TV, T %FV` lives in a multi-predecessor merge block BB
-    whose incoming edges all have a known constant truth value for `%C` (either
-    directly from `br i1 %C` in the predecessor or dominated by a single-pred
-    branch target of `br i1 %C`), and at least one arm is non-constant, replace
-    the select with a PHI node inserted at `BB.begin()`.
-    """
-    blocks: list[tuple[str, Optional[str], list[str]]] = []
-    cur_bid, cur_hdr, cur_body = "0", None, []
-    for ln in work:
-        ml = re.match(r"^(\d+):(?:\s*;.*)?$", ln.strip())
-        if ml:
-            blocks.append((cur_bid, cur_hdr, cur_body))
-            cur_bid, cur_hdr, cur_body = ml.group(1), ln, []
-        else:
-            cur_body.append(ln)
-    blocks.append((cur_bid, cur_hdr, cur_body))
-    if len(blocks) < 2:
-        return work, False
-
-    blk_order = [bid for bid, _, _ in blocks]
-    preds: dict[str, list[str]] = {bid: [] for bid in blk_order}
-    br_conds: dict[str, tuple[str, str, str]] = {}
-    def_blk: dict[str, str] = {}
-    phi_incomings: dict[tuple[str, str], dict[str, str]] = {}
-
-    for bid, hdr, body in blocks:
-        if hdr:
-            mp = re.search(r";\s*preds\s*=\s*(.+)$", hdr)
-            if mp:
-                preds[bid] = [p.strip().lstrip("%") for p in mp.group(1).split(",") if p.strip()]
-        for ln in body:
-            s = ln.strip()
-            md = re.match(r"^(%[a-zA-Z0-9_.]+)\s*=\s*(.+)$", s)
-            if md:
-                reg, rhs = md.group(1), md.group(2)
-                def_blk[reg] = bid
-                if rhs.startswith("phi "):
-                    inc_map: dict[str, str] = {}
-                    for pv, pb in re.findall(r"\[\s*([^,\]]+?)\s*,\s*%(\d+)\s*\]", rhs):
-                        inc_map[pb] = pv.strip()
-                    phi_incomings[(bid, reg)] = inc_map
-        if body:
-            term = body[-1].strip()
-            mc = re.match(r"^br\s+i1\s+(%[a-zA-Z0-9_.]+),\s*label\s+%(\d+),\s*label\s+%(\d+)$", term)
-            if mc and mc.group(2) != mc.group(3):
-                br_conds[bid] = (mc.group(1), mc.group(2), mc.group(3))
-
-    if not br_conds:
-        return work, False
-
-    all_set = set(blk_order)
-    dom: dict[str, set[str]] = {blk_order[0]: {blk_order[0]}}
-    for bid in blk_order[1:]:
-        dom[bid] = set(all_set)
-    dch = True
-    while dch:
-        dch = False
-        for bid in blk_order[1:]:
-            ps = [p for p in preds.get(bid, []) if p in dom]
-            nd = (set.intersection(*(dom[p] for p in ps)) | {bid}) if ps else {bid}
-            if nd != dom[bid]:
-                dom[bid] = nd
-                dch = True
-
-    not_map: dict[str, str] = {}
-    for _, _, body in blocks:
-        for ln in body:
-            mn = re.match(r"^(%[a-zA-Z0-9_.]+)\s*=\s*xor\s+i1\s+(%[a-zA-Z0-9_.]+),\s*true$", ln.strip())
-            if mn:
-                not_map[mn.group(1)] = mn.group(2)
-
-    cond_branches: dict[str, list[tuple[str, str, str]]] = {}
-    for b_bid, (c_reg, t_bid, f_bid) in br_conds.items():
-        cond_branches.setdefault(c_reg, []).append((b_bid, t_bid, f_bid))
-        if c_reg in not_map:
-            cond_branches.setdefault(not_map[c_reg], []).append((b_bid, f_bid, t_bid))
-
-    def _edge_cond_truth(pred_bid: str, succ_bid: str, c_reg: str) -> Optional[bool]:
-        invert = False
-        if c_reg not in cond_branches and c_reg in not_map and not_map[c_reg] in cond_branches:
-            c_reg = not_map[c_reg]
-            invert = True
-        bc = br_conds.get(pred_bid)
-        if bc is not None:
-            if bc[0] == c_reg:
-                if bc[1] == succ_bid:
-                    return not invert
-                if bc[2] == succ_bid:
-                    return invert
-            elif not_map.get(bc[0]) == c_reg:
-                if bc[1] == succ_bid:
-                    return invert
-                if bc[2] == succ_bid:
-                    return not invert
-        p_dom = dom.get(pred_bid, set())
-        for b_bid, t_bid, f_bid in cond_branches.get(c_reg, ()):
-            if preds.get(t_bid) == [b_bid] and t_bid in p_dom:
-                return not invert
-            if preds.get(f_bid) == [b_bid] and f_bid in p_dom:
-                return invert
-        return None
-
-    sel_re = re.compile(
-        r"^(%[a-zA-Z0-9_.]+)\s*=\s*select(?:\s+(?:nsz|contract|malinnan|nnan|ninf|arcp|afn|reassoc|fast))*\s+i1\s+(%[a-zA-Z0-9_.]+),\s*([a-z0-9_<> *]+?)\s+([^,]+),\s*([a-z0-9_<> *]+?)\s+(.+)$"
-    )
-
-    changed = False
-    _s2p_repls: list[tuple[str, str]] = []
-    for bi, (bid, hdr, body) in enumerate(blocks):
-        ps = preds.get(bid, [])
-        if len(ps) < 2 or bid in ps:
-            continue
-        if not body or "= phi " not in body[0]:
-            continue
-        if defer_bc_phi_blocks:
-            # If this block still has a local `bitcast i32 %phi_in_bid to float` used by a
-            # `select` in this block, defer folding selects in this block until PHI-bitcast
-            # propagation converges so all selects in the block fold in exact forward order.
-            _local_i32_bc: set[str] = set()
-            _has_pending_bc_sel = False
-            for _bln in body:
-                _bs = _bln.strip()
-                _mbc = re.match(r"^(%[a-zA-Z0-9_.]+)\s*=\s*bitcast\s+i32\s+(%[a-zA-Z0-9_.]+)\s+to\s+float$", _bs)
-                if _mbc and (bid, _mbc.group(2)) in phi_incomings:
-                    _local_i32_bc.add(_mbc.group(1))
-                elif _local_i32_bc:
-                    _ms_chk = sel_re.match(_bs)
-                    if _ms_chk and (_ms_chk.group(4).strip() in _local_i32_bc or _ms_chk.group(6).strip() in _local_i32_bc):
-                        _has_pending_bc_sel = True
-                        break
-            if _has_pending_bc_sel:
-                continue
-        li = 0
-        while li < len(body):
-            s = body[li].strip()
-            ms = sel_re.match(s)
-            if not ms:
-                li += 1
-                continue
-            sreg, c_reg, ty1, tv, ty2, fv = ms.groups()
-            tv, fv = tv.strip(), fv.strip()
-            if not tv.startswith("%") and not fv.startswith("%"):
-                li += 1
-                continue
-            if c_reg not in cond_branches and not_map.get(c_reg) not in cond_branches:
-                li += 1
-                continue
-            edge_vals: list[tuple[str, str]] = []
-            seen_t = seen_f = False
-            ok = True
-            for p_bid in ps:
-                truth = _edge_cond_truth(p_bid, bid, c_reg)
-                if truth is None:
-                    ok = False
-                    break
-                if truth:
-                    seen_t = True
-                    arm = tv
-                else:
-                    seen_f = True
-                    arm = fv
-                if (bid, arm) in phi_incomings:
-                    arm_val = phi_incomings[(bid, arm)].get(p_bid)
-                    if arm_val is None:
-                        ok = False
-                        break
-                    edge_vals.append((arm_val, p_bid))
-                elif arm.startswith("%"):
-                    arm_def = def_blk.get(arm)
-                    if arm_def is None or arm_def == bid or arm_def not in dom.get(p_bid, set()):
-                        ok = False
-                        break
-                    edge_vals.append((arm, p_bid))
-                else:
-                    edge_vals.append((arm, p_bid))
-            if ok and seen_t and seen_f:
-                _ty_s = ty1.strip()
-                _ev_map = {p: v for v, p in edge_vals}
-                _dup_phi = None
-                for _bln_p in body:
-                    _mp_e = re.match(r"^\s*(%[a-zA-Z0-9_.]+)\s*=\s*phi\s+([a-z0-9_<> *]+?)\s+(\[.+)$", _bln_p)
-                    if not _mp_e:
-                        break
-                    if _mp_e.group(2).strip() == _ty_s and phi_incomings.get((bid, _mp_e.group(1))) == _ev_map:
-                        _dup_phi = _mp_e.group(1)
-                        break
-                if _dup_phi is not None:
-                    body.pop(li)
-                    _s2p_repls.append((sreg, _dup_phi))
-                    changed = True
-                    continue
-                phi_args = ", ".join(f"[ {v}, %{p} ]" for v, p in edge_vals)
-                phi_line = f"  {sreg} = phi {_ty_s} {phi_args}"
-                body.pop(li)
-                body.insert(0, phi_line)
-                phi_incomings[(bid, sreg)] = _ev_map
-                changed = True
-                li += 1
-            else:
-                li += 1
-
-    if not changed:
-        return work, False
-    out: list[str] = []
-    for _, hdr, body in blocks:
-        if hdr is not None:
-            out.append(hdr)
-        out.extend(body)
-    for _old_r, _new_r in _s2p_repls:
-        out = _replace_ssa(out, _old_r, _new_r)
-    return out, True
-
+# _simplify_bool_identities, _fold_select_value_equivalence, _fold_dom_branch_selects,
+# and _fold_select_to_phi ported to C++ mali_ic_native.cpp (v291 Phase 4B Batch 6).
 
 def _compute_sink_release_positions(
     orig_lines: list[str],
@@ -1353,7 +665,16 @@ def _sink_single_bb_uses(
             tgt_bid = blocks[tgt_bi][0]
             if single_pred.get(tgt_bid) != bid:
                 return None
-            is_pure = ((rhs.startswith(sinkable_pure) or rhs.startswith("extractelement ")) and len(user_locs.get(reg, ())) == 1) or (cross_bb_une_regs is not None and reg in cross_bb_une_regs)
+            _bc_non_sel = False
+            if rhs.startswith("bitcast i32 ") and rhs.endswith(" to float"):
+                _mbc_s = re.match(r"^bitcast\s+i32\s+(%[a-zA-Z0-9_.]+)\s+to\s+float$", rhs)
+                if _mbc_s:
+                    _sr_loc = def_loc.get(_mbc_s.group(1))
+                    if _sr_loc is not None:
+                        _sr_line = blocks[_sr_loc[0]][2][_sr_loc[1]]
+                        if any(k in _sr_line for k in (" = add ", " = mul ", " = xor ", " = or ", " = and ")) or (" = sub " in _sr_line and " = sub nsw " not in _sr_line):
+                            _bc_non_sel = True
+            is_pure = ((rhs.startswith(sinkable_pure) or rhs.startswith("extractelement ")) and (len(user_locs.get(reg, ())) == 1 or _bc_non_sel)) or (cross_bb_une_regs is not None and reg in cross_bb_une_regs)
             is_pure_call = rhs.startswith("call ") and any(k in rhs for k in _sinkable_calls) and "@llvm.bifrost.texture.conv." not in rhs and len(user_locs.get(reg, ())) == 1
             is_load = rhs.startswith("load ") and reg not in phi_used_regs and len(user_locs.get(reg, ())) == 1
             if not (is_pure or is_load or is_pure_call):
@@ -1458,63 +779,7 @@ def _sink_single_bb_uses(
 
 
 
-def _fold_select_bitcast_op_op(lines: list[str]) -> tuple[list[str], bool]:
-    """InstCombinerImpl::foldSelectOpOp for BitCastInst (multi-use select).
-
-    Folds `select i1 %c, DstTy (bitcast SrcTy %a to DstTy), DstTy (bitcast SrcTy %b to DstTy)`
-    into `bitcast SrcTy (select i1 %c, SrcTy %a, SrcTy %b) to DstTy` whenever at least one
-    bitcast arm has a single use, even when the select itself has multiple uses.
-    """
-    bc_re = re.compile(r"^(%[a-zA-Z0-9_.]+)\s*=\s*bitcast\s+([a-z0-9_<> *]+?)\s+(%[a-zA-Z0-9_.]+)\s+to\s+([a-z0-9_<> *]+?)$")
-    sel_re = re.compile(r"^(%[a-zA-Z0-9_.]+)\s*=\s*select\s+i1\s+(%[a-zA-Z0-9_.]+),\s*(\S+)\s+(%[a-zA-Z0-9_.]+),\s*(\S+)\s+(%[a-zA-Z0-9_.]+)$")
-    uses = _count_uses(lines)
-    bc_defs: dict[str, tuple[str, str, str]] = {}
-    sel_conds: dict[str, str] = {}
-    phi_used: set[str] = set()
-    for ln in lines:
-        s = ln.strip()
-        m = bc_re.match(s)
-        if m:
-            bc_defs[m.group(1)] = (m.group(2).strip(), m.group(3), m.group(4).strip())
-            continue
-        ms0 = sel_re.match(s)
-        if ms0:
-            sel_conds[ms0.group(1)] = ms0.group(2)
-            continue
-        if "= phi " in s:
-            rhs = s.split("=", 1)[1]
-            for rm in re.finditer(r"%[a-zA-Z0-9_.]+", rhs):
-                phi_used.add(rm.group(0))
-    changed = False
-    out = list(lines)
-    for idx, ln in enumerate(out):
-        ms = sel_re.match(ln.strip())
-        if not ms:
-            continue
-        dst, cond, ty1, tv, ty2, fv = ms.groups()
-        if ty1 != ty2 or uses.get(dst, 0) < 2:
-            continue
-        if tv not in bc_defs or fv not in bc_defs:
-            continue
-        sty1, a, dty1 = bc_defs[tv]
-        sty2, b, dty2 = bc_defs[fv]
-        if sty1 != sty2 or dty1 != ty1 or dty2 != ty1:
-            continue
-        # RE: MaliInstCombiner::foldSelectOpOp (0x0227d910) requires BOTH arms single-use
-        if uses.get(tv, 0) != 1 or uses.get(fv, 0) != 1:
-            continue
-        if sel_conds.get(a) == cond or sel_conds.get(b) == cond:
-            continue
-        if dst in phi_used:
-            continue
-        tmp = f"%_fsbc_{idx}"
-        out[idx] = f"  {tmp} = select i1 {cond}, {sty1} {a}, {sty1} {b}\n  {dst} = bitcast {sty1} {tmp} to {ty1}"
-        changed = True
-    if changed:
-        out = [sub for ln in out for sub in ln.split("\n") if sub]
-    return out, changed
-
-
+# _fold_select_bitcast_op_op ported to C++ mali_ic_native.cpp (v291 Phase 4B Batch 6).
 # _fold_add_nuw_nsw_and_minmax ported to C++ mali_ic_native.cpp (v289 Phase 4B Batch 3).
 
 
@@ -1724,7 +989,6 @@ def _run_mali_ic_once(ir_text: str, allow_bc_commute: bool = True, after_pilot: 
             )
 
     _orig_def_idx_g: dict[str, int] = {}
-    _requeued_dom_sels: set[str] = set()
     _freed_by_phi_bc_orig_idx: dict[str, int] = {}
     _cur_blk_g = "0"
     for idx_g in range(len(new_work)):
@@ -1747,8 +1011,6 @@ def _run_mali_ic_once(ir_text: str, allow_bc_commute: bool = True, after_pilot: 
                 orig_ty, orig_r, mid_ty = bc_defs[bsrc]
                 if mid_ty == bsty:
                     if orig_ty == bdty:
-                        if orig_r in sel_defs:
-                            _requeued_dom_sels.add(orig_r)
                         new_work = _replace_ssa(new_work, bdst, orig_r)
                         new_work[idx_g] = ""
                         changed = True
@@ -2993,11 +2255,7 @@ def _run_mali_ic_once(ir_text: str, allow_bc_commute: bool = True, after_pilot: 
     if _2g_changed:
         new_work = [sub for ln in new_work for sub in ln.split("\n") if sub]
 
-    if not single_bb:
-        new_work, _pre2h_dom = _fold_dom_branch_selects(new_work, skip_binop_bc_arms=True, requeued_sels=_requeued_dom_sels)
-        if _pre2h_dom:
-            new_work = _sweep_newly_dead(new_work, _initially_live)
-            changed = True
+    # Pre-2h _fold_dom_branch_selects ported to C++ mali_ic_native.cpp (v291 Batch 6).
 
     # Pre-2h: Simplify nested same-condition selects (select c, (select c, a, b), d -> select c, a, d
     # and select c, a, (select c, b, d) -> select c, a, d) when the result remains non-degenerate.
@@ -3534,10 +2792,7 @@ def _run_mali_ic_once(ir_text: str, allow_bc_commute: bool = True, after_pilot: 
                 new_work = _replace_ssa(new_work, _mi.group(1), _f2i_h[_mi.group(2)])
         new_work = [ln for ln in new_work if ln]
 
-    new_work, _c_fsbc = _fold_select_bitcast_op_op(new_work)
-    if _c_fsbc:
-        changed = True
-
+    # _fold_select_bitcast_op_op ported to C++ mali_ic_native.cpp (v291 Batch 6).
     # 2i0. InstCombinerImpl::foldBinOpIntoSelect (shl on select with 0 arm)
     #      & SimplifyDemandedBits for 16-bit packed `or(shl(x, 16), zext16(y))`
     _uses_2i0 = _count_uses(new_work)
@@ -4012,6 +3267,10 @@ def _run_mali_ic_once(ir_text: str, allow_bc_commute: bool = True, after_pilot: 
     _phi_or_sel_regs: set[str] = set()
     _phi_regs_c: set[str] = set()
     _sel_of_phis_c: set[str] = set()
+    _bc_regs_c: set[str] = set()
+    _sel_of_bcs_c: set[str] = set()
+    _reg_blk_c: dict[str, int] = {}
+    _cur_blk_c = 0
     _cmp_regs_c: set[str] = set()
     _fcmp_regs_c: set[str] = set()
     _bc_of_phi_or_sel: set[str] = set()
@@ -4020,7 +3279,12 @@ def _run_mali_ic_once(ir_text: str, allow_bc_commute: bool = True, after_pilot: 
     _dead_defs_vc = _find_transitive_dead_defs(new_work, _uses_h)
     for _lc in new_work:
         _sc = _lc.strip()
+        if re.match(r"^\d+:", _sc):
+            _cur_blk_c += 1
+            continue
         _mc = re.match(r"^(%[a-zA-Z0-9_.]+)\s*=\s*(\S+)", _sc)
+        if _mc:
+            _reg_blk_c[_mc.group(1)] = _cur_blk_c
         if _mc:
             _op_c = _mc.group(2)
             if _op_c in ("phi", "select"):
@@ -4033,6 +3297,8 @@ def _run_mali_ic_once(ir_text: str, allow_bc_commute: bool = True, after_pilot: 
                     _msp = re.match(r"^%[a-zA-Z0-9_.]+\s*=\s*select(?:\s+\S+)*\s+i1\s+[^,]+,\s*\S+\s+(%[a-zA-Z0-9_.]+),\s*\S+\s+(%[a-zA-Z0-9_.]+)$", _sc)
                     if _msp and _msp.group(1) in _phi_regs_c and _msp.group(2) in _phi_regs_c:
                         _sel_of_phis_c.add(_mc.group(1))
+                    if _msp and _msp.group(1) in _bc_regs_c and _msp.group(2) in _bc_regs_c:
+                        _sel_of_bcs_c.add(_mc.group(1))
             if _op_c == "sext" and " i1 " in _sc:
                 _sext_i1_c.add(_mc.group(1))
             if _op_c == "icmp":
@@ -4043,8 +3309,9 @@ def _run_mali_ic_once(ir_text: str, allow_bc_commute: bool = True, after_pilot: 
             if _op_c in ("bitcast", "zext", "sext", "trunc", "fpext", "fptrunc", "sitofp", "uitofp", "fptosi", "fptoui", "fneg") and _mc.group(1) not in _deferred_fpext_sel:
                 _val_complexity[_mc.group(1)] = 2
                 if _op_c == "bitcast":
+                    _bc_regs_c.add(_mc.group(1))
                     _mbps = re.match(r"^%[a-zA-Z0-9_.]+\s*=\s*bitcast\s+\S+\s+(%[a-zA-Z0-9_.]+)\s+to\s+\S+$", _sc)
-                    if _mbps and _mbps.group(1) in _phi_or_sel_regs:
+                    if _mbps and _mbps.group(1) in _phi_or_sel_regs and not (_mbps.group(1) in _sel_of_bcs_c and _uses_h.get(_mbps.group(1), 0) > 1 and _reg_blk_c.get(_mbps.group(1)) != _cur_blk_c):
                         _bc_of_phi_or_sel.add(_mc.group(1))
                         if _mbps.group(1) in _sel_of_phis_c:
                             _bc_of_phi_sel_c.add(_mc.group(1))
@@ -4391,18 +3658,114 @@ def _run_mali_ic_once(ir_text: str, allow_bc_commute: bool = True, after_pilot: 
             dom_c = _blk_dom_cond.get(_cur_b)
             if dom_c is not None and dom_c[0] == sc and not (st1 == "i32" and (sv1, sv2) in (("0", "1"), ("1", "0"))):
                 chosen = sv1 if dom_c[1] else sv2
+                if chosen.startswith("%") and _uses_h.get(chosen, 0) == 1:
+                    for _k in range(idx_h - 1, -1, -1):
+                        _lk = new_work[_k].strip()
+                        if _lk.startswith(chosen + " ="):
+                            _rhs_k = _lk.split("=", 1)[1].strip()
+                            if _rhs_k.startswith(("fmul ", "fadd ", "fsub ", "add ", "sub ", "mul ", "shl ", "lshr ", "ashr ", "and ", "or ", "xor ")):
+                                _new_rhs_k = _rhs_k
+                                for _tok in _REG_RE.findall(_rhs_k):
+                                    if _tok in _sel_map and _sel_map[_tok][0] == sc and (_uses_h.get(_tok, 0) == 1 or sum(1 for _lu in new_work if _lu and "= phi " not in _lu and not _lu.strip().startswith(_tok + " =") and re.search(rf"(?<![a-zA-Z0-9_.]){re.escape(_tok)}(?![a-zA-Z0-9_.])", _lu)) <= 1):
+                                        _rep = _sel_map[_tok][2] if dom_c[1] else _sel_map[_tok][3]
+                                        _new_rhs_k = re.sub(rf"(?<![a-zA-Z0-9_.]){re.escape(_tok)}(?![a-zA-Z0-9_.])", _rep, _new_rhs_k)
+                                if _new_rhs_k != _rhs_k:
+                                    new_work[_k] = f"  {chosen} = {_new_rhs_k}"
+                            break
+                _rq_sd_pat = re.compile(rf"(?<![a-zA-Z0-9_.]){re.escape(sdst)}(?![a-zA-Z0-9_.])")
+                _rq_sels_h = [
+                    _ri for _ri, _rl in enumerate(new_work)
+                    if _ri != idx_h and "= select i1 " in _rl and _rq_sd_pat.search(_rl)
+                ]
                 new_work = _replace_ssa(new_work, sdst, chosen)
                 new_work[idx_h] = ""
+                for _ri in _rq_sels_h:
+                    _ms_r = re.match(
+                        r"^(%[a-zA-Z0-9_.]+)\s*=\s*select\s+i1\s+(%[a-zA-Z0-9_.]+),\s*\S+\s+([^,]+),\s*\S+\s+(.+)$",
+                        new_work[_ri].strip(),
+                    )
+                    if not _ms_r or _ri + 1 >= len(new_work):
+                        continue
+                    _sr_r, _sc_r, _tv_r, _fv_r = _ms_r.group(1), _ms_r.group(2), _ms_r.group(3).strip(), _ms_r.group(4).strip()
+                    _mb_r = re.match(
+                        rf"^br\s+i1\s+{re.escape(_sc_r)},\s*label\s+%(\d+),\s*label\s+%(\d+)$",
+                        new_work[_ri + 1].strip(),
+                    )
+                    if not _mb_r or _mb_r.group(1) == _mb_r.group(2):
+                        continue
+                    _tb_r, _fb_r = _mb_r.group(1), _mb_r.group(2)
+                    _sr_pat = re.compile(rf"(?<![a-zA-Z0-9_.]){re.escape(_sr_r)}(?![a-zA-Z0-9_.])")
+                    _cur_b_r, _ub_r, _phi_u_r = "0", set(), False
+                    for _ui_r, _ul_r in enumerate(new_work):
+                        _us_r = _ul_r.strip()
+                        _ml_r = re.match(r"^(\d+):", _us_r)
+                        if _ml_r:
+                            _cur_b_r = _ml_r.group(1)
+                            continue
+                        if _ui_r != _ri and _sr_pat.search(_us_r):
+                            if "= phi " in _us_r:
+                                _phi_u_r = True
+                                break
+                            _ub_r.add(_cur_b_r)
+                    if not _phi_u_r and len(_ub_r) == 1:
+                        _only_b = next(iter(_ub_r))
+                        if _only_b == _tb_r and len(_blk_preds.get(_tb_r, ())) == 1:
+                            new_work = _replace_ssa(new_work, _sr_r, _tv_r)
+                            new_work[_ri] = ""
+                        elif _only_b == _fb_r and len(_blk_preds.get(_fb_r, ())) == 1:
+                            new_work = _replace_ssa(new_work, _sr_r, _fv_r)
+                            new_work[_ri] = ""
                 changed = True
                 continue
             # Nested select with same condition:
             #   select c, (select c, a, b), d -> select c, a, d
             #   select c, a, (select c, b, d) -> select c, a, d
+            # Detect single-use dominating-branch selects whose only use lives in a
+            # single-pred target of `_cur_b`'s `br i1 sc, ...` terminator; C++
+            # `fold_dom_branch_selects` eliminates `sdst` directly before (h) select-of-select
+            # collapse (`fa414cbd9256`) and 1-const-arm SVE (`b98607cdfaa861ed`).
+            _is_dom_br_sel = False
+            if _uses_h.get(sdst, 0) == 1:
+                for _tidx in range(idx_h + 1, len(new_work)):
+                    _tl = new_work[_tidx].strip()
+                    if not _tl:
+                        continue
+                    if _tl.startswith("br i1 "):
+                        _bm = re.match(r"^br\s+i1\s+(%[a-zA-Z0-9_.]+),\s+label\s+%([a-zA-Z0-9_.]+),\s+label\s+%([a-zA-Z0-9_.]+)$", _tl)
+                        if _bm and _bm.group(1) == sc:
+                            _sp_tgts = set()
+                            for _tgt in (_bm.group(2), _bm.group(3)):
+                                for _bl in new_work:
+                                    _bs = _bl.strip()
+                                    if _bs.startswith(_tgt + ":") and "; preds =" in _bs:
+                                        _ps = _bs.split("; preds =", 1)[1].strip()
+                                        if "," not in _ps:
+                                            _sp_tgts.add(_tgt)
+                                        break
+                            if _sp_tgts:
+                                _use_blks = set()
+                                _ub = "entry"
+                                _sd_pat = re.compile(rf"(?<![a-zA-Z0-9_.]){re.escape(sdst)}(?![a-zA-Z0-9_.])")
+                                for _ui, _ul in enumerate(new_work):
+                                    _us = _ul.strip()
+                                    if not _us or _us.startswith(";"):
+                                        continue
+                                    if _us.endswith(":") or ": " in _us and "; preds =" in _us:
+                                        _ub = _us.split(":", 1)[0].strip()
+                                        continue
+                                    if _ui != idx_h and _sd_pat.search(_us):
+                                        _use_blks.add(_ub)
+                                if _use_blks and _use_blks.issubset(_sp_tgts):
+                                    _is_dom_br_sel = True
+                        break
+                    if _tl.startswith(("br label", "ret ", "switch ", "unreachable")) or _tl.endswith(":"):
+                        break
             nsv1, nsv2 = sv1, sv2
-            if nsv1 in _sel_map and _sel_map[nsv1][0] == sc and _sel_map[nsv1][1] == st1:
-                nsv1 = _sel_map[nsv1][2]
-            if nsv2 in _sel_map and _sel_map[nsv2][0] == sc and _sel_map[nsv2][1] == st2:
-                nsv2 = _sel_map[nsv2][3]
+            if not _is_dom_br_sel:
+                if nsv1 in _sel_map and _sel_map[nsv1][0] == sc and _sel_map[nsv1][1] == st1:
+                    nsv1 = _sel_map[nsv1][2]
+                if nsv2 in _sel_map and _sel_map[nsv2][0] == sc and _sel_map[nsv2][1] == st2:
+                    nsv2 = _sel_map[nsv2][3]
             _sel_fmf_m = re.match(r"^%[a-zA-Z0-9_.]+\s*=\s*select((?:\s+(?:nsz|contract|malinnan|nnan|ninf|arcp|afn|reassoc|fast))*)\s+i1\s+", sh)
             _sel_fmf = _sel_fmf_m.group(1) if _sel_fmf_m else ""
             if nsv1 != sv1 or nsv2 != sv2:
@@ -4419,7 +3782,8 @@ def _run_mali_ic_once(ir_text: str, allow_bc_commute: bool = True, after_pilot: 
             # foldSelectValueEquivalence (simplifyWithOpReplaced 0x2b55b40):
             # If tv (or fv) is a single-use pure op (or bitcast of a single-use pure op)
             # referencing an inner `select i1 sc, a, b`, replace that operand with `a` (or `b`).
-            for _arm_reg, _use_true in ((sv1, True), (sv2, False)):
+            _skip_sve = _is_dom_br_sel and not (sv1.startswith("%") and sv2.startswith("%"))
+            for _arm_reg, _use_true in (() if _skip_sve else ((sv1, True), (sv2, False))):
                 _cur_arm = _arm_reg
                 for _hop in range(2):
                     if not _cur_arm.startswith("%"):
@@ -4850,42 +4214,7 @@ def _run_mali_ic_once(ir_text: str, allow_bc_commute: bool = True, after_pilot: 
             changed = True
             continue
 
-    # (h1a), (h1a2), (h1a2b), (h1a3) ported to C++ mali_ic_native.cpp (v290 Phase 4B Batch 4).
-    # Inter-iteration (h0b) bridge kept until _fold_dom_branch_selects moves to C++ in Batch 5.
-    # (h0b) InstCombinerImpl::visitICmpInst (foldICmpWithSelect):
-    #   icmp eq/ne iN (select i1 %c, iN C1, iN C2), K -> %c or (xor i1 %c, true)
-    _sel_int_h0: dict[str, tuple[str, str, int, int]] = {}
-    for _i0, _l0 in enumerate(new_work):
-        _s0 = _l0.strip()
-        _msi0 = re.match(
-            r"^(%[a-zA-Z0-9_.]+)\s*=\s*select\s+i1\s+(%[a-zA-Z0-9_.]+),\s*(i\d+)\s+(-?\d+),\s*i\d+\s+(-?\d+)$",
-            _s0,
-        )
-        if _msi0:
-            _sel_int_h0[_msi0.group(1)] = (_msi0.group(2), _msi0.group(3), int(_msi0.group(4)), int(_msi0.group(5)))
-            continue
-        _mic0 = re.match(r"^(%[a-zA-Z0-9_.]+)\s*=\s*icmp\s+(eq|ne)\s+(i\d+)\s+(%[a-zA-Z0-9_.]+),\s*(-?\d+)$", _s0)
-        if _mic0 and _mic0.group(4) in _sel_int_h0:
-            _id0, _ip0, _ity0, _isrc0, _ik0 = _mic0.group(1), _mic0.group(2), _mic0.group(3), _mic0.group(4), int(_mic0.group(5))
-            _sc0, _sty0, _c1, _c2 = _sel_int_h0[_isrc0]
-            if _sty0 == _ity0:
-                t_true = (_c1 == _ik0) if _ip0 == "eq" else (_c1 != _ik0)
-                f_true = (_c2 == _ik0) if _ip0 == "eq" else (_c2 != _ik0)
-                if t_true and not f_true:
-                    new_work = _replace_ssa(new_work, _id0, _sc0)
-                    new_work[_i0] = ""
-                    changed = True
-                elif f_true and not t_true:
-                    new_work[_i0] = f"  {_id0} = xor i1 {_sc0}, true"
-                    changed = True
-                elif t_true and f_true:
-                    new_work = _replace_ssa(new_work, _id0, "true")
-                    new_work[_i0] = ""
-                    changed = True
-                else:
-                    new_work = _replace_ssa(new_work, _id0, "false")
-                    new_work[_i0] = ""
-                    changed = True
+    # (h0b), (h1a), (h1a2), (h1a2b), (h1a3) ported to C++ mali_ic_native.cpp (v290-v291).
 
     # Sweep dead pure instructions before (h1b) so use counts reflect only live consumers
     _dead_pre_h1b = ("sext ", "zext ", "select ", "xor ", "and ", "or ", "icmp ", "fcmp ", "bitcast ")
@@ -4907,45 +4236,7 @@ def _run_mali_ic_once(ir_text: str, allow_bc_commute: bool = True, after_pilot: 
 
     # (h1b00) visitBranchInst canonicalization ported to C++ mali_ic_native.cpp (v290 Phase 4B Batch 4).
 
-    # (h1b00c) InstCombinerImpl::visitSelectInst (foldSelectValueEquivalence):
-    # For `select i1 %cond, T %tv, T %fv`, walk single-use binary operators feeding %tv (resp. %fv)
-    # and replace any operand that is `select i1 %cond, T %a, T %b` with %a (resp. %b).
-    _uses_sv = _count_uses(new_work)
-    _sel_defs_sv: dict[str, tuple[str, str, str]] = {}
-    _binop_defs_sv: dict[str, tuple[int, str, str, str, str, str]] = {}
-    for _isv, _lsv in enumerate(new_work):
-        _ssv = _lsv.strip()
-        _msv = re.match(
-            r"^(%[a-zA-Z0-9_.]+)\s*=\s*select\s+i1\s+(%[a-zA-Z0-9_.]+),\s*\S+\s+([^,]+),\s*\S+\s+(.+)$",
-            _ssv,
-        )
-        if _msv:
-            _sel_defs_sv[_msv.group(1)] = (_msv.group(2), _msv.group(3).strip(), _msv.group(4).strip())
-            continue
-        _mbv = re.match(
-            r"^(%[a-zA-Z0-9_.]+)\s*=\s*(fmul|fadd|fsub|fdiv|add|sub|mul|and|or|xor|shl|lshr|ashr)((?:\s+(?:nsz|contract|malinnan|nnan|ninf|arcp|afn|reassoc|fast|nuw|nsw|exact))*)\s+(\S+)\s+([^,]+),\s*(.+)$",
-            _ssv,
-        )
-        if _mbv:
-            _binop_defs_sv[_mbv.group(1)] = (
-                _isv, _mbv.group(2), _mbv.group(3), _mbv.group(4), _mbv.group(5).strip(), _mbv.group(6).strip()
-            )
-
-    for _sdst_sv, (_scond_sv, _stv_sv, _sfv_sv) in _sel_defs_sv.items():
-        for _arm_val, _is_true_arm in ((_stv_sv, True), (_sfv_sv, False)):
-            _cur_sv = _arm_val
-            if _cur_sv not in _binop_defs_sv or _uses_sv.get(_cur_sv, 0) != 1:
-                continue
-            _bi_sv, _bop_sv, _bfl_sv, _bty_sv, _ba_sv, _bb_sv = _binop_defs_sv[_cur_sv]
-            _nba, _nbb = _ba_sv, _bb_sv
-            if _ba_sv in _sel_defs_sv and _sel_defs_sv[_ba_sv][0] == _scond_sv:
-                _nba = _sel_defs_sv[_ba_sv][1] if _is_true_arm else _sel_defs_sv[_ba_sv][2]
-            if _bb_sv in _sel_defs_sv and _sel_defs_sv[_bb_sv][0] == _scond_sv:
-                _nbb = _sel_defs_sv[_bb_sv][1] if _is_true_arm else _sel_defs_sv[_bb_sv][2]
-            if _nba != _ba_sv or _nbb != _bb_sv:
-                new_work[_bi_sv] = f"  {_cur_sv} = {_bop_sv}{_bfl_sv} {_bty_sv} {_nba}, {_nbb}"
-                _binop_defs_sv[_cur_sv] = (_bi_sv, _bop_sv, _bfl_sv, _bty_sv, _nba, _nbb)
-                changed = True
+    # (h1b00c) foldSelectValueEquivalence ported to C++ mali_ic_native.cpp (v291 Batch 6).
 
     # (h1b0) InstCombinerImpl::sinkNotIntoOtherHandOfAndOrOr (0x22a37c0) + visitBranchInst:
     #        For `br i1 %c, label %T, label %F` where `%c = and i1 %a, %b` (1-use), one hand is
@@ -5758,63 +5049,7 @@ def _run_mali_ic_once(ir_text: str, allow_bc_commute: bool = True, after_pilot: 
 
     new_work = [sub for ln in new_work for sub in ln.split('\n') if sub]
 
-    # (h1e), (h1e2), (h1e3), (h1e4), (h1f), (h1g), (h1h), (h1z) ported to C++ mali_ic_native.cpp (v290 Phase 4B Batch 5).
-    # Inter-iteration foldSelectOfSelect bridge kept until _fold_dom_branch_selects moves to C++ in Batch 6.
-    _uses_h1e = _count_uses(new_work)
-    _sel_h1e: dict[str, tuple[int, str, str, str, str]] = {}
-    _icmp_ne_h1e: set[str] = set()
-    _or_i1_h1e: dict[str, tuple[str, str]] = {}
-    _extra_h1e: dict[int, list[str]] = {}
-    for _i1e in range(len(new_work)):
-        _s1e = new_work[_i1e].strip()
-        _mine = re.match(r"^(%[a-zA-Z0-9_.]+)\s*=\s*icmp\s+(?:ne|ugt)\s+i\d+\s+%[a-zA-Z0-9_.]+,\s*-?\d+$", _s1e)
-        if _mine:
-            _icmp_ne_h1e.add(_mine.group(1))
-            continue
-        _mor = re.match(r"^(%[a-zA-Z0-9_.]+)\s*=\s*or\s+i1\s+(%[a-zA-Z0-9_.]+),\s*(%[a-zA-Z0-9_.]+)$", _s1e)
-        if _mor:
-            _or_i1_h1e[_mor.group(1)] = (_mor.group(2), _mor.group(3))
-            continue
-        _ms1e = _sel_any_re.match(_s1e)
-        if _ms1e:
-            _sd, _sc, _st1, _sv1, _st2, _sv2 = _ms1e.groups()
-            _sv1, _sv2 = _sv1.strip(), _sv2.strip()
-            if _sc.startswith("%") and _st1 == _st2:
-                if _sv2 in _sel_h1e and _uses_h1e.get(_sv2, 0) == 1:
-                    _ii_s, _ic1, _ity1, _iv1, _iv2 = _sel_h1e[_sv2]
-                    if _ity1 == _st1 and _iv1 == _sv1 and _ic1 != _sc and not (_ic1 in _icmp_ne_h1e and _uses_h1e.get(_ic1, 0) == 1):
-                        _or_r = f"%_selor_{_i1e}"
-                        if _st1 in ("i8", "i16", "i32", "i64") and _sv1 == "0" and _iv2 == "1" and _sc in _or_i1_h1e and _uses_h1e.get(_sc, 0) > 1:
-                            _oa, _ob = _or_i1_h1e[_sc]
-                            _dup_r = f"%_selordup_{_i1e}"
-                            _extra_h1e.setdefault(_i1e, []).append(f"  {_dup_r} = or i1 {_oa}, {_ob}")
-                            _extra_h1e.setdefault(_i1e, []).append(f"  {_or_r} = or i1 {_dup_r}, {_ic1}")
-                        else:
-                            _extra_h1e.setdefault(_i1e, []).append(f"  {_or_r} = or i1 {_sc}, {_ic1}")
-                        new_work[_i1e] = f"  {_sd} = select i1 {_or_r}, {_st1} {_sv1}, {_st2} {_iv2}"
-                        new_work[_ii_s] = ""
-                        _sel_h1e[_sd] = (_i1e, _or_r, _st1, _sv1, _iv2)
-                        changed = True
-                        continue
-                if _sv1 in _sel_h1e and _uses_h1e.get(_sv1, 0) == 1:
-                    _ii_s, _ic1, _ity1, _iv1, _iv2 = _sel_h1e[_sv1]
-                    if _ity1 == _st1 and _iv2 == _sv2 and _ic1 != _sc and not (_ic1 in _icmp_ne_h1e and _uses_h1e.get(_ic1, 0) == 1):
-                        _and_r = f"%_seland_{_i1e}"
-                        _extra_h1e.setdefault(_i1e, []).append(f"  {_and_r} = and i1 {_sc}, {_ic1}")
-                        new_work[_i1e] = f"  {_sd} = select i1 {_and_r}, {_st1} {_iv1}, {_st2} {_sv2}"
-                        new_work[_ii_s] = ""
-                        _sel_h1e[_sd] = (_i1e, _and_r, _st1, _iv1, _sv2)
-                        changed = True
-                        continue
-                _sel_h1e[_sd] = (_i1e, _sc, _st1, _sv1, _sv2)
-    if _extra_h1e:
-        _rebuilt_h1e: list[str] = []
-        for _i1e, _l1e in enumerate(new_work):
-            if _i1e in _extra_h1e:
-                _rebuilt_h1e.extend(_extra_h1e[_i1e])
-            _rebuilt_h1e.append(_l1e)
-        new_work = _rebuilt_h1e
-
+    # (h1e), (h1e2), (h1e3), (h1e4), (h1f), (h1g), (h1h), (h1z) + foldSelectOfSelect ported to C++ (v290-v291).
 
     # (h2) InstCombinerImpl::visitSelectInst / visitBranchInst / foldAndOfICmps:
     #   - select(xor(c, true), a, b) -> select(c, b, a)
@@ -6405,28 +5640,10 @@ def _run_mali_ic_once(ir_text: str, allow_bc_commute: bool = True, after_pilot: 
         new_work = _sweep_newly_dead(new_work, _initially_live)
         changed = True
 
-    # Pass 3a4: InstCombinerImpl::foldSelectValueEquivalence (1-hop BinaryOperator, bitcast-transparent)
-    new_work, _sve_chg = _fold_select_value_equivalence(new_work)
-    if _sve_chg:
-        changed = True
+    # Pass 3a4, 3a5, 3a6 (_fold_select_value_equivalence, _simplify_bool_identities,
+    # _fold_dom_branch_selects, _fold_select_to_phi, nested-select) ported to C++ (v291 Batch 6).
 
-    # Pass 3a5: Sink single-BB uses BEFORE dominating-branch select simplification
-    # so instructions freed by cross-block select/bitcast folding sink in the next iteration
-    # (matching LLVM RPO worklist order where predecessor block sinks before successor folds).
-    if not single_bb:
-        new_work, bool_id_chg = _simplify_bool_identities(new_work)
-        if bool_id_chg:
-            changed = True
-        new_work, dom_sel_chg = _fold_dom_branch_selects(new_work, requeued_sels=_requeued_dom_sels)
-        new_work = _sweep_newly_dead(new_work, _initially_live)
-        if dom_sel_chg:
-            changed = True
-        new_work, s2p_chg = _fold_select_to_phi(new_work, defer_bc_phi_blocks=(changed or not allow_undeferred_s2p))
-        if s2p_chg:
-            changed = True
-
-    # Pass 3a6 (zext i1 mul/shl/zero-identities) ported to C++ mali_ic_native.cpp (v290 Phase 4B Batch 4).
-    # Keep same-condition nested select collapse between Python (g) iterations until (g) moves to C++ (08556e81e752baed, d937ef27d390).
+    # Pre-3b same-condition nested select collapse kept until (g) + sink move to C++ (08556e81e752baed, d937ef27d390).
     _sc_sels_pre3b: dict[str, tuple[str, str, str, str]] = {}
     _sc_sel_re_pre3b = re.compile(
         r"^(%[a-zA-Z0-9_.]+)\s*=\s*select((?:\s+(?:nsz|contract|malinnan|nnan|ninf|arcp|afn|reassoc|fast))*)\s+i1\s+(%[a-zA-Z0-9_.]+),\s*(\S+)\s+([^,]+),\s*\S+\s+(.+)$"
@@ -6437,6 +5654,14 @@ def _run_mali_ic_once(ir_text: str, allow_bc_commute: bool = True, after_pilot: 
             _sc_sels_pre3b[_ms_p3b.group(1)] = (
                 _ms_p3b.group(3), _ms_p3b.group(4), _ms_p3b.group(5).strip(), _ms_p3b.group(6).strip(),
             )
+    _uses_p3b_init = _count_uses(new_work)
+    _sp_preds_p3b: set[str] = set()
+    for _bl_p in new_work:
+        _bs_p = _bl_p.strip()
+        if "; preds =" in _bs_p and ":" in _bs_p:
+            _ps_p = _bs_p.split("; preds =", 1)[1].strip()
+            if "," not in _ps_p:
+                _sp_preds_p3b.add(_bs_p.split(":", 1)[0].strip())
     _replaced_sels_pre3b: set[str] = set()
     for _i_p3b, _l_p3b in enumerate(new_work):
         _ms_p3b = _sc_sel_re_pre3b.match(_l_p3b.strip())
@@ -6446,6 +5671,37 @@ def _run_mali_ic_once(ir_text: str, allow_bc_commute: bool = True, after_pilot: 
             _ms_p3b.group(1), _ms_p3b.group(2), _ms_p3b.group(3), _ms_p3b.group(4),
             _ms_p3b.group(5).strip(), _ms_p3b.group(6).strip(),
         )
+        # Skip single-use dominating-branch selects (C++ fold_dom_branch_selects eliminates them).
+        if _uses_p3b_init.get(_sd_p, 0) == 1 and _sp_preds_p3b:
+            _skip_p3b = False
+            for _ti_p in range(_i_p3b + 1, len(new_work)):
+                _tl_p = new_work[_ti_p].strip()
+                if not _tl_p:
+                    continue
+                if _tl_p.startswith("br i1 "):
+                    _bm_p = re.match(r"^br\s+i1\s+(%[a-zA-Z0-9_.]+),\s+label\s+%([a-zA-Z0-9_.]+),\s+label\s+%([a-zA-Z0-9_.]+)$", _tl_p)
+                    if _bm_p and _bm_p.group(1) == _sc_p:
+                        _tgts_p = {t for t in (_bm_p.group(2), _bm_p.group(3)) if t in _sp_preds_p3b}
+                        if _tgts_p:
+                            _ub_p = "entry"
+                            _ublks_p = set()
+                            _sdp_re = re.compile(rf"(?<![a-zA-Z0-9_.]){re.escape(_sd_p)}(?![a-zA-Z0-9_.])")
+                            for _ui_p, _ul_p in enumerate(new_work):
+                                _us_p = _ul_p.strip()
+                                if not _us_p or _us_p.startswith(";"):
+                                    continue
+                                if _us_p.endswith(":") or (": " in _us_p and "; preds =" in _us_p):
+                                    _ub_p = _us_p.split(":", 1)[0].strip()
+                                    continue
+                                if _ui_p != _i_p3b and _sdp_re.search(_us_p):
+                                    _ublks_p.add(_ub_p)
+                            if _ublks_p and _ublks_p.issubset(_tgts_p):
+                                _skip_p3b = True
+                    break
+                if _tl_p.startswith(("br label", "ret ", "switch ", "unreachable")) or _tl_p.endswith(":"):
+                    break
+            if _skip_p3b:
+                continue
         _ntv_p, _nfv_p = _stv_p, _sfv_p
         if _stv_p in _sc_sels_pre3b and _sc_sels_pre3b[_stv_p][0] == _sc_p and _sc_sels_pre3b[_stv_p][1] == _sty_p:
             _ntv_p = _sc_sels_pre3b[_stv_p][2]
